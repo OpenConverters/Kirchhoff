@@ -1116,15 +1116,16 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     if (!lt) os << " savecurrents";
     // SRC: the full-bridge rectifier's secondary floats on its junctions while the diodes are off (cfg::
     // kSrcJunctionGmin). Keyed on the topology the components declare, like PSHB's shunt below; gmin is a
-    // per-circuit option, so it does not leak into the next deck the way cshunt/rshunt do.
+    // per-circuit option and goes away with the circuit.
     if (deck_declares_topology(tasDoc, "seriesResonantConverter")) os << " gmin=" << cfg::kSrcJunctionGmin;
     if (deckHasRealComponent) {
         // Real-deck convergence aids (ABT #33): cshunt = node-to-ground dV/dt; rshunt = node-to-ground DC
         // reference that breaks a stiff MKF_MODEL core's near-singular branch (cshunt alone can't); itl4 lets
-        // the transient grind through a hard point instead of collapsing to "timestep too small". NOTE: these
-        // are GLOBAL ngspice `.options` and PERSIST across in-process runs (remcirc does not reset them), so a
-        // topology that needs a per-node DC path on its IDEAL deck must NOT bolt them on here — it would leak
-        // into the next deck's sim. Use a deck-local bleed resistor in the brick instead (see e.g. Psfb).
+        // the transient grind through a hard point instead of collapsing to "timestep too small". These apply
+        // to the whole deck (every node), so a topology that needs a per-node DC path on its IDEAL deck must
+        // NOT bolt them on here — it would detune the pinned ideal results; use a deck-local bleed resistor in
+        // the brick instead (see e.g. Psfb). (cshunt used to persist into later in-process runs as ngspice's
+        // global `cshunt_value`; NgspiceRunner now restores the interpreter's variables before every run.)
         const json in = cfg::object_of(tasDoc.at("inputs"));
         // PSHB's stiff gapped MKF_MODEL core (the low turns ratio the realism gate pins) leaves its fast primary /
         // Lr nodes with no defined dV/dt at 1 pF and the transient collapses across the whole control bracket

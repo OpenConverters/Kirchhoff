@@ -147,6 +147,127 @@ TEST_CASE("an .ac deck returns complex vectors with the frequency sweep", "[ngsp
     CHECK(db == Catch::Approx(-3.01).margin(0.1));
 }
 
+// ABT #2705 (decision 5.2b): libngspice keeps one interpreter per process, and a deck can write its global
+// variables — `.options cshunt=` (cshunt_value), `.temp` (temp), `.control set`. remcirc frees none of
+// them, so a deck run after an option-setting deck silently ran with that deck's settings. Each case runs
+// deck X, then a deck that sets something, then X again: the two X results must be identical.
+namespace {
+double console_value(const std::string& console, const std::string& name) {
+    std::smatch sm;
+    std::string text = console;
+    double v = 0.0;
+    bool found = false;
+    const std::regex re(name + R"(\s*=\s*([-+0-9.eE]+))");
+    while (std::regex_search(text, sm, re)) { v = std::stod(sm[1].str()); found = true; text = sm.suffix(); }
+    REQUIRE(found);
+    return v;
+}
+} // namespace
+
+TEST_CASE("an option-setting deck does not change the next in-process run", "[ngspice][options]") {
+    if (!Kirchhoff::ngspice_in_process_available()) SKIP("built without libngspice");
+
+    SECTION("cshunt from .options (run_ngspice_in_process)") {
+        // A divider fed by a 1 V step at t = 0: with no node capacitance V(mid) is 0.5 V at once; a
+        // 1 uF cshunt on every node makes it climb with tau ~ 0.5 ms, so its 1-10 us mean is far below.
+        const std::string x =
+            "V1 in 0 PULSE(0 1 0 1n 1n 1 2)\n"
+            "R1 in mid 1k\n"
+            "R2 mid 0 1k\n"
+            ".tran 10n 10u 0 10n\n"
+            ".end\n";
+        const std::string withCshunt =
+            "V1 in 0 PULSE(0 1 0 1n 1n 1 2)\n"
+            "R1 in mid 1k\n"
+            "R2 mid 0 1k\n"
+            ".options cshunt=1e-6\n"
+            ".tran 10n 10u 0 10n\n"
+            ".end\n";
+        auto mean = [](const Kirchhoff::NgspiceRunResult& r) {
+            REQUIRE(r.success);
+            auto v = r.average("v(mid)", 1e-6, 10e-6);
+            REQUIRE(v.has_value());
+            return *v;
+        };
+        const double first = mean(Kirchhoff::run_ngspice_in_process(x));
+        const double shunted = mean(Kirchhoff::run_ngspice_in_process(withCshunt));
+        const double again = mean(Kirchhoff::run_ngspice_in_process(x));
+        CHECK(first == Catch::Approx(0.5).margin(1e-6));
+        CHECK(shunted < 0.1);                         // the option did act on its own deck
+        CHECK(again == first);
+    }
+
+    SECTION(".temp (run_ngspice_in_process)") {
+        // R2 has tc1 = 0.01/K: at the default 27 degC it is 1 k (V(mid) = 0.5 V); at .temp 127 it is 2 k.
+        const std::string body =
+            "V1 in 0 DC 1\n"
+            "R1 in mid 1k\n"
+            "R2 mid 0 1k tc1=0.01\n";
+        const std::string tail = ".tran 1u 10u\n.end\n";
+        auto mean = [](const Kirchhoff::NgspiceRunResult& r) {
+            REQUIRE(r.success);
+            auto v = r.average("v(mid)", 1e-6, 10e-6);
+            REQUIRE(v.has_value());
+            return *v;
+        };
+        const double first = mean(Kirchhoff::run_ngspice_in_process(body + tail));
+        const double hot = mean(Kirchhoff::run_ngspice_in_process(body + ".temp 127\n" + tail));
+        const double again = mean(Kirchhoff::run_ngspice_in_process(body + tail));
+        CHECK(first == Catch::Approx(0.5).margin(1e-6));
+        CHECK(hot == Catch::Approx(2.0 / 3.0).margin(1e-3));
+        CHECK(again == first);
+    }
+
+    SECTION("a .control `set` (run_ngspice_console)") {
+        const std::string probe =
+            "* probe\nV1 a 0 DC 1\nR1 a 0 1k\n.control\n"
+            "if $?kh_probe_variable\necho KH_PROBE=1\nelse\necho KH_PROBE=0\nend\n"
+            ".endc\n.end\n";
+        const std::string setter =
+            "* setter\nV1 a 0 DC 1\nR1 a 0 1k\n.control\nset kh_probe_variable=1\n.endc\n.end\n";
+        CHECK(console_value(Kirchhoff::run_ngspice_console(probe), "KH_PROBE") == 0.0);
+        Kirchhoff::run_ngspice_console(setter);
+        CHECK(console_value(Kirchhoff::run_ngspice_console(probe), "KH_PROBE") == 0.0);
+    }
+
+    SECTION("the TL431 control-stage deck of decision 5.2b (run_ngspice_console)") {
+        // Agent A4's deck: an ideal switch + a TL431-style shunt law with a 1 kohm cathode resistor. Run
+        // alone it averages 2.496 V; with `.options cshunt=1e-12` it averages 2.076 V; before the fix the
+        // plain deck run after that one gave 2.078 V.
+        const std::string deck =
+            "* tl431 stage\n"
+            ".subckt pwr VIN VOUT GND GATE\n"
+            "SQ1 VOUT GND GATE 0 SW_Q1\n"
+            ".model SW_Q1 SW(Vt=2.5 Vh=0.5 Ron=0.01 Roff=1e6)\n"
+            "RR2 VIN VOUT 1000\n"
+            ".ends pwr\n"
+            ".subckt ctl VS VSUP GND GATE\n"
+            "BU4 k GND I=max(0,(V(ref,GND)-(2.495))/(0.2))\n"
+            "RRk VS k 1000\n"
+            "RRt VS ref 10000\n"
+            "RRb ref GND 10000\n"
+            ".ends ctl\n"
+            "Xpwr Vin Vout 0 gate pwr\n"
+            "Xctl Vout Vin 0 gate ctl\n"
+            "VVin Vin 0 DC 12\n"
+            "Rload Vout 0 25000\n"
+            "Vstim_pwr_Q1 gate 0 PULSE(0 5 0 1n 1n 5e-06 1e-05)\n"
+            ".options reltol=1e-3 abstol=1e-9 vntol=1e-6 method=gear savecurrents%s\n"
+            ".tran 5e-08 0.000200002 0 5e-08\n"
+            ".control\nrun\nmeas tran vout AVG v(Vout) from=0 to=0.000200002\nprint vout\n.endc\n.end\n";
+        auto with = [&](const std::string& extra) {
+            const auto at = deck.find("%s");
+            return deck.substr(0, at) + extra + deck.substr(at + 2);
+        };
+        const double first = console_value(Kirchhoff::run_ngspice_console(with(""), 120.0), "vout");
+        const double shunted = console_value(Kirchhoff::run_ngspice_console(with(" cshunt=1e-12"), 120.0), "vout");
+        const double again = console_value(Kirchhoff::run_ngspice_console(with(""), 120.0), "vout");
+        CHECK(first == Catch::Approx(2.496).margin(0.002));
+        CHECK(shunted == Catch::Approx(2.076).margin(0.005));
+        CHECK(again == first);
+    }
+}
+
 #if defined(__GLIBC__)
 #include <malloc.h>
 // Bytes currently handed out by malloc: mallinfo2 sums every arena (libngspice may allocate from a

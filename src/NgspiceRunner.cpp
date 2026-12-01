@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <new>
@@ -212,7 +213,79 @@ extern "C" int kh_bg_running(bool running, int /*id*/, void* /*ud*/) {
 // enough; the next run replaces it only after that run has waited for its own thread to stop.
 std::shared_ptr<Capture> g_activeCapture;
 
-// Make `cap` the run in progress, initialising libngspice first if it is not (yet, or any more).
+// ---- Interpreter variables: one deck's settings must not reach the next run (ABT #2705) ----------------
+// libngspice keeps ONE front-end interpreter for the whole process, and a deck can write its global
+// variables: `.options cshunt=` sets `cshunt_value` (frontend/inp.c eval_opt), `.temp` sets `temp`,
+// `.options seed=` sets `rndseed`, and a `.control` block may `set` anything. `remcirc` frees the circuit
+// but none of these, so a later deck that never asked for them inherited them: a real deck's cshunt moved
+// the next (ideal) TL431 deck from 2.496 V to 2.078 V. Circuit-level options (reltol, rshunt, itl4, gmin,
+// method, ...) live in the circuit and DO go away with it.
+// The fix is a snapshot, not a list of known names: the variable set right after the first ngSpice_Init is
+// the baseline, and every run starts by putting the interpreter back to it (unset what a deck added,
+// re-set what it changed or removed). ngspice offers no API to enumerate variables, so the snapshot reads
+// the output of its own `set` command: one line per variable, "<name>\t<value>", internal read-only ones
+// prefixed "* " (curplot, plots, ...), which are skipped — they are not settable and track the plots.
+using VariableSet = std::map<std::string, std::string>;
+
+// Run one interpreter command and return what it printed. A private capture receives the output, so no
+// run's console is touched; runs are serialised, so nothing else is printing meanwhile.
+std::string command_output(const char* command) {
+    Capture probe;
+    Capture* previous = g_runCapture.exchange(&probe);
+    ngSpice_Command(const_cast<char*>(command));
+    g_runCapture = previous;
+    std::lock_guard<std::mutex> lk(probe.mtx);
+    return probe.console;
+}
+
+VariableSet current_variables() {
+    VariableSet vars;
+    std::istringstream in(command_output("set"));
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line.compare(0, 2, "* ") == 0) continue;
+        const size_t cut = line.find_first_of(" \t");
+        const std::string name = line.substr(0, cut);
+        std::string value;
+        if (cut != std::string::npos) {
+            const size_t from = line.find_first_not_of(" \t", cut);
+            if (from != std::string::npos) value = line.substr(from);
+        }
+        vars[name] = value;
+    }
+    return vars;
+}
+
+// The `set` command that gives `name` the value `set` printed for it: a bare name is a boolean, a
+// parenthesised value is a list (printed in set's own list syntax), a number stays a number, anything else
+// is a string and is quoted.
+std::string set_command(const std::string& name, const std::string& value) {
+    if (value.empty()) return "set " + name;
+    if (value.front() == '(') return "set " + name + " = " + value;
+    char* end = nullptr;
+    std::strtod(value.c_str(), &end);
+    if (end && *end == '\0') return "set " + name + "=" + value;
+    return "set " + name + "=\"" + value + "\"";
+}
+
+// The interpreter's variables as they stood right after initialisation (captured once per process: a
+// later ngSpice_Init does not clear what earlier decks set, so it must not re-take the snapshot).
+std::optional<VariableSet> g_baselineVariables;
+
+void restore_baseline_variables() {
+    const VariableSet now = current_variables();
+    for (const auto& [name, value] : now)
+        if (!g_baselineVariables->count(name))
+            ngSpice_Command(const_cast<char*>(("unset " + name).c_str()));
+    for (const auto& [name, value] : *g_baselineVariables) {
+        auto it = now.find(name);
+        if (it == now.end() || it->second != value)
+            ngSpice_Command(const_cast<char*>(set_command(name, value).c_str()));
+    }
+}
+
+// Make `cap` the run in progress, initialising libngspice first if it is not (yet, or any more), and put the
+// interpreter's variables back to their post-initialisation state so nothing an earlier deck set applies.
 // ngSpice_Init is NOT re-run per simulation: it re-creates the interpreter's start-up state (command
 // table, spinit, device list) on top of the old one without freeing it, which leaked ~120 kB per run.
 void begin_run(const std::shared_ptr<Capture>& cap) {
@@ -230,7 +303,9 @@ void begin_run(const std::shared_ptr<Capture>& cap) {
         // treating a non-empty time vector as completion when the sync WASM build's `run` returns without
         // firing the bg-thread callback — is handled by the wait loop via ngSpice_running() + cap.time.)
         ngSpice_Command(const_cast<char*>("set no_mem_check"));
+        if (!g_baselineVariables) g_baselineVariables = current_variables();
     }
+    restore_baseline_variables();
 }
 
 // Release everything a run left inside libngspice. `remcirc` frees the circuit but NOT the plot the run
