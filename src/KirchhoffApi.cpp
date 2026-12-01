@@ -16,6 +16,7 @@
 #include "CurrentTransformer.hpp" // current transformer — component designer (burden-resistor sensing)
 #include "KirchhoffConfig.hpp"      // cfg::forced_duty_cycle (ABT #2134)
 #include "JsonUtil.hpp"           // strip_nulls — schema-valid serialization of typed MAS objects
+#include "ApiError.hpp"           // guarded(): every exception -> the coded "Exception: {error}" envelope
 
 #include <iostream>
 #include <algorithm>
@@ -35,18 +36,8 @@ namespace api {
 
 namespace {
 
-// Funnel any exception into the "Exception: ..." string the callers expect (a bad spec surfaces as a
-// message, never a crash / thrown exception crossing the ABI).
-template <class F>
-std::string guarded(F&& body) {
-    try {
-        return std::forward<F>(body)();
-    } catch (const std::exception& e) {
-        return std::string("Exception: ") + e.what();
-    } catch (...) {
-        return std::string("Exception: unknown error");
-    }
-}
+// guarded() (ApiError.hpp) funnels any exception into the "Exception: {\"error\":{code,...}}" string: a bad spec
+// surfaces as a coded error report, never a crash / thrown exception crossing the ABI.
 
 // The topology dispatch table: name -> design_<topo>(spec) then build_<topo>_tas(design). Turns KH's 24
 // typed (design_X, build_X_tas) pairs into a single by-name entry point (WebLibMKF's process_converter had

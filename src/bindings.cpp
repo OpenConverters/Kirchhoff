@@ -17,9 +17,42 @@
 #include "KirchhoffApi.hpp"  // api::select_components / api::bind_part (Kelvin sourcing facade)
 #include "CrossRef.hpp"      // kelvin::crossref — deterministic substitute ranker (no LLM)
 #include "CatalogueResolver.hpp"  // CatalogueUriException -> PyKirchhoff.CatalogueUriError
+#include "ApiError.hpp"      // the api's coded error envelope + KirchhoffError
+
+#include <cstring>
 
 namespace py = pybind11;
 using json = nlohmann::json;
+
+namespace {
+
+// PyKirchhoff.KirchhoffError: every Kirchhoff refusal reaches Python as this one class, carrying the api error
+// envelope's fields as attributes: code (KirchhoffErrorCode name, "UNCLASSIFIED" for an uncoded exception),
+// codeNumber (its number), data (dict of the code's numeric fields) and message. str(exc) is the message.
+// It subclasses RuntimeError (what a string-api refusal raised before) AND ValueError (what pybind11 raised for
+// a typed binding's std::invalid_argument, KirchhoffError's C++ base), so existing except clauses still catch it.
+// Created once, never freed: a static py::object would be destroyed after the interpreter.
+py::handle kirchhoff_error_type;
+
+void set_kirchhoff_error(const json& err) {
+    py::object exc = py::reinterpret_borrow<py::object>(kirchhoff_error_type)(err.at("message").get<std::string>());
+    exc.attr("code") = err.at("code").get<std::string>();
+    exc.attr("codeNumber") = err.at("codeNumber").get<int>();
+    exc.attr("data") = err.at("data");
+    exc.attr("message") = err.at("message").get<std::string>();
+    PyErr_SetObject(kirchhoff_error_type.ptr(), exc.ptr());
+}
+
+// A string-api result: the parsed JSON, or a raised KirchhoffError built from the "Exception: {error}" envelope.
+json unwrap_api(const std::string& r) {
+    if (r.rfind(Kirchhoff::api::kErrorPrefix, 0) == 0) {
+        set_kirchhoff_error(json::parse(r.substr(std::strlen(Kirchhoff::api::kErrorPrefix))).at("error"));
+        throw py::error_already_set();
+    }
+    return json::parse(r);
+}
+
+}  // namespace
 
 // Bind design_<name>_tas(spec) -> TAS document, mirroring the C++
 // build_<name>_tas(design_<name>(spec)) pipeline. One line per topology.
@@ -58,6 +91,28 @@ the transient analysis and measures the output, so `ngspice -b deck.cir` prints 
 There is one design_<topology>_tas(spec) per supported topology (see below); the
 assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
 )pbdoc";
+
+    {
+        py::module_ builtins = py::module_::import("builtins");
+        py::dict ns;
+        ns["__module__"] = "PyKirchhoff";
+        ns["__doc__"] = "A Kirchhoff refusal. Switch on .code (KirchhoffErrorCode name; 'UNCLASSIFIED' for an\n"
+                        "uncoded one) or .codeNumber and read .data (the code's numeric fields); .message is for people.";
+        kirchhoff_error_type = builtins.attr("type")("KirchhoffError",
+            py::make_tuple(builtins.attr("RuntimeError"), builtins.attr("ValueError")), ns).release();
+        m.attr("KirchhoffError") = py::reinterpret_borrow<py::object>(kirchhoff_error_type);
+        // A typed binding (design_<topo>_tas, ...) that throws a C++ KirchhoffError raises the same class.
+        py::register_exception_translator([](std::exception_ptr p) {
+            try {
+                if (p) std::rethrow_exception(p);
+            } catch (const Kirchhoff::KirchhoffError& e) {
+                set_kirchhoff_error(json{{"code", Kirchhoff::to_string(e.code())},
+                                         {"codeNumber", static_cast<int>(e.code())},
+                                         {"message", e.what()},
+                                         {"data", Kirchhoff::api::error_data(e)}});
+            }
+        });
+    }
 
     // --- design_<topology>_tas: every topology with a design + build_tas pair ---
     BIND_DESIGN(flyback);
@@ -177,7 +232,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "binary. Parse `.meas` results from the returned text.");
 
     m.def("run_ngspice_ac",
-          [](const std::string& deck) { return json::parse(Kirchhoff::api::run_ngspice_ac(deck)); },
+          [](const std::string& deck) { return unwrap_api(Kirchhoff::api::run_ngspice_ac(deck)); },
           py::arg("deck"),
           "Run a RAW .ac deck IN-PROCESS via the integrated libngspice and return the\n"
           "complex sweep: {success, error, frequenciesHz, vectors:{name:{re,im}}}.\n"
@@ -315,10 +370,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "Same assembly rendered in the LTspice dialect (a second SPICE backend).");
 
     // --- Kelvin component sourcing (real parts from the TAS DB, via the shared selector) ---
-    auto unwrap = [](const std::string& r) -> json {
-        if (r.rfind("Exception:", 0) == 0) throw std::runtime_error(r);
-        return json::parse(r);
-    };
+    auto unwrap = [](const std::string& r) -> json { return unwrap_api(r); };
     m.def("select_components",
           [unwrap](const json& tas, const std::string& data_dir, const std::string& cache_dir,
                    const json& options) {

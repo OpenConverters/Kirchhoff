@@ -224,7 +224,7 @@ TEST_CASE("Single-switch forward: reset limit n_d/(1+n_d), coded refusal above i
         CHECK(thrown);
     }
     // The design path (design_forward -> build_forward_tas) carries the same coded error for a pinned ratio
-    // that needs D > 1/2 at the operating input. (The string api flattens it; see the commit.)
+    // that needs D > 1/2 at the operating input. (The string api carries it as data: see [api-error].)
     {
         const double n = 0.55 * vin / (kVo + kVd);
         const auto d = Kirchhoff::design_forward(web_spec(vin, n, lm, true));
@@ -486,4 +486,48 @@ TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress t
     CHECK_THAT(max_over(rr, cl, from, stop), WithinRel(kVinMax + vcMax, 0.03));
     CHECK_THAT(scRmsDeck, WithinRel(scRms, 0.05));
     CHECK(scPkDeck < 1.25 * imHalf);   // the ±Im/2 ramp plus the commutation edge, far below the old Im rating
+}
+
+// ── A coded refusal crosses the string api as data, not only as a sentence ─────────────────────────────────
+// guarded() flattened every exception into "Exception: <what()>", so the web (embind) and PyKirchhoff got the
+// FORWARD_DUTY_ABOVE_RESET_LIMIT refusal as text only and could not offer the largest turns ratio without
+// parsing a message. The error string is now "Exception: " + {"error":{code, codeNumber, message, data}}, the
+// same shape for every error; an uncoded exception carries UNCLASSIFIED / 0 and empty data. Asserts the code and
+// the numbers, never the text.
+namespace {
+json api_error(const std::string& out) {
+    const std::string prefix = "Exception: ";
+    INFO(out.substr(0, 400));
+    REQUIRE(out.rfind(prefix, 0) == 0);
+    const json envelope = json::parse(out.substr(prefix.size()));
+    REQUIRE(envelope.contains("error"));
+    return envelope.at("error");
+}
+}  // namespace
+
+TEST_CASE("API: a KirchhoffError reaches the caller as its code and numbers", "[forward-family][api-error]") {
+    // Single-switch forward, 1:1 demag winding (limit 1/2), Np/Ns pinned for D = 0.55 at 36 V.
+    const double vin = kVinMin, lm = 200e-6;
+    const double n = 0.55 * vin / (kVo + kVd);
+    const json err = api_error(Kirchhoff::api::process_converter("forward", web_spec(vin, n, lm, true).dump(),
+                                                                 "analytical"));
+    CHECK(err.at("code") == "FORWARD_DUTY_ABOVE_RESET_LIMIT");
+    CHECK(err.at("codeNumber") == static_cast<int>(Kirchhoff::KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT));
+    CHECK(err.at("message").is_string());
+    const json& data = err.at("data");
+    CHECK_THAT(data.at("required").get<double>(), WithinRel(0.55, 1e-6));
+    CHECK_THAT(data.at("limit").get<double>(), WithinRel(0.5, 1e-12));
+    CHECK_THAT(data.at("maximumTurnsRatio").get<double>(), WithinRel(0.5 * vin / (kVo + kVd), 1e-12));
+
+    // Every other entry point carries the same envelope (design_tas here).
+    const json err2 = api_error(Kirchhoff::api::design_tas("forward", web_spec(vin, n, lm, true).dump()));
+    CHECK(err2.at("code") == "FORWARD_DUTY_ABOVE_RESET_LIMIT");
+    CHECK_THAT(err2.at("data").at("maximumTurnsRatio").get<double>(), WithinRel(0.5 * vin / (kVo + kVd), 1e-12));
+
+    // An uncoded exception: same shape, UNCLASSIFIED / 0, no fields.
+    const json other = api_error(Kirchhoff::api::process_converter("forward", "{}", "analytical"));
+    CHECK(other.at("code") == "UNCLASSIFIED");
+    CHECK(other.at("codeNumber") == 0);
+    CHECK(other.at("data") == json::object());
+    CHECK(!other.at("message").get<std::string>().empty());
 }

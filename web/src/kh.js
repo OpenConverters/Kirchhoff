@@ -1,7 +1,9 @@
 // Facade over the Kirchhoff WASM engine, hosted in a Web Worker (src/worker.js)
 // so multi-second ngspice transients never block the UI. Every API call is
-// string-in/string-out JSON; errors cross the boundary as strings starting
-// with "Exception: " — we re-throw those so callers see real errors.
+// string-in/string-out JSON; errors cross the boundary as "Exception: " followed by one JSON object,
+// {"error":{code, codeNumber, message, data}} (src/ApiError.hpp) — we re-throw those as an Error whose
+// message is the engine's message and whose .code / .codeNumber / .data carry the coded refusal: decide on
+// .code, never on the text.
 //
 // createKirchhoff() builds one engine instance. Importing this module does nothing: no worker, no
 // fetch, no global. Every location the engine reaches for is an option of the instance —
@@ -101,7 +103,9 @@ export function createKirchhoff({
 
   function unwrap(out) {
     if (typeof out === 'string' && out.startsWith('Exception: ')) {
-      throw new Error(out.slice('Exception: '.length))
+      const { error } = JSON.parse(out.slice('Exception: '.length))
+      throw Object.assign(new Error(error.message),
+        { code: error.code, codeNumber: error.codeNumber, data: error.data })
     }
     return out
   }

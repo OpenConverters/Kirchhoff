@@ -3,6 +3,7 @@
 // of the `kirchhoff` core lib) so KirchhoffApi.cpp itself carries no Kelvin include — every target
 // that links `kirchhoff` gets these, and the WASM/shared-API builds inherit them via the core lib.
 #include "KirchhoffApi.hpp"
+#include "ApiError.hpp"     // guarded(): the api's coded error envelope, the same at every entry point
 
 #include <string>
 
@@ -18,23 +19,9 @@ using json = nlohmann::json;
 namespace Kirchhoff {
 namespace api {
 
-// Local guarded() mirror (KirchhoffApi.cpp's is TU-local); keep the boundary contract identical.
-namespace {
-template <class F>
-std::string kelvin_guarded(F&& body) {
-    try {
-        return body();
-    } catch (const std::exception& e) {
-        return std::string("Exception: ") + e.what();
-    } catch (...) {
-        return std::string("Exception: unknown error");
-    }
-}
-}  // namespace
-
 std::string select_components(const std::string& tasJson, const std::string& dataDir,
                               const std::string& cacheDir, const std::string& optionsJson) {
-    return kelvin_guarded([&] {
+    return guarded([&] {
         kelvin::api::Engine engine(dataDir, cacheDir, /*quiet=*/true);
         json options = optionsJson.empty() ? json::object() : json::parse(optionsJson);
         return kelvin::api::select_components(engine, json::parse(tasJson), options).dump();
@@ -43,7 +30,7 @@ std::string select_components(const std::string& tasJson, const std::string& dat
 
 std::string bind_part(const std::string& tasJson, const std::string& ref,
                       const std::string& envelopeJson) {
-    return kelvin_guarded([&] {
+    return guarded([&] {
         return kelvin::api::bind_part(json::parse(tasJson), ref, json::parse(envelopeJson)).dump();
     });
 }
@@ -57,7 +44,7 @@ kelvin::api::Engine& web_engine() {
 }  // namespace
 
 std::string kelvin_load_shard(const std::string& family, const std::string& shardBytes) {
-    return kelvin_guarded([&] {
+    return guarded([&] {
         kelvin::ShardMeta m = web_engine().load_shard_bytes(family, shardBytes);
         return json{{"family", kelvin::family_name(m.family)},
                     {"rowCount", m.row_count},
@@ -80,8 +67,8 @@ std::string kelvin_select(const std::string& category, const std::string& reqJso
                     {"rejections", e.rejections},
                     {"totalRowsConsidered", e.total_rows_considered}}
             .dump();
-    } catch (const std::exception& e) {
-        return std::string("Exception: ") + e.what();
+    } catch (...) {
+        return current_exception_error();
     }
 }
 
@@ -91,8 +78,8 @@ std::string cross_reference_string(const std::string& category, const std::strin
         return kelvin::crossref::cross_reference_json(category, json::parse(originalJson),
                                                       json::parse(candidatesJson), json::parse(optionsJson))
             .dump();
-    } catch (const std::exception& e) {
-        return std::string("Exception: ") + e.what();
+    } catch (...) {
+        return current_exception_error();
     }
 }
 

@@ -10,7 +10,10 @@
 //
 // Every function takes JSON as a std::string and returns JSON (or a raw ngspice netlist) as a std::string.
 // On error the returned string starts with "Exception: " (callers check that prefix) — no exception crosses
-// the boundary. Topology is a string arg (the 24-row dispatcher), so there is one entry point per verb, not
+// the boundary. After the prefix comes ONE JSON object, the same shape for every error (ApiError.hpp):
+//   {"error":{"code":"FORWARD_DUTY_ABOVE_RESET_LIMIT","codeNumber":1,"message":"...","data":{"required":..,...}}}
+// Decide on code/codeNumber (KirchhoffErrorCode; UNCLASSIFIED/0 for an uncoded exception) and read data;
+// the message is for people. Topology is a string arg (the 24-row dispatcher), so there is one entry point per verb, not
 // per topology.
 
 #include <functional>
