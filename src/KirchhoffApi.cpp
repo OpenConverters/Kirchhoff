@@ -498,15 +498,21 @@ json build_tas_for(const std::string& topology, const json& spec) {
     }();
     for (const double vin : input_range_corners(spec)) {
         if (designVin && *designVin == vin) continue;   // the operating point's own build rates this corner
+        // A spec the design refuses at its own operating point reports that refusal as it always did; only a
+        // design that runs at the operating point but not at a corner of its range fails with the corner.
+        const auto corner_context = [&]() {
+            std::ostringstream v; v << vin;   // 6 significant digits: "350 V", not "350.000000 V"
+            return "rating the parts over the input range: the design cannot be evaluated at the input voltage " +
+                   v.str() + " V: ";
+        };
         try {
             corners.emplace_back(vin, build_tas_once(it->second, spec_at_input_voltage(spec, vin)));
-        } catch (const std::exception& e) {
-            // A spec the design refuses at its own operating point reports that refusal as it always did; only a
-            // design that runs at the operating point but not at a corner of its range fails with the corner.
+        } catch (const KirchhoffError& e) {
             build_tas_once(it->second, spec);
-            std::ostringstream v; v << vin;   // 6 significant digits: "350 V", not "350.000000 V"
-            throw std::runtime_error("rating the parts over the input range: the design cannot be evaluated at "
-                                     "the input voltage " + v.str() + " V: " + e.what());
+            throw e.with_context(corner_context());   // keeps its code and numbers for the caller
+        } catch (const std::exception& e) {
+            build_tas_once(it->second, spec);
+            throw std::runtime_error(corner_context() + e.what());
         }
     }
     json tas = build_tas_once(it->second, spec);

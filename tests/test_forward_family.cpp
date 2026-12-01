@@ -524,6 +524,14 @@ TEST_CASE("API: a KirchhoffError reaches the caller as its code and numbers", "[
     CHECK(err2.at("code") == "FORWARD_DUTY_ABOVE_RESET_LIMIT");
     CHECK_THAT(err2.at("data").at("maximumTurnsRatio").get<double>(), WithinRel(0.5 * vin / (kVo + kVd), 1e-12));
 
+    // Refused only at a corner of the input range (the operating point is 72 V, the 36 V corner needs D = 0.55):
+    // the input-range rating adds where it happened and keeps the code and the numbers of the 36 V refusal.
+    const json errCorner = api_error(Kirchhoff::api::process_converter("forward",
+                                         web_spec(kVinMax, n, lm, true).dump(), "analytical"));
+    CHECK(errCorner.at("code") == "FORWARD_DUTY_ABOVE_RESET_LIMIT");
+    CHECK_THAT(errCorner.at("data").at("required").get<double>(), WithinRel(0.55, 1e-6));
+    CHECK_THAT(errCorner.at("data").at("maximumTurnsRatio").get<double>(), WithinRel(0.5 * vin / (kVo + kVd), 1e-12));
+
     // An uncoded exception: same shape, UNCLASSIFIED / 0, no fields.
     const json other = api_error(Kirchhoff::api::process_converter("forward", "{}", "analytical"));
     CHECK(other.at("code") == "UNCLASSIFIED");

@@ -40,6 +40,11 @@ public:
             throw std::logic_error("KirchhoffError: UNCLASSIFIED is the api's code for an uncoded exception; "
                                    "a KirchhoffError must carry a real code");
     }
+    // The same refusal, its code and numbers intact, with context put ahead of its message (a caller that adds where
+    // the refusal happened must not turn it back into an uncoded exception).
+    KirchhoffError with_context(const std::string& context) const {
+        return KirchhoffError(code_, context + what(), required_, limit_, maximumTurnsRatio_);
+    }
     KirchhoffErrorCode code() const noexcept { return code_; }
     double required() const noexcept { return required_; }
     double limit() const noexcept { return limit_; }
