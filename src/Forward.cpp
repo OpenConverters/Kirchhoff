@@ -205,7 +205,11 @@ json build_forward_tas(const ForwardDesign& d) {
     const double VdsStress = 2.0 * d.inputVoltageMax;
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn  = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IrmsPri * IrmsPri);
-    const double ratedVrDemag = d.inputVoltageMax / cfg::v_derate_diode(d.config);
+    // Demag diode (anode at the demag winding's end, cathode at Vin): during the on-time the reversed demag
+    // winding drives its anode to -Vin/n_d (n_d = Np/Nd), so it blocks Vin + Vin/n_d = Vin(1 + 1/n_d) — 2*Vin_max
+    // for the 1:1 winding — evaluated at the max-input corner. (It was rated for Vin_max alone: half the stress.)
+    const double demagTurnsRatio = turnsRatios.at(0);
+    const double ratedVrDemag = d.inputVoltageMax * (1.0 + 1.0 / demagTurnsRatio) / cfg::v_derate_diode(d.config);
     const double maxVfDemag = (ratedVrDemag < 100.0) ? 0.6 : 1.2;
     const double maxTrr     = 0.05 * T;
 

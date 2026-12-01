@@ -132,3 +132,50 @@ TEST_CASE("Forward family with a pinned turns ratio: deck duty = model duty, and
         CHECK_THAT(vout, WithinRel(kVo, 0.03));
     }
 }
+
+namespace {
+// Raw vector by name, case-insensitively (ngspice lower-cases node names).
+const std::vector<double>& vec(const Kirchhoff::NgspiceRunResult& r, const std::string& name) {
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+    for (const auto& [k, v] : r.vectors) {
+        std::string kl = k;
+        std::transform(kl.begin(), kl.end(), kl.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (kl == lower) return v;
+    }
+    FAIL("no vector " << name);
+    static const std::vector<double> none;
+    return none;
+}
+
+// max over [from, to] of a(t) - b(t).
+double max_difference(const Kirchhoff::NgspiceRunResult& r, const std::string& a, const std::string& b,
+                      double from, double to) {
+    const auto& va = vec(r, a);
+    const auto& vb = vec(r, b);
+    double m = -1e300;
+    for (size_t i = 0; i < r.time.size(); ++i)
+        if (r.time[i] >= from && r.time[i] <= to) m = std::max(m, va[i] - vb[i]);
+    return m;
+}
+}  // namespace
+
+// ── The single-switch forward's demag diode is rated for the voltage it blocks ─────────────────────────────
+// During the on-time the reversed 1:1 demag winding drives the diode's anode to -Vin while its cathode sits on
+// Vin: it blocks 2·Vin (Vin·(1 + 1/n_d) in general). It was rated for Vin_max / derate, half that.
+TEST_CASE("Single-switch forward: the demag diode is rated for Vin_max(1 + Nd/Np)", "[forward-family][demag-diode]") {
+    const json spec = web_spec(kVinMax);
+    const json r = process("forward", spec);
+    const json& tas = r.at("tas");
+    const double derate = Kirchhoff::cfg::v_derate_diode(spec.at("config"));
+    const double rated = component(tas, "Ddemag").at("data").at("inputs").at("designRequirements")
+                             .at("ratedReverseVoltage").get<double>();
+    CHECK_THAT(rated, WithinRel(2.0 * kVinMax / derate, 1e-9));
+    // The deck at Vin_max: the diode's reverse voltage V(vin) - V(demag_in) reaches 2·Vin_max during the on-time.
+    const double stop = 2e-3;
+    const auto rr = run_deck(tas, stop);
+    const double vrPeak = max_difference(rr, "vin", "xforwardcell.demag_in", stop - 0.2e-3, stop);
+    INFO("simulated demag-diode reverse peak = " << vrPeak << " V, rated " << rated << " V (derate " << derate << ")");
+    CHECK(vrPeak > 1.9 * kVinMax);
+    CHECK(vrPeak <= rated * derate * 1.05);
+}
