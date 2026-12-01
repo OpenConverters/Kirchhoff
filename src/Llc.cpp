@@ -484,18 +484,23 @@ json build_llc_tas(const LlcDesign& d) {
     cout["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
 
-    // Rectifier-diode RC snubbers (100Ω ∥ 100pF), as in MKF's LLC deck.
+    // Rectifier-diode RC snubbers: a SERIES RC (100 Ω + 100 pF) across each snubbed diode, as the CLLC / CLLLC decks
+    // carry theirs. MKF's LLC deck put the 100 Ω directly ACROSS the diode, in parallel with the 100 pF: that loaded
+    // the secondary with a resistor on every half cycle (6.2 W of 135 W entering T1 on the nrmse_gate design) and
+    // distorted the tank current away from the circuit it models (ABT #2721; the SRC deck had the same defect,
+    // ABT #2179). Without any R the deck does not converge, so the series R stays as the damper.
     auto snubC = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::rectifier_snubber_cap(d.config);
         c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 3;
         cfg::mark_numerical_aid(c); return c; };   // rectifier dV/dt aid — tagged for the real strip (ABT #96)
-    auto snubR = [&]() { json c; c["resistor"] = json::object();
+    // vSwing: the snubbed diode's voltage step (its reverse voltage): 2·Vrail centre-tapped, Vrail full bridge.
+    auto snubR = [&](double vSwing) { json c; c["resistor"] = json::object();
         auto& dr = c["inputs"]["designRequirements"];
         dr["deviceType"] = "resistor";
         dr["resistance"]["nominal"] = cfg::snubber_res(d.config);
-        // RC-snubber R dissipates the cap energy each cycle: P = C*V^2*f (V = clamped reverse swing).
-        const double vClamp = d.outputVoltage * 3.0;
-        dr["powerRating"] = cfg::rectifier_snubber_cap(d.config) * vClamp * vClamp * fr;
+        // Series RC: each diode transition (two per period) charges or discharges C through R by vSwing, and R
+        // dissipates ½·C·vSwing² per transition: P = C·vSwing²·f.
+        dr["powerRating"] = cfg::rectifier_snubber_cap(d.config) * vSwing * vSwing * fr;
         dr["role"] = "snubber"; cfg::mark_numerical_aid(c); return c; };   // RC-snubber R paired with snubC — tagged (ABT #96)
     // Cap-divider BALANCING resistors. The bus-split midpoint msplit (Chi/Clo junction, = Vbus/2)
     // otherwise has NO DC path — only the two caps (open at DC) and the transformer primary inductor —
@@ -636,18 +641,17 @@ json build_llc_tas(const LlcDesign& d) {
     }
     switch (d.rectifierType) {
     case RectifierType::CenterTapped: {
-        // Two half-windings -> 2 diodes -> vout; secondary CT = gnd. RC snubber across each diode.
-        // Card order matches the original validated deck exactly: [D1,D2,Cout], Csw1, [Rsn1,Csn1,Rsn2,Csn2].
+        // Two half-windings -> 2 diodes -> vout; secondary CT = gnd. Series RC snubber across each diode
+        // (winding -> Rsn -> rc_sn_mid -> Csn -> vout). Card order: [D1,D2,Cout], Csw1, [Rsn1,Csn1,Rsn2,Csn2].
         comps.insert(comps.end(), {comp("D1", diodeReq(reqD)), comp("D2", diodeReq(reqD)), comp("Cout", cout),
             comp("Csw1", swSnub()),   // half-bridge sw_node dV/dt snubber (stripped when Coss is real)
-            comp("Rsn1", snubR()), comp("Csn1", snubC()), comp("Rsn2", snubR()), comp("Csn2", snubC())});
-        conns.push_back(conn("sec_top", {pin("T1", "secondary1_start"), pin("D1", rA),
-                                         pin("Rsn1", "1"), pin("Csn1", "1")}));
-        conns.push_back(conn("sec_bot", {pin("T1", "secondary2_end"), pin("D2", rA),
-                                         pin("Rsn2", "1"), pin("Csn2", "1")}));
-        railEps = {pin("D1", rK), pin("D2", rK),
-                   pin("Rsn1", "2"), pin("Csn1", "2"), pin("Rsn2", "2"), pin("Csn2", "2"),
-                   pin("Cout", "1")};
+            comp("Rsn1", snubR(2.0 * d.outputVoltage)), comp("Csn1", snubC()),
+            comp("Rsn2", snubR(2.0 * d.outputVoltage)), comp("Csn2", snubC())});
+        conns.push_back(conn("sec_top", {pin("T1", "secondary1_start"), pin("D1", rA), pin("Rsn1", "1")}));
+        conns.push_back(conn("sec_bot", {pin("T1", "secondary2_end"), pin("D2", rA), pin("Rsn2", "1")}));
+        conns.push_back(conn("rc_sn1_mid", {pin("Rsn1", "2"), pin("Csn1", "1")}));
+        conns.push_back(conn("rc_sn2_mid", {pin("Rsn2", "2"), pin("Csn2", "1")}));
+        railEps = {pin("D1", rK), pin("D2", rK), pin("Csn1", "2"), pin("Csn2", "2"), pin("Cout", "1")};
         secGndEps = {pin("T1", "secondary1_end"), pin("T1", "secondary2_start"), pin("Cout", "2")};
         break; }
     case RectifierType::FullBridge: {
@@ -655,7 +659,7 @@ json build_llc_tas(const LlcDesign& d) {
         // DH1/DH2 cathodes = vout, DL1/DL2 anodes = gnd; sec_a between DH1/DL1, sec_b between DH2/DL2.
         comps.insert(comps.end(), {comp("DH1", diodeReq(reqD)), comp("DH2", diodeReq(reqD)),
             comp("DL1", diodeReq(reqD)), comp("DL2", diodeReq(reqD)), comp("Cout", cout),
-            comp("Csw1", swSnub()), comp("Rsn1", snubR()), comp("Csn1", snubC())});
+            comp("Csw1", swSnub()), comp("Rsn1", snubR(d.outputVoltage)), comp("Csn1", snubC())});
         // The LOW-side pair is the mirror of the high-side pair, so it uses the
         // aliases the other way round: a bridge's return diode conducts GROUND ->
         // winding, which puts its winding-facing end at rK and its ground-facing
@@ -665,11 +669,11 @@ json build_llc_tas(const LlcDesign& d) {
         // charges. That is what it did — Vout settled at -0.07 V, one diode drop
         // below ground, at an efficiency of 8e-05.
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("DH1", rA),
-                                       pin("DL1", rK), pin("Rsn1", "1"), pin("Csn1", "1")}));
+                                       pin("DL1", rK), pin("Rsn1", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary1_end"), pin("DH2", rA),
                                        pin("DL2", rK)}));
-        railEps = {pin("DH1", rK), pin("DH2", rK),
-                   pin("Rsn1", "2"), pin("Csn1", "2"), pin("Cout", "1")};
+        conns.push_back(conn("rc_sn1_mid", {pin("Rsn1", "2"), pin("Csn1", "1")}));   // series RC across DH1
+        railEps = {pin("DH1", rK), pin("DH2", rK), pin("Csn1", "2"), pin("Cout", "1")};
         secGndEps = {pin("DL1", rA), pin("DL2", rA), pin("Cout", "2")};
         break; }
     case RectifierType::CurrentDoubler: {
@@ -740,15 +744,16 @@ json build_llc_tas(const LlcDesign& d) {
             const std::string D1 = "D1_" + sfx, D2 = "D2_" + sfx, Co = "Cout_" + sfx,
                 Rs1 = "Rsn1_" + sfx, Cs1 = "Csn1_" + sfx, Rs2 = "Rsn2_" + sfx, Cs2 = "Csn2_" + sfx;
             comps.insert(comps.end(), {comp(D1.c_str(), diodeReq(reqDi)), comp(D2.c_str(), diodeReq(reqDi)),
-                comp(Co.c_str(), couti), comp(Rs1.c_str(), snubR()), comp(Cs1.c_str(), snubC()),
-                comp(Rs2.c_str(), snubR()), comp(Cs2.c_str(), snubC())});
+                comp(Co.c_str(), couti), comp(Rs1.c_str(), snubR(2.0 * leg.voltage)), comp(Cs1.c_str(), snubC()),
+                comp(Rs2.c_str(), snubR(2.0 * leg.voltage)), comp(Cs2.c_str(), snubC())});
             conns.push_back(conn(("sec_top" + sfx).c_str(), {pin("T1", wA.c_str()), pin(D1.c_str(), "anode"),
-                                                             pin(Rs1.c_str(), "1"), pin(Cs1.c_str(), "1")}));
+                                                             pin(Rs1.c_str(), "1")}));
             conns.push_back(conn(("sec_bot" + sfx).c_str(), {pin("T1", wBe.c_str()), pin(D2.c_str(), "anode"),
-                                                             pin(Rs2.c_str(), "1"), pin(Cs2.c_str(), "1")}));
+                                                             pin(Rs2.c_str(), "1")}));
+            conns.push_back(conn(("rc_sn1_mid" + sfx).c_str(), {pin(Rs1.c_str(), "2"), pin(Cs1.c_str(), "1")}));
+            conns.push_back(conn(("rc_sn2_mid" + sfx).c_str(), {pin(Rs2.c_str(), "2"), pin(Cs2.c_str(), "1")}));
             legRail = {pin(D1.c_str(), "cathode"), pin(D2.c_str(), "cathode"),
-                       pin(Rs1.c_str(), "2"), pin(Cs1.c_str(), "2"), pin(Rs2.c_str(), "2"), pin(Cs2.c_str(), "2"),
-                       pin(Co.c_str(), "1")};
+                       pin(Cs1.c_str(), "2"), pin(Cs2.c_str(), "2"), pin(Co.c_str(), "1")};
             legGnd  = {pin("T1", wAe.c_str()), pin("T1", wB.c_str()), pin(Co.c_str(), "2")};
             break; }
         case RectifierType::FullBridge: {
@@ -756,13 +761,14 @@ json build_llc_tas(const LlcDesign& d) {
                 Co = "Cout_" + sfx, Rs1 = "Rsn1_" + sfx, Cs1 = "Csn1_" + sfx;
             comps.insert(comps.end(), {comp(DH1.c_str(), diodeReq(reqDi)), comp(DH2.c_str(), diodeReq(reqDi)),
                 comp(DL1.c_str(), diodeReq(reqDi)), comp(DL2.c_str(), diodeReq(reqDi)), comp(Co.c_str(), couti),
-                comp(Rs1.c_str(), snubR()), comp(Cs1.c_str(), snubC())});
+                comp(Rs1.c_str(), snubR(leg.voltage)), comp(Cs1.c_str(), snubC())});
             conns.push_back(conn(("sec_a" + sfx).c_str(), {pin("T1", wA.c_str()), pin(DH1.c_str(), "anode"),
-                                                           pin(DL1.c_str(), "cathode"), pin(Rs1.c_str(), "1"), pin(Cs1.c_str(), "1")}));
+                                                           pin(DL1.c_str(), "cathode"), pin(Rs1.c_str(), "1")}));
+            conns.push_back(conn(("rc_sn1_mid" + sfx).c_str(), {pin(Rs1.c_str(), "2"), pin(Cs1.c_str(), "1")}));
             conns.push_back(conn(("sec_b" + sfx).c_str(), {pin("T1", wAe.c_str()), pin(DH2.c_str(), "anode"),
                                                            pin(DL2.c_str(), "cathode")}));
             legRail = {pin(DH1.c_str(), "cathode"), pin(DH2.c_str(), "cathode"),
-                       pin(Rs1.c_str(), "2"), pin(Cs1.c_str(), "2"), pin(Co.c_str(), "1")};
+                       pin(Cs1.c_str(), "2"), pin(Co.c_str(), "1")};
             legGnd  = {pin(DL1.c_str(), "anode"), pin(DL2.c_str(), "anode"), pin(Co.c_str(), "2")};
             break; }
         default:
