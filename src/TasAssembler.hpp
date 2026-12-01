@@ -18,10 +18,31 @@
 //   * each (stage,component,pin) maps to its node; component pins == the atom terminals from to_cias.
 
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <string>
+#include <vector>
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
+
+// Why the assembler itself refused a component (the family converters throw their own typed errors).
+// Callers branch on this enum, never on the message text.
+enum class AssemblerErrorReason {
+    CatalogueDirectoryRequired,  // a component's data is a catalogue URI, and no catalogue directory was given
+    MissingField,                // a value the lowering needs is not stated; fields() names it
+    UnsupportedFamily            // a part family the assembler has no lowering for (e.g. a gas-discharge tube)
+};
+
+class AssemblerError : public std::runtime_error {
+public:
+    AssemblerError(AssemblerErrorReason reason, std::vector<std::string> fields, const std::string& message)
+        : std::runtime_error(message), reason_(reason), fields_(std::move(fields)) {}
+    AssemblerErrorReason reason() const { return reason_; }
+    const std::vector<std::string>& fields() const { return fields_; }
+private:
+    AssemblerErrorReason reason_;
+    std::vector<std::string> fields_;
+};
 
 /**
  * @brief Turn any TAS topology document into a runnable ngspice deck.

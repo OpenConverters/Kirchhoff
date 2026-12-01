@@ -19,6 +19,7 @@
 #include <cctype>
 #include <stdexcept>
 #include <cmath>
+#include <optional>
 
 namespace Kirchhoff {
 
@@ -129,19 +130,75 @@ json timebase_to_leaf(const json& data) {
     return leaf;
 }
 
+// EMAS circuit protection -> a CIAS leaf on pins "1","2". EMAS is a schema-only package (no family library),
+// so, as for the TDAS time base, the leaf is the whole lowering. A one-shot fuse in normal operation is its
+// cold resistance (EMAS fuseElectrical.coldResistance); a fuse that does not state it THROWS (Alf 2026-12-01:
+// no silent short). The other protection families have no lowering yet and throw.
+json protection_to_leaf(const json& data, const PEAS::Fidelity& f, const std::string& ref) {
+    const json& p = data.at("protection");
+    if (f.origin == PEAS::Fidelity::Origin::REQUIREMENTS)
+        throw AssemblerError(AssemblerErrorReason::MissingField, {"manufacturerInfo"},
+                             "TasAssembler: protection '" + ref + "' is a pre-sourcing seed; a fuse is lowered "
+                             "from the bound part's fuseElectrical.coldResistance");
+    const json* di = nullptr;
+    if (p.is_object() && p.contains("manufacturerInfo") && p.at("manufacturerInfo").is_object()
+        && p.at("manufacturerInfo").contains("datasheetInfo"))
+        di = &p.at("manufacturerInfo").at("datasheetInfo");
+    if (!di || !di->contains("part") || !di->at("part").contains("family"))
+        throw AssemblerError(AssemblerErrorReason::MissingField, {"datasheetInfo.part.family"},
+                             "TasAssembler: protection '" + ref + "' states no datasheetInfo.part.family");
+    const std::string family = di->at("part").at("family").get<std::string>();
+    if (family != "fuse")
+        throw AssemblerError(AssemblerErrorReason::UnsupportedFamily, {},
+                             "TasAssembler: protection '" + ref + "' is a '" + family + "'; only a one-shot "
+                             "fuse (its cold resistance) is lowered");
+    if (!di->contains("electrical") || !di->at("electrical").contains("coldResistance"))
+        throw AssemblerError(AssemblerErrorReason::MissingField, {"fuseElectrical.coldResistance"},
+                             "TasAssembler: fuse '" + ref + "' states no fuseElectrical.coldResistance; it is not "
+                             "rendered as a short");
+    const double r = PEAS::resolve_dimensional_values(di->at("electrical").at("coldResistance"));
+    json atom;
+    atom["resistor"] = json::object();
+    atom["inputs"]["designRequirements"]["resistance"]["nominal"] = r;
+    json leaf;
+    leaf["name"] = "fuse";
+    leaf["ports"] = json::array({json{{"name", "1"}}, json{{"name", "2"}}});
+    leaf["components"] = json::array({json{{"name", "R"}, {"data", atom}}});
+    leaf["connections"] = json::array();
+    for (const char* pin : {"1", "2"})
+        leaf["connections"].push_back(json{{"name", pin}, {"endpoints", json::array({
+            json{{"component", "R"}, {"pin", pin}}, json{{"port", pin}} })}});
+    return leaf;
+}
+
+// What a family lowering needs from the circuit around the component, beyond its own data.
+struct LeafContext {
+    std::string ref;                            // the component's name in its brick
+    std::optional<size_t> wiredSecondaries;     // magnetics: highest secondary{i} with a wired pin (0: none)
+    std::optional<double> ambientTemperature;   // operatingPoints[0].ambientTemperature, degC (thermistors)
+};
+
 // Dispatch a PEAS component to its family to_cias generator (decision 5: the orchestrator expands).
 // AAS (analog) and CTAS (controller) now have real converter libs, exactly like RAS/CAS/SAS/MAS; a TDAS time
-// base lowers to its single CIAS atom (timebase_to_leaf).
-json component_to_leaf(const json& data, const PEAS::Fidelity& f) {
+// base lowers to its single CIAS atom (timebase_to_leaf); EMAS protection to protection_to_leaf.
+json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafContext& ctx) {
+    if (data.is_string())
+        throw AssemblerError(AssemblerErrorReason::CatalogueDirectoryRequired, {},
+                             "TasAssembler: component '" + ctx.ref + "' names a catalogue part by URI ('" +
+                             data.get<std::string>() + "'); pass the catalogue directory to resolve it");
     if (data.contains("resistor"))      return RAS::ras_to_cias(data, f);
+    if (data.contains("varistor"))      return RAS::ras_to_cias(data, f, "varistor");
+    if (data.contains("thermistor"))    return RAS::ras_to_cias(data, f, "thermistor", ctx.ambientTemperature);
+    if (data.contains("protection"))    return protection_to_leaf(data, f, ctx.ref);
     if (data.contains("capacitor"))     return CAS::cas_to_cias(data, f);
     if (data.contains("semiconductor")) return SAS::sas_to_cias(data, f);
-    if (data.contains("magnetic"))      return MAS::mas_to_cias(data, f);
+    if (data.contains("magnetic"))      return MAS::mas_to_cias(data, f, "transformer", ctx.wiredSecondaries);
     if (data.contains("analog"))        return AAS::aas_to_cias(data, f);    // AAS analog block
     if (data.contains("controller"))    return CTAS::ctas_to_cias(data, f);  // CTAS controller
     if (data.contains("timeBase"))      return timebase_to_leaf(data);       // TDAS time base
     throw std::runtime_error("TasAssembler: component data has no PEAS discriminator "
-                             "(resistor/capacitor/semiconductor/magnetic/analog/controller/timeBase)");
+                             "(resistor/varistor/thermistor/protection/capacitor/semiconductor/magnetic/analog/"
+                             "controller/timeBase)");
 }
 
 double op_input_voltage(const json& inputs) {
@@ -235,11 +292,15 @@ PEAS::Fidelity infer_fidelity(const std::string& ref, const json& data, const PE
     bool real = false;
     if (data.contains("semiconductor") && data.at("semiconductor").is_object()) {
         const json& s = data.at("semiconductor");
-        for (const char* k : {"mosfet", "diode", "igbt", "bjt"})
+        for (const char* k : {"mosfet", "diode", "igbt", "bjt", "optocoupler"})
             if (s.contains(k) && bound(s.at(k))) real = true;
-    } else if (data.contains("capacitor")) real = bound(data.at("capacitor"));
-    else if (data.contains("resistor"))    real = bound(data.at("resistor"));
-    else if (data.contains("magnetic"))    real = bound(data.at("magnetic"));
+    } else if (data.contains("capacitor"))  real = bound(data.at("capacitor"));
+    else if (data.contains("resistor"))     real = bound(data.at("resistor"));
+    else if (data.contains("varistor"))     real = bound(data.at("varistor"));
+    else if (data.contains("thermistor"))   real = bound(data.at("thermistor"));
+    else if (data.contains("protection"))   real = bound(data.at("protection"));
+    else if (data.contains("controller"))   real = bound(data.at("controller"));
+    else if (data.contains("magnetic"))     real = bound(data.at("magnetic"));
     PEAS::Fidelity f = base;
     f.origin = real ? PEAS::Fidelity::Origin::DATASHEET : PEAS::Fidelity::Origin::REQUIREMENTS;
     // A magnetic whose component carries an MKF-exported subcircuit in its PEAS `outputs` (CIAS ABT #947:
@@ -363,6 +424,18 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // (stage,component,pin) -> the stage port it is exposed on (for the stimulus to reach it).
     std::map<std::tuple<std::string, std::string, std::string>, std::string> pinPort;
     bool deckHasRealComponent = false;   // any real part (DATASHEET semi OR MKF_MODEL magnetic) -> gets cshunt
+    bool deckHasPwmStimulus = false;
+    for (const auto& st : sim.value("stimulus", json::array()))
+        if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm") deckHasPwmStimulus = true;
+    // The operating point's ambient (degC), which a thermistor's resistance depends on. Absent -> unset, and a
+    // thermistor throws (RAS) rather than assume 25 degC.
+    std::optional<double> ambient;
+    {
+        const json& in = tasDoc.at("inputs");
+        if (in.contains("operatingPoints") && in.at("operatingPoints").is_array() && !in.at("operatingPoints").empty()
+            && in.at("operatingPoints").at(0).contains("ambientTemperature"))
+            ambient = PEAS::resolve_dimensional_values(in.at("operatingPoints").at(0).at("ambientTemperature"));
+    }
 
     // A per-component fidelity override naming a ref that exists nowhere in the TAS is a caller
     // error (typo / stale ref) — validate up front rather than silently ignoring the directive.
@@ -390,7 +463,11 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         // lowered into the deck. Without this the PFC/Vienna switch gate floats and the converter
         // delivers ~0 V (a regression from emitting a control-IC seed in every topology and skipping
         // every role:control stage).
-        if (stage.value("role", "") == "control" && !stage_has_analog_control_law(stage)) continue;
+        // ABT #2705 (Alf 2026-12-01): the BOM-only skip holds only while an explicit PWM stimulus drives the power
+        // stage. Without one, the control stage IS the converter's drive, so it is rendered like any other stage:
+        // the CTAS lowering realises the controller, or throws its typed error naming what the part lacks.
+        if (stage.value("role", "") == "control" && !stage_has_analog_control_law(stage) && deckHasPwmStimulus)
+            continue;
         const std::string sname = stage.at("name").get<std::string>();
         const json& brick = stage.at("circuit");
 
@@ -514,9 +591,35 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     magSubckts << "\n";
                 }
             }
-            json leaf = component_to_leaf(data, compFidelity);
+            LeafContext ctx;
+            ctx.ref = cname;
+            ctx.ambientTemperature = ambient;
+            {   // highest secondary winding index this brick wires on the component (0: primary only)
+                size_t wired = 0;
+                for (const auto& [cp, net] : pinNet) {
+                    if (cp.first != cname) continue;
+                    const std::string& pin = cp.second;
+                    static const std::string pre = "secondary";
+                    if (pin.compare(0, pre.size(), pre) != 0) continue;
+                    const size_t us = pin.find('_', pre.size());
+                    if (us == std::string::npos || us == pre.size()) continue;
+                    const std::string idx = pin.substr(pre.size(), us - pre.size());
+                    if (!std::all_of(idx.begin(), idx.end(), [](unsigned char ch) { return std::isdigit(ch); }))
+                        continue;
+                    wired = std::max(wired, static_cast<size_t>(std::stoul(idx)));
+                }
+                ctx.wiredSecondaries = wired;
+            }
+            json leaf = component_to_leaf(data, compFidelity, ctx);
             const bool single = leaf.at("components").size() == 1;
-            auto aname = [&](const std::string& lc) { return single ? cname : cname + "_" + lc; };
+            // A magnetic's winding atom ("T") keeps the component's name even when the leaf adds atoms (the
+            // DATASHEET winding resistances, MAS Rpri/Rsec<i>): every consumer of the deck reads the winding
+            // branches as L<comp>_pri / L<comp>_sec<i> (ConverterExtract, ComponentWaveforms, the initial
+            // currents below), and the resistances must not rename them.
+            const bool magneticLeaf = data.is_object() && data.contains("magnetic");
+            auto aname = [&](const std::string& lc) {
+                return (single || (magneticLeaf && lc == "T")) ? cname : cname + "_" + lc;
+            };
             for (const auto& lc : leaf.at("components"))
                 sub["components"].push_back(json{{"name", aname(lc.at("name").get<std::string>())},
                                                  {"data", lc.at("data")}});
