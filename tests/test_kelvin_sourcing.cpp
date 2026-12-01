@@ -13,6 +13,9 @@
 #include <nlohmann/json.hpp>
 
 #include "KirchhoffApi.hpp"
+#include "ComponentWaveforms.hpp"
+#include "FidelityJson.hpp"
+#include "MasConverter.hpp"
 
 using json = nlohmann::json;
 namespace kapi = Kirchhoff::api;
@@ -173,5 +176,16 @@ TEST_CASE("kelvin sourcing: the Midcom flyback transformer 750811248 binds and s
     REQUIRE_FALSE(is_exception(oldBound));
     std::string oldWaves = kapi::component_waveforms(oldBound, R"({"origin":"REQUIREMENTS"})");
     CHECK(is_exception(oldWaves));
-    CHECK(oldWaves.find("no transformer/coupledInductor entry") != std::string::npos);
+    // The refusal is MAS's typed winding mismatch (no qualifying datasheet entry), decided on the reason enum,
+    // never on the message text.
+    bool masRefused = false;
+    try {
+        Kirchhoff::component_waveforms(json::parse(oldBound),
+                                       PEAS::fidelity_from_json(json::parse(R"({"origin":"REQUIREMENTS"})")),
+                                       json::object());
+    } catch (const MAS::MasConversionError& e) {
+        masRefused = true;
+        CHECK(e.reason() == MAS::MasErrorReason::WindingMismatch);
+    }
+    CHECK(masRefused);
 }
