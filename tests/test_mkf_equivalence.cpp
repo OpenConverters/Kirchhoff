@@ -172,7 +172,10 @@ KirchhoffResult run_kirchhoff(const json& tasInputs, const json& tas, double loa
     // with an LC output filter (e.g. the current-doubler's two output inductors + Cout) rings at a SUB-
     // switching-frequency, so a 1-period average samples one phase of that envelope and biases Vout/iin —
     // such cases pass a window long enough to span the LC envelope.
-    // measureDeckPeriods: the window is measPeriods whole periods of the frequency the deck switches at (SRC).
+    // measureDeckPeriods: the window is measPeriods whole periods of the frequency the deck switches at (SRC, and the
+    // LLC, which KH drives at the tank resonance fr = 126.5 kHz, not the fixture's 100 kHz: a 10 us window is 1.265 of
+    // its periods, and the half-bridge's pulsating input current averaged over it read 0.538 A instead of 0.613 A,
+    // an efficiency of 1.11 on a deck whose whole-period efficiency is 0.98; ABT #2721).
     const double from = tstop - measPeriods * (measureDeckPeriods ? deck_switching_period(deck) : period);
 
     auto cpos = deck.rfind("\n.control");
@@ -936,7 +939,7 @@ TEST_CASE("LLC: Kirchhoff design+simulation matches MKF ideal reference", "[equi
     di["simStimulusFsw"] = json::array({in.at("switchingFrequency").get<double>()});
     Kirchhoff::LlcDesign d = Kirchhoff::design_llc(di);
     json tas = Kirchhoff::build_llc_tas(d);
-    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc");
+    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc", 1, true);
 
     check_close("Vout", r.vout, in.at("outputVoltage").get<double>(), kSpecTol);
     check_close("Iout", r.iout, in.at("outputPower").get<double>()/in.at("outputVoltage").get<double>(), kSpecTol);
@@ -960,7 +963,7 @@ TEST_CASE("LLC full-bridge rectifier variant settles to spec Vout", "[equivalenc
     Kirchhoff::LlcDesign d = Kirchhoff::design_llc(di);
     REQUIRE(d.rectifierType == Kirchhoff::RectifierType::FullBridge);
     json tas = Kirchhoff::build_llc_tas(d);
-    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc_fb");
+    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc_fb", 1, true);
     INFO("LLC full-bridge: Vout=" << r.vout << " Iout=" << r.iout << " eff=" << r.eff);
     check_close("Vout (full-bridge)", r.vout, in.at("outputVoltage").get<double>(), kSpecTol);
     CHECK(r.eff <= 1.05);
@@ -979,7 +982,7 @@ TEST_CASE("LLC current-doubler rectifier variant settles to spec Vout", "[equiva
     json tas = Kirchhoff::build_llc_tas(d);
     // The current-doubler's Lo1/Lo2 + Cout ring well below fsw; average over 64 switching periods so the
     // DC Vout / input current are extracted across the full LC envelope (not one phase of it).
-    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc_cd", 64);
+    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc_cd", 64, true);
     INFO("LLC current-doubler: Vout=" << r.vout << " Iout=" << r.iout << " eff=" << r.eff);
     check_close("Vout (current-doubler)", r.vout, in.at("outputVoltage").get<double>(), kSpecTol);
     CHECK(r.eff <= 1.05);
@@ -996,7 +999,7 @@ TEST_CASE("LLC voltage-doubler rectifier variant settles to spec Vout", "[equiva
     Kirchhoff::LlcDesign d = Kirchhoff::design_llc(di);
     REQUIRE(d.rectifierType == Kirchhoff::RectifierType::VoltageDoubler);
     json tas = Kirchhoff::build_llc_tas(d);
-    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc_vd");
+    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc_vd", 1, true);
     INFO("LLC voltage-doubler: Vout=" << r.vout << " Iout=" << r.iout << " eff=" << r.eff);
     check_close("Vout (voltage-doubler)", r.vout, in.at("outputVoltage").get<double>(), kSpecTol);
     CHECK(r.eff <= 1.05);
@@ -1015,7 +1018,7 @@ TEST_CASE("LLC full-bridge primary settles to spec Vout (ABT #91)", "[equivalenc
     Kirchhoff::LlcDesign d = Kirchhoff::design_llc(di);
     REQUIRE(d.fullBridge);
     json tas = Kirchhoff::build_llc_tas(d);
-    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc_fbprim");
+    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "llc_fbprim", 1, true);
     INFO("LLC full-bridge primary: Vout=" << r.vout << " Iout=" << r.iout << " eff=" << r.eff);
     check_close("Vout (full-bridge primary)", r.vout, in.at("outputVoltage").get<double>(), kSpecTol);
     CHECK(r.eff <= 1.05);
@@ -1036,7 +1039,7 @@ TEST_CASE("LLC full-bridge delivers ~2x the half-bridge for the same turns ratio
     Kirchhoff::LlcDesign dHb = Kirchhoff::design_llc(diHb);
     REQUIRE_FALSE(dHb.fullBridge);
     json tasHb = Kirchhoff::build_llc_tas(dHb);
-    KirchhoffResult rHb = run_kirchhoff(diHb, tasHb, dHb.loadResistance, dHb.outputCapacitance, dHb.inputVoltage, "llc_hb_pin");
+    KirchhoffResult rHb = run_kirchhoff(diHb, tasHb, dHb.loadResistance, dHb.outputCapacitance, dHb.inputVoltage, "llc_hb_pin", 1, true);
 
     json diFb = kirchhoff_inputs(in);
     diFb["simStimulusFsw"] = json::array({in.at("switchingFrequency").get<double>()});
@@ -1057,7 +1060,7 @@ TEST_CASE("LLC full-bridge delivers ~2x the half-bridge for the same turns ratio
     CHECK(std::fabs(dFb.turnsRatio - dHb.turnsRatio) < 1e-9);   // pinned identical
     CHECK(std::fabs(dFb.loadResistance - dHb.loadResistance) < 1e-9 * dHb.loadResistance);   // same load
     json tasFb = Kirchhoff::build_llc_tas(dFb);
-    KirchhoffResult rFb = run_kirchhoff(diFb, tasFb, dFb.loadResistance, dFb.outputCapacitance, dFb.inputVoltage, "llc_fb_pin");
+    KirchhoffResult rFb = run_kirchhoff(diFb, tasFb, dFb.loadResistance, dFb.outputCapacitance, dFb.inputVoltage, "llc_fb_pin", 1, true);
 
     INFO("LLC half-bridge Vout=" << rHb.vout << " full-bridge Vout=" << rFb.vout
          << " ratio=" << (rHb.vout > 1e-9 ? rFb.vout / rHb.vout : 0.0));
@@ -1687,7 +1690,7 @@ TEST_CASE("LLC multi-output: two isolated secondaries each regulate on one share
     json tas = Kirchhoff::build_llc_tas(d);
     // center-tapped rectifier: 2 half-windings per rail -> 4 secondary-side windings.
     CHECK(transformer_secondary_windings(tas, "llcCell", "T1") == 4);
-    check_dual_rails_resonant(measure_multi_output(tas, 100000.0, {"Vout", "Vout2"}, "llc_multi"));
+    check_dual_rails_resonant(measure_multi_output(tas, 100000.0, {"Vout", "Vout2"}, "llc_multi", true));
 }
 
 TEST_CASE("IsolatedBuckBoost multi-output: inverting primary rail + two isolated secondaries each regulate (ABT #86)",

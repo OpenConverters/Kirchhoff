@@ -659,7 +659,10 @@ json build_llc_tas(const LlcDesign& d) {
         // DH1/DH2 cathodes = vout, DL1/DL2 anodes = gnd; sec_a between DH1/DL1, sec_b between DH2/DL2.
         comps.insert(comps.end(), {comp("DH1", diodeReq(reqD)), comp("DH2", diodeReq(reqD)),
             comp("DL1", diodeReq(reqD)), comp("DL2", diodeReq(reqD)), comp("Cout", cout),
-            comp("Csw1", swSnub()), comp("Rsn1", snubR(d.outputVoltage)), comp("Csn1", snubC())});
+            comp("Csw1", swSnub()),
+            comp("Rsn1", snubR(d.outputVoltage)), comp("Csn1", snubC()), comp("Rsn2", snubR(d.outputVoltage)),
+            comp("Csn2", snubC()), comp("Rsn3", snubR(d.outputVoltage)), comp("Csn3", snubC()),
+            comp("Rsn4", snubR(d.outputVoltage)), comp("Csn4", snubC())});
         // The LOW-side pair is the mirror of the high-side pair, so it uses the
         // aliases the other way round: a bridge's return diode conducts GROUND ->
         // winding, which puts its winding-facing end at rK and its ground-facing
@@ -668,13 +671,20 @@ json build_llc_tas(const LlcDesign& d) {
         // half-cycle is shorted to ground through one of them: the output never
         // charges. That is what it did — Vout settled at -0.07 V, one diode drop
         // below ground, at an efficiency of 8e-05.
+        // A series RC across EVERY bridge diode (winding -> Rsn -> rc_snN_mid -> Csn -> rail / ground): Rsn1/Rsn2
+        // across DH1/DH2, Rsn3/Rsn4 across DL1/DL2. With one across DH1 only, sec_b had no finite dV/dt while the
+        // bridge was off and the run died at 0.36 ms ("Timestep too small", pri_top); one RC across the winding
+        // (sec_a - sec_b, the CLLC placement) leaves the winding's common mode floating and died at 0.7 ns (ABT #2721).
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("DH1", rA),
-                                       pin("DL1", rK), pin("Rsn1", "1")}));
+                                       pin("DL1", rK), pin("Rsn1", "1"), pin("Rsn3", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary1_end"), pin("DH2", rA),
-                                       pin("DL2", rK)}));
+                                       pin("DL2", rK), pin("Rsn2", "1"), pin("Rsn4", "1")}));
         conns.push_back(conn("rc_sn1_mid", {pin("Rsn1", "2"), pin("Csn1", "1")}));   // series RC across DH1
-        railEps = {pin("DH1", rK), pin("DH2", rK), pin("Csn1", "2"), pin("Cout", "1")};
-        secGndEps = {pin("DL1", rA), pin("DL2", rA), pin("Cout", "2")};
+        conns.push_back(conn("rc_sn2_mid", {pin("Rsn2", "2"), pin("Csn2", "1")}));   // across DH2
+        conns.push_back(conn("rc_sn3_mid", {pin("Rsn3", "2"), pin("Csn3", "1")}));   // across DL1
+        conns.push_back(conn("rc_sn4_mid", {pin("Rsn4", "2"), pin("Csn4", "1")}));   // across DL2
+        railEps = {pin("DH1", rK), pin("DH2", rK), pin("Csn1", "2"), pin("Csn2", "2"), pin("Cout", "1")};
+        secGndEps = {pin("DL1", rA), pin("DL2", rA), pin("Csn3", "2"), pin("Csn4", "2"), pin("Cout", "2")};
         break; }
     case RectifierType::CurrentDoubler: {
         // One winding -> 2 catch diodes (cathode at each winding end, anode at gnd) + 2 output inductors
@@ -758,18 +768,30 @@ json build_llc_tas(const LlcDesign& d) {
             break; }
         case RectifierType::FullBridge: {
             const std::string DH1 = "DH1_" + sfx, DH2 = "DH2_" + sfx, DL1 = "DL1_" + sfx, DL2 = "DL2_" + sfx,
-                Co = "Cout_" + sfx, Rs1 = "Rsn1_" + sfx, Cs1 = "Csn1_" + sfx;
+                Co = "Cout_" + sfx, Rs1 = "Rsn1_" + sfx, Cs1 = "Csn1_" + sfx, Rs2 = "Rsn2_" + sfx,
+                Cs2 = "Csn2_" + sfx, Rs3 = "Rsn3_" + sfx, Cs3 = "Csn3_" + sfx, Rs4 = "Rsn4_" + sfx,
+                Cs4 = "Csn4_" + sfx;
             comps.insert(comps.end(), {comp(DH1.c_str(), diodeReq(reqDi)), comp(DH2.c_str(), diodeReq(reqDi)),
                 comp(DL1.c_str(), diodeReq(reqDi)), comp(DL2.c_str(), diodeReq(reqDi)), comp(Co.c_str(), couti),
-                comp(Rs1.c_str(), snubR(leg.voltage)), comp(Cs1.c_str(), snubC())});
+                comp(Rs1.c_str(), snubR(leg.voltage)), comp(Cs1.c_str(), snubC()),
+                comp(Rs2.c_str(), snubR(leg.voltage)), comp(Cs2.c_str(), snubC()),
+                comp(Rs3.c_str(), snubR(leg.voltage)), comp(Cs3.c_str(), snubC()),
+                comp(Rs4.c_str(), snubR(leg.voltage)), comp(Cs4.c_str(), snubC())});
+            // A series RC across every bridge diode, as on the main output.
             conns.push_back(conn(("sec_a" + sfx).c_str(), {pin("T1", wA.c_str()), pin(DH1.c_str(), "anode"),
-                                                           pin(DL1.c_str(), "cathode"), pin(Rs1.c_str(), "1")}));
-            conns.push_back(conn(("rc_sn1_mid" + sfx).c_str(), {pin(Rs1.c_str(), "2"), pin(Cs1.c_str(), "1")}));
+                                                           pin(DL1.c_str(), "cathode"), pin(Rs1.c_str(), "1"),
+                                                           pin(Rs3.c_str(), "1")}));
             conns.push_back(conn(("sec_b" + sfx).c_str(), {pin("T1", wAe.c_str()), pin(DH2.c_str(), "anode"),
-                                                           pin(DL2.c_str(), "cathode")}));
+                                                           pin(DL2.c_str(), "cathode"), pin(Rs2.c_str(), "1"),
+                                                           pin(Rs4.c_str(), "1")}));
+            conns.push_back(conn(("rc_sn1_mid" + sfx).c_str(), {pin(Rs1.c_str(), "2"), pin(Cs1.c_str(), "1")}));
+            conns.push_back(conn(("rc_sn2_mid" + sfx).c_str(), {pin(Rs2.c_str(), "2"), pin(Cs2.c_str(), "1")}));
+            conns.push_back(conn(("rc_sn3_mid" + sfx).c_str(), {pin(Rs3.c_str(), "2"), pin(Cs3.c_str(), "1")}));
+            conns.push_back(conn(("rc_sn4_mid" + sfx).c_str(), {pin(Rs4.c_str(), "2"), pin(Cs4.c_str(), "1")}));
             legRail = {pin(DH1.c_str(), "cathode"), pin(DH2.c_str(), "cathode"),
-                       pin(Cs1.c_str(), "2"), pin(Co.c_str(), "1")};
-            legGnd  = {pin(DL1.c_str(), "anode"), pin(DL2.c_str(), "anode"), pin(Co.c_str(), "2")};
+                       pin(Cs1.c_str(), "2"), pin(Cs2.c_str(), "2"), pin(Co.c_str(), "1")};
+            legGnd  = {pin(DL1.c_str(), "anode"), pin(DL2.c_str(), "anode"),
+                       pin(Cs3.c_str(), "2"), pin(Cs4.c_str(), "2"), pin(Co.c_str(), "2")};
             break; }
         default:
             throw std::invalid_argument("Kirchhoff LLC multi-output: rectifierType '" +
