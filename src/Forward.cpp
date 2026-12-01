@@ -65,9 +65,13 @@ ForwardDesign design_forward(const json& tasInputs) {
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
     d.turnsRatio = req::provided_turns_ratio(dr, 1).value_or(n);
+    // From here on the stage is sized around d.turnsRatio — the pinned ratio when the spec states one. The
+    // duty-derived n above is only its default: the analytical solver derives the duty from d.turnsRatio, so the
+    // deck duty, the magnetizing current and Lm must too (a pinned n = 1 used to run the deck at the sized
+    // n = 1.30's duty while the model solved n = 1's).
     // Magnetizing inductance: Lm = Vin_min / (fsw * reflected secondary current), reflected = Iout/n.
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
-        vinMin * n / (d.switchingFrequency * iout));
+        vinMin * d.turnsRatio / (d.switchingFrequency * iout));
     // Output inductor (ABT #2160): Lout = Vout*(1-D)/(fsw * rippleRatio * Iout), the ripple ratio relative to the
     // output current. The peak-to-peak ripple grows with Vin, so D is the switch duty at the worst ripple corner,
     // Vin_max: D(Vin_max) = n*(Vout+Vd)/Vin_max (the deck's duty law). One inductor for the whole input range.
@@ -75,7 +79,7 @@ ForwardDesign design_forward(const json& tasInputs) {
     const double dutyAtVinMax = d.turnsRatio * (d.outputVoltage + d.diodeDrop) / vinMax;
     d.outputInductance = d.outputVoltage * (1.0 - dutyAtVinMax) / (d.switchingFrequency * ripple * iout);
     // Operating (deck) duty at the nominal input.
-    d.dutyCycle = n * (d.outputVoltage + d.diodeDrop) / d.inputVoltage;
+    d.dutyCycle = d.turnsRatio * (d.outputVoltage + d.diodeDrop) / d.inputVoltage;
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;
     d.outputCapacitance = 100e-6;   // matches MKF forward (Cout=100u)
 

@@ -1,0 +1,134 @@
+// Forward family (single-switch forward, two-switch forward, active-clamp forward): the design, the TAS deck and
+// the analytical model must describe the SAME converter. Each case below was a disagreement found by running the
+// web's wizards through both engines (2026-12-01): the deck drove one duty while the model solved another, a
+// part was rated for a stress it does not see, or the simulated converter was read before it had settled.
+//
+// The design point is the web wizard's: 36-72 V in, 12 V / 3 A out, 200 kHz, efficiency 92 %, a stated 0.7 V
+// rectifier drop. Decks run through Kirchhoff's in-process libngspice.
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <nlohmann/json.hpp>
+#include <algorithm>
+#include <cmath>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <vector>
+#include "KirchhoffApi.hpp"
+#include "KirchhoffConfig.hpp"
+#include "Forward.hpp"
+#include "TwoSwitchForward.hpp"
+#include "Acf.hpp"
+#include "ConverterAnalytical.hpp"
+#include "TasAssembler.hpp"
+#include "NgspiceRunner.hpp"
+#include "Fidelity.hpp"
+
+using json = nlohmann::json;
+using Catch::Matchers::WithinAbs;
+using Catch::Matchers::WithinRel;
+
+namespace {
+
+constexpr double kVinMin = 36.0, kVinMax = 72.0, kVo = 12.0, kIo = 3.0, kFsw = 200e3, kEta = 0.92, kVd = 0.7;
+
+// The web wizard's spec at one operating input voltage. turnsRatio / lm <= 0: not pinned (the design sizes them).
+// The single-switch forward's turnsRatios list starts with its demagnetizing winding (Np/Nd = 1), so a pinned
+// Np/Ns is its SECOND entry there (demagFirst); the two-switch and active-clamp lists start at the secondary.
+json web_spec(double vop, double turnsRatio = 0.0, double lm = 0.0, bool demagFirst = false) {
+    json s;
+    json& dr = s["designRequirements"];
+    dr["inputVoltage"] = {{"minimum", kVinMin}, {"maximum", kVinMax}};
+    dr["switchingFrequency"]["nominal"] = kFsw;
+    dr["efficiency"] = kEta;
+    dr["outputs"] = json::array({{{"name", "out"}, {"voltage", {{"nominal", kVo}}}, {"regulation", "voltage"}}});
+    if (turnsRatio > 0.0) {
+        dr["turnsRatios"] = json::array();
+        if (demagFirst) dr["turnsRatios"].push_back(json{{"nominal", 1.0}});
+        dr["turnsRatios"].push_back(json{{"nominal", turnsRatio}});
+    }
+    if (lm > 0.0) dr["magnetizingInductance"]["nominal"] = lm;
+    s["operatingPoints"] = json::array({{{"name", "op"}, {"inputVoltage", vop}, {"ambientTemperature", 25.0},
+                                         {"outputs", json::array({{{"name", "out"}, {"power", kVo * kIo}}})}}});
+    s["config"]["diodeVoltageDrop"] = kVd;
+    return s;
+}
+
+json process(const std::string& topology, const json& s) {
+    const std::string out = Kirchhoff::api::process_converter(topology, s.dump(), "analytical");
+    INFO(out.substr(0, 400));
+    REQUIRE(out.rfind("Exception", 0) != 0);
+    return json::parse(out);
+}
+
+double stimulus_duty(const json& tas, const std::string& component) {
+    for (const auto& st : tas.at("simulation").at("stimulus"))
+        if (st.at("component") == component) return st.at("waveform").at("dutyCycle").get<double>();
+    FAIL("no stimulus for " << component);
+    return -1.0;
+}
+
+const json& component(const json& tas, const std::string& name) {
+    for (const auto& stage : tas.at("topology").at("stages"))
+        if (stage.contains("circuit") && stage.at("circuit").contains("components"))
+            for (const auto& c : stage.at("circuit").at("components"))
+                if (c.at("name") == name) return c;
+    FAIL("no component " << name);
+    static const json none;
+    return none;
+}
+
+std::string num(double v) { std::ostringstream o; o.precision(12); o << v; return o.str(); }
+
+// Run the TAS's own ideal deck for `stop` seconds (its own initial conditions, its own step).
+Kirchhoff::NgspiceRunResult run_deck(const json& tas, double stop) {
+    json t = tas;
+    for (auto& an : t.at("simulation").at("analyses"))
+        if (an.value("type", "") == "transient") an["stopTime"] = stop;
+    PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+    const std::string deck = Kirchhoff::tas_to_ngspice(t, ideal);
+    Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck);
+    INFO("ngspice error: " << r.error);
+    REQUIRE(r.success);
+    return r;
+}
+
+double average(const Kirchhoff::NgspiceRunResult& r, const std::string& v, double from, double to) {
+    const auto a = r.average(v, from, to);
+    INFO("vector " << v);
+    REQUIRE(a.has_value());
+    return *a;
+}
+
+}  // namespace
+
+// ── A pinned turns ratio drives the deck at the duty the model solves ───────────────────────────────────────
+// design_forward / design_two_switch_forward took the deck duty n·(Vo+Vd)/Vin from the duty-SIZED ratio even when
+// the spec pinned one, while the analytical solver re-derived the duty from the pinned ratio. Two-switch, n = 1
+// at 36 V: model D = 0.3528, deck D = 0.4586 (the sized n = 1.30), simulated Vout 15.6 V for a 12 V design.
+TEST_CASE("Forward family with a pinned turns ratio: deck duty = model duty, and the deck delivers Vout",
+          "[forward-family][pinned-ratio]") {
+    const double n = 1.0, lm = 200e-6;
+    for (const char* topo : {"two_switch_forward", "forward"}) {
+        for (const double vin : {kVinMin, kVinMax}) {
+            INFO(topo << " at " << vin << " V");
+            const json r = process(topo, web_spec(vin, n, lm, std::string(topo) == "forward"));
+            const json& tas = r.at("tas");
+            const double expected = n * (kVo + kVd) / vin;
+            CHECK_THAT(r.at("diagnostics").at("dutyCycle").get<double>(), WithinRel(expected, 1e-9));
+            CHECK_THAT(stimulus_duty(tas, "Q1"), WithinRel(expected, 1e-9));
+            // The magnetizing reset peak (reset/clamp diode rating) is the pinned-ratio duty's Vin·D·T/Lm.
+            const std::string resetDiode = std::string(topo) == "forward" ? "Ddemag" : "D1";
+            const double imagPk = vin * expected / kFsw / lm;
+            CHECK_THAT(component(tas, resetDiode).at("data").at("inputs").at("designRequirements")
+                           .at("ratedForwardCurrent").get<double>(), WithinRel(imagPk / 0.7, 1e-9));
+        }
+        // The deck at 36 V lands on the 12 V it was designed for (ideal switches, the stated 0.7 V diodes).
+        const json tas = process(topo, web_spec(kVinMin, n, lm, std::string(topo) == "forward")).at("tas");
+        const double stop = 4e-3;
+        const auto rr = run_deck(tas, stop);
+        const double vout = average(rr, "v(Vout)", stop - 0.5e-3, stop);
+        INFO(topo << ": simulated Vout = " << vout);
+        CHECK_THAT(vout, WithinRel(kVo, 0.03));
+    }
+}
