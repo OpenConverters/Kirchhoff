@@ -205,8 +205,12 @@ TEST_CASE("active-clamp flyback in ngspice: Vout, primary current, clamp peak an
                       << pkSim << "/" << pkAn << "  drain before turn-on " << vOn << " V  drain max sim/an " << vswMax
                       << "/" << vswMaxAn << "\n";
             CHECK_THAT(*vo, WithinRel(20.0, 0.03));
-            // Complementary: 0.027 measured. NC: 0.094 measured — the idle valley ring, which ngspice damps in
-            // its diodes and the lossless analytical ring does not; the on-ramp and the reset match as closely.
+            // Complementary: 0.027 measured. NC: 0.094 measured (0.069 on 2026-12-01). The NC difference is the clamp
+            // pulse's current ramp, slope (Vc − vr)/Lk: the deck's clamp voltage Vc is 0.6 V lower and its reflected
+            // voltage vr 0.5 V higher than the solver's (the deck settles at Vout 20.04 V, the solver is fed the
+            // nominal 20 V), so Vc − vr is 12 % smaller (7.96 vs 9.01 V over Lk = 1.84 µH) and the pulse ends at
+            // −2.93 A against −3.31 A. It is not the idle valley ring: at the pulse start the traces agree within
+            // 0.02 A (ABT #2721).
             CHECK(nrmse < (std::string(mode) == "complementary" ? 0.04 : 0.12));
             CHECK_THAT(pkSim, WithinRel(pkAn, 0.05));
             CHECK(vOn < 0.05 * 200);                                   // ZVS: the drain is down before Q1 turns on
