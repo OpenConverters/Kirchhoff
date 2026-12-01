@@ -427,9 +427,13 @@ TEST_CASE("MAS: stated winding resistances are rendered as a series R per windin
 TEST_CASE("MAS: in an assembled deck the winding keeps its L<comp>_pri name next to its resistance",
           "[abt2705][mas]") {
     const json rec = record("magnetics", "7508113417");
-    json comps = json::array({json{{"name", "T2"}, {"data", rec}}, json{{"name", "Rl"}, {"data", resistor_seed(10.0)}}});
+    // Rref: a 1 Mohm reference from NEUTRAL to GND; without it the isolated primary loop has no DC path to
+    // ground and ngspice reports a singular matrix at node neutral.
+    json comps = json::array({json{{"name", "T2"}, {"data", rec}}, json{{"name", "Rl"}, {"data", resistor_seed(10.0)}},
+                              json{{"name", "Rref"}, {"data", resistor_seed(1e6)}}});
     json conns = json::array({
-        net("p1", {{"T2", "primary_start"}}, "LINE"), net("p2", {{"T2", "primary_end"}}, "NEUTRAL"),
+        net("p1", {{"T2", "primary_start"}}, "LINE"), net("p2", {{"T2", "primary_end"}, {"Rref", "1"}}, "NEUTRAL"),
+        net("rg", {{"Rref", "2"}}, "GND"),
         net("s1", {{"T2", "secondary1_start"}}, "VOUT"), net("g", {{"T2", "secondary1_end"}, {"T2", "secondary2_end"}}, "GND"),
         net("a", {{"T2", "secondary2_start"}, {"Rl", "1"}}), net("ag", {{"Rl", "2"}}, "GND")});
     const std::string deck = Kirchhoff::tas_to_ngspice(ac_line_tas(10.0, 3.0, 1.0, comps, conns),
