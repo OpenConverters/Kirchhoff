@@ -16,6 +16,7 @@
 #include "JsonUtil.hpp"      // strip_nulls — schema-valid serialization of typed MAS objects
 #include "KirchhoffApi.hpp"  // api::select_components / api::bind_part (Kelvin sourcing facade)
 #include "CrossRef.hpp"      // kelvin::crossref — deterministic substitute ranker (no LLM)
+#include "CatalogueResolver.hpp"  // CatalogueUriException -> PyKirchhoff.CatalogueUriError
 
 namespace py = pybind11;
 using json = nlohmann::json;
@@ -91,14 +92,41 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
     BIND_DESIGN(pshb);
 
     // --- generic, topology-agnostic assemble -> deck (two SPICE dialects) ---
+    // A catalogue URI the assembler cannot resolve raises PyKirchhoff.CatalogueUriError (a RuntimeError)
+    // carrying .reason (the first failure's reason: Malformed / UnknownCatalogue / NotFound / Ambiguous) and
+    // .failures ([{component, uri, reason, matches}], every unresolved URI of the document).
+    static py::object catalogueUriError =
+        py::reinterpret_borrow<py::object>(py::exception<Kirchhoff::CatalogueUriException>(
+            m, "CatalogueUriError", PyExc_RuntimeError));
+    py::register_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const Kirchhoff::CatalogueUriException& e) {
+            py::list fails;
+            for (const auto& f : e.failures()) {
+                py::dict d;
+                d["component"] = f.component; d["uri"] = f.uri;
+                d["reason"] = Kirchhoff::to_string(f.reason); d["matches"] = f.matches;
+                fails.append(d);
+            }
+            py::object inst = catalogueUriError(e.what());
+            inst.attr("reason") = Kirchhoff::to_string(e.reason());
+            inst.attr("failures") = fails;
+            PyErr_SetObject(catalogueUriError.ptr(), inst.ptr());
+        }
+    });
+
     m.def("tas_to_ngspice",
-          [](const json& tas, const json& fidelity) {
-              return Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity));
+          [](const json& tas, const json& fidelity, const std::string& catalogueDir) {
+              return Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), catalogueDir);
           },
-          py::arg("tas"), py::arg("fidelity"),
+          py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           "Assemble any TAS topology document into a runnable ngspice deck (string).\n"
           "fidelity selects the component models, e.g. {\"origin\": \"REQUIREMENTS\"} for an\n"
-          "ideal-component deck (other origins: \"DATASHEET\", \"MKF_MODEL\").");
+          "ideal-component deck (other origins: \"DATASHEET\", \"MKF_MODEL\").\n"
+          "catalogue_dir: directory of the catalogue NDJSON files; brick components whose data is a URI\n"
+          "'TAS/data/<catalogue>.ndjson?partNumber=<pn>' are resolved against it in memory (exact match on\n"
+          "partNumber or reference). Raises CatalogueUriError when a URI cannot be resolved.");
 
     m.def("run_ngspice_console",
           [](const std::string& deck, double timeout) {
@@ -239,10 +267,10 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "passed, message}]. capacitance 0 = auto-size from spec filterCapacitance / fsw.");
 
     m.def("tas_to_ltspice",
-          [](const json& tas, const json& fidelity) {
-              return Kirchhoff::tas_to_ltspice(tas, PEAS::fidelity_from_json(fidelity));
+          [](const json& tas, const json& fidelity, const std::string& catalogueDir) {
+              return Kirchhoff::tas_to_ltspice(tas, PEAS::fidelity_from_json(fidelity), catalogueDir);
           },
-          py::arg("tas"), py::arg("fidelity"),
+          py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           "Same assembly rendered in the LTspice dialect (a second SPICE backend).");
 
     // --- Kelvin component sourcing (real parts from the TAS DB, via the shared selector) ---
@@ -280,12 +308,15 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "Topology-dispatching entry point — the generic form of design_<topo>_tas.");
 
     m.def("simulate_ngspice",
-          [unwrap](const json& tas, const json& fidelity) {
-              return unwrap(Kirchhoff::api::simulate_ngspice(tas.dump(), fidelity.dump()));
+          [unwrap](const json& tas, const json& fidelity, const std::string& catalogueDir) {
+              return unwrap(Kirchhoff::api::simulate_ngspice(tas.dump(), fidelity.dump(), catalogueDir));
           },
           py::arg("tas"), py::arg("fidelity") = json{{"origin", "REQUIREMENTS"}},
+          py::arg("catalogue_dir") = std::string(),
           "Assemble and run a TAS through the IN-PROCESS libngspice, returning the parsed\n"
-          "transient result rather than raw console text.");
+          "transient result rather than raw console text. catalogue_dir resolves catalogue URIs in\n"
+          "memory (see tas_to_ngspice); an unresolved URI returns success False with\n"
+          "catalogueUriFailures [{component, uri, reason, matches}].");
 
     m.def("component_waveforms",
           [unwrap](const json& tas, const json& fidelity, const json& window) {

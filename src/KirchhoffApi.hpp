@@ -45,6 +45,8 @@ KH_API std::string design_tas_full(const std::string& topology, const std::strin
 
 // Assemble any TAS into a runnable deck. `fidelityJson` selects component models, e.g. {"origin":"REQUIREMENTS"}.
 KH_API std::string generate_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson);
+KH_API std::string generate_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,
+                                            const std::string& catalogueDir);
 KH_API std::string generate_ltspice_circuit(const std::string& tasJson, const std::string& fidelityJson);
 
 // Assemble a TAS and RUN it in-process through libngspice, returning a compact per-vector summary:
@@ -53,6 +55,13 @@ KH_API std::string generate_ltspice_circuit(const std::string& tasJson, const st
 // functionality that needs a circuit solved calls this. Returns {"success":false,...} (not an Exception
 // string) when the build has no libngspice, so callers can branch on it.
 KH_API std::string simulate_ngspice(const std::string& tasJson, const std::string& fidelityJson);
+// Same, for a TAS whose brick components name catalogue parts by URI ("TAS/data/<catalogue>.ndjson?
+// partNumber=<pn>"): the URIs are resolved in memory against <catalogueDir>/<catalogue>.ndjson for this call
+// only (Kirchhoff::resolve_catalogue_uris). An unresolvable URI is reported as {"success":false,"error":...,
+// "catalogueUriFailures":[{component,uri,reason}]} with reason in Malformed/UnknownCatalogue/NotFound/
+// Ambiguous. An empty catalogueDir is the two-argument form.
+KH_API std::string simulate_ngspice(const std::string& tasJson, const std::string& fidelityJson,
+                                    const std::string& catalogueDir);
 
 // Run a RAW .ac deck string in-process and return the complex sweep:
 //   {success, error, frequenciesHz:[...], vectors:{"<name>":{re:[...], im:[...]}}}

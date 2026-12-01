@@ -1,6 +1,7 @@
 #include "KirchhoffApi.hpp"
 
 #include "Kirchhoff.hpp"          // design_<topo>/build_<topo>_tas + tas_to_ngspice/ltspice + extract surface
+#include "CatalogueResolver.hpp" // CatalogueUriException (typed catalogue-URI failures)
 #include "ConverterExtract.hpp"   // extract_operating_point / topology_waveforms / diagnostics / main_magnetic_inputs
 #include "ConverterAnalytical.hpp" // captured_operating_points — full-waveform registry filled during builds
 #include "ComponentWaveforms.hpp" // component_waveforms — per-component V/I from one ngspice run
@@ -569,6 +570,14 @@ std::string generate_ngspice_circuit(const std::string& tas, const std::string& 
     });
 }
 
+std::string generate_ngspice_circuit(const std::string& tas, const std::string& fidelity,
+                                     const std::string& catalogueDir) {
+    return guarded([&] {
+        return Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
+                                         catalogueDir);
+    });
+}
+
 std::string generate_ltspice_circuit(const std::string& tas, const std::string& fidelity) {
     return guarded([&] {
         return Kirchhoff::tas_to_ltspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)));
@@ -576,11 +585,25 @@ std::string generate_ltspice_circuit(const std::string& tas, const std::string& 
 }
 
 std::string simulate_ngspice(const std::string& tas, const std::string& fidelity) {
+    return simulate_ngspice(tas, fidelity, std::string());
+}
+
+std::string simulate_ngspice(const std::string& tas, const std::string& fidelity, const std::string& catalogueDir) {
     return guarded([&] {
         if (!Kirchhoff::ngspice_in_process_available())
             return json{{"success", false}, {"error", "Kirchhoff built without libngspice"}}.dump();
-        const std::string deck = Kirchhoff::tas_to_ngspice(json::parse(tas),
-                                                           PEAS::fidelity_from_json(json::parse(fidelity)));
+        std::string deck;
+        try {
+            deck = Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
+                                             catalogueDir);
+        } catch (const Kirchhoff::CatalogueUriException& e) {
+            // Reported as data with the typed reason per URI (callers switch on `reason`, not the text).
+            json fails = json::array();
+            for (const auto& f : e.failures())
+                fails.push_back(json{{"component", f.component}, {"uri", f.uri},
+                                     {"reason", Kirchhoff::to_string(f.reason)}, {"matches", f.matches}});
+            return json{{"success", false}, {"error", e.what()}, {"catalogueUriFailures", fails}}.dump();
+        }
         Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck);
         json out;
         out["success"] = r.success;

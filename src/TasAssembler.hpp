@@ -53,4 +53,19 @@ std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& f
  */
 std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity);
 
+/**
+ * @brief tas_to_ngspice for a document whose brick components name catalogue parts by URI
+ *        ("TAS/data/<catalogue>.ndjson?partNumber=<part number>").
+ *
+ * Every URI is resolved IN MEMORY against `<catalogueDir>/<catalogue>.ndjson` (exact match on the
+ * record's datasheetInfo.part.partNumber or manufacturerInfo.reference; see CatalogueResolver.hpp) before
+ * the deck is assembled. The resolved document is never written or returned. Throws
+ * Kirchhoff::CatalogueUriException (reason enum: Malformed / UnknownCatalogue / NotFound / Ambiguous) when
+ * any URI cannot be resolved. An empty catalogueDir is the two-argument overload.
+ */
+std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity,
+                           const std::string& catalogueDir);
+std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity,
+                           const std::string& catalogueDir);
+
 } // namespace Kirchhoff

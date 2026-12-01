@@ -38,9 +38,11 @@ EMSCRIPTEN_BINDINGS(kirchhoff) {
     // design + the FULL analytical waveforms (per-magnetic MAS::OperatingPoint, out-of-band from the TAS)
     em::function("design_tas_full", &api::design_tas_full);
     // generic assemble -> deck, and run the deck (ngspice-in-wasm)
-    em::function("generate_ngspice_circuit", &api::generate_ngspice_circuit);
+    em::function("generate_ngspice_circuit",
+                 static_cast<std::string (*)(const std::string&, const std::string&)>(&api::generate_ngspice_circuit));
     em::function("generate_ltspice_circuit", &api::generate_ltspice_circuit);
-    em::function("simulate_ngspice", &api::simulate_ngspice);
+    em::function("simulate_ngspice",
+                 static_cast<std::string (*)(const std::string&, const std::string&)>(&api::simulate_ngspice));
     // raw .ac deck -> complex sweep (cross-engine verification, Hertz ABT #299)
     em::function("run_ngspice_ac", &api::run_ngspice_ac);
     // the extract surface (MKF simulate_and_extract trio replacement) + diagnostics + the adviser's Inputs

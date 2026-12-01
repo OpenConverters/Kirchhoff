@@ -8,6 +8,7 @@
 #include "CiasConverter.hpp"
 #include "CiasCircuitConverter.hpp"
 #include "KirchhoffConfig.hpp"
+#include "CatalogueResolver.hpp"
 #include "DimensionJson.hpp"   // PEAS::resolve_dimensional_values — canonical {nominal,min,max} resolver
 
 #include <sstream>
@@ -863,6 +864,18 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
     return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ngspice);
+}
+
+// The catalogue URIs are resolved in memory, for this call only (ABT #2705): the resolved document is a
+// local here and is neither written nor returned.
+std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
+    if (catalogueDir.empty()) return tas_to_ngspice(tasDoc, fidelity);
+    return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ngspice);
+}
+
+std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
+    if (catalogueDir.empty()) return tas_to_ltspice(tasDoc, fidelity);
+    return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ltspice);
 }
 
 // Second backend: the SAME assembled circuit rendered in the LTspice dialect. Proves the CIAS→backend
