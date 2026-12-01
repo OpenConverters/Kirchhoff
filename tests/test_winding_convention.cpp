@@ -699,7 +699,7 @@ TEST_CASE("convention: analytical winding orientation matches the ngspice deck",
 }
 
 // Active-clamp forward above D = 0.5 (the reported web design: 24 V, Np/Ns 1, 13 V / 24 A, 140 kHz, Lm 50 uH,
-// 0.7 V rectifier -> D = 0.571). The analytical solver used to refuse t1 > T/2, the single-switch forward's
+// a stated 0.7 V rectifier; the ACF's synchronous rectifier drops Io·Ron = 0.24 V -> D = 0.552). The analytical solver used to refuse t1 > T/2, the single-switch forward's
 // reset-winding limit; the active clamp resets over the whole off-time. The ngspice deck must agree with the
 // analytical transformer excitation: +Vin for D·T, -Vclamp = -D/(1-D)·Vin for the rest, and the magnetizing
 // current (Ip - Is/n) peak-to-peak Vin·D·T/Lm.
@@ -726,7 +726,11 @@ TEST_CASE("convention: active-clamp forward at D > 0.5 matches the ngspice deck"
     REQUIRE(out.rfind("Exception", 0) != 0);
     const nlohmann::json tas = nlohmann::json::parse(out);
 
-    const double D = (vout + vd) * n / vin;
+    // The ACF is sized with its synchronous rectifier's drop Io·Ron (Ron 0.01 Ω), never the stated diode drop vd:
+    // the deck has no rectifier diode in the path. (The closed form used vd = 0.7 V, D = 0.571, which was the
+    // design's sizing error: that duty made the deck over-deliver.)
+    const double vdSr = iout * 0.01;
+    const double D = (vout + vdSr) * n / vin;
     const double vclamp = D / (1.0 - D) * vin;
     const double mPkPk = vin * D / fs / lm;
     struct Levels { double vHigh, vLow, duty, magPkPk; };

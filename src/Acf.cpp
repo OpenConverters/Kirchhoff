@@ -48,9 +48,10 @@ AcfDesign design_acf(const json& tasInputs) {
     // Output rectifier is a SYNCHRONOUS rectifier (gated MOSFETs SRfwd/SRfw), so its forward drop is the
     // small ohmic Iout*Rds of the conducting SR — NOT a ~0.9 V diode Vf. Sizing n/duty against a diode Vf
     // would over-deliver Vout by ~Vf (fatal on a low-Vout rail: a 3.3 V/30 A design overshot to 3.9 V).
-    // SR conduction drop = rectifier forward drop used for n/duty/Lo sizing; a spec that states its rectifier
-    // drop (config.diodeVoltageDrop) is sized around exactly that.
-    d.diodeDrop = req::fixed_diode_drop(d.config).value_or(Io * kIdealSwRon);
+    // SR conduction drop = rectifier forward drop used for n/duty/Lo sizing. ALWAYS the SR's: a stated
+    // config.diodeVoltageDrop describes a diode rectifier, which this converter does not have (the web sends 0.7 V
+    // for every wizard). Sized around 0.7 V, the deck delivered 12.77 V at 36 V for a 12 V design (6.4 % high).
+    d.diodeDrop = Io * kIdealSwRon;
     const double Dmax = cfg::get(d.config, "operatingDutyCycle", kDuty);   // MAX forward duty, occurs at Vin_min
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
 
@@ -103,7 +104,7 @@ AcfDesign design_acf(const json& tasInputs) {
             leg.outputInductance = d.outputInductance;
             leg.outputCapacitance = d.outputCapacitance;
         } else {
-            leg.diodeDrop = req::fixed_diode_drop(d.config).value_or(iout_i * kIdealSwRon);   // SR drop unless stated
+            leg.diodeDrop = iout_i * kIdealSwRon;   // the SR's conduction drop, as the main rail (never a diode Vf)
             double ni = etaConv * vinMin * Dmax / (leg.voltage + leg.diodeDrop);
             ni = std::round(ni * 100.0) / 100.0;
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);

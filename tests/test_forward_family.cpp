@@ -274,3 +274,27 @@ TEST_CASE("Forward family: the transformer secondary carries the output inductor
         CHECK_THAT(mx - mn, WithinRel(loutRipple, 0.03));
     }
 }
+
+// ── The active-clamp forward is sized with its synchronous rectifier's drop ─────────────────────────────────
+// Every ACF deck rectifies with gated SR switches (Ron 0.01 Ω): the drop is Io·Ron, 0.03 V here. A stated
+// config.diodeVoltageDrop (the web sends 0.7 V for every wizard) sized n and the duty around a diode the deck
+// does not have, and the deck over-delivered: 12.77 V at 36 V, 13.08 V at 72 V for a 12 V design.
+TEST_CASE("Active-clamp forward: sized with the SR drop, the deck delivers Vout", "[forward-family][acf][acf-sr-drop]") {
+    for (const double vin : {kVinMin, kVinMax}) {
+        INFO("acf at " << vin << " V");
+        const json spec = web_spec(vin);
+        const auto d = Kirchhoff::design_acf(spec);
+        CHECK_THAT(d.diodeDrop, WithinRel(kIo * 0.01, 1e-12));
+        const json tas = process("acf", spec).at("tas");
+        const double stop = 4e-3;
+        const auto rr = run_deck(tas, stop);
+        const double vout = average(rr, "v(Vout)", stop - 0.5e-3, stop);
+        INFO("simulated Vout = " << vout);
+        // What remains above 12 V (+1.0 % at 36 V, +3.3 % at 72 V) is the switching-node transition after Q1
+        // turns off: the primary current slews the 2 x 2.2 nF numerical node snubbers (Csn, Csn2) through
+        // zero, and the secondary delivers through the forward SR's body diode until it gets there, more volt-
+        // seconds the higher Vin is. A deck artifact of the numerical aid, reported, not compensated here.
+        CHECK_THAT(vout, WithinRel(kVo, 0.04));
+    }
+}
+
