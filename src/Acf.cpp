@@ -445,6 +445,29 @@ json build_acf_tas(const AcfDesign& d) {
     tas["simulation"]["stimulus"] = json::array({
         stim("Q1", "gate", D, 0.0),
         stim("Sc", "gate", (1.0 - D) - 2.0 * dt, (D + dt) * 360.0)});
+    // Start AT the operating point (the converter view reads one deck run, with no settle loop). Q1 turns on at
+    // t = 0, so the switching node sits at Vin and the clamp node a clamp-capacitor voltage Vc = Vin/(1-D) above
+    // it; the magnetizing current is at its negative extreme -Im/2 (Im = Vin·D·T/Lm, zero mean: the clamp
+    // capacitor carries no DC), the secondaries carry nothing yet (the output current freewheels), each output
+    // inductor carries its rail's current and each rail sits at its voltage. From 0 V the run excited the
+    // undamped Cc–Lm mode (~3.6 kHz here), still ringing 2-6 V on Vc at the end of the 4 ms run.
+    { json ics = json::array();
+      const double vClamp = Vin / (1.0 - D);
+      json sw; sw["node"] = "acfCell.sw_node"; sw["voltage"] = Vin; ics.push_back(sw);
+      json cl; cl["node"] = "acfCell.clamp_node"; cl["voltage"] = Vin + vClamp; ics.push_back(cl);
+      for (size_t i = 0; i < nOut; ++i) {
+          const auto& leg = d.outputs[i];
+          const std::string sfx = (i == 0) ? std::string() : std::to_string(i + 1);
+          json vo; vo["node"] = "Vout" + sfx; vo["voltage"] = leg.polarity * leg.voltage; ics.push_back(vo);
+          json lo; lo["stage"] = "acfCell"; lo["component"] = "Lout" + sfx; lo["winding"] = 0;
+          lo["current"] = leg.power / leg.voltage; ics.push_back(lo);
+      }
+      for (size_t w = 0; w <= nOut; ++w) {
+          json it; it["stage"] = "acfCell"; it["component"] = "T1"; it["winding"] = static_cast<int>(w);
+          it["current"] = (w == 0) ? -0.5 * Vin * D * T / Lm : 0.0;
+          ics.push_back(it);
+      }
+      tas["simulation"]["initialConditions"] = ics; }
     req::finalize_control_seeds(tas, Topology::ACTIVE_CLAMP_FORWARD_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     return tas;
 }

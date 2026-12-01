@@ -361,3 +361,65 @@ TEST_CASE("Active-clamp forward: Sc oriented to block Vc, Q1 and Sc carry body d
     CHECK_THAT(max_over(rr, vdsSc, from, stop), WithinRel(vc, 0.05));
     CHECK(scMin >= -1.0);
 }
+
+namespace {
+double rms_over(const Kirchhoff::NgspiceRunResult& r, const std::vector<double>& v, double from, double to) {
+    double acc = 0.0, span = 0.0;
+    for (size_t i = 1; i < r.time.size(); ++i)
+        if (r.time[i - 1] >= from && r.time[i] <= to) {
+            const double h = r.time[i] - r.time[i - 1];
+            acc += 0.5 * (v[i] * v[i] + v[i - 1] * v[i - 1]) * h;
+            span += h;
+        }
+    REQUIRE(span > 0.0);
+    return std::sqrt(acc / span);
+}
+}  // namespace
+
+// ── The ACF deck starts at its operating point ─────────────────────────────────────────────────────────────
+// The deck declared no initial conditions, so every run (the converter view reads one) started from 0 V and
+// excited the lossless Cc–Lm mode (~3.6 kHz), still ringing at the end of the 4 ms run: per-period averages of
+// Vc spread 6.0 V over the last 0.6 ms, and the primary rms read 2.14 A against the model's 1.61 A at 36 V.
+TEST_CASE("Active-clamp forward: the deck starts at the operating point, no clamp ring",
+          "[forward-family][acf][acf-initial-conditions]") {
+    const json r = process("acf", web_spec(kVinMin));
+    const json& tas = r.at("tas");
+    const double D = r.at("diagnostics").at("dutyCycle").get<double>();
+    const double vc = kVinMin / (1.0 - D);
+    REQUIRE(tas.at("simulation").contains("initialConditions"));
+    bool swSeen = false, clSeen = false;
+    for (const auto& ic : tas.at("simulation").at("initialConditions")) {
+        if (ic.value("node", "") == "acfCell.sw_node") { swSeen = true; CHECK_THAT(ic.at("voltage").get<double>(), WithinRel(kVinMin, 1e-12)); }
+        if (ic.value("node", "") == "acfCell.clamp_node") { clSeen = true; CHECK_THAT(ic.at("voltage").get<double>(), WithinRel(kVinMin + vc, 1e-12)); }
+    }
+    CHECK(swSeen);
+    CHECK(clSeen);
+
+    const double stop = 4e-3, T = 1.0 / kFsw;
+    const auto rr = run_deck(tas, stop);
+    const auto& sw = vec(rr, "xacfcell.sw_node");
+    const auto& cl = vec(rr, "xacfcell.clamp_node");
+    std::vector<double> vcap(sw.size());
+    for (size_t i = 0; i < sw.size(); ++i) vcap[i] = cl[i] - sw[i];
+    // Per-period average of Vc over the last 0.6 ms: a settled clamp holds it flat.
+    double lo = 1e300, hi = -1e300;
+    for (int p = 0; p < 120; ++p) {
+        const double a = stop - 0.6e-3 + p * T;
+        double acc = 0.0, span = 0.0;
+        for (size_t i = 1; i < rr.time.size(); ++i)
+            if (rr.time[i - 1] >= a && rr.time[i] <= a + T) {
+                acc += 0.5 * (vcap[i] + vcap[i - 1]) * (rr.time[i] - rr.time[i - 1]);
+                span += rr.time[i] - rr.time[i - 1];
+            }
+        REQUIRE(span > 0.0);
+        lo = std::min(lo, acc / span);
+        hi = std::max(hi, acc / span);
+    }
+    const double priRms = rms_over(rr, vec(rr, "l.xacfcell.lt1_pri#branch"), stop - 20 * T, stop);
+    const double anaRms = r.at("diagnostics").at("primaryRmsCurrent").get<double>();
+    INFO("Vc per-period spread " << (hi - lo) << " V (Vc " << vc << " V); primary rms deck " << priRms
+         << " A, model " << anaRms << " A");
+    CHECK(hi - lo < 0.5);
+    CHECK_THAT(0.5 * (hi + lo), WithinRel(vc, 0.02));
+    CHECK_THAT(priRms, WithinRel(anaRms, 0.06));
+}
