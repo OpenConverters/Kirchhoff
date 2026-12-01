@@ -186,8 +186,8 @@ TEST_CASE("interleaved buck/boost in ngspice: equal sharing, T/N stagger, per-ph
             const json sp = spec(c.vin, c.vout, c.power, c.fsw, c.config);
             json tas; double L = 0, vd = 0, cout = 0;
             if (c.boost) { const auto d = Kirchhoff::design_boost(sp); tas = Kirchhoff::build_boost_tas(d); L = d.inductance;
-                           vd = Kirchhoff::req::analytical_rectifier_drop(d.config); cout = d.outputCapacitance; }
-            else         { const auto d = Kirchhoff::design_buck(sp);  tas = Kirchhoff::build_buck_tas(d);  L = d.inductance; vd = d.diodeDrop; cout = d.outputCapacitance; }
+                           vd = Kirchhoff::duty_rectifier_drop(d); cout = d.outputCapacitance; }
+            else         { const auto d = Kirchhoff::design_buck(sp);  tas = Kirchhoff::build_buck_tas(d);  L = d.inductance; vd = Kirchhoff::duty_rectifier_drop(d); cout = d.outputCapacitance; }
             const Sim s = simulate(tas, c.N, c.fsw, "l1");
             const double iPhase = c.power / c.vout / c.N;
             std::cerr << "[interleaved " << c.name << "] Vout=" << s.vout << " ripple=" << s.voutPkPk
@@ -216,9 +216,10 @@ TEST_CASE("interleaved buck/boost in ngspice: equal sharing, T/N stagger, per-ph
             const double nrmse = wc::phase_invariant_nrmse(wc::resample_uniform(anTrace, 0.0, 1.0 / c.fsw, 400),
                                                            s.phaseCurrents[0], wc::NrmseNormalisation::REFERENCE_RMS);
             std::cerr << "    phase-1 NRMSE vs analytical = " << nrmse << "\n";
-            // The single-phase boost already scores 0.032 here (measured 2026-10-03: the solver's own
-            // residual against its deck, not an interleaving effect), so the bound is 0.04, and what this
-            // gate asserts for N > 1 is that a phase is as faithful as the single-phase converter.
+            // The single-phase boost scored 0.032 here (measured 2026-10-03), so the bound is 0.04, and what this
+            // gate asserts for N > 1 is that a phase is as faithful as the single-phase converter. Most of the 0.032
+            // was the solver being handed 0 V for the diode the design's duty compensates; with the drop the duty
+            // was computed with (duty_rectifier_drop, ABT #2721) it scores 0.0021 (2026-12-01).
             CHECK(nrmse < 0.04);
             if (c.boost && c.N == 1) boostBaselineNrmse = nrmse;
             if (c.boost && c.N > 1) {

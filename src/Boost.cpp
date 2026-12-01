@@ -24,7 +24,7 @@ InterleavedRipple boost_interleaved_cap_ripple(const BoostDesign& d, double vin)
     const double T = 1.0 / d.switchingFrequency;
     const double iPhase = d.outputPower / d.outputVoltage / d.phaseCount;
     const MAS::OperatingPoint op = analytical::analytical_boost(vin, d.outputVoltage, iPhase, d.switchingFrequency,
-        d.inductance, req::analytical_rectifier_drop(d.config), d.efficiency);
+        d.inductance, duty_rectifier_drop(d), d.efficiency);
     const double tOn = analytical::winding_current(op, 0, "dutyCycle") * T;
     auto [t, i] = analytical::winding_current_samples(op, 0, T);
     // Insert the switch-off edge as a step so the gate is exact rather than smeared across a segment.
@@ -183,7 +183,7 @@ static json build_boost_interleaved_tas(const BoostDesign& d) {
     for (double vin : {d.inputVoltageMin, d.inputVoltage, d.inputVoltageMax}) {
         rippleRms = std::max(rippleRms, boost_interleaved_cap_ripple(d, vin).acCurrentRms);
         const MAS::OperatingPoint op = analytical::analytical_boost(vin, d.outputVoltage, d.outputPower / d.outputVoltage / d.phaseCount,
-            d.switchingFrequency, d.inductance, req::analytical_rectifier_drop(d.config), d.efficiency);
+            d.switchingFrequency, d.inductance, duty_rectifier_drop(d), d.efficiency);
         ipkPhase = std::max(ipkPhase, analytical::winding_current(op, 0, "peak"));
     }
     const json capReq = req::capacitor(d.outputCapacitance, d.outputVoltage / cfg::v_derate_capacitor(d.config), rippleRms,
@@ -228,9 +228,9 @@ json build_boost_tas(const BoostDesign& d) {
     // D>=1 and D<=0); a user tightens it via config to get a loud throw before the worst-case duty runs away.
     const double maxDuty = cfg::get(d.config, "maximumDutyCycle", 1.0);
     const MAS::OperatingPoint aopWorst = AN::analytical_boost(d.inputVoltageMin, d.outputVoltage, Iout, fsw,
-                                                              L_H, req::analytical_rectifier_drop(d.config), d.efficiency, maxDuty);
+                                                              L_H, duty_rectifier_drop(d), d.efficiency, maxDuty);
     const MAS::OperatingPoint aopNom   = AN::analytical_boost(d.inputVoltage,    d.outputVoltage, Iout, fsw,
-                                                              L_H, req::analytical_rectifier_drop(d.config), d.efficiency, maxDuty);
+                                                              L_H, duty_rectifier_drop(d), d.efficiency, maxDuty);
     const double Dmax  = AN::winding_current(aopWorst, 0, "dutyCycle");
     const double IpkL  = AN::winding_current(aopWorst, 0, "peak");
     const double IrmsL = AN::winding_current(aopWorst, 0, "rms");

@@ -21,7 +21,7 @@ InterleavedRipple buck_interleaved_cap_ripple(const BuckDesign& d, double vin) {
     const double T = 1.0 / d.switchingFrequency;
     const double iPhase = d.outputPower / d.outputVoltage / d.phaseCount;
     const MAS::OperatingPoint op = analytical::analytical_buck(vin, d.outputVoltage, iPhase, d.switchingFrequency,
-                                                               d.inductance, d.diodeDrop, d.efficiency);
+                                                               d.inductance, duty_rectifier_drop(d), d.efficiency);
     const auto [t, i] = analytical::winding_current_samples(op, 0, T);
     return interleaved_capacitor_ripple(t, i, T, d.phaseCount);
 }
@@ -165,7 +165,7 @@ static json build_buck_interleaved_tas(const BuckDesign& d) {
     for (double vin : {d.inputVoltageMin, d.inputVoltage, d.inputVoltageMax}) {
         rippleRms = std::max(rippleRms, buck_interleaved_cap_ripple(d, vin).acCurrentRms);
         const MAS::OperatingPoint op = analytical::analytical_buck(vin, d.outputVoltage, d.outputPower / d.outputVoltage / d.phaseCount,
-                                                                   d.switchingFrequency, d.inductance, d.diodeDrop, d.efficiency);
+                                                                   d.switchingFrequency, d.inductance, duty_rectifier_drop(d), d.efficiency);
         ipkPhase = std::max(ipkPhase, analytical::winding_current(op, 0, "peak"));
     }
     restamp_output_capacitor(tas, req::capacitor(
@@ -211,9 +211,9 @@ json build_buck_tas(const BuckDesign& d) {
     // a user tightens it via config to get a loud throw before the worst-case (Vin_min) duty runs away.
     const double maxDuty = cfg::get(d.config, "maximumDutyCycle", 1.0);
     const MAS::OperatingPoint aopWorst = AN::analytical_buck(d.inputVoltageMin, d.outputVoltage, iout, fsw, L,
-                                                             d.diodeDrop, d.efficiency, maxDuty);
+                                                             duty_rectifier_drop(d), d.efficiency, maxDuty);
     const MAS::OperatingPoint aopNom   = AN::analytical_buck(d.inputVoltage,    d.outputVoltage, iout, fsw, L,
-                                                             d.diodeDrop, d.efficiency, maxDuty);
+                                                             duty_rectifier_drop(d), d.efficiency, maxDuty);
     const double Dmax   = AN::winding_current(aopWorst, 0, "dutyCycle");
     const double dIL    = AN::winding_current(aopWorst, 0, "peakToPeak");
     const double IpkL   = AN::winding_current(aopWorst, 0, "peak");
