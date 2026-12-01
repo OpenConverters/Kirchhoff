@@ -10,6 +10,9 @@
 //   traces   [{ id, label, unit ('V'|'A'|'W'), color, trace: {t, y, period}, hidden, overlay: {t,y,period}|null, overlayWhy }]
 //   period   the run's switching period (s)
 //   cursorT  playback time within the period (s)
+//   maximized  the parent gave the scope the whole Live sim area (the button toggles it: emits 'maximize')
+// The canvas follows its box (ResizeObserver): lanes share whatever height the parent gives, the
+// measurement table stays below it and scrolls.
 // e2e hooks: canvas[data-testid=live-scope-canvas]; chips [data-testid=live-chip][data-id][data-value];
 // measurement rows [data-testid=live-meas-row]; the scope root carries data-view ("t0 t1").
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -20,8 +23,9 @@ const props = defineProps({
   traces: { type: Array, required: true },
   period: { type: Number, required: true },
   cursorT: { type: Number, default: 0 },
+  maximized: { type: Boolean, default: false },   // the parent shows the scope over the whole Live sim area
 })
-const emit = defineEmits(['remove', 'toggle'])
+const emit = defineEmits(['remove', 'toggle', 'maximize'])
 
 const tiles = ref(1)
 const view = ref([0, props.period])
@@ -70,6 +74,12 @@ function schedule() {
 }
 watch([() => props.traces, () => props.cursorT, view, size, cursorsOn, cur, showOverlay, tiles], schedule, { deep: true })
 
+// significant digits that tell adjacent ticks apart (a tall lane has fine ticks: 13.40 / 13.42 V, not 13.4 / 13.4)
+function tickDigits(ticks) {
+  if (ticks.length < 2) return 3
+  const step = Math.abs(ticks[1] - ticks[0]), big = Math.max(...ticks.map(Math.abs))
+  return big > 0 && step > 0 ? Math.min(6, Math.max(3, Math.floor(Math.log10(big)) - Math.floor(Math.log10(step)) + 1)) : 3
+}
 function css(name, dflt) { const v = canvas.value ? getComputedStyle(canvas.value).getPropertyValue(name).trim() : ''; return v || dflt }
 function draw() {
   const c = canvas.value
@@ -88,11 +98,12 @@ function draw() {
   const [t0, t1] = view.value
   // time grid + labels
   const tt = niceTicks(t0, t1, Math.max(2, Math.floor(plotW / 90)))
+  const td = tickDigits(tt)
   g.strokeStyle = grid; g.lineWidth = 1; g.fillStyle = ink; g.textAlign = 'center'; g.textBaseline = 'top'
   for (const t of tt) {
     const x = Math.round(xOf(t)) + 0.5
     g.beginPath(); g.moveTo(x, M.t); g.lineTo(x, h - M.b); g.stroke()
-    g.fillText(si(t, 's'), x, h - M.b + 3)
+    g.fillText(si(t, 's', td), x, h - M.b + 3)
   }
   // period boundaries when tiled
   g.setLineDash([2, 3]); g.strokeStyle = ink
@@ -103,11 +114,13 @@ function draw() {
     const yOf = (v) => y1 - 3 - (v - lane.lo) / (lane.hi - lane.lo) * (laneH - 6)
     g.strokeStyle = grid; g.strokeRect(M.l + 0.5, Math.round(y0) + 0.5, plotW, Math.round(laneH) - 1)
     g.textAlign = 'right'; g.textBaseline = 'middle'; g.fillStyle = ink
-    for (const v of niceTicks(lane.lo, lane.hi, Math.max(2, Math.floor(laneH / 30)))) {
+    const yt = niceTicks(lane.lo, lane.hi, Math.max(2, Math.floor(laneH / 30)))
+    const yd = tickDigits(yt)
+    for (const v of yt) {
       const y = Math.round(yOf(v)) + 0.5
       if (y < y0 + 4 || y > y1 - 4) continue
       g.strokeStyle = grid; g.beginPath(); g.moveTo(M.l, y); g.lineTo(w - M.r, y); g.stroke()
-      g.fillText(si(v, lane.unit), M.l - 4, y)
+      g.fillText(si(v, lane.unit, yd), M.l - 4, y)
     }
     g.save(); g.beginPath(); g.rect(M.l, y0, plotW, laneH); g.clip()
     const cols = Math.max(1, Math.round(plotW))
@@ -207,7 +220,7 @@ nextTick(schedule)
 </script>
 
 <template>
-  <div class="ls" data-testid="live-scope" :data-view="`${view[0]} ${view[1]}`">
+  <div class="ls" data-testid="live-scope" :data-maximized="maximized ? '1' : '0'" :data-view="`${view[0]} ${view[1]}`">
     <div class="ls-bar">
       <div class="ls-chips">
         <span v-for="c in chips" :key="c.id" class="ls-chip" :class="{ off: c.hidden }" :style="{ '--c': c.color }"
@@ -226,6 +239,8 @@ nextTick(schedule)
         <label><input type="checkbox" v-model="cursorsOn" data-testid="live-cursors"> Cursors</label>
         <label v-if="hasOverlay"><input type="checkbox" v-model="showOverlay"> Analytical</label>
         <button class="ls-btn" @click="fit" title="Fit the time axis (or double-click the plot)">Fit</button>
+        <button class="ls-btn" data-testid="live-scope-max" @click="emit('maximize')" :aria-pressed="maximized"
+                :title="maximized ? 'Restore the drawing (Esc)' : 'Give the scope the whole Live sim area'">{{ maximized ? '✕ Restore' : '⛶ Enlarge' }}</button>
       </div>
     </div>
     <div ref="wrap" class="ls-canvas-wrap">

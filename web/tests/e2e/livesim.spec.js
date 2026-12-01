@@ -129,7 +129,7 @@ for (const id of ['buck', 'flyback', 'llc']) {
 
     // ── panels (part 2): summary, parts table, energy ledger ──
     const live = page.locator('[data-testid=live-schematic]')
-    // (in the pane the scope sits in the side column's Scope tab, opened by the probe above)
+    // (in the pane the first probe docks the scope under the drawing; the side column shows the panels)
     await page.getByTestId('live-tab-summary').click()
     const summary = page.getByTestId('live-summary')
     await expect(summary).toBeVisible()
@@ -229,3 +229,164 @@ for (const id of ['buck', 'flyback', 'llc']) {
     expect(errors, `console errors: ${errors.join(' | ')}`).toEqual([])
   })
 }
+
+// ── the scope grows like BetterSPICE's split view: drawing above, scope below a draggable divider, a divider
+// widening the side column, and an "Enlarge" that gives the scope the whole Live sim area. REAL mouse and
+// keyboard input throughout (no dispatchEvent), while playback keeps running.
+const scopeCanvas = (page) => page.getByTestId('live-scope-canvas').evaluate((c) => {
+  const r = c.getBoundingClientRect()
+  const d = c.width && c.height ? c.getContext('2d').getImageData(0, 0, c.width, c.height).data : []
+  const colours = new Set()
+  for (let i = 0; i < d.length; i += 4 * 7) colours.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2])
+  return { w: c.width, h: c.height, cssW: Math.round(r.width * devicePixelRatio), cssH: Math.round(r.height * devicePixelRatio),
+    boxW: r.width, boxH: r.height, colours: colours.size }
+})
+// sized to its box (backing store = CSS size × devicePixelRatio) and painted
+function expectLive(m, what) {
+  expect(m.w, `${what}: canvas width not re-sized`).toBe(m.cssW)
+  expect(m.h, `${what}: canvas height not re-sized`).toBe(m.cssH)
+  expect(m.colours, `${what}: canvas is blank`).toBeGreaterThan(4)
+}
+const centre = async (loc) => { const b = await loc.boundingBox(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 } }
+
+test('buck: the scope grows with its dividers and enlarges to the whole Live sim area', async ({ page }) => {
+  const errors = []
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()) })
+  page.on('pageerror', (e) => errors.push(String(e)))
+  await boot(page)
+  await selectTopology(page, 'buck')
+  const err = await solve(page, 'analytical')
+  expect(err, `solve error: ${err}`).toBeNull()
+  await page.locator('.pane-select').first().selectOption('live')
+  await page.getByTestId('live-run').click()
+  await page.waitForSelector('[data-testid=live-schematic] .live-frame svg', { timeout: 90_000 })
+  const live = page.locator('[data-testid=live-schematic]')
+  const playing = async () => expect(await page.getByTestId('live-play').textContent(), 'playback should be running').toContain('Pause')
+
+  // a real click on a wire with a voltage (3 px off its centre line)
+  const target = await page.evaluate(() => {
+    const root = document.querySelector('[data-testid=live-schematic]')
+    for (const p of root.querySelectorAll('path.sch-wire')) {
+      if (!p.dataset.node || p.dataset.node === '0' || p.classList.contains('live-nodata')) continue
+      const L = p.getTotalLength(); if (L < 20) continue
+      const a = p.getPointAtLength(L * 0.5), b = p.getPointAtLength(L * 0.5 + 1)
+      const m = p.getScreenCTM()
+      const sx = (x, y) => x * m.a + y * m.c + m.e, sy = (x, y) => x * m.b + y * m.d + m.f
+      const dx = sx(b.x, b.y) - sx(a.x, a.y), dy = sy(b.x, b.y) - sy(a.x, a.y), n = Math.hypot(dx, dy) || 1
+      const x = sx(a.x, a.y) - dy / n * 3, y = sy(a.x, a.y) + dx / n * 3
+      if (document.elementFromPoint(x, y)?.dataset?.wire === p.dataset.wire) return { x, y }
+    }
+    return null
+  })
+  expect(target, 'no wire can be hit by a mouse').not.toBeNull()
+  await playing()
+  await page.mouse.click(target.x, target.y)
+  await expect(page.getByTestId('live-chip')).toHaveCount(1)
+
+  // the first trace in the pane docks the scope UNDER the drawing at a usable height (~40 % of the column)
+  const divider = page.getByTestId('live-split-under')
+  await expect(divider).toBeVisible()
+  const share = await live.evaluate((el) => el.querySelector('.live-scope-dock').getBoundingClientRect().height / el.querySelector('.live-left').getBoundingClientRect().height)
+  console.log(`buck: first trace docks under the drawing at ${(100 * share).toFixed(1)} % of the column`)
+  expect(share).toBeGreaterThan(0.3)
+  expect(share).toBeLessThan(0.5)
+  await page.waitForTimeout(300)
+  const m0 = await scopeCanvas(page)
+  expectLive(m0, 'docked under')
+
+  // drag the divider up 150 px (the default pane is ~470 px tall: the drawing may shrink to a 60 px strip); mid-drag the canvas has already re-sized and painted (playback running)
+  const d0 = await centre(divider)
+  await page.mouse.move(d0.x, d0.y)
+  await page.mouse.down()
+  await page.mouse.move(d0.x, d0.y - 75, { steps: 6 })
+  await page.waitForTimeout(150)
+  const mMid = await scopeCanvas(page)
+  expectLive(mMid, 'mid-drag')
+  expect(mMid.boxH, 'canvas grows during the drag').toBeGreaterThan(m0.boxH + 50)
+  await page.mouse.move(d0.x, d0.y - 150, { steps: 6 })
+  await page.mouse.up()
+  await page.waitForTimeout(300)
+  await playing()
+  const m1 = await scopeCanvas(page)
+  console.log(`buck: scope canvas ${m0.boxW.toFixed(0)}×${m0.boxH.toFixed(0)} -> dragged ${m1.boxW.toFixed(0)}×${m1.boxH.toFixed(0)} px`)
+  expectLive(m1, 'after the drag')
+  expect(m1.boxH, 'the dragged divider enlarges the scope').toBeGreaterThan(m0.boxH + 120)
+  const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('kh.livesim.split.v1') ?? '{}'))
+  expect(stored.underPane, 'the split is remembered').toBeGreaterThan(share)
+  await live.screenshot({ path: path.join(SHOTS2, 'buck-scope-enlarged.png') })
+
+  // keyboard: the divider is focusable, ArrowDown shrinks the scope
+  await divider.focus()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Shift+ArrowDown')
+  await page.waitForTimeout(200)
+  const mKey = await scopeCanvas(page)
+  expect(mKey.boxH, 'arrow keys resize the scope (20 px + 80 px)').toBeLessThan(m1.boxH - 80)
+  // double-click resets to the default share
+  const d1 = await centre(divider)
+  await page.mouse.dblclick(d1.x, d1.y)
+  await page.waitForTimeout(300)
+  const mReset = await scopeCanvas(page)
+  expect(Math.abs(mReset.boxH - m0.boxH), 'double-click resets the split').toBeLessThan(4)
+
+  // enlarge: the scope takes the whole Live sim area, the drawing is hidden; Esc restores
+  const max = page.getByTestId('live-scope-max')
+  const b0 = await centre(max)
+  await page.mouse.click(b0.x, b0.y)
+  await expect(live).toHaveAttribute('data-scope-max', '1')
+  await expect(live.locator('.live-frame')).toBeHidden()
+  await page.waitForTimeout(300)
+  await playing()
+  const mBig = await scopeCanvas(page)
+  console.log(`buck: enlarged scope canvas ${mBig.boxW.toFixed(0)}×${mBig.boxH.toFixed(0)} px (docked ${mReset.boxH.toFixed(0)} px tall)`)
+  expectLive(mBig, 'enlarged')
+  expect(mBig.boxH, 'the enlarged scope is at least ~2x taller').toBeGreaterThan(1.9 * mReset.boxH)
+  await page.screenshot({ path: path.join(SHOTS2, 'buck-scope-maximized.png') })
+  await page.keyboard.press('Escape')
+  await expect(live).toHaveAttribute('data-scope-max', '0')
+  await expect(live.locator('.live-frame')).toBeVisible()
+  await page.waitForTimeout(300)
+  const mBack = await scopeCanvas(page)
+  expect(Math.abs(mBack.boxH - mReset.boxH), 'restore returns the docked size').toBeLessThan(4)
+  expectLive(mBack, 'restored')
+
+  // the same inside the window-maximized view: Esc restores the scope first, then the view
+  await page.getByTestId('live-maximize').click()
+  await expect(live).toHaveAttribute('data-maximized', '1')
+  await page.waitForTimeout(300)
+  const mWin = await scopeCanvas(page)
+  const b1 = await centre(max)
+  await page.mouse.click(b1.x, b1.y)
+  await expect(live).toHaveAttribute('data-scope-max', '1')
+  await page.waitForTimeout(300)
+  const mWinBig = await scopeCanvas(page)
+  console.log(`buck: maximized view, scope ${mWin.boxH.toFixed(0)} px -> enlarged ${mWinBig.boxH.toFixed(0)} px tall`)
+  expectLive(mWinBig, 'enlarged in the maximized view')
+  expect(mWinBig.boxH).toBeGreaterThan(1.9 * mWin.boxH)
+  await page.screenshot({ path: path.join(SHOTS2, 'buck-scope-maximized-window.png') })
+  await page.keyboard.press('Escape')
+  await expect(live).toHaveAttribute('data-scope-max', '0')
+  await expect(live).toHaveAttribute('data-maximized', '1')
+  await page.keyboard.press('Escape')
+  await expect(live).toHaveAttribute('data-maximized', '0')
+
+  // side dock: the vertical divider widens the side column, and with it the scope
+  await page.getByTestId('live-scope-dock').click()
+  await expect(page.getByTestId('live-tab-scope')).toHaveAttribute('aria-selected', 'true')
+  await page.waitForTimeout(300)
+  const s0 = await scopeCanvas(page)
+  expectLive(s0, 'side dock')
+  const side = page.getByTestId('live-split-side')
+  const v0 = await centre(side)
+  await page.mouse.move(v0.x, v0.y)
+  await page.mouse.down()
+  await page.mouse.move(v0.x - 300, v0.y, { steps: 8 })
+  await page.mouse.up()
+  await page.waitForTimeout(300)
+  await playing()
+  const s1 = await scopeCanvas(page)
+  console.log(`buck: side-docked scope canvas ${s0.boxW.toFixed(0)} -> ${s1.boxW.toFixed(0)} px wide`)
+  expectLive(s1, 'side dock widened')
+  expect(s1.boxW, 'the side divider widens the scope').toBeGreaterThan(s0.boxW + 250)
+  expect(errors, `console errors: ${errors.join(' | ')}`).toEqual([])
+})

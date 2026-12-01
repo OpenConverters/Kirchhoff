@@ -22,6 +22,11 @@
 // docked under the drawing (LiveScope.vue). Click a wire = probe its node voltage, click a part = probe its
 // current (or power / voltage, per the "Part probe" choice); Shift/Alt+click adds instead of replacing.
 // Each probe is marked on the drawing in its trace colour.
+// Split view: the scope docked under the drawing sits below a draggable divider (pointer or arrow keys,
+// double-click resets), a second divider widens the side column, and the scope's own "Enlarge" button gives
+// it the whole Live sim area (Esc restores). The first trace added in the pane docks the scope under the
+// drawing at 40 % of the height unless the user picked a dock. e2e hooks: [data-testid=live-split-under],
+// [data-testid=live-split-side], the root's data-scope-max.
 //   analytical   the design's analyticalWaveforms (dashed overlay on a probed winding), or null
 //   derating     the design's voltage-derating factor when its spec carries one, else null
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -131,7 +136,6 @@ async function attach() {
   })
   svg?.appendChild(layer)
   vb0 = svg?.getAttribute('viewBox')?.split(/[\s,]+/).map(Number) ?? null
-  vbAspect.value = vb0 ? String(vb0[2] / vb0[3]) : null
   vb.value = vb0 ? [...vb0] : null
   paint(0)
   decorate()
@@ -238,6 +242,7 @@ const probeNote = ref(null)
 const partProbe = ref('I')
 const PROBE_COLORS = ['#4fc3f7', '#ffb74d', '#ba68c8', '#81c784', '#f06292', '#fff176', '#4db6ac', '#e0e0e0']
 function addProbes(list, additive) {
+  if (!probes.value.length && scopeDockPref.value === null && !maximized.value && scopeDock.value === 'side') scopeDockAuto.value = 'under'
   const next = additive ? [...probes.value] : []
   for (const p of list) if (!next.some((x) => x.id === p.id)) next.push(p)
   probes.value = next.slice(-PROBE_COLORS.length)
@@ -367,13 +372,17 @@ function onMoveDrawing(ev) {
 }
 function onUpDrawing() { if (pan?.moved) suppressClick = true; pan = null }
 function fitDrawing() { if (vb0) vb.value = [...vb0] }
-const vbAspect = ref(null)
 const zoomed = computed(() => vb.value && vb0 && vb.value.some((x, i) => Math.abs(x - vb0[i]) > 1e-6))
 
 // ── maximize (fills the window) and the browser's fullscreen ──
 const root = ref(null)
 const maximized = ref(false)
-function onKey(e) { if (e.key === 'Escape' && maximized.value && !document.fullscreenElement) maximized.value = false }
+// Esc restores one level: an enlarged scope first, then the maximized view
+function onKey(e) {
+  if (e.key !== 'Escape') return
+  if (scopeMax.value) { scopeMax.value = false; return }
+  if (maximized.value && !document.fullscreenElement) maximized.value = false
+}
 onMounted(() => document.addEventListener('keydown', onKey))
 onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
 async function fullscreen() {
@@ -383,8 +392,11 @@ async function fullscreen() {
 }
 // Where the scope sits: under the drawing (the maximized default: there is room for both) or in the side
 // column's "Scope" tab (the pane default: a pane is wide and short, and the drawing needs its height).
+// The first trace added in the (non-maximized) pane docks the scope under the drawing with a usable height
+// (scopeDockAuto), unless the user chose a dock with the button (scopeDockPref, which always wins).
 const scopeDockPref = ref(null)          // null = follow the mode
-const scopeDock = computed(() => scopeDockPref.value ?? (maximized.value ? 'under' : 'side'))
+const scopeDockAuto = ref(null)          // 'under' once a first trace was added in the pane
+const scopeDock = computed(() => scopeDockPref.value ?? (maximized.value ? 'under' : scopeDockAuto.value ?? 'side'))
 const sideTab = ref('summary')
 watch(scopeDock, (d) => { if (d === 'under' && sideTab.value === 'scope') sideTab.value = 'summary'; if (d === 'side' && probes.value.length) sideTab.value = 'scope' })
 const narrow = ref(false)
@@ -394,6 +406,75 @@ onMounted(() => {
   if (root.value) ro.observe(root.value)
 })
 onBeforeUnmount(() => ro?.disconnect())
+
+// ── split view (as BetterSPICE's manual describes it): drawing above, scope below with a draggable divider;
+// a second divider widens the side column; the scope can take the whole area (scopeMax). Dividers are
+// focusable separators: arrows resize (Shift = bigger steps), double-click resets. Sizes are remembered per
+// mode (pane / maximized) in localStorage, a per-viewer convenience: without storage they are just not kept.
+const LAYOUT_KEY = 'kh.livesim.split.v1'
+const DIV = 8                           // divider thickness (px)
+const SCOPE_MIN = 150, FRAME_MIN = 60   // under-dock: smallest scope / drawing (a thumbnail strip) height (px)
+const SIDE_MIN = 260, DRAW_MIN = 320    // side column / drawing width (px)
+const UNDER_DEFAULT = { pane: 0.4, max: 0.42 }   // scope share of the left column's height
+function readLayout() {
+  try { const v = JSON.parse(localStorage.getItem(LAYOUT_KEY) ?? '{}'); return v && typeof v === 'object' ? v : {} } catch { return {} }
+}
+const layout = ref(readLayout())
+function saveLayout() { try { localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout.value)) } catch { /* storage blocked: not remembered */ } }
+const modeKey = (kind) => `${kind}${maximized.value ? 'Max' : 'Pane'}`
+const underFrac = computed(() => layout.value[modeKey('under')] ?? UNDER_DEFAULT[maximized.value ? 'max' : 'pane'])
+const scopeMax = ref(false)
+watch(() => probes.value.length, (n) => { if (!n) scopeMax.value = false })
+const leftEl = ref(null), mainEl = ref(null), dockEl = ref(null), sideEl = ref(null)
+const dockStyle = computed(() => (scopeMax.value ? null : { flex: `0 0 ${(underFrac.value * 100).toFixed(2)}%` }))
+const mainStyle = computed(() => {
+  const w = layout.value[modeKey('side')]
+  if (scopeMax.value || narrow.value || !w) return null
+  return { gridTemplateColumns: `minmax(0, 1fr) ${DIV}px min(${Math.round(w)}px, calc(100% - ${DRAW_MIN + DIV}px))` }
+})
+function setLayout(key, v) { layout.value = { ...layout.value, [key]: v } }
+// under-dock: scope height h px, clamped so both the scope and the drawing keep their minimum
+function setUnderPx(h) {
+  const L = leftEl.value?.getBoundingClientRect(), F = frame.value?.getBoundingClientRect(), D = dockEl.value?.getBoundingClientRect()
+  if (!L || !F || !D || L.height <= 0) return
+  const fixed = L.height - F.height - D.height              // legend, readout, divider, gaps
+  const max = Math.max(SCOPE_MIN, L.height - fixed - FRAME_MIN)
+  setLayout(modeKey('under'), Math.min(max, Math.max(SCOPE_MIN, h)) / L.height)
+}
+// side column width w px, clamped so the drawing keeps its minimum width
+function setSidePx(w) {
+  const M = mainEl.value?.getBoundingClientRect()
+  if (!M) return
+  setLayout(modeKey('side'), Math.min(Math.max(SIDE_MIN, M.width - DIV - DRAW_MIN), Math.max(SIDE_MIN, w)))
+}
+let split = null
+function startSplit(kind, ev) {
+  if (ev.button !== 0) return
+  ev.preventDefault()
+  ev.currentTarget.setPointerCapture(ev.pointerId)
+  split = kind
+}
+function moveSplit(ev) {
+  if (!split) return
+  if (split === 'under') setUnderPx(leftEl.value.getBoundingClientRect().bottom - ev.clientY - DIV / 2)
+  else setSidePx(mainEl.value.getBoundingClientRect().right - ev.clientX - DIV / 2)
+}
+function endSplit() { if (split) { split = null; saveLayout() } }
+function keySplit(kind, ev) {
+  const step = ev.shiftKey ? 80 : 20
+  if (kind === 'under') {
+    const d = { ArrowUp: step, ArrowDown: -step }[ev.key]
+    if (d === undefined) return
+    setUnderPx(dockEl.value.getBoundingClientRect().height + d)
+  } else {
+    const d = { ArrowLeft: step, ArrowRight: -step }[ev.key]
+    if (d === undefined) return
+    setSidePx(sideEl.value.getBoundingClientRect().width + d)
+  }
+  ev.preventDefault()
+  saveLayout()
+}
+function resetSplit(kind) { const l = { ...layout.value }; delete l[modeKey(kind)]; layout.value = l; saveLayout() }
 
 // ── legend ──
 const legend = computed(() => {
@@ -429,8 +510,8 @@ const coverage = computed(() => {
 </script>
 
 <template>
-  <div ref="root" class="live-sch" :class="{ 'live-max': maximized, 'live-narrow': narrow }" data-testid="live-schematic"
-       :data-maximized="maximized ? '1' : '0'">
+  <div ref="root" class="live-sch" :class="{ 'live-max': maximized, 'live-narrow': narrow, 'live-scope-max': scopeMax, [`dock-${scopeDock}`]: true }"
+       data-testid="live-schematic" :data-maximized="maximized ? '1' : '0'" :data-scope-max="scopeMax ? '1' : '0'">
     <div v-if="error" class="wave-empty sch-error" role="alert">Live schematic unavailable: {{ error }}</div>
     <template v-else-if="built">
       <div class="live-toolbar">
@@ -469,8 +550,8 @@ const coverage = computed(() => {
         <button class="live-btn" data-testid="live-fullscreen" @click="fullscreen" title="Browser fullscreen">⤢</button>
       </div>
 
-      <div class="live-main">
-        <div class="live-left" :class="{ 'with-scope': traces.length && scopeDock === 'under' }" :style="vbAspect ? { '--vb-aspect': vbAspect } : null">
+      <div ref="mainEl" class="live-main" :style="mainStyle">
+        <div ref="leftEl" class="live-left" :class="{ 'with-scope': traces.length && scopeDock === 'under' }">
           <div ref="frame" class="schematic-frame fit live-frame" :data-playing="playing ? '1' : '0'" v-html="built.svg"
                @mouseover="onOver" @focusin="onFocusIn" @click="onClick"
                @wheel="onWheelDrawing" @pointerdown="onDownDrawing" @pointermove="onMoveDrawing" @pointerup="onUpDrawing" @dblclick="fitDrawing"></div>
@@ -496,18 +577,30 @@ const coverage = computed(() => {
             <span v-else>Click a wire (its voltage) or a part (its {{ { I: 'current', P: 'power', IP: 'current and power', V: 'voltage' }[partProbe] }}) to scope it; Shift/Alt+click adds. Wheel zooms, drag pans.</span>
           </div>
 
-          <div v-if="traces.length && scopeDock === 'under'" class="live-scope-dock">
-            <LiveScope :traces="traces" :period="model.period" :cursor-t="tPeriod" @remove="removeTrace" @toggle="toggleTrace" />
+          <div v-if="traces.length && scopeDock === 'under'" class="live-split live-split-h" role="separator" aria-orientation="horizontal"
+               tabindex="0" data-testid="live-split-under" :aria-valuenow="Math.round(underFrac * 100)" aria-valuemin="0" aria-valuemax="100"
+               aria-label="Scope height: drag or use the arrow keys, double-click resets" title="Drag to resize the scope (double-click resets)"
+               @pointerdown="startSplit('under', $event)" @pointermove="moveSplit" @pointerup="endSplit" @pointercancel="endSplit"
+               @keydown="keySplit('under', $event)" @dblclick="resetSplit('under')"></div>
+          <div v-if="traces.length && scopeDock === 'under'" ref="dockEl" class="live-scope-dock" :style="dockStyle">
+            <LiveScope :traces="traces" :period="model.period" :cursor-t="tPeriod" :maximized="scopeMax"
+                       @remove="removeTrace" @toggle="toggleTrace" @maximize="scopeMax = !scopeMax" />
           </div>
         </div>
 
-        <aside class="live-side">
+        <div class="live-split live-split-v" role="separator" aria-orientation="vertical" tabindex="0" data-testid="live-split-side"
+             aria-label="Side column width: drag or use the arrow keys, double-click resets" title="Drag to widen the side column (double-click resets)"
+             @pointerdown="startSplit('side', $event)" @pointermove="moveSplit" @pointerup="endSplit" @pointercancel="endSplit"
+             @keydown="keySplit('side', $event)" @dblclick="resetSplit('side')"></div>
+
+        <aside ref="sideEl" class="live-side">
           <LivePanels :summary="panels?.summary" :parts="panels?.parts ?? []" :ledger="panels?.ledger" :error="panels?.error ?? null"
                       :selected-ref="selectedRef" :hover-ref="hoverRef" :instant="instant" :t-instant="tNow" :derating="derating"
                       :scope-tab="scopeDock === 'side'" v-model:tab="sideTab"
                       @select="onSelect" @hover="(r) => (hoverRef = r)">
             <template #scope>
-              <LiveScope v-if="traces.length" :traces="traces" :period="model.period" :cursor-t="tPeriod" @remove="removeTrace" @toggle="toggleTrace" />
+              <LiveScope v-if="traces.length" :traces="traces" :period="model.period" :cursor-t="tPeriod" :maximized="scopeMax"
+                         @remove="removeTrace" @toggle="toggleTrace" @maximize="scopeMax = !scopeMax" />
               <div v-else class="live-empty-scope">Click a wire or a part on the drawing to scope it.</div>
             </template>
           </LivePanels>
@@ -542,21 +635,34 @@ const coverage = computed(() => {
   color: var(--kh-amber); background: rgba(var(--kh-amber-rgb), 0.06);
   border: 1px solid var(--kh-amber-deep); border-radius: 4px; padding: 0.2rem 0.55rem;
 }
-.live-main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 36%); gap: 0.6rem; }
-.live-max .live-main { grid-template-columns: minmax(0, 1fr) minmax(320px, 28%); }
+.live-main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 8px minmax(320px, 36%); gap: 0.25rem; }
+.live-max .live-main { grid-template-columns: minmax(0, 1fr) 8px minmax(320px, 28%); }
 .live-empty-scope { color: var(--kh-ink-dim); font-size: 0.74rem; padding: 0.5rem 0; }
 .live-narrow .live-main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+.live-narrow .live-split-v { display: none; }
+/* dividers: a hairline that lights up on hover / focus / drag; the hit area is the whole 8 px */
+.live-split { position: relative; flex: 0 0 8px; touch-action: none; outline: none; }
+.live-split::after { content: ''; position: absolute; background: var(--kh-line-soft); }
+.live-split:hover::after, .live-split:focus-visible::after, .live-split:active::after { background: var(--kh-amber); }
+.live-split-h { height: 8px; cursor: row-resize; }
+.live-split-h::after { left: 0; right: 0; top: 3px; height: 2px; }
+.live-split-v { cursor: col-resize; }
+.live-split-v::after { top: 0; bottom: 0; left: 3px; width: 2px; }
+/* the scope enlarged: it takes the whole Live sim area (drawing, legend, readout, panels hidden) */
+.live-scope-max .live-main { grid-template-columns: minmax(0, 1fr); }
+.live-scope-max .live-split-v { display: none; }
+.live-scope-max.dock-under .live-left > :not(.live-scope-dock), .live-scope-max.dock-under .live-side { display: none; }
+.live-scope-max.dock-under .live-scope-dock { flex: 1 1 auto; }
+.live-scope-max.dock-side .live-left, .live-scope-max.dock-side .live-caption { display: none; }
+.live-scope-max.dock-side .live-side { border-left: 0; padding-left: 0; }
+.live-scope-max.dock-side .live-side :deep(.lp-tabs) { display: none; }
 .live-narrow .live-side { max-height: 40vh; }
 .live-left { display: flex; flex-direction: column; min-height: 0; gap: 0.25rem; }
-.live-left > :not(.live-frame):not(.live-scope-dock) { flex: 0 0 auto; }
-.live-frame { flex: 1 1 64%; min-height: 160px; cursor: grab; touch-action: none; }
-.live-scope-dock { flex: 1 1 36%; min-height: 170px; display: flex; flex-direction: column; }
-.live-max .live-scope-dock { flex-basis: 42%; }
-/* maximized with the scope under it: the drawing takes exactly the height its aspect needs (≤ 62 %),
-   the scope the rest — no letterbox band inside the frame */
-.live-max .live-left.with-scope .live-frame { flex: 0 1 auto; aspect-ratio: var(--vb-aspect, 2.8); max-height: 62%; }
-.live-max .live-left.with-scope .live-scope-dock { flex: 1 1 0; }
-.live-side { min-height: 0; display: flex; flex-direction: column; gap: 0.3rem; overflow: hidden; border-left: 1px solid var(--kh-line-soft); padding-left: 0.6rem; }
+.live-left > :not(.live-frame):not(.live-scope-dock):not(.live-split) { flex: 0 0 auto; }
+.live-frame { flex: 1 1 0; min-height: 60px; cursor: grab; touch-action: none; }
+/* under-dock: the divider sets the scope's share of the column (inline flex-basis), the drawing takes the rest */
+.live-scope-dock { min-height: 150px; display: flex; flex-direction: column; }
+.live-side { min-height: 0; display: flex; flex-direction: column; gap: 0.3rem; overflow: hidden; padding-left: 0.3rem; }
 .live-side > :first-child { flex: 1; min-height: 0; }
 .live-caption { flex: 0 0 auto; font-size: 0.68rem; }
 .live-frame :deep(path.sch-wire) { stroke-width: 2.2; pointer-events: stroke; cursor: crosshair; transition: none; }
