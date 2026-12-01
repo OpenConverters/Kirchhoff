@@ -61,7 +61,13 @@ const xOf = (t) => M.l + (t - view.value[0]) / (view.value[1] - view.value[0]) *
 const tOf = (x) => view.value[0] + (x - M.l) / (size.value.w - M.l - M.r) * (view.value[1] - view.value[0])
 
 let raf = 0
-function schedule() { cancelAnimationFrame(raf); raf = requestAnimationFrame(draw) }
+// One draw per frame, and a queued draw is never cancelled. Cancelling and re-requesting starved the scope
+// while playback ran: the playback's own frame callback moves cursorT, whose watcher cancelled the draw
+// already queued for that same frame, every frame, so the canvas never painted until playback paused.
+function schedule() {
+  if (raf) return
+  raf = requestAnimationFrame(() => { raf = 0; draw() })
+}
 watch([() => props.traces, () => props.cursorT, view, size, cursorsOn, cur, showOverlay, tiles], schedule, { deep: true })
 
 function css(name, dflt) { const v = canvas.value ? getComputedStyle(canvas.value).getPropertyValue(name).trim() : ''; return v || dflt }

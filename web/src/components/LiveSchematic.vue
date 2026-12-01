@@ -103,6 +103,16 @@ async function attach() {
     p.classList.toggle('live-nodata', !m.wires[i].voltage)
     if (m.wires[i].node !== null) p.dataset.node = m.wires[i].node
   })
+  // A 2.2-unit stroke is too thin to hit with a mouse: give every wire an invisible, wide twin right after it
+  // that takes the click (parts drawn later stay on top, so a click on a part still probes the part).
+  el.querySelectorAll('path.live-wire-hit').forEach((h) => h.remove())
+  wireEls.forEach((p, i) => {
+    const hit = document.createElementNS(SVGNS, 'path')
+    hit.setAttribute('d', p.getAttribute('d'))
+    hit.setAttribute('class', 'live-wire-hit')
+    hit.dataset.wire = String(i)
+    p.after(hit)
+  })
   const layer = document.createElementNS(SVGNS, 'g')
   layer.setAttribute('class', 'live-dot-layer')
   m.edges.forEach((e, k) => {
@@ -246,7 +256,7 @@ let suppressClick = false
 function onClick(ev) {
   if (suppressClick) { suppressClick = false; return }
   const additive = ev.shiftKey || ev.altKey
-  const p = ev.target.closest?.('path.sch-wire')
+  const p = ev.target.closest?.('path.sch-wire, path.live-wire-hit')
   if (p && p.dataset.wire !== undefined) {
     const w = model.value?.wires[Number(p.dataset.wire)]
     if (!w || w.node === null || !w.voltage) { probeNote.value = 'this wire has no simulated voltage'; return }
@@ -550,6 +560,7 @@ const coverage = computed(() => {
 .live-side > :first-child { flex: 1; min-height: 0; }
 .live-caption { flex: 0 0 auto; font-size: 0.68rem; }
 .live-frame :deep(path.sch-wire) { stroke-width: 2.2; pointer-events: stroke; cursor: crosshair; transition: none; }
+.live-frame :deep(path.live-wire-hit) { fill: none; stroke: transparent; stroke-width: 10; pointer-events: stroke; cursor: crosshair; }
 .live-frame :deep(path.sch-wire.live-nodata) { stroke: #777 !important; stroke-dasharray: 4 3; }
 .live-frame :deep(.live-dot-layer), .live-frame :deep(.live-probe-marks) { pointer-events: none; }
 .live-frame :deep(.live-dots circle) { fill: #ffe082; stroke: #3e2723; stroke-width: 0.5; }

@@ -55,6 +55,42 @@ for (const id of ['buck', 'flyback', 'llc']) {
     await page.waitForSelector('[data-testid=live-schematic] .live-frame svg', { timeout: 90_000 })
     expect(await page.locator('[data-testid=live-schematic] [role=alert]').count()).toBe(0)
 
+    // ── a REAL mouse click while playback runs (no dispatchEvent: it skips hit-testing, and a paused view hid
+    // a scope that never painted during playback). Click 3 px off a wire's centre line, inside its hit width.
+    const target = await page.evaluate(() => {
+      const root = document.querySelector('[data-testid=live-schematic]')
+      for (const p of root.querySelectorAll('path.sch-wire')) {
+        if (!p.dataset.node || p.dataset.node === '0' || p.classList.contains('live-nodata')) continue
+        const L = p.getTotalLength(); if (L < 20) continue
+        const a = p.getPointAtLength(L * 0.5), b = p.getPointAtLength(L * 0.5 + 1)
+        const m = p.getScreenCTM()
+        const sx = (x, y) => x * m.a + y * m.c + m.e, sy = (x, y) => x * m.b + y * m.d + m.f
+        const dx = sx(b.x, b.y) - sx(a.x, a.y), dy = sy(b.x, b.y) - sy(a.x, a.y), n = Math.hypot(dx, dy) || 1
+        const x = sx(a.x, a.y) - dy / n * 3, y = sy(a.x, a.y) + dx / n * 3      // 3 px to the side of the stroke
+        const hit = document.elementFromPoint(x, y)
+        if (hit?.dataset?.wire === p.dataset.wire) return { x, y, wire: p.dataset.wire }
+      }
+      return null
+    })
+    expect(target, 'no wire can be hit by a mouse 3 px off its centre line').not.toBeNull()
+    expect(await page.getByTestId('live-play').textContent(), 'playback should be running here').toContain('Pause')
+    await page.mouse.click(target.x, target.y)
+    await expect(page.getByTestId('live-chip')).toHaveCount(1)
+    await expect(page.getByTestId('live-scope')).toBeVisible()
+    // the canvas is sized to its box and has painted traces while playback keeps running
+    await page.waitForTimeout(500)
+    const painted = await page.getByTestId('live-scope-canvas').evaluate((c) => {
+      const r = c.getBoundingClientRect()
+      const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
+      const colours = new Set()
+      for (let i = 0; i < d.length; i += 4 * 7) colours.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2])
+      return { w: c.width, cssW: Math.round(r.width * devicePixelRatio), colours: colours.size }
+    })
+    expect(painted.w, 'scope canvas never sized while playing').toBe(painted.cssW)
+    expect(painted.colours, 'scope canvas is blank while playing').toBeGreaterThan(4)
+    await page.getByTestId('live-chip').locator('button.ls-x').click()   // remove it again: later steps start empty
+    await expect(page.getByTestId('live-chip')).toHaveCount(0)
+
     await page.getByTestId('live-play').click()           // pause
     const N = Number(await page.getByTestId('live-time').getAttribute('max')) + 1
     expect(N).toBe(128)
