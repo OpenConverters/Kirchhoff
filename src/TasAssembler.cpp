@@ -177,6 +177,7 @@ struct LeafContext {
     std::optional<size_t> wiredSecondaries;     // magnetics: highest secondary{i} with a wired pin (0: none)
     std::optional<double> ambientTemperature;   // operatingPoints[0].ambientTemperature, degC (thermistors)
     MAS::LeakageOf leakageOf;                   // CMC leakage from the caller's provider (empty: none given)
+    CTAS::CtasContext ctas;                     // controllers: R_T / C_T found on the oscillator programming pin
 };
 
 // Dispatch a PEAS component to its family to_cias generator (decision 5: the orchestrator expands).
@@ -195,7 +196,7 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
     if (data.contains("semiconductor")) return SAS::sas_to_cias(data, f);
     if (data.contains("magnetic"))      return MAS::mas_to_cias(data, f, "transformer", ctx.wiredSecondaries, ctx.leakageOf);
     if (data.contains("analog"))        return AAS::aas_to_cias(data, f);    // AAS analog block
-    if (data.contains("controller"))    return CTAS::ctas_to_cias(data, f);  // CTAS controller
+    if (data.contains("controller"))    return CTAS::ctas_to_cias(data, f, "controller", ctx.ctas);  // CTAS controller
     if (data.contains("timeBase"))      return timebase_to_leaf(data);       // TDAS time base
     throw std::runtime_error("TasAssembler: component data has no PEAS discriminator "
                              "(resistor/varistor/thermistor/protection/capacitor/semiconductor/magnetic/analog/"
@@ -340,6 +341,54 @@ std::string sanitize(const std::string& s) {
 // and the DAB's Rbias* DC-reference) are simply left unmarked, so they are never candidates here.
 bool is_numerical_snubber(const json& componentData) {
     return Kirchhoff::cfg::is_numerical_aid(componentData);
+}
+
+// A bound controller's datasheet category (manufacturerInfo.datasheetInfo.function.category), if stated.
+std::optional<std::string> controller_category(const json& data) {
+    if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()) return std::nullopt;
+    const json& c = data.at("controller");
+    if (!c.contains("manufacturerInfo") || !c.at("manufacturerInfo").contains("datasheetInfo")) return std::nullopt;
+    const json& di = c.at("manufacturerInfo").at("datasheetInfo");
+    if (!di.contains("function") || !di.at("function").contains("category")
+        || !di.at("function").at("category").is_string())
+        return std::nullopt;
+    return di.at("function").at("category").get<std::string>();
+}
+
+// A bound controller with no behavioral law that CTAS lowers from its record (ABT #2705: the shunt regulator and
+// the gate driver; every other category throws MissingBehavioralModel in CTAS).
+bool controller_lowered_from_record(const json& data) {
+    if (!data.is_object() || !data.contains("controller") || data.at("controller").contains("behavioral")) return false;
+    const auto cat = controller_category(data);
+    return cat && (*cat == "shuntRegulator" || *cat == "gateDriver");
+}
+
+// A controller that is sourced for the BOM only while a pwm stimulus drives the gate: no behavioral law and no
+// record lowering (a PWM controller IC, or a controller seed).
+bool controller_is_bom_only(const json& data) {
+    return data.is_object() && data.contains("controller") && data.at("controller").is_object()
+           && !data.at("controller").contains("behavioral") && !controller_lowered_from_record(data);
+}
+
+bool stage_has_record_lowered_controller(const json& stage) {
+    if (!stage.contains("circuit") || !stage.at("circuit").is_object()) return false;
+    for (const auto& c : stage.at("circuit").value("components", json::array()))
+        if (c.contains("data") && controller_lowered_from_record(c.at("data"))) return true;
+    return false;
+}
+
+// The value of the one resistor / capacitor atom a passive's leaf holds (its own family converter resolves it).
+std::optional<double> passive_atom_value(const json& leaf, const char* family, const char* quantity) {
+    std::optional<double> v;
+    for (const auto& a : leaf.at("components")) {
+        const json& d = a.at("data");
+        if (!d.contains(family) || !d.contains("inputs") || !d.at("inputs").contains("designRequirements")
+            || !d.at("inputs").at("designRequirements").contains(quantity))
+            continue;
+        if (v) return std::nullopt;   // two atoms of the family: no single value
+        v = PEAS::resolve_dimensional_values(d.at("inputs").at("designRequirements").at(quantity));
+    }
+    return v;
 }
 
 // A control stage carries a BEHAVIOURAL ANALOG control LAW iff one of its components has a `data.analog`
@@ -488,7 +537,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         // ABT #2705 (Alf 2026-12-01): the BOM-only skip holds only while an explicit PWM stimulus drives the power
         // stage. Without one, the control stage IS the converter's drive, so it is rendered like any other stage:
         // the CTAS lowering realises the controller, or throws its typed error naming what the part lacks.
-        if (stage.value("role", "") == "control" && !stage_has_analog_control_law(stage) && deckHasPwmStimulus)
+        // A control stage holding a bound shunt regulator or gate driver (CTAS lowers those from the record) is
+        // rendered; inside it, under a pwm stimulus, the controllers without a law stay BOM-only (bomOnly below).
+        if (stage.value("role", "") == "control" && !stage_has_analog_control_law(stage) && deckHasPwmStimulus
+            && !stage_has_record_lowered_controller(stage))
             continue;
         const std::string sname = stage.at("name").get<std::string>();
         const json& brick = stage.at("circuit");
@@ -589,8 +641,20 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         };
 
         std::set<std::string> strippedNumericalAids;   // snubbers + redundant body diodes dropped for a real brick
+        // Controllers that stay BOM-only in a rendered control stage while a pwm stimulus drives the gate (the
+        // stage was rendered for a record-lowered shunt regulator / gate driver it also holds).
+        std::set<std::string> bomOnly;
+        // (component, pin) consumed as circuit context, not wired: a controller's oscillator programming pin that
+        // its leaf does not expose (the R_T / C_T on it becomes the CtasContext).
+        std::set<std::pair<std::string, std::string>> consumedPins;
+        std::map<std::string, const json*> compData;
+        for (const auto& comp : brick.at("components")) compData[comp.at("name").get<std::string>()] = &comp.at("data");
         for (const auto& comp : brick.at("components")) {
             const std::string cname = comp.at("name").get<std::string>();
+            if (stage.value("role", "") == "control" && deckHasPwmStimulus && controller_is_bom_only(comp.at("data"))) {
+                bomOnly.insert(cname);
+                continue;
+            }
             if (stripSnubbers && is_numerical_snubber(comp.at("data"))) { strippedNumericalAids.insert(cname); continue; }
             if (isRedundantBodyDiode(cname, comp.at("data"))) { strippedNumericalAids.insert(cname); continue; }
             const json& data = comp.at("data");
@@ -617,6 +681,51 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             ctx.ref = cname;
             ctx.ambientTemperature = ambient;
             ctx.leakageOf = leakageOf;
+            // Oscillator programming (CTAS electrical.oscillator): the resistor / capacitor on the part's
+            // programmingPin are the circuit's R_T / C_T, each valued by its own family converter.
+            if (data.contains("controller") && data.at("controller").is_object()
+                && data.at("controller").contains("manufacturerInfo")
+                && data.at("controller").at("manufacturerInfo").contains("datasheetInfo")) {
+                const json& di = data.at("controller").at("manufacturerInfo").at("datasheetInfo");
+                if (di.contains("electrical") && di.at("electrical").contains("oscillator")) {
+                    const json& osc = di.at("electrical").at("oscillator");
+                    const std::string prog = osc.value("programming", "");
+                    if (prog == "resistor" || prog == "capacitor" || prog == "resistorCapacitor") {
+                        if (!osc.contains("programmingPin"))
+                            throw AssemblerError(AssemblerErrorReason::MissingField,
+                                                 {"electrical.oscillator.programmingPin"},
+                                                 "TasAssembler: controller '" + cname + "' is " + prog +
+                                                 "-programmed and states no oscillator programmingPin");
+                        const std::string ppin = osc.at("programmingPin").get<std::string>();
+                        const std::string pnet = netOf(cname, ppin);
+                        if (pnet.empty())
+                            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + ppin},
+                                                 "TasAssembler: the oscillator programming pin '" + ppin + "' of "
+                                                 "controller '" + cname + "' is not wired in its brick");
+                        consumedPins.insert({cname, ppin});
+                        for (const auto& [cp, net] : pinNet) {
+                            if (net != pnet || cp.first == cname) continue;
+                            const json& nd = *compData.at(cp.first);
+                            const PEAS::Fidelity nf = infer_fidelity(cp.first, nd, fidelity);
+                            auto set_once = [&](std::optional<double>& slot, std::optional<double> v,
+                                                const char* what) {
+                                if (!v || (slot && *slot != *v))
+                                    throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + ppin},
+                                                         std::string("TasAssembler: no single ") + what + " on the "
+                                                         "oscillator programming pin '" + ppin + "' of controller '" +
+                                                         cname + "'");
+                                slot = v;
+                            };
+                            if (nd.is_object() && nd.contains("resistor"))
+                                set_once(ctx.ctas.timingResistance,
+                                         passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance"), "R_T");
+                            else if (nd.is_object() && nd.contains("capacitor"))
+                                set_once(ctx.ctas.timingCapacitance,
+                                         passive_atom_value(CAS::cas_to_cias(nd, nf), "capacitor", "capacitance"), "C_T");
+                        }
+                    }
+                }
+            }
             {   // highest secondary winding index this brick wires on the component (0: primary only)
                 size_t wired = 0;
                 for (const auto& [cp, net] : pinNet) {
@@ -667,6 +776,20 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             }
         }
 
+        // A gate driver's output follows V(vdd, gnd) (CTAS): both supply ports must be wired to the nets that supply
+        // and reference it (decision 2026-12-01: the CIAS document names them by leaf port).
+        for (const auto& comp : brick.at("components")) {
+            const std::string cn = comp.at("name").get<std::string>();
+            if (bomOnly.count(cn) || controller_category(comp.at("data")) != std::optional<std::string>("gateDriver")
+                || comp.at("data").at("controller").contains("behavioral"))
+                continue;
+            for (const char* port : {"vdd", "gnd"})
+                if (netOf(cn, port).empty())
+                    throw AssemblerError(AssemblerErrorReason::MissingField, {cn + "." + port},
+                                         "TasAssembler: gate driver '" + cn + "' has no wired '" + port + "' port; "
+                                         "its output follows V(vdd, gnd)");
+        }
+
         // The stage brick's connections, each (component,pin) remapped to the real atom+pin it became.
         for (const auto& conn : brick.at("connections")) {
             std::string exposedPort;
@@ -680,14 +803,24 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 if (ep.contains("component")) {
                     const std::string cn = ep.at("component").get<std::string>();
                     if (strippedNumericalAids.count(cn)) continue;   // endpoint of a stripped snubber / body diode
-                    const std::string pn = ep.at("pin").get<std::string>();
+                    if (bomOnly.count(cn)) continue;                 // a BOM-only controller is not instantiated
+                    const std::string rawPin = ep.at("pin").get<std::string>();
+                    std::string pn = rawPin;
                     auto cit = portToAtomPin.find(cn);
+                    if (cit != portToAtomPin.end() && !cit->second.count(pn)) {
+                        const json& cd = *compData.at(cn);
+                        if (consumedPins.count({cn, pn})) continue;  // oscillator programming pin -> CtasContext
+                        // A package pin designator ('1', '2', ...) of a semiconductor maps to its leaf port through
+                        // the record's mechanical.pinout (SAS; throws SasConversionError PinoutRequired / UnknownPin /
+                        // PinoutInconsistent when it cannot).
+                        if (cd.is_object() && cd.contains("semiconductor")) pn = SAS::leaf_port_for_pin(cd, pn);
+                    }
                     if (cit == portToAtomPin.end() || !cit->second.count(pn))
                         throw std::runtime_error("TasAssembler: pin '" + pn + "' of " + sname + "." + cn +
                                                  " is not exposed by its component leaf");
                     for (const auto& ap : cit->second.at(pn))   // fan-out: one brick pin -> ≥1 atom pin
                         c["endpoints"].push_back(json{{"component", ap.first}, {"pin", ap.second}});
-                    if (!exposedPort.empty()) pinPort[{sname, cn, pn}] = exposedPort;
+                    if (!exposedPort.empty()) pinPort[{sname, cn, rawPin}] = exposedPort;
                 } else if (ep.contains("port")) {
                     c["endpoints"].push_back(json{{"port", sanitize(ep.at("port").get<std::string>())}});
                 }

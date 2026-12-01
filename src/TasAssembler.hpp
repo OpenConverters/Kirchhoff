@@ -31,7 +31,8 @@ namespace Kirchhoff {
 enum class AssemblerErrorReason {
     CatalogueDirectoryRequired,  // a component's data is a catalogue URI, and no catalogue directory was given
     MissingField,                // a value the lowering needs is not stated; fields() names it
-    UnsupportedFamily            // a part family the assembler has no lowering for (e.g. a gas-discharge tube)
+    UnsupportedFamily,           // a part family the assembler has no lowering for (e.g. a gas-discharge tube)
+    AmbiguousTimingComponent     // several resistors (or capacitors) sit on a controller's oscillator programming pin
 };
 
 class AssemblerError : public std::runtime_error {
