@@ -23,6 +23,7 @@
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "KirchhoffError.hpp"
 
 using json = nlohmann::json;
 using Catch::Matchers::WithinAbs;
@@ -178,4 +179,62 @@ TEST_CASE("Single-switch forward: the demag diode is rated for Vin_max(1 + Nd/Np
     INFO("simulated demag-diode reverse peak = " << vrPeak << " V, rated " << rated << " V (derate " << derate << ")");
     CHECK(vrPeak > 1.9 * kVinMax);
     CHECK(vrPeak <= rated * derate * 1.05);
+}
+
+// ── The single-switch forward's reset limit is n_d/(1+n_d), refused with a code ────────────────────────────
+// analytical_forward refused any t_on > T/2, the 1:1 demag winding's limit, whatever the demag ratio. The core
+// resets in t_on/n_d, so the limit is D <= n_d/(1+n_d): a 2:1 (Np/Nd = 2) winding runs at D = 0.6. Above the
+// limit it now throws KirchhoffError(FORWARD_DUTY_ABOVE_RESET_LIMIT) with the duty asked for, the limit and the
+// largest Np/Ns that runs at that input, so a caller can act on the code instead of the sentence.
+TEST_CASE("Single-switch forward: reset limit n_d/(1+n_d), coded refusal above it", "[forward-family][reset-limit]") {
+    using Kirchhoff::analytical::analytical_forward;
+    const double vin = 36.0, lm = 200e-6, lout = 20e-6, ripple = 0.4, T = 1.0 / kFsw;
+    // Np/Nd = 2 -> limit 2/3. Np/Ns sized for D = 0.6 at 36 V.
+    {
+        const double n = 0.6 * vin / (kVo + kVd);
+        MAS::OperatingPoint op;
+        REQUIRE_NOTHROW(op = analytical_forward(vin, {kVo}, {kIo}, {2.0, n}, kFsw, lm, lout, ripple, kVd));
+        // The demag winding clamps -Vin for the reset t_on/n_d = 0.3 T (Vin·t_on = n_d·Vin·t_d).
+        const auto& demag = op.get_excitations_per_winding().at(1);
+        REQUIRE(demag.get_voltage().has_value());
+        REQUIRE(demag.get_voltage()->get_waveform().has_value());
+        const MAS::Waveform w = *demag.get_voltage()->get_waveform();
+        REQUIRE(w.get_time().has_value());
+        const auto& t = *w.get_time();
+        const auto& y = w.get_data();
+        double conducting = 0.0;   // time spent clamped at -Vin (piecewise-linear samples)
+        for (size_t i = 1; i < t.size(); ++i)
+            if (y[i] < -0.5 * vin && y[i - 1] < -0.5 * vin) conducting += t[i] - t[i - 1];
+        INFO("demag reset interval " << conducting / T << " T");
+        CHECK_THAT(conducting / T, WithinAbs(0.3, 0.01));
+    }
+    // Np/Nd = 1 -> limit 1/2. A turns ratio needing D = 0.55 is refused with the code and the numbers.
+    {
+        const double n = 0.55 * vin / (kVo + kVd);
+        bool thrown = false;
+        try {
+            analytical_forward(vin, {kVo}, {kIo}, {1.0, n}, kFsw, lm, lout, ripple, kVd);
+        } catch (const Kirchhoff::KirchhoffError& e) {
+            thrown = true;
+            CHECK(e.code() == Kirchhoff::KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT);
+            CHECK_THAT(e.required(), WithinRel(0.55, 1e-6));
+            CHECK_THAT(e.limit(), WithinRel(0.5, 1e-12));
+            CHECK_THAT(e.maximumTurnsRatio(), WithinRel(0.5 * vin / (kVo + kVd), 1e-12));
+        }
+        CHECK(thrown);
+    }
+    // The design path (design_forward -> build_forward_tas) carries the same coded error for a pinned ratio
+    // that needs D > 1/2 at the operating input. (The string api flattens it; see the commit.)
+    {
+        const double n = 0.55 * vin / (kVo + kVd);
+        const auto d = Kirchhoff::design_forward(web_spec(vin, n, lm, true));
+        bool thrown = false;
+        try {
+            Kirchhoff::build_forward_tas(d);
+        } catch (const Kirchhoff::KirchhoffError& e) {
+            thrown = true;
+            CHECK(e.code() == Kirchhoff::KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT);
+        }
+        CHECK(thrown);
+    }
 }

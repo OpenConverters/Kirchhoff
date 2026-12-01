@@ -15,6 +15,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "KirchhoffError.hpp"
 
 namespace Kirchhoff {
 namespace analytical {
@@ -904,16 +905,30 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
                                                 std::vector<double>(turnsRatios.begin() + 1, turnsRatios.end()),
                                                 switchingFrequency, inductance, mainOutputInductance,
                                                 currentRippleRatio, diodeVoltageDrop);
-    double t1 = timing.t1Ccm;
-    if (t1 > period / 2)
-        throw std::invalid_argument("analytical_forward: T1 cannot be larger than period/2, wrong topology configuration");
-
     // Demagnetization winding turns ratio n_d = N_p/N_d: during the reset the demag winding clamps Vin, so the
     // primary sees -n_d·Vin and the reset lasts t_d = t1/n_d (volt-second balance).
     const double demagTurnsRatio = turnsRatios[0];
     if (!(demagTurnsRatio > 0))
         throw std::invalid_argument("analytical_forward: demagnetization turns ratio must be > 0, got " +
                                     std::to_string(demagTurnsRatio));
+    // Reset limit: the core must reset (t_d = t1/n_d) inside the off-time, t1 + t1/n_d <= T, so the switch duty
+    // is limited to D_max = n_d/(1+n_d) (1/2 for the 1:1 demag winding). Above it the core walks into saturation.
+    // A coded refusal: the caller can offer the largest Np/Ns that runs here, D_max·Vin/(Vo+Vd).
+    const auto check_reset_limit = [&](double onTime) {
+        const double limit = demagTurnsRatio / (1.0 + demagTurnsRatio);
+        const double duty = onTime / period;
+        if (duty <= limit) return;
+        const double maximumTurnsRatio = limit * inputVoltage / (mainOutputVoltage + diodeVoltageDrop);
+        throw KirchhoffError(KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT,
+            "analytical_forward: infeasible at Vin = " + std::to_string(inputVoltage) + " V: turns ratio Np/Ns = " +
+            std::to_string(mainSecondaryTurnsRatio) + " needs a switch duty of " + std::to_string(duty) +
+            ", above the reset limit Np/Nd/(1 + Np/Nd) = " + std::to_string(limit) +
+            " the demagnetizing winding allows; the maximum turns ratio at this input is " +
+            std::to_string(maximumTurnsRatio),
+            duty, limit, maximumTurnsRatio);
+    };
+    double t1 = timing.t1Ccm;
+    check_reset_limit(t1);
 
     double magnetizationCurrent = inputVoltage * t1 / inductance;
     double minimumPrimaryCurrent = -magnetizationCurrent / 2;
@@ -944,8 +959,7 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
         if (timing.dcmRadicandNegative)
             throw std::invalid_argument("analytical_forward: negative value under sqrt in DCM t1 calculation");
         t1 = timing.t1;
-        if (t1 > period / 2)
-            throw std::invalid_argument("analytical_forward: T1 cannot be larger than period/2, wrong topology configuration");
+        check_reset_limit(t1);
         magnetizationCurrent = inputVoltage * t1 / inductance;   // the magnetizing ramp of the DCM on-time
         minimumPrimaryCurrent = 0;
         maximumPrimaryCurrent = magnetizationCurrent;
