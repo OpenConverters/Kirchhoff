@@ -383,6 +383,63 @@ MAS::OperatingPoint analytical_active_clamp_forward(double inputVoltage,
                                                     double mainOutputInductance, double currentRippleRatio,
                                                     double diodeVoltageDrop = 0.0);
 
+// ── Active clamp forward: the two switching transitions and the reset voltage they leave ─────────────────────
+// The switching node (Q1's source, the primary's top) and, through the clamp capacitor, the clamp node carry the
+// node capacitance C. Each dead time is the time the node needs to swing (TI SLUA303 eq. 17 takes the delay and
+// transition times out of the available duty; eq. 77 sizes a delay as a quarter resonant period of Lm and C):
+//  - Q1 off -> Sc on: the reflected load current plus Im/2 carries the node from +Vin to 0 (the load current stays
+//    stiff through the output inductor), tFall = C·Vin/(Irefl + Im/2); from 0 on only Im/2 drives it to -Vr
+//    (SLUA535A §4.4.1: the load current leaves the primary once the forward rectifier stops), a resonant arc of
+//    Lm and C: v = -Z·(Im/2)·sin(w·s), Z = sqrt(Lm/C), w = 1/sqrt(Lm·C), until Sc's body diode clamps it at -Vr.
+//  - Sc off -> Q1 on: the magnetizing current carries the node back from -Vr to 0, the same kind of arc, and on
+//    towards +Vin (Q1's body diode clamps it there) if the edge lasts longer.
+// Each arc takes the primary volt-seconds Lm·ΔI of the magnetizing current it spends; the fall adds Vin·tFall/2.
+// The clamp holds -Vr over W, from the moment the node reaches -Vr (or Sc turns on hard) until Sc turns off, and
+// the magnetizing volt-seconds balance over the period counting the edges' own (SLUA303 eq. 47-48 / SLUA535A
+// eq. 43 over the ACTUAL intervals): Vr·W = Vin·D·T + Vin·tFall/2 - 2·Lm·(Im/2 - Is) for derived edges; Vc = Vin + Vr.
+// Derived: tOff = tFall + the arc to -Vr, tOn = the arc back to 0. A STATED dead time sets both edges; the swing
+// inside each is computed the same way, and where the edge ends before the swing does, the switch turns on hard:
+// the node steps there (to -Vr at Sc turn-on, to +Vin at Q1 turn-on). Vr and the edges depend on each other:
+// solved together by fixed-point iteration. Throws when the edges do not fit the off-time, when the magnetizing
+// current cannot swing a derived edge to -Vr, or when a stated edge lets the node ring past its swing (not modelled).
+struct AcfSwitchNode {
+    double nodeCapacitance;                 // C on the switching node (Csn + Csn2 through Cc), F
+    std::optional<double> statedDeadTime;   // the design's dead time, s, on both edges; nullopt = derive both
+};
+struct AcfTransitions {
+    double mainOffToClampOn;    // Q1 off -> Sc on (the Sc gate's delay after Q1's), s
+    double clampOffToMainOn;    // Sc off -> Q1 on, s
+    double resetVoltage;        // Vr, V
+    double clampVoltage;        // Vc = Vin + Vr, V: the voltage Q1 and Sc block
+    double clampInterval;       // W, s: the time Sc (or its body diode) holds the primary at -Vr
+    double clampGateInterval;   // (1-D)·T - tOff - tOn, s: Sc's gate on-time
+    double clampStart;          // s after Q1 turns off: the primary reaches -Vr (or Sc turns on hard)
+    double fallTime;            // the linear +Vin -> 0 swing of the Q1-off edge, s
+    double arcTime;             // the arc of the Sc-off edge from -Vr back to 0, s
+    double offEdgePositiveVs;   // Q1-off edge: the primary volt-seconds above 0 (the fall), V·s
+    double offEdgeNegativeVs;   // Q1-off edge: the volt-seconds below 0 before the clamp holds -Vr, V·s (>= 0)
+    double onEdgeNegativeVs;    // Sc-off edge: the volt-seconds below 0 after Sc turns off, V·s (>= 0)
+    double onEdgePositiveVs;    // Sc-off edge: the volt-seconds above 0 before Q1 turns on, V·s
+};
+AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, double switchingFrequency,
+                                         double magnetizingInductance, double reflectedLoadPeak,
+                                         const AcfSwitchNode& node);
+
+// The active clamp forward solved with its switching transitions: the operating point (the primary sits at 0 V in
+// each transition, holds +Vin for D·T and -Vr for the clamp interval, so its volt-seconds balance exactly), the
+// transitions the solver derived from its own currents (Irefl = the primary peak less Im/2) and the duty it ran.
+// analytical_active_clamp_forward above is the ideal-switch model (no transitions: Vr = D·Vin/(1-D)).
+struct AcfSolution {
+    MAS::OperatingPoint operatingPoint;
+    AcfTransitions transitions;
+    double dutyCycle;
+};
+AcfSolution solve_active_clamp_forward(double inputVoltage, const std::vector<double>& outputVoltages,
+                                       const std::vector<double>& outputCurrents,
+                                       const std::vector<double>& turnsRatios, double switchingFrequency,
+                                       double inductance, double mainOutputInductance, double currentRippleRatio,
+                                       double diodeVoltageDrop, const AcfSwitchNode& node);
+
 // ── Switch timing of the duty-pinnable PWM converters (ABT #2134) ───────────────────────────────────────
 // Each solver above derives its switch on-time from the operating point; these functions ARE that derivation,
 // called by the solvers themselves, so a design that pins the duty ("I know the design I want") can find the

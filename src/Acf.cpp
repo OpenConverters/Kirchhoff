@@ -54,6 +54,7 @@ AcfDesign design_acf(const json& tasInputs) {
     d.diodeDrop = Io * kIdealSwRon;
     const double Dmax = cfg::get(d.config, "operatingDutyCycle", kDuty);   // MAX forward duty, occurs at Vin_min
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
+    d.deadTimeStated = d.config.contains("deadTimeFraction");
 
     // Turns ratio at the MIN-Vin corner with the max duty: n = Vin_min·Dmax/(Vo+Vd) (MKF sizing). The forward
     // interval the solver derives is t1 = (Vo+Vd)·n·period/Vin, so the maximum duty Dmax lands at Vin_min.
@@ -130,6 +131,7 @@ AcfDesign design_acf(const json& tasInputs) {
             throw std::invalid_argument("Dead Time: the design states both a dead time and a dead-time fraction; "
                                         "give only one.");
         d.deadFraction = *deadTime * Fs;
+        d.deadTimeStated = true;
     }
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config)) {
         const double Dp = *forcedDuty;
@@ -200,10 +202,20 @@ json build_acf_tas(const AcfDesign& d) {
                                    d.outputs[0].diodeDrop, fsw, d.outputs[0].outputInductance, worstIouts.at(0));
     const double rippleNom   = AN::forward_output_ripple_ratio(Vin, turnsRatios.at(0), Vouts.at(0),
                                    d.outputs[0].diodeDrop, fsw, d.outputs[0].outputInductance, iouts.at(0));
-    const MAS::OperatingPoint aopWorst = AN::analytical_active_clamp_forward(d.inputVoltageMin, worstVouts, worstIouts,
-                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, rippleWorst, d.outputs[0].diodeDrop);
-    const MAS::OperatingPoint aopNom   = AN::analytical_active_clamp_forward(Vin, Vouts, iouts,
-                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, rippleNom, d.outputs[0].diodeDrop);
+    // The switching node: Csn on it, Csn2 on the clamp node seen through Cc in series (the clamp node follows the
+    // switching node across Cc). Without a stated dead time both edges are derived from its swing; Vr, Vc, the
+    // stimulus timing and the initial conditions all come from AN::acf_switching_transitions via the solver.
+    const double cSn = cfg::node_snubber_cap(d.config);
+    const AN::AcfSwitchNode node{cSn + cSn * d.clampCapacitance / (cSn + d.clampCapacitance),
+                                 d.deadTimeStated ? std::optional<double>(d.deadFraction * T) : std::nullopt};
+    const AN::AcfSolution solWorst = AN::solve_active_clamp_forward(d.inputVoltageMin, worstVouts, worstIouts,
+                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, rippleWorst,
+                                            d.outputs[0].diodeDrop, node);
+    const AN::AcfSolution solNom   = AN::solve_active_clamp_forward(Vin, Vouts, iouts,
+                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, rippleNom,
+                                            d.outputs[0].diodeDrop, node);
+    const MAS::OperatingPoint& aopWorst = solWorst.operatingPoint;
+    const MAS::OperatingPoint& aopNom = solNom.operatingPoint;
     auto rating = [&](const char* what) {
         const double worst = AN::winding_current(aopWorst, 0, what);
         return d.dutyPinned ? std::max(worst, AN::winding_current(aopNom, 0, what)) : worst;
@@ -212,27 +224,31 @@ json build_acf_tas(const AcfDesign& d) {
     cfg::check_maximum_switch_current(d.config, IpkPri, "build_acf_tas");
     const double IrmsPri = rating("rms");    // primary rms (main-switch RdsOn conduction)
     // --- active-clamp stresses, at the worst of the input corners ---
-    // Each corner runs at the duty the regulated converter needs there, D(v) = n0(Vo0+Vd0)/v (the solver's forward
-    // interval; the requested rails when the duty is pinned), and the operating point at the deck's duty Dn.
-    // Cc carries no DC, so it charges to Vc = Vin/(1-D) (volt-second balance: the primary sees -D*Vin/(1-D), the
-    // reset voltage, while Sc conducts) and the magnetizing current swings symmetrically, -Im/2 .. +Im/2 with
-    // Im = Vin*D*T/Lm. Q1 and Sc each block Vc; the switching node spans -(Vc - Vin) .. Vin and the clamp node
-    // Vin .. Vin + Vc. Vin/(1-D(v)) = v^2/(v - k) is convex with its minimum at D = 0.5, so the extremes are corners.
-    struct Corner { double vin, duty; };
-    const double kVs = turnsRatios.at(0) * (worstVouts.at(0) + d.outputs[0].diodeDrop);
-    const std::vector<Corner> corners{{d.inputVoltageMin, kVs / d.inputVoltageMin},
-                                      {d.inputVoltageMax, kVs / d.inputVoltageMax}, {Vin, Dn}};
+    // Each corner (Vin_min, Vin_max and the operating point) runs at the duty the solver derives there,
+    // D(v) = n0(Vo0+Vd0)/v in CCM (the requested rails at the corners when the duty is pinned).
+    // Cc carries no DC, so it charges to Vc = Vin + Vr, the reset voltage Vr balancing the magnetizing volt-seconds
+    // Vin*D*T and the switching edges' own over the clamp interval the edges leave (acf_switching_transitions),
+    // and the magnetizing current swings symmetrically, -Im/2 .. +Im/2 with Im = Vin*D*T/Lm. Q1 and Sc each block Vc;
+    // the switching node spans -(Vc - Vin) .. Vin and the clamp node Vin .. Vin + Vc. Vc rises towards both ends of
+    // the input range (Vin/(1-D(v)) = v^2/(v - k) is convex, minimum at D = 0.5), so the extremes are corners.
+    struct Corner { double vin, duty; AN::AcfTransitions transitions; };
+    const double rippleMax = AN::forward_output_ripple_ratio(d.inputVoltageMax, turnsRatios.at(0), worstVouts.at(0),
+                                   d.outputs[0].diodeDrop, fsw, d.outputs[0].outputInductance, worstIouts.at(0));
+    const AN::AcfSolution solMax = AN::solve_active_clamp_forward(d.inputVoltageMax, worstVouts, worstIouts,
+                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, rippleMax,
+                                            d.outputs[0].diodeDrop, node);
+    const std::vector<Corner> corners{{d.inputVoltageMin, solWorst.dutyCycle, solWorst.transitions},
+                                      {d.inputVoltageMax, solMax.dutyCycle, solMax.transitions},
+                                      {Vin, solNom.dutyCycle, solNom.transitions}};
     double VdsStress = 0.0, IclampPk = 0.0, IclampRms = 0.0, VsnStress = 0.0, Vsn2Stress = 0.0;
     for (const Corner& c : corners) {
-        if (!(c.duty > 0.0 && c.duty < 1.0))
-            throw std::invalid_argument("Active clamp forward: at " + duty_pin::num(c.vin) + " V input the duty would be " +
-                                        duty_pin::num(c.duty) + "; the clamp needs 0 < D < 1. Lower the turns ratio.");
-        const double vc = c.vin / (1.0 - c.duty);              // clamp-capacitor voltage = Q1 / Sc blocking voltage
+        const double vc = c.transitions.clampVoltage;          // clamp-capacitor voltage = Q1 / Sc blocking voltage
         const double imHalf = 0.5 * c.vin * c.duty * T / Lm;   // magnetizing current extreme, Im/2
         VdsStress  = std::max(VdsStress, vc);
         IclampPk   = std::max(IclampPk, imHalf);
-        // Sc carries the magnetizing ramp +Im/2 -> -Im/2 over the off-time (1-D)T: full-period rms (Im/2)sqrt((1-D)/3).
-        IclampRms  = std::max(IclampRms, imHalf * std::sqrt((1.0 - c.duty) / 3.0));
+        // Sc carries the magnetizing ramp +Im/2 -> -Im/2 over the clamp interval: full-period rms
+        // (Im/2)sqrt(interval/(3T)).
+        IclampRms  = std::max(IclampRms, imHalf * std::sqrt(c.transitions.clampInterval / (3.0 * T)));
         VsnStress  = std::max(VsnStress, std::max(c.vin, vc - c.vin));   // Csn: switching node to ground
         Vsn2Stress = std::max(Vsn2Stress, c.vin + vc);                    // Csn2: clamp node to ground
     }
@@ -446,15 +462,13 @@ json build_acf_tas(const AcfDesign& d) {
 
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.004); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 5e-8);
     tas["simulation"]["analyses"] = json::array({an});
-    // Main switch Q1 (duty D, phase 0); clamp switch Sc complementary (on during the reset interval),
-    // a dead-band after Q1 turns off and trimmed not to wrap past the period.
-    const double D = d.dutyCycle, dt = d.deadFraction;
-    // The clamp switch must get a positive on-time inside the reset interval: (1-D) - 2·dead > 0.
-    if (!((1.0 - D) - 2.0 * dt > 0.0))
-        throw std::invalid_argument("Active clamp forward: the duty cycle at " + std::to_string(d.inputVoltage) +
-                                    " V is " + std::to_string(D) + ", which leaves no time for the clamp switch after "
-                                    "two dead times of " + std::to_string(dt) + " of the period; lower Np/Ns or raise "
-                                    "the input voltage.");
+    // Main switch Q1 (duty D, phase 0); clamp switch Sc complementary (on during the clamp interval), after the
+    // Q1-off -> Sc-on transition and ending the Sc-off -> Q1-on transition before Q1 turns on again
+    // (AN::acf_switching_transitions at the operating point: derived from the node swing, or the stated dead time).
+    // With the design dead time (50 ns at 200 kHz) on both edges, Sc turned on hard at sw ~ +33 V (72 V in), 50 ns
+    // after Q1 turned off, and Q1 turned on hard at Vds ~ Vc.
+    const double D = d.dutyCycle;
+    const AN::AcfTransitions& tr = solNom.transitions;
     auto stim = [&](const char* sw, const char* sig, double duty, double phaseDeg) {
         json st; st["stage"] = "acfCell"; st["component"] = sw; st["signal"] = sig;
         st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = fsw;
@@ -462,15 +476,15 @@ json build_acf_tas(const AcfDesign& d) {
         return st; };
     tas["simulation"]["stimulus"] = json::array({
         stim("Q1", "gate", D, 0.0),
-        stim("Sc", "gate", (1.0 - D) - 2.0 * dt, (D + dt) * 360.0)});
+        stim("Sc", "gate", tr.clampGateInterval * fsw, (D + tr.mainOffToClampOn * fsw) * 360.0)});
     // Start AT the operating point (the converter view reads one deck run, with no settle loop). Q1 turns on at
-    // t = 0, so the switching node sits at Vin and the clamp node a clamp-capacitor voltage Vc = Vin/(1-D) above
+    // t = 0, so the switching node sits at Vin and the clamp node a clamp-capacitor voltage Vc = Vin + Vr above
     // it; the magnetizing current is at its negative extreme -Im/2 (Im = Vin·D·T/Lm, zero mean: the clamp
     // capacitor carries no DC), the secondaries carry nothing yet (the output current freewheels), each output
     // inductor carries its rail's current and each rail sits at its voltage. From 0 V the run excited the
     // undamped Cc–Lm mode (~3.6 kHz here), still ringing 2-6 V on Vc at the end of the 4 ms run.
     { json ics = json::array();
-      const double vClamp = Vin / (1.0 - D);
+      const double vClamp = tr.clampVoltage;
       json sw; sw["node"] = "acfCell.sw_node"; sw["voltage"] = Vin; ics.push_back(sw);
       json cl; cl["node"] = "acfCell.clamp_node"; cl["voltage"] = Vin + vClamp; ics.push_back(cl);
       for (size_t i = 0; i < nOut; ++i) {

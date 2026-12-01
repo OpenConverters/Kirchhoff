@@ -33,6 +33,9 @@ struct AcfDesign {
     double outputVoltage, outputPower, switchingFrequency, efficiency, diodeDrop;
     double dutyCycle;              // D = main-switch duty (operating point, fixed)
     double deadFraction;          // dead time fraction between main & clamp switches
+    // The design STATES its dead time (config.forcedDeadTime or config.deadTimeFraction): then it applies to both
+    // edges as stated. Otherwise the Sc-off -> Q1-on edge gets the dead time its transition needs (build_acf_tas).
+    bool deadTimeStated = false;
     double turnsRatio;            // n = Np:Ns (main output)
     double magnetizingInductance; // Lm
     double clampCapacitance;      // Cc

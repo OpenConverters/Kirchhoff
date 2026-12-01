@@ -2045,16 +2045,151 @@ MAS::OperatingPoint analytical_isolated_buck_boost(double inputVoltage, double p
                                           inductance, std::vector<double>{turnsRatio}, diodeVoltageDrop, efficiency);
 }
 
+AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, double switchingFrequency,
+                                         double magnetizingInductance, double reflectedLoadPeak,
+                                         const AcfSwitchNode& node) {
+    const double Vin = inputVoltage, D = dutyCycle, Lm = magnetizingInductance, C = node.nodeCapacitance;
+    if (!(Vin > 0.0) || !(D > 0.0 && D < 1.0) || !(switchingFrequency > 0.0) || !(Lm > 0.0))
+        throw std::invalid_argument("acf_switching_transitions: needs Vin > 0, 0 < D < 1, fsw > 0 and Lm > 0");
+    if (!(C > 0.0))
+        throw std::invalid_argument("acf_switching_transitions: the switching-node capacitance must be positive");
+    if (!(reflectedLoadPeak >= 0.0))
+        throw std::invalid_argument("acf_switching_transitions: the reflected load current must not be negative");
+    const double T = 1.0 / switchingFrequency, offTime = (1.0 - D) * T, forwardVs = Vin * D * T;
+    const double imHalf = 0.5 * forwardVs / Lm;
+    const double z = std::sqrt(Lm / C), w = 1.0 / std::sqrt(Lm * C), pi = std::acos(-1.0);
+    const double tFall = C * Vin / (reflectedLoadPeak + imHalf);   // +Vin -> 0, load current + Im/2
+    std::ostringstream where;
+    where << "Active clamp forward: at " << Vin << " V input";
+    if (node.statedDeadTime) {
+        const double dead = *node.statedDeadTime;
+        if (!(dead >= 0.0))
+            throw std::invalid_argument("acf_switching_transitions: the stated dead time must not be negative");
+        if (!(offTime - 2.0 * dead > 0.0)) {
+            std::ostringstream m;
+            m << where.str() << " the duty cycle " << D << " leaves no time for the clamp switch after two dead times "
+              << "of " << dead << " s; lower Np/Ns, the Dead Time, or raise the input voltage.";
+            throw std::invalid_argument(m.str());
+        }
+    }
+
+    // One fixed-point step: the edges and their volt-seconds for a reset voltage vr, and the vr they balance to.
+    auto step = [&](double vr) {
+        AcfTransitions t{};
+        t.fallTime = tFall;
+        // Q1 off -> Sc on: the linear fall, then the arc of Lm and C from (0 V, Im/2): v = -Z·(Im/2)·sin(w·s),
+        // i = (Im/2)·cos(w·s), until it reaches -Vr (Sc's body diode clamps it there) or Sc turns on hard.
+        const bool reachable = z * imHalf > vr;
+        const double arcFull = reachable ? std::asin(vr / (z * imHalf)) / w : 0.0;
+        if (!node.statedDeadTime && !reachable) {
+            std::ostringstream m;
+            m << where.str() << " the magnetizing current (" << imHalf << " A) holds too little energy to swing the "
+              << "switching node to the " << vr << " V reset voltage; lower the Magnetizing Inductance or the turns "
+                 "ratio.";
+            throw std::invalid_argument(m.str());
+        }
+        t.mainOffToClampOn = node.statedDeadTime ? *node.statedDeadTime : tFall + arcFull;
+        const double tOff = t.mainOffToClampOn;
+        double clampCurrent;   // the magnetizing current when the primary reaches -Vr
+        if (tOff <= tFall) {   // Sc turns on hard during the fall: the node steps to -Vr
+            t.offEdgePositiveVs = Vin * (tOff - tOff * tOff / (2.0 * tFall));
+            t.offEdgeNegativeVs = 0.0;
+            t.clampStart = tOff;
+            clampCurrent = imHalf;
+        } else {
+            t.offEdgePositiveVs = Vin * tFall / 2.0;
+            const double s = tOff - tFall;
+            if (reachable && s >= arcFull * (1.0 - 1e-12)) {   // the node reached -Vr inside the edge
+                t.offEdgeNegativeVs = Lm * imHalf * (1.0 - std::cos(w * arcFull));
+                t.clampStart = tFall + arcFull;
+                clampCurrent = imHalf * std::cos(w * arcFull);
+            } else {                                           // Sc turns on hard during the arc
+                if (!(w * s < pi / 2.0)) {
+                    std::ostringstream m;
+                    m << where.str() << " the stated dead time " << tOff << " s lets the switching node ring past its "
+                      << "peak (" << z * imHalf << " V, short of the " << vr << " V reset voltage); that ring is not "
+                         "modelled. Lower the Dead Time or the Magnetizing Inductance.";
+                    throw std::invalid_argument(m.str());
+                }
+                t.offEdgeNegativeVs = Lm * imHalf * (1.0 - std::cos(w * s));
+                t.clampStart = tOff;
+                clampCurrent = imHalf * std::cos(w * s);
+            }
+        }
+        // Sc off -> Q1 on: the clamp ramp is symmetric (Cc carries no DC), so the magnetizing current at Sc turn-off
+        // is -clampCurrent. From (-Vr, -clampCurrent) the node rings back: v = -Z·Ie·sin(phi0 - w·s), Ie the
+        // amplitude its energy sets, reaching 0 V after phi0/w, then on towards +Vin, where Q1's body diode clamps
+        // it, unless Q1 turns on hard first.
+        const double ie = std::sqrt(clampCurrent * clampCurrent + C * vr * vr / Lm);
+        const double phi0 = std::asin(std::min(1.0, vr / (z * ie)));
+        const double returnArc = phi0 / w;
+        t.clampOffToMainOn = node.statedDeadTime ? *node.statedDeadTime : returnArc;
+        const double tOn = t.clampOffToMainOn;
+        t.arcTime = returnArc;
+        if (tOn <= returnArc * (1.0 + 1e-12)) {
+            t.onEdgeNegativeVs = Lm * ie * (std::cos(phi0 - w * std::min(tOn, returnArc)) - std::cos(phi0));
+            t.onEdgePositiveVs = 0.0;
+        } else {
+            t.onEdgeNegativeVs = Lm * ie * (1.0 - std::cos(phi0));
+            const double s = tOn - returnArc;
+            const bool clamps = z * ie >= Vin;
+            const double sClamp = clamps ? std::asin(Vin / (z * ie)) / w : 0.0;
+            if (clamps && s > sClamp) {
+                t.onEdgePositiveVs = Lm * ie * (1.0 - std::cos(w * sClamp)) + Vin * (s - sClamp);
+            } else {
+                if (!(w * s <= pi)) {
+                    std::ostringstream m;
+                    m << where.str() << " the stated dead time " << tOn << " s lets the switching node ring back "
+                      << "after its swing towards Q1 (" << z * ie << " V peak, short of the " << Vin << " V input); "
+                         "that ring is not modelled. Lower the Dead Time.";
+                    throw std::invalid_argument(m.str());
+                }
+                t.onEdgePositiveVs = Lm * ie * (1.0 - std::cos(w * s));
+            }
+        }
+        t.clampGateInterval = offTime - tOff - tOn;
+        t.clampInterval = offTime - tOn - t.clampStart;
+        if (!(t.clampGateInterval > 0.0) || !(t.clampInterval > 0.0)) {
+            std::ostringstream m;
+            m << where.str() << " the switching node needs " << tOff << " s after the main switch turns off and "
+              << tOn << " s before it turns on again, which does not fit the " << offTime << " s off-time; lower the "
+                 "Magnetizing Inductance or the turns ratio.";
+            throw std::invalid_argument(m.str());
+        }
+        // Vr·W = Vin·D·T + the edges' net volt-seconds (the fall adds, each arc takes Lm·ΔI).
+        t.resetVoltage = (forwardVs + t.offEdgePositiveVs - t.offEdgeNegativeVs - t.onEdgeNegativeVs +
+                          t.onEdgePositiveVs) / t.clampInterval;
+        t.clampVoltage = Vin + t.resetVoltage;
+        if (!(t.resetVoltage > 0.0)) {
+            std::ostringstream m;
+            m << where.str() << " the switching transitions leave no reset voltage (" << t.resetVoltage
+              << " V); lower the Magnetizing Inductance or the turns ratio.";
+            throw std::invalid_argument(m.str());
+        }
+        return t;
+    };
+    double vr = forwardVs / offTime;   // the ideal-switch reset voltage, D·Vin/(1-D)
+    for (int it = 0; it < 200; ++it) {
+        const AcfTransitions next = step(vr);
+        if (std::fabs(next.resetVoltage - vr) <= 1e-12 * vr) return next;
+        vr = next.resetVoltage;
+    }
+    throw std::logic_error("acf_switching_transitions: the reset voltage and the transition times did not converge "
+                           "in 200 iterations");
+}
+
+namespace {
 // Ported from MKF converter_models/ActiveClampForward.cpp:41 (process_operating_points_for_input_voltage).
 // turnsRatios = [sec0, sec1, …] (no demag winding — the active clamp resets the core during 1−D). The primary
-// sees +Vin for t1 and −Vclamp for t2, with Vclamp = D/(1−D)·Vin (volt-second balanced).
-MAS::OperatingPoint analytical_active_clamp_forward(double inputVoltage,
-                                                    const std::vector<double>& outputVoltages,
-                                                    const std::vector<double>& outputCurrents,
-                                                    const std::vector<double>& turnsRatios,
-                                                    double switchingFrequency, double inductance,
-                                                    double mainOutputInductance, double currentRippleRatio,
-                                                    double diodeVoltageDrop) {
+// sees +Vin for t1 and −Vclamp for t2, with Vclamp = D/(1−D)·Vin (volt-second balanced; with the switching
+// node's transitions, acf_switching_transitions).
+AcfSolution active_clamp_forward_core(double inputVoltage,
+                                      const std::vector<double>& outputVoltages,
+                                      const std::vector<double>& outputCurrents,
+                                      const std::vector<double>& turnsRatios,
+                                      double switchingFrequency, double inductance,
+                                      double mainOutputInductance, double currentRippleRatio,
+                                      double diodeVoltageDrop, const std::optional<AcfSwitchNode>& node) {
     using Lbl = MAS::WaveformLabel;
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         turnsRatios.size() != outputVoltages.size())
@@ -2122,15 +2257,51 @@ MAS::OperatingPoint analytical_active_clamp_forward(double inputVoltage,
         }
     }
 
-    const double denom = 1 - t1 * switchingFrequency;   // > 0: requireDutyBelowOne(t1) held above
-    const double clampVoltage = t1 * switchingFrequency / denom * inputVoltage;
+    const double actualDutyCycle = t1 * switchingFrequency;   // < 1: requireDutyBelowOne(t1) held above
+    // The ideal switch resets over the whole off-time (Vr = D·Vin/(1-D)); with the switching node's transitions the
+    // reset holds over what they leave of it (acf_switching_transitions, fed this solver's own primary peak).
+    const AcfTransitions transitions = node
+        ? acf_switching_transitions(inputVoltage, actualDutyCycle, switchingFrequency, inductance,
+                                    maximumPrimaryCurrent - magnetizationCurrent / 2, *node)
+        : [&] {
+              AcfTransitions ideal{};   // ideal switches: no edges, the clamp holds the whole off-time
+              ideal.resetVoltage = actualDutyCycle / (1.0 - actualDutyCycle) * inputVoltage;
+              ideal.clampVoltage = inputVoltage / (1.0 - actualDutyCycle);
+              ideal.clampInterval = ideal.clampGateInterval = period - t1;
+              return ideal;
+          }();
+    const double clampVoltage = transitions.resetVoltage;
+    const double tOff = transitions.mainOffToClampOn, tOn = transitions.clampOffToMainOn;
 
-    const double actualDutyCycle = t1 * switchingFrequency;
     const double maxPriV = inputVoltage;
     const double minPriV = -clampVoltage;
     const double minPriIT2 = -magnetizationCurrent / 2;
     const double maxPriIT2 = magnetizationCurrent / 2;
 
+    // The primary voltage (scaled by 1/n for a secondary): +Vin for t1, -Vr while the clamp holds the reset, and
+    // across each edge its own volt-seconds drawn as steps between the three levels (exact balance, the levels
+    // exact): Q1-off edge +Vin for offEdgePositiveVs/Vin, 0 V, then -Vr for offEdgeNegativeVs/Vr up to the clamp
+    // start; Sc-off edge -Vr for onEdgeNegativeVs/Vr, 0 V, then +Vin for onEdgePositiveVs/Vin up to Q1's turn-on.
+    std::vector<double> primaryVoltageTime;
+    double offHi = 0.0, offLo = 0.0, onLo = 0.0, onHi = 0.0, clampStart = 0.0;
+    if (node) {
+        offHi = transitions.offEdgePositiveVs / maxPriV;
+        offLo = transitions.offEdgeNegativeVs / clampVoltage;
+        onLo = transitions.onEdgeNegativeVs / clampVoltage;
+        onHi = transitions.onEdgePositiveVs / maxPriV;
+        clampStart = transitions.clampStart;
+        if (!(offHi + offLo <= clampStart * (1.0 + 1e-12)) || !(onLo + onHi <= tOn * (1.0 + 1e-12)))
+            throw std::logic_error("active clamp forward: an edge's volt-seconds do not fit inside the edge");
+        primaryVoltageTime = {0, t1, t1 + offHi, t1 + offHi, t1 + clampStart - offLo, t1 + clampStart - offLo,
+                              period - tOn + onLo, period - tOn + onLo, period - onHi, period - onHi, period, period};
+    } else {
+        primaryVoltageTime = {0, t1, t1, period, period};
+    }
+    auto primaryVoltage = [&](double scale) {
+        const double hi = maxPriV * scale, lo = minPriV * scale;
+        if (!node) return std::vector<double>{hi, hi, lo, lo, hi};
+        return std::vector<double>{hi, hi, hi, 0.0, 0.0, lo, lo, 0.0, 0.0, hi, hi, hi};
+    };
     MAS::OperatingPoint operatingPoint;
     // Primary — CUSTOM: ramp up during t1 (forward), magnetizing ramp down during reset.
     {
@@ -2139,11 +2310,18 @@ MAS::OperatingPoint analytical_active_clamp_forward(double inputVoltage,
         // The leading (0, minPriIT2) point makes the t = 0 edge read "before the step" (end of the reset), as
         // the secondary's FLYBACK_PRIMARY shape does (0 before it starts conducting) — so the resampled winding
         // currents stay ampere-turn consistent at t = 0.
-        currentWaveform.set_data(std::vector<double>{minPriIT2, minimumPrimaryCurrent, maximumPrimaryCurrent, maxPriIT2, minPriIT2});
-        currentWaveform.set_time(std::vector<double>{0, 0, t1, t1, period});
+        // With transitions the magnetizing current waits at its extremes while the node swings.
+        if (node) {
+            currentWaveform.set_data(std::vector<double>{minPriIT2, minimumPrimaryCurrent, maximumPrimaryCurrent,
+                                                         maxPriIT2, maxPriIT2, minPriIT2, minPriIT2});
+            currentWaveform.set_time(std::vector<double>{0, 0, t1, t1, t1 + tOff, period - tOn, period});
+        } else {
+            currentWaveform.set_data(std::vector<double>{minPriIT2, minimumPrimaryCurrent, maximumPrimaryCurrent, maxPriIT2, minPriIT2});
+            currentWaveform.set_time(std::vector<double>{0, 0, t1, t1, period});
+        }
         voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
-        voltageWaveform.set_data(std::vector<double>{maxPriV, maxPriV, minPriV, minPriV, maxPriV});
-        voltageWaveform.set_time(std::vector<double>{0, t1, t1, period, period});
+        voltageWaveform.set_data(primaryVoltage(1.0));
+        voltageWaveform.set_time(primaryVoltageTime);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Primary"));
     }
@@ -2158,14 +2336,35 @@ MAS::OperatingPoint analytical_active_clamp_forward(double inputVoltage,
         MAS::Waveform currentWaveform = WP::create_waveform(Lbl::FLYBACK_PRIMARY, secondaryCurrentPeakToPeak,
                                                             switchingFrequency, actualDutyCycle, minimumSecondaryCurrents[i], 0);
         MAS::Waveform voltageWaveform;
-        voltageWaveform.set_data(std::vector<double>{maxPriV / n_s, maxPriV / n_s, minPriV / n_s, minPriV / n_s,
-                                                     maxPriV / n_s});
-        voltageWaveform.set_time(std::vector<double>{0, t1, t1, period, period});
+        voltageWaveform.set_data(primaryVoltage(1.0 / n_s));
+        voltageWaveform.set_time(primaryVoltageTime);
         voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Secondary " + std::to_string(i)));
     }
-    return with_model_duty(std::move(operatingPoint), actualDutyCycle);
+    return AcfSolution{with_model_duty(std::move(operatingPoint), actualDutyCycle), transitions, actualDutyCycle};
+}
+}  // namespace
+
+MAS::OperatingPoint analytical_active_clamp_forward(double inputVoltage,
+                                                    const std::vector<double>& outputVoltages,
+                                                    const std::vector<double>& outputCurrents,
+                                                    const std::vector<double>& turnsRatios,
+                                                    double switchingFrequency, double inductance,
+                                                    double mainOutputInductance, double currentRippleRatio,
+                                                    double diodeVoltageDrop) {
+    return active_clamp_forward_core(inputVoltage, outputVoltages, outputCurrents, turnsRatios, switchingFrequency,
+                                     inductance, mainOutputInductance, currentRippleRatio, diodeVoltageDrop,
+                                     std::nullopt).operatingPoint;
+}
+
+AcfSolution solve_active_clamp_forward(double inputVoltage, const std::vector<double>& outputVoltages,
+                                       const std::vector<double>& outputCurrents,
+                                       const std::vector<double>& turnsRatios, double switchingFrequency,
+                                       double inductance, double mainOutputInductance, double currentRippleRatio,
+                                       double diodeVoltageDrop, const AcfSwitchNode& node) {
+    return active_clamp_forward_core(inputVoltage, outputVoltages, outputCurrents, turnsRatios, switchingFrequency,
+                                     inductance, mainOutputInductance, currentRippleRatio, diodeVoltageDrop, node);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

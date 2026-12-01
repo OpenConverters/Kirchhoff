@@ -81,6 +81,16 @@ const json& component(const json& tas, const std::string& name) {
 
 std::string num(double v) { std::ostringstream o; o.precision(12); o << v; return o.str(); }
 
+// The model's ACF clamp voltage at a response's operating point, read from its analytical primary excitation: the
+// clamp holds the primary at -Vr (its most negative level), Vc = Vin + Vr (AN::acf_switching_transitions).
+double acf_model_vc(const json& r, double vin) {
+    const auto& v = r.at("operatingPoint").at("excitationsPerWinding").at(0).at("voltage").at("waveform").at("data");
+    double lo = 0.0;
+    for (const auto& x : v) lo = std::min(lo, x.get<double>());
+    REQUIRE(lo < 0.0);
+    return vin - lo;
+}
+
 // Run the TAS's own ideal deck for `stop` seconds (its own initial conditions, its own step).
 Kirchhoff::NgspiceRunResult run_deck(const json& tas, double stop) {
     json t = tas;
@@ -339,7 +349,10 @@ TEST_CASE("Active-clamp forward: Sc oriented to block Vc, Q1 and Sc carry body d
     // In the deck the clamp holds: Vc = V(clamp) - V(sw) ~ Vin/(1-D), Q1 and Sc both block it, and Sc's
     // body diode is never reverse-driven past its drop (V(clamp) - Vin >= -1 V).
     const double D = r.at("diagnostics").at("dutyCycle").get<double>();
-    const double vc = kVinMin / (1.0 - D);
+    // Was Vin/(1-D) = 61.47 V; now the model's Vc, 64.77 V: the derived dead times shorten the clamp window and the
+    // transitions' own volt-seconds count (acf_switching_transitions).
+    const double vc = acf_model_vc(r, kVinMin);
+    INFO("ideal-switch Vc " << kVinMin / (1.0 - D) << " V");
     const double stop = 4e-3, from = stop - 0.1e-3;
     const auto rr = run_deck(tas, stop);
     const auto& vin = vec(rr, "vin");
@@ -385,7 +398,10 @@ TEST_CASE("Active-clamp forward: the deck starts at the operating point, no clam
     const json r = process("acf", web_spec(kVinMin));
     const json& tas = r.at("tas");
     const double D = r.at("diagnostics").at("dutyCycle").get<double>();
-    const double vc = kVinMin / (1.0 - D);
+    // Was Vin/(1-D) = 61.47 V; now the model's Vc, 64.77 V: the derived dead times shorten the clamp window and the
+    // transitions' own volt-seconds count (acf_switching_transitions).
+    const double vc = acf_model_vc(r, kVinMin);
+    INFO("ideal-switch Vc " << kVinMin / (1.0 - D) << " V");
     REQUIRE(tas.at("simulation").contains("initialConditions"));
     bool swSeen = false, clSeen = false;
     for (const auto& ic : tas.at("simulation").at("initialConditions")) {
@@ -436,16 +452,25 @@ TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress t
     const double D = r.at("diagnostics").at("dutyCycle").get<double>();
     const double k = D * vop;   // n(Vo+Vd): the forward volt-seconds per period, the same at every input
     const double vcMin = kVinMin / (1.0 - k / kVinMin), vcMax = kVinMax / (1.0 - k / kVinMax);
-    const double vds = std::max(vcMin, vcMax);
+    // The model's Vc at the corners. Was Vin/(1-D) = 61.47 / 90.82 V (vcMin / vcMax, still used below where the
+    // check was not re-approved); now 64.77 / 93.16 V: the derived dead times shorten the clamp window and the
+    // transitions' own volt-seconds count (acf_switching_transitions).
+    const json r36 = process("acf", web_spec(kVinMin)), r72 = process("acf", web_spec(kVinMax));
+    const double vcMinModel = acf_model_vc(r36, kVinMin), vcMaxModel = acf_model_vc(r72, kVinMax);
+    const double vds = std::max(vcMinModel, vcMaxModel);
     const double Lm = component(tas, "T1").at("data").at("inputs").at("designRequirements")
                           .at("magnetizingInductance").at("minimum").get<double>();
     const double T = 1.0 / kFsw, imHalf = 0.5 * k * T / Lm;
-    const double dMax = k / kVinMax;   // smallest duty, longest Sc conduction: the rms corner
-    const double scRms = imHalf * std::sqrt((1.0 - dMax) / 3.0);
+    // Sc carries the magnetizing ramp over the clamp interval (its gate's on-time). Was (1-Dmin)·T at 72 V (Sc rms
+    // 0.258 A); now the clamp interval the transitions leave, the longest corner (0.242 A): the derived dead times
+    // shorten it.
+    const double clampInterval = std::max(stimulus_duty(r36.at("tas"), "Sc"), stimulus_duty(r72.at("tas"), "Sc")) * T;
+    const double scRms = imHalf * std::sqrt(clampInterval / (3.0 * T));
     const json none = json::object();
     const double derFet = Kirchhoff::cfg::v_derate_mosfet(none), derCap = Kirchhoff::cfg::v_derate_capacitor(none);
     auto req = [&](const char* c) { return component(tas, c).at("data").at("inputs").at("designRequirements"); };
-    INFO("Vc at 36 / 72 V: " << vcMin << " / " << vcMax << " V; Im/2 " << imHalf << " A; Sc rms " << scRms << " A");
+    INFO("Vc at 36 / 72 V: model " << vcMinModel << " / " << vcMaxModel << " V, ideal switch " << vcMin << " / "
+         << vcMax << " V; Im/2 " << imHalf << " A; Sc rms " << scRms << " A");
 
     CHECK_THAT(req("Q1").at("ratedDrainSourceVoltage").get<double>(), WithinRel(vds / derFet, 1e-9));
     CHECK_THAT(req("Sc").at("ratedDrainSourceVoltage").get<double>(), WithinRel(vds / derFet, 1e-9));
@@ -455,12 +480,11 @@ TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress t
     CHECK_THAT(req("DSc").at("ratedForwardCurrent").get<double>(), WithinRel(imHalf, 1e-9));
     CHECK_THAT(req("Cc").at("ratedVoltage").get<double>(), WithinRel(vds / derCap, 1e-9));
     CHECK_THAT(req("Csn").at("ratedVoltage").get<double>(),
-               WithinRel(std::max({kVinMin, vcMin - kVinMin, kVinMax, vcMax - kVinMax}) / derCap, 1e-9));
+               WithinRel(std::max({kVinMin, vcMinModel - kVinMin, kVinMax, vcMaxModel - kVinMax}) / derCap, 1e-9));
     CHECK_THAT(req("Csn2").at("ratedVoltage").get<double>(),
-               WithinRel(std::max(kVinMin + vcMin, kVinMax + vcMax) / derCap, 1e-9));
+               WithinRel(std::max(kVinMin + vcMinModel, kVinMax + vcMaxModel) / derCap, 1e-9));
 
     // The deck at the worst corner (72 V) sees those stresses.
-    const json r72 = process("acf", web_spec(kVinMax));
     const double stop = 4e-3, from = stop - 20 * T;
     const auto rr = run_deck(r72.at("tas"), stop);
     const auto& vin = vec(rr, "vin");
@@ -480,8 +504,8 @@ TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress t
     INFO("deck at 72 V: Q1 Vds " << max_over(rr, vdsQ1, from, stop) << ", Sc Vds " << max_over(rr, vdsSc, from, stop)
          << ", |V(sw)| " << max_over(rr, swAbs, from, stop) << ", V(clamp) " << max_over(rr, cl, from, stop)
          << " V; Sc rms " << scRmsDeck << " A, Sc peak (with its commutation edges) " << scPkDeck << " A");
-    CHECK_THAT(max_over(rr, vdsQ1, from, stop), WithinRel(vcMax, 0.03));
-    CHECK_THAT(max_over(rr, vdsSc, from, stop), WithinRel(vcMax, 0.03));
+    CHECK_THAT(max_over(rr, vdsQ1, from, stop), WithinRel(vcMaxModel, 0.03));   // was vcMax 90.82, now 93.16 V
+    CHECK_THAT(max_over(rr, vdsSc, from, stop), WithinRel(vcMaxModel, 0.03));   // was vcMax 90.82, now 93.16 V
     CHECK_THAT(max_over(rr, swAbs, from, stop), WithinRel(kVinMax, 0.03));
     CHECK_THAT(max_over(rr, cl, from, stop), WithinRel(kVinMax + vcMax, 0.03));
     CHECK_THAT(scRmsDeck, WithinRel(scRms, 0.05));
@@ -539,3 +563,113 @@ TEST_CASE("API: a KirchhoffError reaches the caller as its code and numbers", "[
     CHECK(other.at("data") == json::object());
     CHECK(!other.at("message").get<std::string>().empty());
 }
+
+// ── ACF: both dead times wait for the switching node to swing; the clamp voltage counts them ─────────────────────
+// Both edges used the design dead time (1 % of the period, 50 ns at 200 kHz). At Q1 turn-off the reflected load
+// plus Im/2 carries the node from +Vin to 0, then Im/2 alone on to -Vr; after 50 ns Sc turned on hard at sw ~ +33 V
+// (72 V in) and the primary peaked at 6.84 A against the model's 3.37 A. At Sc turn-off Im/2 must carry the node
+// back from -Vr (~20-28 V, 2 x 2.2 nF node snubbers, ~180-260 ns); after 50 ns Q1 turned on hard at Vds ~ Vc. Both
+// edges now get the transition time (AN::acf_switching_transitions), and the model's reset voltage balances the
+// volt-seconds counting the transitions' own: Vr·W = Vin·D·T + Vin·tFall/2 - 2·Lm·(Im/2 - Is), W the clamp interval
+// they leave, Vc = Vin + Vr (the deck's Vc within 2 %).
+TEST_CASE("Active-clamp forward: both dead times let the node swing; the clamp voltage counts them",
+          "[forward-family][acf][acf-dead-time]") {
+    const double T = 1.0 / kFsw, stop = 4e-3, designDead = 0.01;
+    for (const double vin : {kVinMin, kVinMax}) {
+        INFO("Vin " << vin);
+        const json r = process("acf", web_spec(vin));
+        const json& tas = r.at("tas");
+        double dQ1 = -1.0, dSc = -1.0, phSc = -1.0, vClampIc = -1.0;
+        for (const auto& st : tas.at("simulation").at("stimulus")) {
+            if (st.at("component") == "Q1") dQ1 = st.at("waveform").at("dutyCycle").get<double>();
+            if (st.at("component") == "Sc") {
+                dSc = st.at("waveform").at("dutyCycle").get<double>();
+                phSc = st.at("waveform").at("phase").get<double>() / 360.0;
+            }
+        }
+        for (const auto& ic : tas.at("simulation").at("initialConditions"))
+            if (ic.value("node", "") == "acfCell.clamp_node") vClampIc = ic.at("voltage").get<double>();
+        REQUIRE(dQ1 > 0.0);
+        REQUIRE(dSc > 0.0);
+        REQUIRE(vClampIc > 0.0);
+        const double deadOff = phSc - dQ1;          // Q1 off -> Sc on
+        const double deadOn = 1.0 - (phSc + dSc);   // Sc off -> Q1 on
+        const double vcModel = vClampIc - vin;      // the model's Vc (the clamp node starts Vc above sw = Vin)
+        INFO("dead times: Q1-off->Sc-on " << deadOff * T << " s, Sc-off->Q1-on " << deadOn * T << " s; Vc model "
+             << vcModel << " V (ideal switch " << vin / (1.0 - dQ1) << " V)");
+        CHECK(deadOff > 2.0 * designDead);
+        CHECK(deadOn > 2.0 * designDead);
+        // The Q1-off edge is the linear fall plus the arc; the Sc-off edge is the arc alone.
+        CHECK(deadOff > deadOn);
+
+        const auto rr = run_deck(tas, stop);
+        const auto& vinV = vec(rr, "vin");
+        const auto& sw = vec(rr, "xacfcell.sw_node");
+        const auto& cl = vec(rr, "xacfcell.clamp_node");
+        // A node voltage at the last edge at phase `ph` (fraction of the period) inside the run, interpolated.
+        auto at_edge = [&](const std::vector<double>& v, double ph) {
+            const double t = (std::floor(stop / T - 1.0) + ph) * T;
+            size_t j = 0;
+            while (j + 1 < rr.time.size() && rr.time[j + 1] <= t) ++j;
+            REQUIRE(j + 1 < rr.time.size());
+            const double f = (t - rr.time[j]) / (rr.time[j + 1] - rr.time[j]);
+            return v[j] + f * (v[j + 1] - v[j]);
+        };
+        const double vdsQ1On = vin - at_edge(sw, 1.0);          // Q1 turns on at the period boundary
+        const double vdsScOn = at_edge(cl, phSc) - at_edge(vinV, phSc);
+        const double from = stop - 0.1e-3;
+        const double vcDeck = average(rr, "xacfcell.clamp_node", from, stop) - average(rr, "xacfcell.sw_node", from, stop);
+        std::vector<double> ipAbs = vec(rr, "l.xacfcell.lt1_pri#branch");
+        for (double& x : ipAbs) x = std::fabs(x);
+        const double ipDeck = max_over(rr, ipAbs, stop - 20 * T, stop);
+        const double ipModel = r.at("diagnostics").at("primaryPeakCurrent").get<double>();
+        INFO("Q1 Vds at turn-on " << vdsQ1On << " V, Sc Vds at turn-on " << vdsScOn << " V; Vc deck " << vcDeck
+             << " V; primary peak deck " << ipDeck << " A, model " << ipModel << " A");
+        CHECK(vdsQ1On < 1.1 * vin);              // the node reached 0 V on the primary: Q1 switches at Vin, not Vc
+        CHECK(std::fabs(vdsScOn) < 0.05 * vin);  // the node reached -Vr: Sc switches across its conducting body diode
+        CHECK_THAT(vcDeck, WithinRel(vcModel, 0.02));
+        CHECK_THAT(ipDeck, WithinRel(ipModel, 0.10));
+    }
+    // A node the magnetizing current cannot swing is refused: Lm = 10 mH leaves Im/2 ~ 4 mA, whose energy carries the
+    // 4.4 nF node only Z·Im/2 ~ 6 V, short of the ~29 V reset voltage at 36 V.
+    {
+        const std::string out = Kirchhoff::api::process_converter("acf", web_spec(kVinMin, 0.0, 10e-3).dump(),
+                                                                   "analytical");
+        INFO(out.substr(0, 400));
+        CHECK(out.rfind("Exception: ", 0) == 0);
+    }
+}
+
+// ── ACF with a STATED dead time: the same transition model inside the stated edges ─────────────────────────────
+// A stated dead time (1 % of the period, 50 ns at 200 kHz) is the design's: both edges keep it. The model's reset
+// voltage only took the stated edges out of the clamp interval (Vr = Vin·D·T / ((1-D)·T - 2·dead)) and ignored the
+// swing inside them. The swing is now computed as for derived edges, and where an edge ends before the swing does,
+// the switch turns on hard there (72 V: the fall takes ~90 ns, so Sc turns on hard 50 ns in, at sw ~ +33 V).
+TEST_CASE("Active-clamp forward: a stated dead time keeps its edges; the clamp voltage counts the swing inside them",
+          "[forward-family][acf][acf-dead-time-stated]") {
+    const double stop = 4e-3, designDead = 0.01;
+    for (const double vin : {kVinMin, kVinMax}) {
+        INFO("Vin " << vin);
+        json s = web_spec(vin);
+        s["config"]["deadTimeFraction"] = designDead;
+        const json r = process("acf", s);
+        const json& tas = r.at("tas");
+        const double dQ1 = stimulus_duty(tas, "Q1"), dSc = stimulus_duty(tas, "Sc");
+        double phSc = -1.0;
+        for (const auto& st : tas.at("simulation").at("stimulus"))
+            if (st.at("component") == "Sc") phSc = st.at("waveform").at("phase").get<double>() / 360.0;
+        CHECK_THAT(phSc - dQ1, WithinRel(designDead, 1e-9));
+        CHECK_THAT(1.0 - (phSc + dSc), WithinRel(designDead, 1e-9));
+        const double vcModel = acf_model_vc(r, vin);
+        const auto rr = run_deck(tas, stop);
+        const double from = stop - 0.1e-3;
+        const double vcDeck = average(rr, "xacfcell.clamp_node", from, stop) - average(rr, "xacfcell.sw_node", from, stop);
+        INFO("Vc deck " << vcDeck << " V, model " << vcModel << " V, edges only " << vin + vin * dQ1 / (1.0 - dQ1 - 2.0 * designDead)
+             << " V");
+        CHECK_THAT(vcDeck, WithinRel(vcModel, 0.02));
+        // The ideal-switch Vc was already within 2 % here (61.47 vs 62.2 V at 36 V, 90.82 vs 91.7 V at 72 V); the
+        // swing inside the stated edges brings the model to 0.1 %, so 0.5 % tells the two apart.
+        CHECK_THAT(vcDeck, WithinRel(vcModel, 0.005));
+    }
+}
+

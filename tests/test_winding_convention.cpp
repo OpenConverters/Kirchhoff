@@ -733,6 +733,13 @@ TEST_CASE("convention: active-clamp forward at D > 0.5 matches the ngspice deck"
     const double D = (vout + vdSr) * n / vin;
     const double vclamp = D / (1.0 - D) * vin;
     const double mPkPk = vin * D / fs / lm;
+    // The model's reset voltage Vr: the clamp node starts at Vin + Vc = 2·Vin + Vr (the TAS initial condition). The
+    // derived dead times shorten the clamp window, so Vr differs from the ideal-switch D/(1-D)·Vin above.
+    double vclampModel = -1.0;
+    for (const auto& ic : tas.at("simulation").at("initialConditions"))
+        if (ic.value("node", "") == "acfCell.clamp_node") vclampModel = ic.at("voltage").get<double>() - 2.0 * vin;
+    REQUIRE(vclampModel > 0.0);
+    INFO("Vr ideal switch " << vclamp << " V, model " << vclampModel << " V");
     struct Levels { double vHigh, vLow, duty, magPkPk; };
     auto levels = [&](const MAS::OperatingPoint& x) {
         const auto& e = x.get_excitations_per_winding();
@@ -760,7 +767,7 @@ TEST_CASE("convention: active-clamp forward at D > 0.5 matches the ngspice deck"
     std::printf("[acf D>0.5] analytical : D %.4f  high %.3f  low %.3f  Im pk-pk %.3f A\n", la.duty, la.vHigh, la.vLow, la.magPkPk);
     std::printf("[acf D>0.5] ngspice    : D %.4f  high %.3f  low %.3f  Im pk-pk %.3f A\n", ls.duty, ls.vHigh, ls.vLow, ls.magPkPk);
     CHECK(la.duty == Catch::Approx(D).margin(0.01));
-    CHECK(la.vLow == Catch::Approx(-vclamp).epsilon(0.01));
+    CHECK(la.vLow == Catch::Approx(-vclampModel).epsilon(0.01));   // was -D/(1-D)·Vin = -29.53 V, now the model -Vr = -30.99 V: the derived dead times shorten the clamp window
     CHECK(ls.duty == Catch::Approx(la.duty).margin(0.05));
     CHECK(ls.vHigh == Catch::Approx(la.vHigh).epsilon(0.05));
     CHECK(ls.vLow == Catch::Approx(la.vLow).epsilon(0.10));
