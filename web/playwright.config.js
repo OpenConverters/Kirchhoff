@@ -37,6 +37,8 @@ export default defineConfig({
     // The waveform picker, read off the rendered pane: every dropdown entry draws simulated V and I.
     { name: 'waveforms', testMatch: /waveforms\.spec\.js/, use: { ...devices['Desktop Chrome'] } },
     { name: 'visualsim', testMatch: /visualsim\.spec\.js/, use: { ...devices['Desktop Chrome'] } },
+    // The live schematic (ABT #2724): KH's drawing animated from its own ngspice-wasm transient.
+    { name: 'livesim', testMatch: /livesim\.spec\.js/, use: { ...devices['Desktop Chrome'] } },
     // Measures the schematic in the LIVE app (real stylesheet, real fonts) — every other schematic
     // gate measures a reconstruction of it.
     { name: 'schematic', testMatch: /schematic\.spec\.js/, use: { ...devices['Desktop Chrome'] } },

@@ -4,9 +4,11 @@
 // is a pure view: pick a view type from its header dropdown, render it.
 import { computed, inject, ref, watch } from 'vue'
 import WavePane from './WavePane.vue'
+import LiveSchematic from './LiveSchematic.vue'
 import KhSchematic from '../lib/KhSchematic.vue'
 import KhWaveforms from '../lib/KhWaveforms.vue'
 import { useKirchhoff } from '../lib/context.js'
+import { hasCiasSchematic } from '../ciasSchematic.js'
 
 const props = defineProps({ view: { type: String, required: true } })
 const emit = defineEmits(['update:view'])
@@ -22,6 +24,7 @@ const VIEWS = [
   ['diagnostics', 'Diagnostics'],
   ['netlist', 'Netlist'],
   ['visual', 'Visual sim'],
+  ['live', 'Live sim'],
 ]
 
 const kh = inject('kh')
@@ -33,7 +36,7 @@ const {
   deviceExcitation, deviceComp, componentWaves, componentBusy, fetchComponentWaves, componentWindow, lineCycleRun,
   componentStress, stressSummary, verdict, mainExcNames, form, visualSim, visualScopeSet,
   deck, deckFlavor, deckFidelity, simStop, simStep, deckBusy, designStop, designStep, periodsShown,
-  makeDeck, copyDeck, downloadDeck, si, pct,
+  makeDeck, copyDeck, downloadDeck, si, pct, componentRun,
 } = kh
 
 // Which component is open is marked ON THE DRAWING too (KhSchematic's selectedRef): opening a part —
@@ -326,6 +329,23 @@ const windowResolved = computed(() => {
         <div v-else class="wave-empty">Generate a runnable ngspice / LTspice deck of this exact design.</div>
       </div>
 
+      <!-- live schematic (ABT #2724): KH's own drawing animated from KH's own ngspice transient -->
+      <div v-else-if="view === 'live'" class="view-fill">
+        <div v-if="!result" class="wave-empty">Solve a design to see it live.</div>
+        <div v-else-if="!hasCiasSchematic(topoId)" class="wave-empty">No schematic layout for <code>{{ topo.name }}</code>, so nothing to animate.</div>
+        <LiveSchematic v-else :topology="topoId" :tas="result.tas" :waves="componentRun">
+          <template #empty>
+            <div class="wave-empty">
+              <template v-if="componentBusy">Running the ngspice transient…</template>
+              <template v-else>
+                The live view replays an ngspice transient of this design.
+                <button class="live-run" data-testid="live-run" @click="fetchComponentWaves()">Run ngspice transient</button>
+              </template>
+            </div>
+          </template>
+        </LiveSchematic>
+      </div>
+
       <!-- visual simulation: the CIAS-driven design animated in CircuitJS1 (Falstad), time-scaled -->
       <div v-else-if="view === 'visual'" class="visual-view">
         <template v-if="visualSim?.url">
@@ -401,6 +421,11 @@ const windowResolved = computed(() => {
    shrunk to fit and the drag-handle has nothing to expand. Instead it owns its height and the pane-body
    scrolls if the card is taller than the pane. */
 .visual-view { display: flex; flex-direction: column; }
+.live-run {
+  margin-left: 0.5rem; font-family: var(--kh-disp); font-size: 0.74rem; letter-spacing: 0.06em; cursor: pointer;
+  color: var(--kh-amber); background: rgba(var(--kh-amber-rgb), 0.06);
+  border: 1px solid var(--kh-amber-deep); border-radius: 4px; padding: 0.2rem 0.55rem;
+}
 .viz-toolbar { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.5rem; }
 .viz-scope-label { font-family: var(--kh-disp); font-size: 0.72rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--kh-amber-deep); }
 .viz-scope-sel { width: auto; }

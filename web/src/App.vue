@@ -42,6 +42,11 @@ const ngspiceOps = ref({})        // magnetic name -> simulated MAS::OperatingPo
 const ngspiceBusy = ref(false)
 const componentWaves = ref(null)  // { referencePeriod, window, components:[{ref,kind,voltage,current}] } | null
 const componentBusy = ref(false)
+// The same run UNFILTERED (every simulated part, FET body diodes and numerical aids included): the live
+// schematic closes Kirchhoff's current law at every drawn node, and a dropped body diode's current would
+// break it. Cleared whenever componentWaves is (every reset path goes through componentWaves = null).
+const componentRun = ref(null)
+watch(componentWaves, (v) => { if (!v) componentRun.value = null })
 // WHICH switching period of the run the component waveforms (chart, CSV, JSON) are read over — the engine's
 // window spec (ComponentWaveforms.hpp): { at: 'auto' } is the last period for a DC converter and, for a
 // line-frequency converter (PFC, Vienna), the switching period at the inductor-current peak of the line
@@ -173,6 +178,7 @@ async function fetchComponentWaves() {
     const filtered = cw && Array.isArray(cw.components)
       ? { ...cw, components: cw.components.filter((c) => keep.has(c.ref)) } : cw
     componentWaves.value = cw?.success === false ? null : filtered
+    componentRun.value = cw?.success === false ? null : cw
   } catch (e) {
     if (gen === cwGen) runError.value = e.message
   } finally {
@@ -275,6 +281,7 @@ if (typeof window !== 'undefined') {
     get result() { return result.value },
     get waveMagnetics() { return waveMagnetics.value },
     get componentWaves() { return componentWaves.value },
+    get componentRun() { return componentRun.value },
     get componentWindow() { return componentWindow.value },
     get ngspiceOps() { return ngspiceOps.value },
     get bomRows() { return bomRows.value },
@@ -618,7 +625,7 @@ provide('kh', {
   waveTarget, waveMagnetics, deviceGroups, targetIsMagnetic, waveOps, waveOpIdx, waveSource,
   waveExcitations, waveMag, ngspiceOps, ngspiceBusy, simulateMagnetic, downloadMagneticInputs,
   exportSelectionCsv, exportDesignCsv, exportDesignJson, runExport, exportError,
-  deviceExcitation, deviceComp, componentWaves, componentBusy, fetchComponentWaves, componentWindow, lineCycleRun,
+  deviceExcitation, deviceComp, componentWaves, componentRun, componentBusy, fetchComponentWaves, componentWindow, lineCycleRun,
   componentStress, stressSummary, verdict, mainExcNames, form,
   deck, deckFlavor, deckFidelity, simStop, simStep, deckBusy, designStop, designStep, periodsShown,
   makeDeck, copyDeck, downloadDeck, si, pct, visualSim, visualScopeSet,
