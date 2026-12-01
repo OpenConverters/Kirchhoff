@@ -423,3 +423,67 @@ TEST_CASE("Active-clamp forward: the deck starts at the operating point, no clam
     CHECK_THAT(0.5 * (hi + lo), WithinRel(vc, 0.02));
     CHECK_THAT(priRms, WithinRel(anaRms, 0.06));
 }
+
+// ── ACF ratings: each part rated for the stress it sees, at its worst input corner ─────────────────────────────
+// build_acf_tas rated Q1 and Sc for Vin_max + Vin_max·Dn/(1-Dn), with the OPERATING point's duty (153.7 V required
+// at the web spec, for a 90.8 V stress), the clamp switch for the full magnetizing swing Im (it carries ±Im/2), and
+// Cc, Csn and Csn2 alike for 4·Vin_op. Vc = Vin/(1-D(Vin)) with D(Vin) = n(Vo+Vd)/Vin peaks at an input corner.
+TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress they see",
+          "[forward-family][acf][acf-ratings]") {
+    const double vop = 48.0;
+    const json r = process("acf", web_spec(vop));
+    const json& tas = r.at("tas");
+    const double D = r.at("diagnostics").at("dutyCycle").get<double>();
+    const double k = D * vop;   // n(Vo+Vd): the forward volt-seconds per period, the same at every input
+    const double vcMin = kVinMin / (1.0 - k / kVinMin), vcMax = kVinMax / (1.0 - k / kVinMax);
+    const double vds = std::max(vcMin, vcMax);
+    const double Lm = component(tas, "T1").at("data").at("inputs").at("designRequirements")
+                          .at("magnetizingInductance").at("minimum").get<double>();
+    const double T = 1.0 / kFsw, imHalf = 0.5 * k * T / Lm;
+    const double dMax = k / kVinMax;   // smallest duty, longest Sc conduction: the rms corner
+    const double scRms = imHalf * std::sqrt((1.0 - dMax) / 3.0);
+    const json none = json::object();
+    const double derFet = Kirchhoff::cfg::v_derate_mosfet(none), derCap = Kirchhoff::cfg::v_derate_capacitor(none);
+    auto req = [&](const char* c) { return component(tas, c).at("data").at("inputs").at("designRequirements"); };
+    INFO("Vc at 36 / 72 V: " << vcMin << " / " << vcMax << " V; Im/2 " << imHalf << " A; Sc rms " << scRms << " A");
+
+    CHECK_THAT(req("Q1").at("ratedDrainSourceVoltage").get<double>(), WithinRel(vds / derFet, 1e-9));
+    CHECK_THAT(req("Sc").at("ratedDrainSourceVoltage").get<double>(), WithinRel(vds / derFet, 1e-9));
+    CHECK_THAT(req("Sc").at("ratedContinuousDrainCurrent").get<double>(), WithinRel(imHalf, 1e-9));
+    CHECK_THAT(req("Sc").at("maximumOnResistance").get<double>(),
+               WithinRel(Kirchhoff::cfg::rds_on_loss_fraction(none) * kVo * kIo / (scRms * scRms), 1e-9));
+    CHECK_THAT(req("DSc").at("ratedForwardCurrent").get<double>(), WithinRel(imHalf, 1e-9));
+    CHECK_THAT(req("Cc").at("ratedVoltage").get<double>(), WithinRel(vds / derCap, 1e-9));
+    CHECK_THAT(req("Csn").at("ratedVoltage").get<double>(),
+               WithinRel(std::max({kVinMin, vcMin - kVinMin, kVinMax, vcMax - kVinMax}) / derCap, 1e-9));
+    CHECK_THAT(req("Csn2").at("ratedVoltage").get<double>(),
+               WithinRel(std::max(kVinMin + vcMin, kVinMax + vcMax) / derCap, 1e-9));
+
+    // The deck at the worst corner (72 V) sees those stresses.
+    const json r72 = process("acf", web_spec(kVinMax));
+    const double stop = 4e-3, from = stop - 20 * T;
+    const auto rr = run_deck(r72.at("tas"), stop);
+    const auto& vin = vec(rr, "vin");
+    const auto& sw = vec(rr, "xacfcell.sw_node");
+    const auto& cl = vec(rr, "xacfcell.clamp_node");
+    const auto& ip = vec(rr, "l.xacfcell.lt1_pri#branch");
+    std::vector<double> vdsQ1(vin.size()), vdsSc(vin.size()), swAbs(vin.size()), iSc(vin.size());
+    for (size_t i = 0; i < vin.size(); ++i) {
+        vdsQ1[i] = vin[i] - sw[i];
+        vdsSc[i] = cl[i] - vin[i];
+        swAbs[i] = std::fabs(sw[i]);
+        iSc[i] = (std::fabs(cl[i] - vin[i]) < 1.0) ? ip[i] : 0.0;   // Sc conducts while the clamp node sits at Vin
+    }
+    std::vector<double> iScAbs(iSc.size());
+    for (size_t i = 0; i < iSc.size(); ++i) iScAbs[i] = std::fabs(iSc[i]);
+    const double scRmsDeck = rms_over(rr, iSc, from, stop), scPkDeck = max_over(rr, iScAbs, from, stop);
+    INFO("deck at 72 V: Q1 Vds " << max_over(rr, vdsQ1, from, stop) << ", Sc Vds " << max_over(rr, vdsSc, from, stop)
+         << ", |V(sw)| " << max_over(rr, swAbs, from, stop) << ", V(clamp) " << max_over(rr, cl, from, stop)
+         << " V; Sc rms " << scRmsDeck << " A, Sc peak (with its commutation edges) " << scPkDeck << " A");
+    CHECK_THAT(max_over(rr, vdsQ1, from, stop), WithinRel(vcMax, 0.03));
+    CHECK_THAT(max_over(rr, vdsSc, from, stop), WithinRel(vcMax, 0.03));
+    CHECK_THAT(max_over(rr, swAbs, from, stop), WithinRel(kVinMax, 0.03));
+    CHECK_THAT(max_over(rr, cl, from, stop), WithinRel(kVinMax + vcMax, 0.03));
+    CHECK_THAT(scRmsDeck, WithinRel(scRms, 0.05));
+    CHECK(scPkDeck < 1.25 * imHalf);   // the ±Im/2 ramp plus the commutation edge, far below the old Im rating
+}

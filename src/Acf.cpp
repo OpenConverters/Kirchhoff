@@ -211,25 +211,40 @@ json build_acf_tas(const AcfDesign& d) {
     const double IpkPri  = rating("peak");   // primary peak (main-switch rating)
     cfg::check_maximum_switch_current(d.config, IpkPri, "build_acf_tas");
     const double IrmsPri = rating("rms");    // primary rms (main-switch RdsOn conduction)
-    const double ImagPk  = Vin * Dn * T / Lm;                          // magnetizing reset peak (clamp-switch rating)
-    // Clamp switch conducts during the RESET interval (1-Dn)*T, carrying the magnetizing triangle from
-    // ImagPk down to 0; its full-period rms is ImagPk*sqrt((1-Dn)/3).
-    const double ImagRms = ImagPk * std::sqrt((1.0 - Dn) / 3.0);      // magnetizing reset rms  (clamp-switch RdsOn)
+    // --- active-clamp stresses, at the worst of the input corners ---
+    // Each corner runs at the duty the regulated converter needs there, D(v) = n0(Vo0+Vd0)/v (the solver's forward
+    // interval; the requested rails when the duty is pinned), and the operating point at the deck's duty Dn.
+    // Cc carries no DC, so it charges to Vc = Vin/(1-D) (volt-second balance: the primary sees -D*Vin/(1-D), the
+    // reset voltage, while Sc conducts) and the magnetizing current swings symmetrically, -Im/2 .. +Im/2 with
+    // Im = Vin*D*T/Lm. Q1 and Sc each block Vc; the switching node spans -(Vc - Vin) .. Vin and the clamp node
+    // Vin .. Vin + Vc. Vin/(1-D(v)) = v^2/(v - k) is convex with its minimum at D = 0.5, so the extremes are corners.
+    struct Corner { double vin, duty; };
+    const double kVs = turnsRatios.at(0) * (worstVouts.at(0) + d.outputs[0].diodeDrop);
+    const std::vector<Corner> corners{{d.inputVoltageMin, kVs / d.inputVoltageMin},
+                                      {d.inputVoltageMax, kVs / d.inputVoltageMax}, {Vin, Dn}};
+    double VdsStress = 0.0, IclampPk = 0.0, IclampRms = 0.0, VsnStress = 0.0, Vsn2Stress = 0.0;
+    for (const Corner& c : corners) {
+        if (!(c.duty > 0.0 && c.duty < 1.0))
+            throw std::invalid_argument("Active clamp forward: at " + duty_pin::num(c.vin) + " V input the duty would be " +
+                                        duty_pin::num(c.duty) + "; the clamp needs 0 < D < 1. Lower the turns ratio.");
+        const double vc = c.vin / (1.0 - c.duty);              // clamp-capacitor voltage = Q1 / Sc blocking voltage
+        const double imHalf = 0.5 * c.vin * c.duty * T / Lm;   // magnetizing current extreme, Im/2
+        VdsStress  = std::max(VdsStress, vc);
+        IclampPk   = std::max(IclampPk, imHalf);
+        // Sc carries the magnetizing ramp +Im/2 -> -Im/2 over the off-time (1-D)T: full-period rms (Im/2)sqrt((1-D)/3).
+        IclampRms  = std::max(IclampRms, imHalf * std::sqrt((1.0 - c.duty) / 3.0));
+        VsnStress  = std::max(VsnStress, std::max(c.vin, vc - c.vin));   // Csn: switching node to ground
+        Vsn2Stress = std::max(Vsn2Stress, c.vin + vc);                    // Csn2: clamp node to ground
+    }
 
-    // --- semiconductor stresses (active-clamp forward) ---
-    // Both the main switch Q1 and the clamp switch Sc sit across (Vin + Vclamp). Evaluated at the max-input
-    // corner: VdsStress = Vin_max + Vin_max*D/(1-D). RdsOn budgets use the TOTAL output power.
-    const double VresetMax = d.inputVoltageMax * Dn / (1.0 - Dn);
-    const double VdsStress = d.inputVoltageMax + VresetMax;
+    // RdsOn budgets use the TOTAL output power.
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
     const double maxRdsOnMain  = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IrmsPri * IrmsPri);
-    const double maxRdsOnClamp = (ImagRms > 0.0)
-        ? cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (ImagRms * ImagRms)
-        : maxRdsOnMain;
+    const double maxRdsOnClamp = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IclampRms * IclampRms);
     json mainSw = mosfet();
     mainSw["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOnMain, 125.0);
     json clampSw = mosfet();
-    clampSw["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, ImagPk, maxRdsOnClamp, 125.0);
+    clampSw["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IclampPk, maxRdsOnClamp, 125.0);
     // FET body diode (anti-parallel to the SR): a DEFERRED bodyDiode seed — the fill emits the FET's own
     // intrinsic diode, so the ngspice deck is unchanged, but the seed carries a SAS-valid designRequirements
     // (role bodyDiode) so the TAS validates. Ratings mirror the SR it shadows (blocks Vsec, carries ILout).
@@ -252,7 +267,7 @@ json build_acf_tas(const AcfDesign& d) {
 
     json cc; cc["capacitor"] = json::object();   // active-clamp capacitor
     cc["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.clampCapacitance;
-    cc["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 4;
+    cc["inputs"]["designRequirements"]["ratedVoltage"] = VdsStress / cfg::v_derate_capacitor(d.config);   // Vc max
 
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
@@ -262,10 +277,13 @@ json build_acf_tas(const AcfDesign& d) {
     // topology that shipped WITHOUT one, so at high Vin / light load the active-clamp node produces an
     // unresolvably fast dV/dt -> ngspice "timestep too small". A small node-to-gnd cap tames it. Both strip
     // together for a real-fidelity deck (replaced by the switch's Coss).
-    json snb; snb["capacitor"] = json::object();
-    snb["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
-    snb["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 4;
-    cfg::mark_numerical_aid(snb);   // dV/dt convergence aid — explicitly tagged for the real-fidelity strip (ABT #96)
+    // Each is rated for its own node's swing (Csn: max(Vin, Vc - Vin); Csn2: Vin + Vc).
+    auto nodeSnubber = [&](double stress) {
+        json snb; snb["capacitor"] = json::object();
+        snb["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
+        snb["inputs"]["designRequirements"]["ratedVoltage"] = stress / cfg::v_derate_capacitor(d.config);
+        cfg::mark_numerical_aid(snb);   // dV/dt convergence aid — explicitly tagged for the real-fidelity strip (ABT #96)
+        return snb; };
 
     // Active-clamp forward cell: main switch Q1 (vin->sw), transformer (sw->gnd primary), the clamp leg
     // (Sc: vin->clamp_node, Cc: clamp_node->sw), and per-output synchronous forward output (SRfwd_i + SRfw_i
@@ -276,7 +294,7 @@ json build_acf_tas(const AcfDesign& d) {
     // Both primary FETs carry their body diodes (DQ1: sw_node -> vin, DSc: vin -> clamp_node), as the SRs do:
     // in the dead times the primary current commutates into them instead of only slewing the node snubbers.
     std::vector<json> comps{comp("Q1", mainSw), comp("Sc", clampSw), comp("Cc", cc), comp("T1", xfmr),
-                            comp("DQ1", bodyDio(VdsStress, IpkPri)), comp("DSc", bodyDio(VdsStress, ImagPk))};
+                            comp("DQ1", bodyDio(VdsStress, IpkPri)), comp("DSc", bodyDio(VdsStress, IclampPk))};
     std::vector<json> cports{port("vin"), port("gnd"), port("sgnd"), port("vout"), port("gate_main"), port("gate_clamp")};
     std::vector<json> conns;
     conns.push_back(conn("vin_net",  {pin("Q1", "drain"), pin("DQ1", "cathode"), pin("Sc", "source"), pin("DSc", "anode"),
@@ -365,8 +383,8 @@ json build_acf_tas(const AcfDesign& d) {
         gateMainEps.push_back(pin(srfwdN.c_str(), "gate"));
         gateClampEps.push_back(pin(srfwN.c_str(), "gate"));
     }
-    comps.push_back(comp("Csn", snb));
-    comps.push_back(comp("Csn2", snb));
+    comps.push_back(comp("Csn", nodeSnubber(VsnStress)));
+    comps.push_back(comp("Csn2", nodeSnubber(Vsn2Stress)));
     gndEps.push_back(pin("Csn", "2"));
     gndEps.push_back(pin("Csn2", "2"));
     gndEps.push_back(prt("gnd"));

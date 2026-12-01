@@ -4,7 +4,8 @@
 // transformer reset is done by an ACTIVE CLAMP (auxiliary switch + clamp capacitor) instead of a
 // third demagnetizing winding. Main switch Q1 (vin->sw) drives a 2-winding transformer; the clamp
 // switch Sc (vin->clamp_node) + clamp cap Cc (clamp_node->sw) recycle the magnetizing energy during
-// the OFF interval (V_clamp = D*Vin/(1-D)). Secondary is a forward output stage (forward diode +
+// the OFF interval: Cc charges to Vin/(1-D), the voltage Q1 and Sc each block, and the primary is reset at
+// D*Vin/(1-D). Secondary is a forward output stage (forward diode +
 // freewheel diode + Lout + Cout). Port of MKF ActiveClampForward.
 //
 // Gain Vo = D*Vin/n (forward), single output diode -> like the forward, no diode compensation needed
