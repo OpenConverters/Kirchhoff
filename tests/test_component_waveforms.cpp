@@ -214,3 +214,136 @@ TEST_CASE("component_waveforms exposes the converter's own rails, not just its p
         CHECK(std::fabs(iSum / 128.0) == Catch::Approx(5).margin(2));   // 60 W / 12 V
     }
 }
+
+// ── Live-schematic signals (ABT #2724) ─────────────────────────────────────────────────────────────
+// The schematic block carries every pin's node, every node's voltage and every winding's current. The
+// strongest check of the sign conventions the web view relies on (switch drain->source, diode
+// anode->cathode, R/C pin 1->2, winding start->end) is Kirchhoff's current law itself: at every node
+// whose attached pins ALL have a known current, the currents drawn into those pins must sum to zero at
+// every sample. A wrong sign on any device kind breaks it at the first node that device touches.
+namespace {
+struct KclReport { int closedNodes = 0; double worst = 0.0; double scale = 0.0; std::string where; };  // worst = |sum| / sum|terms|
+
+KclReport kcl_closure(const json& tas, const json& j) {
+    const json& sch = j.at("schematic");
+    // per current key: pin -> sign of the device current drawn INTO that pin, and the samples
+    std::map<std::string, std::vector<double>> cur;
+    std::map<std::string, std::map<std::string, double>> pinSign;
+    for (const auto& c : j.at("components")) {
+        const std::string ref = c.at("ref"), kind = c.at("kind");
+        std::vector<double> d;
+        for (const auto& x : c.at("current").at("waveform").at("data")) d.push_back(x.get<double>());
+        cur[ref] = d;
+        if (kind == "mosfet") pinSign[ref] = {{"drain", 1.0}, {"source", -1.0}};
+        else if (kind == "diode") pinSign[ref] = {{"anode", 1.0}, {"cathode", -1.0}};
+        else pinSign[ref] = {{"1", 1.0}, {"2", -1.0}};
+    }
+    for (const auto& w : sch.at("windings")) {
+        const std::string key = w.at("ref").get<std::string>() + "#" + w.at("start").get<std::string>();
+        std::vector<double> d;
+        for (const auto& x : w.at("current")) d.push_back(x.get<double>());
+        cur[key] = d;
+        pinSign[key] = {{w.at("start").get<std::string>(), 1.0}, {w.at("end").get<std::string>(), -1.0}};
+    }
+    // node -> the (current key, sign) of every pin on it; a pin with no known current opens the node
+    std::map<std::string, std::vector<std::pair<std::string, double>>> at;
+    std::set<std::string> open;
+    for (const auto& [rp, nodeJ] : sch.at("pins").items()) {
+        const std::string node = nodeJ.get<std::string>();
+        const std::string ref = rp.substr(0, rp.find('|')), pin = rp.substr(rp.find('|') + 1);
+        if (pin == "gate") continue;   // control terminal of an ideal switch: carries no current
+        bool found = false;
+        for (const auto& [key, signs] : pinSign) {
+            if (key != ref && key.rfind(ref + "#", 0) != 0) continue;
+            auto s = signs.find(pin);
+            if (s == signs.end()) continue;
+            at[node].push_back({key, s->second});
+            found = true;
+        }
+        if (!found) open.insert(node);
+    }
+    // external ports (source, loads) inject currents no pin shows
+    for (const auto& ic : tas.at("topology").value("interStageConnections", json::array()))
+        if (ic.value("kind", std::string{}) == "externalPort") {
+            std::string n = ic.at("name").get<std::string>();
+            for (char& ch : n) ch = (char)std::tolower((unsigned char)ch);
+            open.insert(n);
+        }
+    open.insert("0");
+    KclReport rep;
+    for (const auto& [k, v] : cur) for (double x : v) rep.scale = std::max(rep.scale, std::abs(x));
+    for (const auto& [node, terms] : at) {
+        if (open.count(node) || terms.size() < 2) continue;
+        ++rep.closedNodes;
+        for (size_t i = 0; i < 128; ++i) {
+            // Residual relative to the current flowing through the node at that instant. ngspice reports a
+            // diode's current from its junction law at the converged voltage, so a conducting rectifier
+            // closes KCL only to a few percent (4 % measured on the LLC secondary); a wrong sign on any
+            // term gives a residual of the order of the whole node current (ratio near 1).
+            double sum = 0.0, through = 0.0;
+            for (const auto& [key, sign] : terms) { sum += sign * cur.at(key).at(i); through += std::abs(cur.at(key).at(i)); }
+            if (through < 0.02 * rep.scale) continue;   // a node idling between edges says nothing
+            const double ratio = std::abs(sum) / through;
+            if (ratio > rep.worst) {
+                rep.worst = ratio;
+                rep.where = node + " @sample " + std::to_string(i) + ":";
+                for (const auto& [key, sign] : terms) rep.where += " " + key + "=" + std::to_string(sign * cur.at(key).at(i));
+            }
+        }
+    }
+    return rep;
+}
+}  // namespace
+
+TEST_CASE("component_waveforms carries node voltages and winding currents for a live schematic",
+          "[components][schematic]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice — skipped"); return; }
+    json tas = Kirchhoff::build_buck_tas(Kirchhoff::design_buck(spec_for(48, 12, 60, 100000)));
+    const json j = json::parse(Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})"));
+    REQUIRE(j.contains("schematic"));
+    const json& sch = j.at("schematic");
+    REQUIRE(sch.at("time").size() == 128);
+    REQUIRE(sch.at("pins").contains("Q1|drain"));
+    REQUIRE(sch.at("pins").contains("Q1|source"));
+    // every node a pin sits on is a vector of the run (an ideal deck saves them all), ground included
+    for (const auto& [rp, node] : sch.at("pins").items()) {
+        INFO(rp << " -> " << node);
+        CHECK(sch.at("nodes").contains(node.get<std::string>()));
+    }
+    // the input port is the node the high-side switch's drain sits on
+    std::string inNode;
+    for (const auto& p : sch.at("ports")) if (p.at("direction") == "input" && p.at("node") != "0") inNode = p.at("node");
+    CHECK(inNode == sch.at("pins").at("Q1|drain").get<std::string>());
+    // the switch node swings between ~0 and ~Vin
+    const std::string sw = sch.at("pins").at("Q1|source");
+    double mn = 1e30, mx = -1e30;
+    for (const auto& x : sch.at("nodes").at(sw)) { mn = std::min(mn, x.get<double>()); mx = std::max(mx, x.get<double>()); }
+    CHECK(mx == Catch::Approx(48).margin(4));
+    CHECK(mn < 2.0);
+    // the inductor's winding current is there, and its mean is the 5 A load current (60 W / 12 V)
+    REQUIRE(sch.at("windings").size() == 1);
+    double sum = 0;
+    for (const auto& x : sch.at("windings").at(0).at("current")) sum += x.get<double>();
+    CHECK(std::abs(sum / 128.0) == Catch::Approx(5).margin(1));
+
+    const KclReport k = kcl_closure(tas, j);
+    INFO("closed nodes " << k.closedNodes << ", worst residual " << k.worst << " of the node current at " << k.where
+         << ", largest current " << k.scale << " A");
+    CHECK(k.closedNodes >= 1);
+    CHECK(k.worst < 0.1);
+}
+
+TEST_CASE("live-schematic signals close KCL on a transformer converter", "[components][schematic]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice — skipped"); return; }
+    json tas = Kirchhoff::build_llc_tas(Kirchhoff::design_llc(spec_for(400, 12, 240, 100000, 0.9, 40)));
+    const json j = json::parse(Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})"));
+    const json& sch = j.at("schematic");
+    // the transformer reports its primary and secondaries, the resonant inductor its one winding
+    INFO("windings: " << sch.at("windings").dump().substr(0, 400));
+    CHECK(sch.at("windings").size() >= 3);
+    const KclReport k = kcl_closure(tas, j);
+    INFO("closed nodes " << k.closedNodes << ", worst residual " << k.worst << " of the node current at " << k.where
+         << ", largest current " << k.scale << " A");
+    CHECK(k.closedNodes >= 3);
+    CHECK(k.worst < 0.1);
+}

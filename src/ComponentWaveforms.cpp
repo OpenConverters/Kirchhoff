@@ -195,6 +195,80 @@ Window resolve_window(const json& tas, const json& spec, const NgspiceRunResult&
     return w;
 }
 
+// ── Live-schematic signals (ABT #2724) ─────────────────────────────────────────────────────────────
+// What a schematic animated from this run needs beyond the per-component overlays: the voltage of every
+// NODE a component pin sits on (the wire colours) and the current of every magnetic winding (which the
+// component loop above leaves out). Read from the same run and the same window as everything else:
+//   pins:     { "<ref>|<pin>": "<ngspice node>" } for every component pin of every stage brick, through
+//             the shared node resolver (node_of_pin), so the names are the deck's own.
+//   nodes:    { "<ngspice node>": [samples] } for each of those nodes that IS a vector of the run; ground
+//             ("0") is identically zero. A node with no vector is absent, never zero-filled.
+//   windings: [{ ref, stage, start, end, current:[samples] }] per magnetic winding whose inductor branch
+//             (L<ref>_pri / L<ref>_sec<i>, or the 0 V sense source VL<ref>_<w>_sense of an MKF-model
+//             magnetic) is in the run, in the deck's convention: positive INTO the start pin. A winding
+//             with no branch vector is absent.
+//   ports:    [{ name, direction, node }] per external port of the topology.
+//   time:     the shared grid [s, from the window start].
+json schematic_signals(const json& tas, const NgspiceRunResult& r, double tBeg, double period) {
+    const json& topo = tas.at("topology");
+    const InterStage is = read_inter_stage(topo);
+    json pins = json::object();
+    json nodes = json::object();
+    json windings = json::array();
+    auto sampled = [&](const std::vector<double>& v) { return resample_period(r.time, v, tBeg, period).get_data(); };
+    for (const auto& stage : topo.at("stages")) {
+        if (!stage.contains("circuit") || !stage.at("circuit").is_object()) continue;
+        const json& brick = stage.at("circuit");
+        if (!brick.contains("components") || !brick.contains("connections")) continue;
+        const std::string sname = stage.at("name").get<std::string>();
+        const std::string inst = "x" + lower(sanitize(sname));
+        const BrickNets bn = read_brick_nets(brick);
+        for (const auto& [key, net] : bn.pinNet) {
+            const std::string node = node_of_pin(sname, key.first, key.second, bn, is);
+            if (node.empty()) continue;
+            pins[key.first + "|" + key.second] = node;
+            if (nodes.contains(node)) continue;
+            bool ok = false;
+            const std::vector<double> v = node_voltage(node, r, ok);
+            if (ok) nodes[node] = sampled(v);
+        }
+        for (const auto& comp : brick.at("components")) {
+            if (!comp.contains("data") || !comp.at("data").is_object() || !comp.at("data").contains("magnetic")) continue;
+            const std::string ref = comp.value("name", std::string{});
+            // windings present in the brick: the primary, then secondary<i> while its start pin is wired
+            for (int w = 0;; ++w) {
+                const std::string start = w == 0 ? "primary_start" : "secondary" + std::to_string(w) + "_start";
+                const std::string end   = w == 0 ? "primary_end"   : "secondary" + std::to_string(w) + "_end";
+                if (!bn.pinNet.count({ref, start}) && !bn.pinNet.count({ref, end})) break;
+                const std::string suffix = w == 0 ? std::string("pri") : "sec" + std::to_string(w);
+                const std::string dev = lower(sanitize(ref)) + "_" + suffix;
+                // exact vector names: the ideal inductor l.<inst>.l<dev>#branch, or the sense source
+                // v.<inst>.vl<dev>_sense#branch of a magnetic emitted as an MKF subcircuit
+                const std::vector<double>* cur = nullptr;
+                for (const std::string k : {"l." + inst + ".l" + dev + "#branch", "v." + inst + ".vl" + dev + "_sense#branch"}) {
+                    auto it = r.vectors.find(k);
+                    if (it != r.vectors.end()) { cur = &it->second; break; }
+                }
+                if (!cur) continue;
+                windings.push_back(json{{"ref", ref}, {"stage", sname}, {"start", start}, {"end", end},
+                                        {"current", sampled(*cur)}});
+            }
+        }
+    }
+    // The converter's external ports and the node each one is (the source drives the input port, a load
+    // hangs on each output port), named by the same resolver as the pins.
+    json ports = json::array();
+    for (const auto& ic : topo.value("interStageConnections", json::array())) {
+        if (ic.value("kind", std::string{}) != "externalPort") continue;
+        const std::string name = ic.at("name").get<std::string>();
+        ports.push_back(json{{"name", name}, {"direction", ic.value("direction", std::string{})},
+                             {"node", lower(is.group_node(name))}});
+    }
+    const MAS::Waveform g = resample_period(r.time, r.time, tBeg, period);
+    return json{{"time", *g.get_time()}, {"pins", std::move(pins)}, {"nodes", std::move(nodes)},
+                {"windings", std::move(windings)}, {"ports", std::move(ports)}};
+}
+
 double switching_frequency(const json& tas) {
     const json& dr = tas.at("inputs").at("designRequirements");
     if (dr.contains("switchingFrequency"))
@@ -378,6 +452,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
     if (!outV.empty()) out["outputVoltages"] = std::move(outV);
     if (!outI.empty()) out["outputCurrents"] = std::move(outI);
 
+    out["schematic"] = schematic_signals(tas, r, tBeg, period);
     return out;
 }
 
