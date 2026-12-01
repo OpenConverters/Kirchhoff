@@ -21,10 +21,13 @@
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 #include "ComponentRequirements.hpp"
+#include "waveform_gate.hpp"
 
 using nlohmann::json;
 using Catch::Matchers::WithinRel;
 using Catch::Matchers::WithinAbs;
+
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -53,34 +56,6 @@ const json& connection_with_port(const json& brick, const std::string& port) {
 
 std::string num(double v) { std::ostringstream o; o.precision(10); o << v; return o.str(); }
 
-std::vector<double> resample(const std::vector<double>& time, const std::vector<double>& val,
-                             double tBeg, double period, int N) {
-    std::vector<double> out(N, 0.0);
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        const double t = tBeg + period * k / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        const double f = (time[j + 1] > time[j]) ? (t - time[j]) / (time[j + 1] - time[j]) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-double phase_invariant_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = static_cast<int>(b.size());
-    double ss = 0;
-    for (double x : b) ss += x * x;
-    const double rmsB = std::sqrt(ss / N);
-    double best = std::numeric_limits<double>::infinity();
-    for (int s = 0; s < N; ++s) {
-        double acc = 0;
-        for (int k = 0; k < N; ++k) { const double d = a[(k + s) % N] - b[k]; acc += d * d; }
-        best = std::min(best, std::sqrt(acc / N) / rmsB);
-    }
-    return best;
-}
-
 double mean(const std::vector<double>& v) { double m = 0; for (double x : v) m += x; return m / v.size(); }
 
 // Circular lag (in samples) that best aligns b onto a.
@@ -99,6 +74,7 @@ int best_lag(const std::vector<double>& a, const std::vector<double>& b) {
 struct Sim {
     double vout, voutPkPk;
     std::vector<std::vector<double>> phaseCurrents;   // last period, per phase, resampled
+    wc::Trace phase1;                                  // phase 1's current as ngspice computed it (whole run)
 };
 
 Sim simulate(const json& tas, int N, double fsw, const std::string& inductorBase) {
@@ -135,7 +111,9 @@ Sim simulate(const json& tas, int N, double fsw, const std::string& inductorBase
             if (kv.first.find(want) != std::string::npos && kv.first.find("#branch") != std::string::npos) key = kv.first;
         INFO("no branch-current vector for " << want);
         REQUIRE(!key.empty());
-        s.phaseCurrents.push_back(resample(r.time, r.vectors.at(key), tstop - period, period, 400));
+        const wc::Trace trace{r.time, r.vectors.at(key)};
+        s.phaseCurrents.push_back(wc::resample_uniform(trace, tstop - period, period, 400));
+        if (k == 1) s.phase1 = trace;
     }
     return s;
 }
@@ -232,7 +210,11 @@ TEST_CASE("interleaved buck/boost in ngspice: equal sharing, T/N stagger, per-ph
                 ? Kirchhoff::analytical::analytical_boost(c.vin, c.vout, iPhase, c.fsw, L, vd, 1.0)
                 : Kirchhoff::analytical::analytical_buck(c.vin, c.vout, iPhase, c.fsw, L, vd, 1.0);
             const auto [t, i] = Kirchhoff::analytical::winding_current_samples(op, 0, 1.0 / c.fsw);
-            const double nrmse = phase_invariant_nrmse(resample(t, i, 0.0, 1.0 / c.fsw, 400), s.phaseCurrents[0]);
+            // The solver's MAS waveform holds one period WITHOUT its closing sample (the last at T·(N−1)/N); close it
+            // at T with its first value (periodic) rather than hold the last sample past it.
+            const wc::Trace anTrace = wc::close_period(wc::Trace{t, i}, 1.0 / c.fsw);
+            const double nrmse = wc::phase_invariant_nrmse(wc::resample_uniform(anTrace, 0.0, 1.0 / c.fsw, 400),
+                                                           s.phaseCurrents[0], wc::NrmseNormalisation::REFERENCE_RMS);
             std::cerr << "    phase-1 NRMSE vs analytical = " << nrmse << "\n";
             // The single-phase boost already scores 0.032 here (measured 2026-10-03: the solver's own
             // residual against its deck, not an interleaving effect), so the bound is 0.04, and what this
@@ -245,6 +227,12 @@ TEST_CASE("interleaved buck/boost in ngspice: equal sharing, T/N stagger, per-ph
             }
             // Cout was sized for 1 % of Vout from the summed currents; allow the ESR-free sim 50 % margin.
             CHECK(s.voutPkPk < 1.5 * 0.01 * c.vout);
+            // Edge-aware (ABT #2721): phase 1's last whole period against the single-phase solver, cut at every
+            // gate edge of the TAS drive (all phases); per window the charge and the level just before the next edge.
+            const double T = 1.0 / c.fsw;
+            const auto edge = wavegate::edge_gate(c.name, wc::last_whole_period(s.phase1, T), anTrace,
+                                                  wavegate::pwm_corners(tas, T), T);
+            CHECK(edge.verdict == wc::Verdict::PASS);
         }
     }
 }

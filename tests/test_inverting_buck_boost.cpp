@@ -17,10 +17,13 @@
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "waveform_gate.hpp"
 
 using nlohmann::json;
 using Catch::Matchers::WithinRel;
 using Catch::Matchers::WithinAbs;
+
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -37,39 +40,12 @@ json spec(double vin, double vout, double power, double fsw, json config = json:
 
 std::string num(double v) { std::ostringstream o; o.precision(10); o << v; return o.str(); }
 
-std::vector<double> resample(const std::vector<double>& time, const std::vector<double>& val,
-                             double tBeg, double period, int N) {
-    std::vector<double> out(N, 0.0);
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        const double t = tBeg + period * k / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        const double f = (time[j + 1] > time[j]) ? (t - time[j]) / (time[j + 1] - time[j]) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-double phase_invariant_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = static_cast<int>(b.size());
-    double ss = 0;
-    for (double x : b) ss += x * x;
-    const double rmsB = std::sqrt(ss / N);
-    double best = std::numeric_limits<double>::infinity();
-    for (int s = 0; s < N; ++s) {
-        double acc = 0;
-        for (int k = 0; k < N; ++k) { const double d = a[(k + s) % N] - b[k]; acc += d * d; }
-        best = std::min(best, std::sqrt(acc / N) / rmsB);
-    }
-    return best;
-}
-
-struct SimResult { double vout; double nrmse; double simPeak; double anPeak; double simPP; double anPP; };
+struct SimResult { double vout; double nrmse; double simPeak; double anPeak; double simPP; double anPP;
+                   wc::EdgeAwareResult edge; };
 
 // Simulate the design's own deck to steady state; compare the L1 current over the last period with the
 // analytical waveform at the deck's operating point, and average the output rail.
-SimResult simulate(const Kirchhoff::InvertingBuckBoostDesign& d) {
+SimResult simulate(const Kirchhoff::InvertingBuckBoostDesign& d, const std::string& label) {
     const json tas = Kirchhoff::build_inverting_buck_boost_tas(d);
     PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
     std::string deck = Kirchhoff::tas_to_ngspice(tas, ideal);
@@ -104,8 +80,11 @@ SimResult simulate(const Kirchhoff::InvertingBuckBoostDesign& d) {
     else for (size_t i = 0; i < aVal.size(); ++i) aTime.push_back(period * i / (aVal.size() - 1));
 
     const int N = 400;
-    const std::vector<double> a = resample(aTime, aVal, 0.0, period, N);
-    std::vector<double> s = resample(r.time, r.vectors.at(key), tstop - period, period, N);
+    // The solver's MAS waveform holds one period WITHOUT its closing sample (the last at T·(N−1)/N); close it
+    // at T with its first value (periodic) rather than hold the last sample past it.
+    const wc::Trace anTrace = wc::close_period(wc::Trace{aTime, aVal}, period), simTrace{r.time, r.vectors.at(key)};
+    const std::vector<double> a = wc::resample_uniform(anTrace, 0.0, period, N);
+    std::vector<double> s = wc::resample_uniform(simTrace, tstop - period, period, N);
     // The deck's branch current runs primary_start -> primary_end (sw -> gnd), the analytical winding
     // reference; a sign flip would be a wiring error, so it is NOT folded away here.
     auto mean = [](const std::vector<double>& v) { double m = 0; for (double x : v) m += x; return m / v.size(); };
@@ -113,8 +92,12 @@ SimResult simulate(const Kirchhoff::InvertingBuckBoostDesign& d) {
               << *std::max_element(s.begin(), s.end()) << "  analytical " << *std::min_element(a.begin(), a.end())
               << "/" << mean(a) << "/" << *std::max_element(a.begin(), a.end()) << "\n";
     auto pp = [](const std::vector<double>& v) { return *std::max_element(v.begin(), v.end()) - *std::min_element(v.begin(), v.end()); };
-    return {*vo, phase_invariant_nrmse(a, s), *std::max_element(s.begin(), s.end()),
-            *std::max_element(a.begin(), a.end()), pp(s), pp(a)};
+    // Edge-aware (ABT #2721): the deck's last whole period against the solver's, cut at the TAS gate edges (Q1,
+    // and Q2 with its dead times when synchronous); per window the volt-second/charge and the settled level.
+    const wc::EdgeAwareResult edge = wavegate::edge_gate(label, wc::last_whole_period(simTrace, period), anTrace,
+                                                         wavegate::pwm_corners(tas, period), period);
+    return {*vo, wc::phase_invariant_nrmse(a, s, wc::NrmseNormalisation::REFERENCE_RMS), *std::max_element(s.begin(), s.end()),
+            *std::max_element(a.begin(), a.end()), pp(s), pp(a), edge};
 }
 
 } // namespace
@@ -176,7 +159,7 @@ TEST_CASE("inverting buck-boost: ngspice regulates to -|Vo| and matches the anal
                           Case{"dcm", {{"mode", "dcm"}}, 0.03}}) {
         DYNAMIC_SECTION(c.name) {
             const auto d = Kirchhoff::design_inverting_buck_boost(spec(24, -12, 24, 200e3, c.config, 1.0));
-            const SimResult s = simulate(d);
+            const SimResult s = simulate(d, c.name);
             std::cerr << "[ibb " << c.name << "] Vout=" << s.vout << " NRMSE=" << s.nrmse
                       << " Ipk sim/an=" << s.simPeak << "/" << s.anPeak << "\n";
             CHECK(s.vout < 0);
@@ -185,6 +168,7 @@ TEST_CASE("inverting buck-boost: ngspice regulates to -|Vo| and matches the anal
             // The NRMSE is normalised by an RMS that CCM's DC dominates, so a wrong slope barely moves it;
             // the ripple itself is compared directly.
             CHECK_THAT(s.simPP, WithinRel(s.anPP, 0.05));
+            CHECK(s.edge.verdict == wc::Verdict::PASS);
         }
     }
 }

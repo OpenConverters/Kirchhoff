@@ -23,6 +23,7 @@
 #include "Kirchhoff.hpp"
 #include "ConverterAnalytical.hpp"
 #include "KirchhoffApi.hpp"
+#include "waveform_gate.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,7 @@
 #include <vector>
 
 using json = nlohmann::json;
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -48,39 +50,16 @@ json spec_for(double vin, double vout, double power, double fsw, double eta = 1.
     return s;
 }
 
-// resample a settled-last-period ngspice signal onto N uniform points
-std::vector<double> settled(const std::vector<double>& t, const std::vector<double>& v, double period, int N) {
-    std::vector<double> out(N, 0.0);
-    if (t.size() < 2) return out;
-    double te = t.back(), tb = te - period; size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        double tt = tb + period * k / N;
-        while (j + 1 < t.size() && t[j + 1] < tt) ++j;
-        if (j + 1 >= t.size()) { out[k] = v.back(); continue; }
-        double f = (t[j + 1] - t[j] > 0) ? (tt - t[j]) / (t[j + 1] - t[j]) : 0.0;
-        out[k] = v[j] + f * (v[j + 1] - v[j]);
-    }
-    return out;
-}
-
-double phase_inv_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = (int)b.size();
-    double sq = 0; for (double x : b) sq += x * x; double rb = std::sqrt(sq / N); if (rb < 1e-12) rb = 1;
-    double best = 1e18;
-    for (int s = 0; s < N; ++s) { double q = 0; for (int k = 0; k < N; ++k) { double d = a[(k + s) % N] - b[k]; q += d * d; } best = std::min(best, std::sqrt(q / N) / rb); }
-    return best;
-}
-
 double analytical_tank_rms(const MAS::OperatingPoint& op) {
     return *op.get_excitations_per_winding()[0].get_current()->get_processed()->get_rms();
 }
 
 // One measured grid point.
-struct Pt { double fratio, loadfac, vout, iout, nrmse, aPk, sPk; };
+struct Pt { double fratio, loadfac, vout, iout, nrmse, aPk, sPk; wc::PeriodicComparison periodic; };
 
 // Sweep a resonant topology over freq x load and return the grid. `makeDeckAndAnalytical` closes over the
-// topology-specific design/build/analytical calls; it returns (nrmse, aPk, sPk, vout, iout, tankRms) for a
-// given (drive-frequency, load-resistance-scale).
+// topology-specific design/build/analytical calls; it returns (nrmse, aPk, sPk, vout, iout, tankRms) and the
+// periodic steady-state comparison of the tank current for a given (drive-frequency, load-resistance-scale).
 template <class F>
 std::vector<Pt> sweep(const char* name, double fr, const std::vector<double>& fratios,
                       const std::vector<double>& loadfacs, F eval, std::vector<double>& tankRmsByLoadAtFr) {
@@ -90,9 +69,10 @@ std::vector<Pt> sweep(const char* name, double fr, const std::vector<double>& fr
     for (double fra : fratios) {
         for (double lf : loadfacs) {
             double nrmse, aPk, sPk, vout, iout, trms;
-            bool ok = eval(fra * fr, lf, nrmse, aPk, sPk, vout, iout, trms);
+            wc::PeriodicComparison periodic{};
+            bool ok = eval(fra * fr, lf, nrmse, aPk, sPk, vout, iout, trms, periodic);
             if (!ok) { std::cerr << "  (sim failed at f/fr=" << fra << " load=" << lf << ")\n"; continue; }
-            grid.push_back({fra, lf, vout, iout, nrmse, aPk, sPk});
+            grid.push_back({fra, lf, vout, iout, nrmse, aPk, sPk, periodic});
             std::cerr << "  " << std::fixed << std::setprecision(2) << fra << "   " << (int)(100 * lf)
                       << "    " << std::setprecision(2) << vout << "   " << iout << "   "
                       << std::setprecision(4) << nrmse << "    " << std::setprecision(2) << aPk << "   " << sPk << "\n";
@@ -111,7 +91,8 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
     const double fr = d.resonantFrequency, baseRload = d.outputVoltage / (d.outputPower / d.outputVoltage);
     std::vector<double> tankAtFr;
     auto grid = sweep("LLC", fr, {0.85, 0.95, 1.0, 1.10}, {1.0, 0.5}, [&](double fdrive, double lf,
-                       double& nrmse, double& aPk, double& sPk, double& vout, double& iout, double& trms) {
+                       double& nrmse, double& aPk, double& sPk, double& vout, double& iout, double& trms,
+                       wc::PeriodicComparison& periodic) {
         // The deck drives at operatingFrequency (ABT #1503); switchingFrequency is only the request.
         auto dd = d; dd.switchingFrequency = fdrive; dd.operatingFrequency = fdrive;
         std::string deck = Kirchhoff::tas_to_ngspice(Kirchhoff::build_llc_tas(dd), ideal);
@@ -128,11 +109,16 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
                      0.5, Kirchhoff::analytical::SrcRectifier::CENTER_TAPPED);
         trms = analytical_tank_rms(op);
         const auto& wf = op.get_excitations_per_winding()[0].get_current()->get_waveform();
-        std::vector<double> aVal = wf->get_data(); int N = 256;
-        std::vector<double> aTime(aVal.size()); for (size_t i = 0; i < aVal.size(); ++i) aTime[i] = T * i / (aVal.size() - 1);
-        std::vector<double> aRes(N); { size_t j = 0; for (int k = 0; k < N; ++k) { double tt = T * k / N; while (j + 1 < aTime.size() && aTime[j + 1] < tt) ++j; double f = (aTime[j + 1] - aTime[j] > 0) ? (tt - aTime[j]) / (aTime[j + 1] - aTime[j]) : 0; aRes[k] = aVal[j] + f * (aVal[j + 1] - aVal[j]); } }
-        auto sRes = settled(r.time, r.vectors.at("l.xllccell.llr_pri#branch"), T, N);
-        nrmse = phase_inv_nrmse(aRes, sRes);
+        std::vector<double> aVal = wf->get_data(); const std::size_t N = 256;
+        std::vector<double> aTime(aVal.size());
+        for (size_t i = 0; i < aVal.size(); ++i) aTime[i] = T * static_cast<double>(i) / static_cast<double>(aVal.size() - 1);
+        const wc::Trace aTrace{aTime, aVal};
+        std::vector<double> aRes = wc::resample_uniform(aTrace, 0.0, T, N);
+        const wc::Trace sTrace{r.time, r.vectors.at("l.xllccell.llr_pri#branch")};
+        auto sRes = wc::resample_uniform(sTrace, r.time.back() - T, T, N);
+        nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
+        std::ostringstream lbl; lbl << "LLC f/fr=" << fdrive / fr << " load=" << lf;
+        periodic = wavegate::periodic_gate(lbl.str(), sTrace, aTrace, T, 10, false);
         aPk = *std::max_element(aRes.begin(), aRes.end()); sPk = *std::max_element(sRes.begin(), sRes.end());
         return true;
     }, tankAtFr);
@@ -148,6 +134,14 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
     // analytical solver cannot beat (see docs/RESONANT_ACCURACY_PLAN.md). Catches a regression, not the
     // abandoned < 0.10 TDA target.
     CHECK(worst < 0.40);
+    // Periodic steady state (ABT #2721) at every grid point, next to the NRMSE regression guard: the deck's last 10
+    // periods against the solver's period tiled, by period, mean, RMS and 2 % / 98 % levels (1 % of the deck's
+    // peak-to-peak). Phase-free, so the tank's phase against the drive neither helps nor hurts it.
+    for (const auto& p : grid) {
+        INFO("f/fr " << p.fratio << " load " << p.loadfac << ": rms err " << p.periodic.rmsError << " q02 "
+             << p.periodic.quantile02Error << " q98 " << p.periodic.quantile98Error << " mean " << p.periodic.meanError);
+        CHECK(p.periodic.verdict == wc::Verdict::PASS);
+    }
 }
 
 // Shared body for the two-sided (CLLC/CLLLC) FB solvers across the freq x load grid.
@@ -158,7 +152,8 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
     const double fr = d.resonantFrequency, baseRload = d.outputVoltage / (d.outputPower / d.outputVoltage);
     std::vector<double> tankAtFr;
     auto grid = sweep(name, fr, {0.85, 0.95, 1.0, 1.10}, {1.0, 0.5}, [&](double fdrive, double lf,
-                       double& nrmse, double& aPk, double& sPk, double& vout, double& iout, double& trms) {
+                       double& nrmse, double& aPk, double& sPk, double& vout, double& iout, double& trms,
+                       wc::PeriodicComparison& periodic) {
         // The deck drives at operatingFrequency (ABT #1503); switchingFrequency is only the request.
         auto dd = d; dd.switchingFrequency = fdrive; dd.operatingFrequency = fdrive;
         std::string deck = Kirchhoff::tas_to_ngspice(buildTas(dd), ideal);
@@ -173,12 +168,17 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
         auto op = analyticalFn(dd, vout, iout, fdrive);
         trms = analytical_tank_rms(op);
         const auto& wf = op.get_excitations_per_winding()[0].get_current()->get_waveform();
-        std::vector<double> aVal = wf->get_data(); int N = 256;
-        std::vector<double> aTime(aVal.size()); for (size_t i = 0; i < aVal.size(); ++i) aTime[i] = T * i / (aVal.size() - 1);
-        std::vector<double> aRes(N); { size_t j = 0; for (int k = 0; k < N; ++k) { double tt = T * k / N; while (j + 1 < aTime.size() && aTime[j + 1] < tt) ++j; double f = (aTime[j + 1] - aTime[j] > 0) ? (tt - aTime[j]) / (aTime[j + 1] - aTime[j]) : 0; aRes[k] = aVal[j] + f * (aVal[j + 1] - aVal[j]); } }
+        std::vector<double> aVal = wf->get_data(); const std::size_t N = 256;
+        std::vector<double> aTime(aVal.size());
+        for (size_t i = 0; i < aVal.size(); ++i) aTime[i] = T * static_cast<double>(i) / static_cast<double>(aVal.size() - 1);
+        const wc::Trace aTrace{aTime, aVal};
+        std::vector<double> aRes = wc::resample_uniform(aTrace, 0.0, T, N);
         if (!r.vectors.count(tankVec)) return false;
-        auto sRes = settled(r.time, r.vectors.at(tankVec), T, N);
-        nrmse = phase_inv_nrmse(aRes, sRes);
+        const wc::Trace sTrace{r.time, r.vectors.at(tankVec)};
+        auto sRes = wc::resample_uniform(sTrace, r.time.back() - T, T, N);
+        nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
+        std::ostringstream lbl; lbl << name << " f/fr=" << fdrive / fr << " load=" << lf;
+        periodic = wavegate::periodic_gate(lbl.str(), sTrace, aTrace, T, 10, false);
         aPk = *std::max_element(aRes.begin(), aRes.end()); sPk = *std::max_element(sRes.begin(), sRes.end());
         return true;
     }, tankAtFr);
@@ -191,6 +191,14 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
     // a fast analytical solver cannot beat; see docs/RESONANT_ACCURACY_PLAN.md). This bound catches a
     // regression, it is NOT the (abandoned) < 0.10 corrected-TDA target.
     CHECK(worst < worstBound);
+    // Periodic steady state (ABT #2721) at every grid point, next to the NRMSE regression guard: the deck's last 10
+    // periods against the solver's period tiled, by period, mean, RMS and 2 % / 98 % levels (1 % of the deck's
+    // peak-to-peak). Phase-free, so the tank's phase against the drive neither helps nor hurts it.
+    for (const auto& p : grid) {
+        INFO("f/fr " << p.fratio << " load " << p.loadfac << ": rms err " << p.periodic.rmsError << " q02 "
+             << p.periodic.quantile02Error << " q98 " << p.periodic.quantile98Error << " mean " << p.periodic.meanError);
+        CHECK(p.periodic.verdict == wc::Verdict::PASS);
+    }
 }
 }  // namespace
 

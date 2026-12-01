@@ -19,9 +19,12 @@
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "waveform_gate.hpp"
 
 using nlohmann::json;
 using Catch::Matchers::WithinRel;
+
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -37,34 +40,6 @@ json spec(double vin, double vout, double power, double fsw, json config = json:
 }
 
 std::string num(double v) { std::ostringstream o; o.precision(10); o << v; return o.str(); }
-
-std::vector<double> resample(const std::vector<double>& time, const std::vector<double>& val,
-                             double tBeg, double period, int N) {
-    std::vector<double> out(N, 0.0);
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        const double t = tBeg + period * k / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        const double f = (time[j + 1] > time[j]) ? (t - time[j]) / (time[j + 1] - time[j]) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-double phase_invariant_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = static_cast<int>(b.size());
-    double ss = 0;
-    for (double x : b) ss += x * x;
-    const double rmsB = std::sqrt(ss / N);
-    double best = std::numeric_limits<double>::infinity();
-    for (int s = 0; s < N; ++s) {
-        double acc = 0;
-        for (int k = 0; k < N; ++k) { const double d = a[(k + s) % N] - b[k]; acc += d * d; }
-        best = std::min(best, std::sqrt(acc / N) / rmsB);
-    }
-    return best;
-}
 
 const std::vector<double>* find_vector(const Kirchhoff::NgspiceRunResult& r, std::vector<std::string> needles) {
     for (const auto& kv : r.vectors) {
@@ -208,11 +183,17 @@ TEST_CASE("hard-switched bridge in ngspice: Vout, primary current as solved, mid
                 c.vin, c.full ? 1.0 : 0.5, c.vout, io, d.turnsRatio, c.fsw, d.magnetizingInductance,
                 d.outputInductance, d.diodeDrop, solver_rect(r));
             const auto anSamples = Kirchhoff::analytical::winding_current_samples(op, 0, T);
-            const std::vector<double> sim = resample(res.time, *ip, tstop - T, T, 400);
-            const std::vector<double> an = resample(anSamples.first, anSamples.second, 0.0, T, 400);
+            // The solver's MAS waveform holds one period WITHOUT its closing sample (the last at T·(N−1)/N); close it
+            // at T with its first value (periodic) rather than hold the last sample past it.
+            const wc::Trace simTrace{res.time, *ip};
+            const wc::Trace anTrace = wc::close_period(wc::Trace{anSamples.first, anSamples.second}, T);
+            const std::vector<double> sim = wc::resample_uniform(simTrace, tstop - T, T, 400);
+            const std::vector<double> an = wc::resample_uniform(anTrace, 0.0, T, 400);
             // The deck's branch current enters the primary's start pin; the solver's is in the same dot reference.
-            const double nrmse = std::min(phase_invariant_nrmse(an, sim), [&] {
-                std::vector<double> neg(sim); for (double& x : neg) x = -x; return phase_invariant_nrmse(an, neg); }());
+            const double nrmsePos = wc::phase_invariant_nrmse(an, sim, wc::NrmseNormalisation::REFERENCE_RMS);
+            const double nrmseNeg = wc::phase_invariant_nrmse(an, wavegate::negated(sim),
+                                                              wc::NrmseNormalisation::REFERENCE_RMS);
+            const double nrmse = std::min(nrmsePos, nrmseNeg);
             const double pkSim = *std::max_element(sim.begin(), sim.end(), [](double a, double b) { return std::fabs(a) < std::fabs(b); });
             const double pkAn = *std::max_element(an.begin(), an.end());
             std::cerr << "[hsbridge " << label << "] n=" << d.turnsRatio << " D=" << d.dutyCycle << " Vout=" << *vo
@@ -239,5 +220,12 @@ TEST_CASE("hard-switched bridge in ngspice: Vout, primary current as solved, mid
                 std::cerr << "    midpoint " << *vmid << " V\n";
                 CHECK_THAT(*vmid, WithinRel(0.5 * c.vin, 0.01));
             }
+            // Edge-aware (ABT #2721): the deck's last whole period (in the polarity that matches the solver on the
+            // aligned time base) against the solver's, cut at the TAS gate edges; per window the charge and the level
+            // just before the next edge.
+            const wc::Trace simPeriod = wc::last_whole_period(simTrace, T);
+            const auto edge = wavegate::edge_gate(label, wavegate::aligned_polarity(simPeriod, anTrace),
+                                                  anTrace, wavegate::pwm_corners(tas, T), T);
+            CHECK(edge.verdict == wc::Verdict::PASS);
         }
 }

@@ -19,9 +19,12 @@
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "waveform_gate.hpp"
 
 using nlohmann::json;
 using Catch::Matchers::WithinRel;
+
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -38,34 +41,6 @@ json spec(double vin, double vout, double power, double fsw, json config = json:
 
 std::string num(double v) { std::ostringstream o; o.precision(10); o << v; return o.str(); }
 
-std::vector<double> resample(const std::vector<double>& time, const std::vector<double>& val,
-                             double tBeg, double period, int N) {
-    std::vector<double> out(N, 0.0);
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        const double t = tBeg + period * k / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        const double f = (time[j + 1] > time[j]) ? (t - time[j]) / (time[j + 1] - time[j]) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-double phase_invariant_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = static_cast<int>(b.size());
-    double ss = 0;
-    for (double x : b) ss += x * x;
-    const double rmsB = std::sqrt(ss / N);
-    double best = std::numeric_limits<double>::infinity();
-    for (int s = 0; s < N; ++s) {
-        double acc = 0;
-        for (int k = 0; k < N; ++k) { const double d = a[(k + s) % N] - b[k]; acc += d * d; }
-        best = std::min(best, std::sqrt(acc / N) / rmsB);
-    }
-    return best;
-}
-
 const std::vector<double>* find_vector(const Kirchhoff::NgspiceRunResult& r, std::vector<std::string> needles) {
     for (const auto& kv : r.vectors) {
         std::string k = kv.first;
@@ -77,7 +52,7 @@ const std::vector<double>* find_vector(const Kirchhoff::NgspiceRunResult& r, std
     return nullptr;
 }
 
-struct Sim { double vout, swMax, swMin, nrmse; std::vector<double> primary; };
+struct Sim { double vout, swMax, swMin, nrmse; std::vector<double> primary; wc::Trace primaryPeriod; };
 
 // Settle the deck; average Vout; extremes of a named node over the last 20 periods; primary-current NRMSE
 // against the analytical flyback at the design's operating point.
@@ -110,8 +85,13 @@ Sim simulate(const json& tas, const Kirchhoff::FlybackDesign& d, const std::stri
         d.inputVoltage, {d.outputVoltage}, {iout}, {d.turnsRatio}, d.switchingFrequency, d.magnetizingInductance,
         d.diodeDrop, d.efficiency, 0.4, 0.0);
     const auto [t, i] = Kirchhoff::analytical::winding_current_samples(op, 0, period);
-    s.primary = resample(r.time, *ip, tstop - period, period, 400);
-    s.nrmse = phase_invariant_nrmse(resample(t, i, 0.0, period, 400), s.primary);
+    const wc::Trace simTrace{r.time, *ip};
+    s.primary = wc::resample_uniform(simTrace, tstop - period, period, 400);
+    s.primaryPeriod = wc::last_whole_period(simTrace, period);
+    // The solver's MAS waveform holds one period WITHOUT its closing sample (the last at T·(N−1)/N); close it
+    // at T with its first value (periodic) rather than hold the last sample past it.
+    s.nrmse = wc::phase_invariant_nrmse(wc::resample_uniform(wc::close_period(wc::Trace{t, i}, period), 0.0, period, 400), s.primary,
+                                        wc::NrmseNormalisation::REFERENCE_RMS);
     return s;
 }
 
@@ -171,11 +151,13 @@ TEST_CASE("two-switch flyback in ngspice: delivers Vout, clamps at the rails, pr
         INFO("case: " << c.name);
         const json sp = spec(c.vin, c.vout, c.power, c.fsw, c.config);
         const auto d = Kirchhoff::design_two_switch_flyback(sp);
-        const Sim s = simulate(Kirchhoff::build_two_switch_flyback_tas(d), d, "sw_node");
+        const json tas = Kirchhoff::build_two_switch_flyback_tas(d);
+        const Sim s = simulate(tas, d, "sw_node");
         // Baseline: the single-switch flyback with the same transformer, scored the same way.
         json fsp = sp; fsp["config"]["maxDutyCycle"] = 0.45;
         const auto fd = Kirchhoff::design_flyback(fsp);
-        const Sim fs = simulate(Kirchhoff::build_flyback_tas(fd), fd, "");
+        const json ftas = Kirchhoff::build_flyback_tas(fd);
+        const Sim fs = simulate(ftas, fd, "");
         auto peak = [](const std::vector<double>& v) { return *std::max_element(v.begin(), v.end()); };
         // On-time ramp: peak minus the current the switch turns on into (first sample past the turn-on edge;
         // zero in DCM). Vin·D·T/Lm — the transformer and the duty, nothing else.
@@ -202,5 +184,14 @@ TEST_CASE("two-switch flyback in ngspice: delivers Vout, clamps at the rails, pr
         // is not either: it carries the power, and the two decks' dampers dissipate differently.)
         CHECK(dPeak < 0.05);
         CHECK(dRamp < 0.05);
+        // Edge-aware (ABT #2721) — the measure the comment above says the NRMSE cannot be: the two-switch deck's
+        // last whole period against the single-switch deck's, cut at both decks' gate edges; per window the charge
+        // and the level just before the next edge, so where each grid cuts the turn-off edge no longer counts.
+        const double T = 1.0 / d.switchingFrequency;
+        std::vector<double> corners = wavegate::pwm_corners(tas, T);
+        for (double cnr : wavegate::pwm_corners(ftas, T)) corners.push_back(cnr);
+        const auto edge = wavegate::edge_gate(std::string(c.name) + " 2-switch vs 1-switch", fs.primaryPeriod,
+                                              s.primaryPeriod, corners, T);
+        CHECK(edge.verdict == wc::Verdict::PASS);
     }
 }

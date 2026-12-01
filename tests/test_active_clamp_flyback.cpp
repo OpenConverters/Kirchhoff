@@ -18,9 +18,12 @@
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "waveform_gate.hpp"
 
 using nlohmann::json;
 using Catch::Matchers::WithinRel;
+
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -36,34 +39,6 @@ json spec(double vin, double vout, double power, double fsw, json config = json:
 }
 
 std::string num(double v) { std::ostringstream o; o.precision(10); o << v; return o.str(); }
-
-std::vector<double> resample(const std::vector<double>& time, const std::vector<double>& val,
-                             double tBeg, double period, int N) {
-    std::vector<double> out(N, 0.0);
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        const double t = tBeg + period * k / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        const double f = (time[j + 1] > time[j]) ? (t - time[j]) / (time[j + 1] - time[j]) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-double phase_invariant_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = static_cast<int>(b.size());
-    double ss = 0;
-    for (double x : b) ss += x * x;
-    const double rmsB = std::sqrt(ss / N);
-    double best = std::numeric_limits<double>::infinity();
-    for (int s = 0; s < N; ++s) {
-        double acc = 0;
-        for (int k = 0; k < N; ++k) { const double d = a[(k + s) % N] - b[k]; acc += d * d; }
-        best = std::min(best, std::sqrt(acc / N) / rmsB);
-    }
-    return best;
-}
 
 const std::vector<double>* find_vector(const Kirchhoff::NgspiceRunResult& r, std::vector<std::string> needles) {
     for (const auto& kv : r.vectors) {
@@ -209,9 +184,11 @@ TEST_CASE("active-clamp flyback in ngspice: Vout, primary current, clamp peak an
             REQUIRE(ip != nullptr);
             REQUIRE(vsw != nullptr);
             const auto ss = Kirchhoff::analytical::solve_active_clamp_flyback(circuit(d, 200), 65.0 / 20);
-            const std::vector<double> sim = resample(r.time, *ip, tstop - T, T, 400);
-            const std::vector<double> an = resample(ss.time, ss.primaryCurrent, 0.0, T, 400);
-            const double nrmse = phase_invariant_nrmse(an, sim);
+            const wc::Trace simTrace{r.time, *ip}, anTrace{ss.time, ss.primaryCurrent};
+            const std::vector<double> sim = wc::resample_uniform(simTrace, tstop - T, T, 400);
+            const std::vector<double> an = wc::resample_uniform(anTrace, 0.0, T, 400);
+            const wc::ShiftedNrmse shifted = wc::phase_invariant_nrmse_with_shift(an, sim, wc::NrmseNormalisation::REFERENCE_RMS);
+            const double nrmse = shifted.nrmse;
             const double pkSim = *std::max_element(sim.begin(), sim.end());
             const double pkAn = *std::max_element(an.begin(), an.end());
             // Drain voltage just before Q1 turns on: the last 30 % of the dead time after the clamp gate drops, in
@@ -234,5 +211,12 @@ TEST_CASE("active-clamp flyback in ngspice: Vout, primary current, clamp peak an
             CHECK_THAT(pkSim, WithinRel(pkAn, 0.05));
             CHECK(vOn < 0.05 * 200);                                   // ZVS: the drain is down before Q1 turns on
             CHECK_THAT(vswMax, WithinRel(vswMaxAn, 0.05));
+            // Edge-aware (ABT #2721): the deck's last whole period against the solver's, cut at the TAS gate edges
+            // (Q1 and Qc, dead times included); per window the charge and the level just before the next edge.
+            // NRMSE best shift printed: 0 (or 399) means the two time bases are aligned, the premise of this check.
+            std::cerr << "    NRMSE best shift " << shifted.bestShift << "/400\n";
+            const auto edge = wavegate::edge_gate(std::string(mode) + "/" + side, wc::last_whole_period(simTrace, T),
+                                                  anTrace, wavegate::pwm_corners(tas, T), T);
+            CHECK(edge.verdict == wc::Verdict::PASS);
         }
 }

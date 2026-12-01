@@ -21,9 +21,12 @@
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "waveform_gate.hpp"
 
 using nlohmann::json;
 using Catch::Matchers::WithinRel;
+
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -39,38 +42,6 @@ json spec(double vin, double vout, double power, double fsw, json config = json:
 }
 
 std::string num(double v) { std::ostringstream o; o.precision(10); o << v; return o.str(); }
-
-std::vector<double> resample(const std::vector<double>& time, const std::vector<double>& val,
-                             double tBeg, double period, int N) {
-    std::vector<double> out(N, 0.0);
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        const double t = tBeg + period * k / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        const double f = (time[j + 1] > time[j]) ? (t - time[j]) / (time[j + 1] - time[j]) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-double phase_invariant_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = static_cast<int>(b.size());
-    // The ripple SHAPE: both means removed (the mean is checked on its own against the simulated load) and the error
-    // normalised to the ripple's rms, so the mean alone can neither hide nor fake a wrong shape.
-    double ma = 0, mb = 0;
-    for (int k = 0; k < N; ++k) { ma += a[k] / N; mb += b[k] / N; }
-    double ss = 0;
-    for (double x : b) ss += (x - mb) * (x - mb);
-    const double ac = std::sqrt(ss / N);
-    double best = std::numeric_limits<double>::infinity();
-    for (int s = 0; s < N; ++s) {
-        double acc = 0;
-        for (int k = 0; k < N; ++k) { const double d = (a[(k + s) % N] - ma) - (b[k] - mb); acc += d * d; }
-        best = std::min(best, std::sqrt(acc / N) / ac);
-    }
-    return best;
-}
 
 const std::vector<double>* find_vector(const Kirchhoff::NgspiceRunResult& r, std::vector<std::string> needles) {
     for (const auto& kv : r.vectors) {
@@ -224,10 +195,17 @@ TEST_CASE("FCML in ngspice: Vout, inductor current as solved, flying capacitors 
             REQUIRE(il != nullptr);
             const MAS::OperatingPoint op = AN::analytical_fcml(c.boost, n, c.vin, c.vout, c.power / c.vout, c.fsw, L);
             const auto an = AN::winding_current_samples(op, 0, T);
-            const std::vector<double> sim = resample(res.time, *il, tstop - T, T, 400);
-            const std::vector<double> ana = resample(an.first, an.second, 0.0, T, 400);
-            const double nrmse = std::min(phase_invariant_nrmse(ana, sim), [&] {
-                std::vector<double> neg(sim); for (double& x : neg) x = -x; return phase_invariant_nrmse(ana, neg); }());
+            // The solver's MAS waveform holds one period WITHOUT its closing sample (the last at T·(N−1)/N); close it
+            // at T with its first value (periodic) rather than hold the last sample past it.
+            const wc::Trace simTrace{res.time, *il};
+            const wc::Trace anTrace = wc::close_period(wc::Trace{an.first, an.second}, T);
+            const std::vector<double> sim = wc::resample_uniform(simTrace, tstop - T, T, 400);
+            const std::vector<double> ana = wc::resample_uniform(anTrace, 0.0, T, 400);
+            // The ripple SHAPE: both means removed (the mean is checked on its own against the simulated load) and the
+            // error normalised to the ripple's rms, so the mean alone can neither hide nor fake a wrong shape.
+            const double nrmsePos = wc::phase_invariant_nrmse(ana, sim, wc::NrmseNormalisation::REFERENCE_AC_RMS);
+            const double nrmseNeg = wc::phase_invariant_nrmse(ana, wavegate::negated(sim), wc::NrmseNormalisation::REFERENCE_AC_RMS);
+            const double nrmse = std::min(nrmsePos, nrmseNeg);
             const double ripSim = *std::max_element(sim.begin(), sim.end()) - *std::min_element(sim.begin(), sim.end());
             const double ripAn = ripple_of(op);
             const double vtop = c.boost ? c.vout : c.vin;
@@ -259,6 +237,14 @@ TEST_CASE("FCML in ngspice: Vout, inductor current as solved, flying capacitors 
                 CHECK_THAT(*vh - *vl, WithinRel(k * vtop / (n - 1), 0.03));
             }
             std::cerr << "\n";
+            // Edge-aware (ABT #2721): the deck's last whole period (in the polarity that matches the solver on the
+            // aligned time base) against the solver's, cut at the TAS gate edges of every cell; per window the charge
+            // and the level just before the next edge. Unlike the ripple-shape NRMSE this compares the full current,
+            // mean included.
+            const wc::Trace simPeriod = wc::last_whole_period(simTrace, T);
+            const auto edge = wavegate::edge_gate(label, wavegate::aligned_polarity(simPeriod, anTrace),
+                                                  anTrace, wavegate::pwm_corners(tas, T), T);
+            CHECK(edge.verdict == wc::Verdict::PASS);
         }
 }
 

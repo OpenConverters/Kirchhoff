@@ -31,6 +31,7 @@
 #include "Weinberg.hpp"
 #include "NgspiceRunner.hpp"
 #include "KirchhoffApi.hpp"
+#include "WaveformCompare.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -128,12 +129,6 @@ double mean(const std::vector<double>& x) {
     return s / static_cast<double>(x.size());
 }
 
-double wrap_deg(double a) {
-    while (a > 180.0) a -= 360.0;
-    while (a < -180.0) a += 360.0;
-    return a;
-}
-
 CaseResult evaluate(const CaseSpec& c) {
     const auto& exc = c.op.get_excitations_per_winding();
     REQUIRE(exc.size() == c.windings.size());
@@ -163,7 +158,7 @@ CaseResult evaluate(const CaseSpec& c) {
     const std::complex<double> V1r = fundamental(v[0]);
     for (size_t k = 1; k < exc.size(); ++k) {
         const std::complex<double> V1k = fundamental(v[k]);
-        const double dev = std::abs(wrap_deg((std::arg(V1k) - std::arg(V1r)) * 180.0 / M_PI));
+        const double dev = std::abs(Kirchhoff::wavecmp::wrap_phase_degrees((std::arg(V1k) - std::arg(V1r)) * 180.0 / M_PI));
         r.maxPhaseDeviationDeg = std::max(r.maxPhaseDeviationDeg, dev);
     }
 
@@ -175,7 +170,7 @@ CaseResult evaluate(const CaseSpec& c) {
     const std::complex<double> Im1 = fundamental(im);
     if (c.magnetizingInductance) {
         r.faradayRatio = std::abs(V1r) / (2.0 * M_PI * c.frequency * std::abs(Im1)) / *c.magnetizingInductance;
-        r.faradayPhaseDeg = wrap_deg((std::arg(V1r) - std::arg(Im1)) * 180.0 / M_PI);
+        r.faradayPhaseDeg = Kirchhoff::wavecmp::wrap_phase_degrees((std::arg(V1r) - std::arg(Im1)) * 180.0 / M_PI);
     } else {
         r.idealMagnetizingFraction = std::abs(Im1) / std::abs(fundamental(i[0]));
     }
@@ -604,7 +599,7 @@ TEST_CASE("convention: simulated flyback operating point", "[convention][ngspice
     const auto is = sample(*exc[1].get_current()->get_waveform(), 1.0 / f);
     const auto vp = sample(*exc[0].get_voltage()->get_waveform(), 1.0 / f);
     const auto vs = sample(*exc[1].get_voltage()->get_waveform(), 1.0 / f);
-    const double phaseDev = std::abs(wrap_deg((std::arg(fundamental(vs)) - std::arg(fundamental(vp))) * 180.0 / M_PI));
+    const double phaseDev = std::abs(Kirchhoff::wavecmp::wrap_phase_degrees((std::arg(fundamental(vs)) - std::arg(fundamental(vp))) * 180.0 / M_PI));
     const double secondaryAverage = mean(is);
     std::printf("[convention] %-28s phase-dev %7.2f deg | primary <i> %7.3f A | secondary <i> %7.3f A (Iout 2.5 A)\n",
                 "flyback simulated", phaseDev, mean(ip), secondaryAverage);

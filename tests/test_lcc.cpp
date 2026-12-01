@@ -18,9 +18,12 @@
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "waveform_gate.hpp"
 
 using nlohmann::json;
 using Catch::Matchers::WithinRel;
+
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -36,34 +39,6 @@ json spec(double vin, double vout, double power, double fsw, json config = json:
 }
 
 std::string num(double v) { std::ostringstream o; o.precision(10); o << v; return o.str(); }
-
-std::vector<double> resample(const std::vector<double>& time, const std::vector<double>& val,
-                             double tBeg, double period, int N) {
-    std::vector<double> out(N, 0.0);
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        const double t = tBeg + period * k / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        const double f = (time[j + 1] > time[j]) ? (t - time[j]) / (time[j + 1] - time[j]) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-double phase_invariant_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = static_cast<int>(b.size());
-    double ss = 0;
-    for (double x : b) ss += x * x;
-    const double rmsB = std::sqrt(ss / N);
-    double best = std::numeric_limits<double>::infinity();
-    for (int s = 0; s < N; ++s) {
-        double acc = 0;
-        for (int k = 0; k < N; ++k) { const double d = a[(k + s) % N] - b[k]; acc += d * d; }
-        best = std::min(best, std::sqrt(acc / N) / rmsB);
-    }
-    return best;
-}
 
 const std::vector<double>* find_vector(const Kirchhoff::NgspiceRunResult& r, std::vector<std::string> needles) {
     for (const auto& kv : r.vectors) {
@@ -189,10 +164,12 @@ TEST_CASE("LCC in ngspice: Vout, tank current and Cp voltage as solved", "[lcc][
             const auto* il = find_vector(res, {"lr", "#branch"});
             REQUIRE(il != nullptr);
             const auto ss = Kirchhoff::analytical::solve_lcc(circuit_of(d, kVin, kFsw));
-            const std::vector<double> sim = resample(res.time, *il, tstop - T, T, 400);
-            const std::vector<double> an = resample(ss.time, ss.tankCurrent, 0.0, T, 400);
-            const double nrmse = std::min(phase_invariant_nrmse(an, sim), [&] {
-                std::vector<double> neg(sim); for (double& x : neg) x = -x; return phase_invariant_nrmse(an, neg); }());
+            const wc::Trace simTrace{res.time, *il}, anTrace{ss.time, ss.tankCurrent};
+            const std::vector<double> sim = wc::resample_uniform(simTrace, tstop - T, T, 400);
+            const std::vector<double> an = wc::resample_uniform(anTrace, 0.0, T, 400);
+            const double nrmsePos = wc::phase_invariant_nrmse(an, sim, wc::NrmseNormalisation::REFERENCE_RMS);
+            const double nrmseNeg = wc::phase_invariant_nrmse(an, wavegate::negated(sim), wc::NrmseNormalisation::REFERENCE_RMS);
+            const double nrmse = std::min(nrmsePos, nrmseNeg);
             double pkSim = 0, pkAn = 0;
             for (double x : sim) pkSim = std::max(pkSim, std::fabs(x));
             for (double x : an) pkAn = std::max(pkAn, std::fabs(x));
@@ -206,6 +183,13 @@ TEST_CASE("LCC in ngspice: Vout, tank current and Cp voltage as solved", "[lcc][
             CHECK_THAT(*vo, WithinRel(kVout, 0.015));
             CHECK(nrmse < 0.02);
             CHECK_THAT(pkSim, WithinRel(pkAn, 0.015));
+            // Edge-aware (ABT #2721): the deck's last whole period (in the polarity that matches the solver on the
+            // aligned time base) against the solver's, cut at the TAS bridge edges; per window the charge and the
+            // level just before the next edge.
+            const wc::Trace simPeriod = wc::last_whole_period(simTrace, T);
+            const auto edge = wavegate::edge_gate(label, wavegate::aligned_polarity(simPeriod, anTrace),
+                                                  anTrace, wavegate::pwm_corners(tas, T), T);
+            CHECK(edge.verdict == wc::Verdict::PASS);
         }
 }
 

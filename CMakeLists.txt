@@ -91,7 +91,7 @@ if (NOT EXISTS "${MKF_WAVEFORM_PROCESSOR}")
         "-DMKF_DIR=<path-to-MKF-checkout> at a local MKF clone.")
 endif()
 
-add_library(kirchhoff STATIC src/Flyback.cpp src/Boost.cpp src/Buck.cpp src/Forward.cpp src/TwoSwitchForward.cpp src/Sepic.cpp src/Cuk.cpp src/Zeta.cpp src/InvertingBuckBoost.cpp src/Interleave.cpp src/TwoSwitchFlyback.cpp src/ActiveClampFlyback.cpp src/HardSwitchedBridge.cpp src/Lcc.cpp src/Fcml.cpp src/PushPull.cpp src/Psfb.cpp src/Ahb.cpp src/Acf.cpp src/Fsbb.cpp src/Pshb.cpp src/Dab.cpp src/IsolatedBuck.cpp src/IsolatedBuckBoost.cpp src/Weinberg.cpp src/Llc.cpp src/Src.cpp src/Cllc.cpp src/Clllc.cpp src/Pfc.cpp src/Vienna.cpp src/Cmc.cpp src/CmcSim.cpp src/Dmc.cpp src/DmcSim.cpp src/CurrentTransformer.cpp src/TasAssembler.cpp src/CatalogueResolver.cpp src/NgspiceRunner.cpp src/Analytical.cpp src/ConverterAnalytical.cpp src/ConverterExtract.cpp src/ComponentWaveforms.cpp src/DatasheetModels.cpp src/KelvinBridge.cpp "${MKF_WAVEFORM_PROCESSOR}")
+add_library(kirchhoff STATIC src/Flyback.cpp src/Boost.cpp src/Buck.cpp src/Forward.cpp src/TwoSwitchForward.cpp src/Sepic.cpp src/Cuk.cpp src/Zeta.cpp src/InvertingBuckBoost.cpp src/Interleave.cpp src/TwoSwitchFlyback.cpp src/ActiveClampFlyback.cpp src/HardSwitchedBridge.cpp src/Lcc.cpp src/Fcml.cpp src/PushPull.cpp src/Psfb.cpp src/Ahb.cpp src/Acf.cpp src/Fsbb.cpp src/Pshb.cpp src/Dab.cpp src/IsolatedBuck.cpp src/IsolatedBuckBoost.cpp src/Weinberg.cpp src/Llc.cpp src/Src.cpp src/Cllc.cpp src/Clllc.cpp src/Pfc.cpp src/Vienna.cpp src/Cmc.cpp src/CmcSim.cpp src/Dmc.cpp src/DmcSim.cpp src/CurrentTransformer.cpp src/TasAssembler.cpp src/CatalogueResolver.cpp src/NgspiceRunner.cpp src/Analytical.cpp src/ConverterAnalytical.cpp src/ConverterExtract.cpp src/ComponentWaveforms.cpp src/DatasheetModels.cpp src/KelvinBridge.cpp src/WaveformCompare.cpp "${MKF_WAVEFORM_PROCESSOR}")
 target_include_directories(kirchhoff PUBLIC src)
 # The PSMA/MAS/json dependency headers are marked SYSTEM so the -Wall/-Wextra enabled below reports only
 # Kirchhoff's OWN code, not warnings inside generated/vendored dependency headers (e.g. MAS.hpp).
@@ -313,6 +313,10 @@ target_link_libraries(test_winding_convention PRIVATE kirchhoff Catch2::Catch2Wi
 add_executable(test_schema_knobs tests/test_schema_knobs.cpp)
 target_link_libraries(test_schema_knobs PRIVATE kirchhoff Catch2::Catch2WithMain)
 
+# Shared waveform comparison methods (common grid, edge-aware, periodic, decimation, phase wrap; ABT #2721).
+add_executable(test_waveform_compare tests/test_waveform_compare.cpp)
+target_link_libraries(test_waveform_compare PRIVATE kirchhoff Catch2::Catch2WithMain)
+
 add_executable(test_nrmse_gate tests/test_nrmse_gate.cpp)
 target_link_libraries(test_nrmse_gate PRIVATE kirchhoff Catch2::Catch2WithMain)
 
@@ -412,7 +416,7 @@ if (NOT MSVC)
             test_advanced test_analytical test_control_stage test_converter_analytical test_diagnostics
             test_extract test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_nrmse_gate
             test_pfc test_pfc_conduction test_ptp test_real_fidelity test_real_magnetic test_requirements
-            test_resonant_validation test_settings test_vienna
+            test_resonant_validation test_settings test_vienna test_waveform_compare
             flyback_demo tas_flyback_demo boost_demo psfb_demo ahb_demo acf_demo fsbb_demo pshb_demo
             clllc_demo pfc_demo vienna_demo api_consumer)
         if (TARGET ${_kh_warn_target})

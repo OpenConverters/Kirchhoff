@@ -9,6 +9,7 @@
 
 #include "Kirchhoff.hpp"
 #include "ConverterAnalytical.hpp"
+#include "waveform_gate.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include <vector>
 
 using json = nlohmann::json;
+namespace wc = Kirchhoff::wavecmp;
 
 namespace {
 
@@ -30,66 +32,6 @@ json spec_for(double vin, double vout, double power, double fsw, double eta = 1.
     s["designRequirements"]["outputs"] = json::array({ {{"name", "out"}, {"voltage", {{"nominal", vout}}}} });
     s["operatingPoints"] = json::array({ {{"inputVoltage", vin}, {"outputs", json::array({{{"power", power}}})}} });
     return s;
-}
-
-// Resample a (possibly non-uniform, multi-period) ngspice waveform onto N uniform points over the LAST
-// steady-state period [tstop - T, tstop]. Linear interpolation.
-std::vector<double> resample_last_period(const std::vector<double>& time, const std::vector<double>& val,
-                                         double period, int N) {
-    std::vector<double> out(N, 0.0);
-    if (time.size() < 2) return out;
-    const double tEnd = time.back();
-    const double tBeg = tEnd - period;
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        double t = tBeg + (period * k) / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        double t0 = time[j], t1 = time[j + 1];
-        double f = (t1 > t0) ? (t - t0) / (t1 - t0) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-// Sample a closed analytical waveform (time in [0, period], last point == first) onto N uniform points.
-std::vector<double> resample_analytical(const std::vector<double>& time, const std::vector<double>& val,
-                                        double period, int N) {
-    std::vector<double> out(N, 0.0);
-    if (time.size() < 2) return out;
-    size_t j = 0;
-    for (int k = 0; k < N; ++k) {
-        double t = (period * k) / N;
-        while (j + 1 < time.size() && time[j + 1] < t) ++j;
-        if (j + 1 >= time.size()) { out[k] = val.back(); continue; }
-        double t0 = time[j], t1 = time[j + 1];
-        double f = (t1 > t0) ? (t - t0) / (t1 - t0) : 0.0;
-        out[k] = val[j] + f * (val[j + 1] - val[j]);
-    }
-    return out;
-}
-
-// Phase-invariant NRMSE between two N-sample periodic sequences: minimize RMS(a_shift - b) over all
-// circular shifts of a, normalized by the RMS of b (the ngspice reference). Both are assumed to cover
-// exactly one period. Returns the minimum normalized RMS error (0 = identical shape+scale).
-double phase_invariant_nrmse(const std::vector<double>& a, const std::vector<double>& b) {
-    const int N = static_cast<int>(b.size());
-    if (N == 0 || a.size() != b.size()) return std::numeric_limits<double>::infinity();
-    double sumSq = 0.0;
-    for (double x : b) sumSq += x * x;
-    double rmsB = std::sqrt(sumSq / N);
-    if (rmsB < 1e-12) rmsB = 1.0;   // reference is ~0 → normalize by 1 (absolute)
-    double best = std::numeric_limits<double>::infinity();
-    for (int s = 0; s < N; ++s) {
-        double acc = 0.0;
-        for (int k = 0; k < N; ++k) {
-            double d = a[(k + s) % N] - b[k];
-            acc += d * d;
-        }
-        double nrmse = std::sqrt(acc / N) / rmsB;
-        if (nrmse < best) best = nrmse;
-    }
-    return best;
 }
 
 }  // namespace
@@ -141,10 +83,14 @@ TEST_CASE("NRMSE gate: SRC tank current — analytical vs ngspice", "[nrmse][src
 
     const int N = 256;
     const double period = 1.0 / d.switchingFrequency;
-    std::vector<double> aRes = resample_analytical(aTime, aVal, period, N);
-    std::vector<double> sRes = resample_last_period(r.time, sVal, period, N);
+    // The solver's waveform may hold one period WITHOUT its closing sample (the last at T·(N−1)/N): close it
+    // at T with its first value (periodic) rather than hold the last sample past it.
+    const wc::Trace aTrace = wc::close_period(wc::Trace{aTime, aVal}, period);
+    std::vector<double> aRes = wc::resample_uniform(aTrace, 0.0, period, N);
+    const wc::Trace sTrace{r.time, sVal};
+    std::vector<double> sRes = wc::resample_uniform(sTrace, r.time.back() - period, period, N);
 
-    double nrmse = phase_invariant_nrmse(aRes, sRes);
+    double nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
     std::cerr << "[NRMSE] SRC tank current = " << nrmse
               << "  (analytical Ipk=" << *std::max_element(aRes.begin(), aRes.end())
               << ", ngspice Ipk=" << *std::max_element(sRes.begin(), sRes.end()) << ")\n";
@@ -152,6 +98,11 @@ TEST_CASE("NRMSE gate: SRC tank current — analytical vs ngspice", "[nrmse][src
     // (the residual is the harmonic content FHA omits + the ~14% peak headroom). Gate at 0.25 — a ~1.7x
     // margin that still catches a grossly wrong shape/scale (a regression or a mis-parameterized tank).
     CHECK(nrmse < 0.25);
+    // Periodic steady state (ABT #2721): the deck's last 10 periods against the solver's period tiled, by
+    // period, mean, RMS and 2 % / 98 % levels: phase-free, so where the tank current sits against the
+    // drive can neither help nor hurt it.
+    const auto periodic = wavegate::periodic_gate("SRC tank current", sTrace, aTrace, period, 10, false);
+    CHECK(periodic.verdict == wc::Verdict::PASS);
 }
 
 // Real fidelity gate for the (now FHA) LLC solver: drive analytical + ngspice from the SAME design at the
@@ -199,15 +150,24 @@ TEST_CASE("NRMSE gate: LLC tank current — analytical vs ngspice", "[nrmse][llc
     const std::vector<double>& sVal = r.vectors.at(tankKey);
 
     const int N = 256;
-    std::vector<double> aRes = resample_analytical(aTime, aVal, period, N);
-    std::vector<double> sRes = resample_last_period(r.time, sVal, period, N);
-    double nrmse = phase_invariant_nrmse(aRes, sRes);
+    // The solver's waveform may hold one period WITHOUT its closing sample (the last at T·(N−1)/N): close it
+    // at T with its first value (periodic) rather than hold the last sample past it.
+    const wc::Trace aTrace = wc::close_period(wc::Trace{aTime, aVal}, period);
+    std::vector<double> aRes = wc::resample_uniform(aTrace, 0.0, period, N);
+    const wc::Trace sTrace{r.time, sVal};
+    std::vector<double> sRes = wc::resample_uniform(sTrace, r.time.back() - period, period, N);
+    double nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
     std::cerr << "[NRMSE] LLC tank current = " << nrmse << "  (Vout=" << vout << " Iout=" << iout
               << ", analytical Ipk=" << *std::max_element(aRes.begin(), aRes.end())
               << ", ngspice Ipk=" << *std::max_element(sRes.begin(), sRes.end()) << ")\n";
     // Load-aware FHA: the primary tank current tracks SPICE tightly (observed ~0.03). Gate at 0.15 (SRC's
     // level) — a real fidelity gate, not a characterization catch.
     CHECK(nrmse < 0.15);
+    // Periodic steady state (ABT #2721): the deck's last 10 periods against the solver's period tiled, by
+    // period, mean, RMS and 2 % / 98 % levels: phase-free, so where the tank current sits against the
+    // drive can neither help nor hurt it.
+    const auto periodic = wavegate::periodic_gate("LLC tank current", sTrace, aTrace, period, 10, false);
+    CHECK(periodic.verdict == wc::Verdict::PASS);
     // The secondary winding-pair must deliver the DC output current (sum of the CT half-winding average
     // MAGNITUDES: in the MAS convention (2026-09-24) both halves are in the dot reference, so Half 2 carries
     // the negative polarity and its source-convention average is -Iout/2 — the signed sum is ~0).
@@ -261,9 +221,13 @@ TEST_CASE("NRMSE gate: CLLC tank current — analytical vs ngspice", "[nrmse][cl
     const std::vector<double>& sVal = r.vectors.at(tankKey);
 
     const int N = 256;
-    std::vector<double> aRes = resample_analytical(aTime, aVal, period, N);
-    std::vector<double> sRes = resample_last_period(r.time, sVal, period, N);
-    double nrmse = phase_invariant_nrmse(aRes, sRes);
+    // The solver's waveform may hold one period WITHOUT its closing sample (the last at T·(N−1)/N): close it
+    // at T with its first value (periodic) rather than hold the last sample past it.
+    const wc::Trace aTrace = wc::close_period(wc::Trace{aTime, aVal}, period);
+    std::vector<double> aRes = wc::resample_uniform(aTrace, 0.0, period, N);
+    const wc::Trace sTrace{r.time, sVal};
+    std::vector<double> sRes = wc::resample_uniform(sTrace, r.time.back() - period, period, N);
+    double nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
     std::cerr << "[NRMSE] CLLC tank current = " << nrmse << "  (Vout=" << vout << " Iout=" << iout
               << ", analytical Ipk=" << *std::max_element(aRes.begin(), aRes.end())
               << ", ngspice Ipk=" << *std::max_element(sRes.begin(), sRes.end()) << ")\n";
@@ -272,6 +236,11 @@ TEST_CASE("NRMSE gate: CLLC tank current — analytical vs ngspice", "[nrmse][cl
     // the lossless overestimate). Gate at 0.35 — a genuine fidelity gate that catches the 5x load-blind
     // TDA regression, not a characterization catch.
     CHECK(nrmse < 0.35);
+    // Periodic steady state (ABT #2721): the deck's last 10 periods against the solver's period tiled, by
+    // period, mean, RMS and 2 % / 98 % levels: phase-free, so where the tank current sits against the
+    // drive can neither help nor hurt it.
+    const auto periodic = wavegate::periodic_gate("CLLC tank current", sTrace, aTrace, period, 10, false);
+    CHECK(periodic.verdict == wc::Verdict::PASS);
     // The full-bridge secondary winding is bipolar (zero mean); its rectified average delivers the DC output.
     const auto& secW = op.get_excitations_per_winding().back();
     const std::vector<double> secData = secW.get_current()->get_waveform()->get_data();
@@ -327,14 +296,23 @@ TEST_CASE("NRMSE gate: CLLLC tank current — analytical vs ngspice", "[nrmse][c
     const std::vector<double>& sVal = r.vectors.at(tankKey);
 
     const int N = 256;
-    std::vector<double> aRes = resample_analytical(aTime, aVal, period, N);
-    std::vector<double> sRes = resample_last_period(r.time, sVal, period, N);
-    double nrmse = phase_invariant_nrmse(aRes, sRes);
+    // The solver's waveform may hold one period WITHOUT its closing sample (the last at T·(N−1)/N): close it
+    // at T with its first value (periodic) rather than hold the last sample past it.
+    const wc::Trace aTrace = wc::close_period(wc::Trace{aTime, aVal}, period);
+    std::vector<double> aRes = wc::resample_uniform(aTrace, 0.0, period, N);
+    const wc::Trace sTrace{r.time, sVal};
+    std::vector<double> sRes = wc::resample_uniform(sTrace, r.time.back() - period, period, N);
+    double nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
     std::cerr << "[NRMSE] CLLLC tank current = " << nrmse << "  (Vout=" << vout << " Iout=" << iout
               << ", analytical Ipk=" << *std::max_element(aRes.begin(), aRes.end())
               << ", ngspice Ipk=" << *std::max_element(sRes.begin(), sRes.end()) << ")\n";
     // Observed ~0.025 — the load-aware FHA tracks the symmetric CLLLC tank tightly. Gate at 0.15.
     CHECK(nrmse < 0.15);
+    // Periodic steady state (ABT #2721): the deck's last 10 periods against the solver's period tiled, by
+    // period, mean, RMS and 2 % / 98 % levels: phase-free, so where the tank current sits against the
+    // drive can neither help nor hurt it.
+    const auto periodic = wavegate::periodic_gate("CLLLC tank current", sTrace, aTrace, period, 10, false);
+    CHECK(periodic.verdict == wc::Verdict::PASS);
     // Full-bridge secondary is bipolar; its rectified average delivers the DC output.
     const std::vector<double> secData = op.get_excitations_per_winding().back().get_current()->get_waveform()->get_data();
     double rectAvg = 0.0;
