@@ -142,7 +142,6 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     namespace AN = Kirchhoff::analytical;
     const double Lm = d.magnetizingInductance, fsw = d.switchingFrequency;
     const double T = 1.0 / fsw, Dn = d.dutyCycle, Vin = d.inputVoltage;
-    const double ripple = cfg::get(d.config, "inductorRippleRatio", kRippleRatio);
     const size_t nOut = d.outputs.size();
 
     // Per-output vectors for the multi-secondary FHA solver (ABT #86). No demag winding: turnsRatios = [n0,n1,…].
@@ -168,8 +167,13 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     // CORNER: n is sized for D_max = 0.5 at Vin_min (the transformer-reset limit), so evaluating the solver
     // at Vin_min sits exactly on its t1 <= T/2 guard. The declared NOMINAL operating point (D_nom < 0.5) is
     // used — also the corner the existing current ratings used.
+    // The solver's ripple ratio is the main output inductor's ACTUAL ripple at this input, (Vo+Vd)(1-D)/(fsw·Lout·Io)
+    // — the same ripple the inline Lout excitation below carries. Lout is sized at Vin_max with the configured
+    // ratio, so passing that ratio here overstated the transformer's secondary/primary ripple at lower inputs.
+    const double rippleOp = AN::forward_output_ripple_ratio(Vin, turnsRatios.at(0), Vouts.at(0), d.outputs[0].diodeDrop,
+                                                            fsw, d.outputs[0].outputInductance, iouts.at(0));
     const MAS::OperatingPoint aopNom = AN::analytical_two_switch_forward(Vin, Vouts, iouts, turnsRatios, fsw, Lm,
-                                                             d.outputs[0].outputInductance, ripple, d.outputs[0].diodeDrop);
+                                                             d.outputs[0].outputInductance, rippleOp, d.outputs[0].diodeDrop);
     const double IpkPri  = AN::winding_current(aopNom, 0, "peak");   // primary peak (switch rating)
     cfg::check_maximum_switch_current(d.config, IpkPri, "build_two_switch_forward_tas");
     const double IrmsPri = AN::winding_current(aopNom, 0, "rms");    // primary rms (switch RdsOn conduction)

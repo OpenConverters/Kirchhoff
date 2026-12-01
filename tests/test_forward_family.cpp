@@ -238,3 +238,39 @@ TEST_CASE("Single-switch forward: reset limit n_d/(1+n_d), coded refusal above i
         CHECK(thrown);
     }
 }
+
+namespace {
+const json& excitation(const json& tas, const std::string& magnetic, size_t winding) {
+    return component(tas, magnetic).at("data").at("inputs").at("operatingPoints").at(0)
+        .at("excitationsPerWinding").at(winding).at("current").at("processed");
+}
+}  // namespace
+
+// ── The transformer's secondary ripple is the output inductor's ripple at the operating input ──────────────
+// Lout is sized at Vin_max for the configured ripple ratio (0.4); the builders passed that 0.4 to the solvers at
+// every input, while at 36 V the inductor's ripple is (Vo+Vd)(1-D)/(fsw·Lout·Io) = 0.30. The transformer's
+// secondary (and reflected primary) current then carried a 1.2 A ripple the deck's 0.89 A does not have.
+TEST_CASE("Forward family: the transformer secondary carries the output inductor's actual ripple",
+          "[forward-family][ripple]") {
+    for (const char* topo : {"forward", "two_switch_forward", "acf"}) {
+        INFO(topo);
+        const json tas = process(topo, web_spec(kVinMin)).at("tas");
+        const size_t secondary = std::string(topo) == "forward" ? 2 : 1;
+        const double secPeak = excitation(tas, "T1", secondary).at("peak").get<double>();
+        const double loutRipple = excitation(tas, "Lout", 0).at("peakToPeak").get<double>();
+        INFO("secondary peak " << secPeak << " A, Lout ripple " << loutRipple << " A");
+        // The secondary carries the inductor current during the on-time: its peak is Io + ΔI_L/2.
+        CHECK_THAT(secPeak, WithinRel(kIo + loutRipple / 2.0, 0.005));
+        if (std::string(topo) == "acf") continue;   // the ACF deck is checked by its own cases
+        // The deck's inductor ripple is the model's.
+        const double stop = 4e-3;
+        const auto rr = run_deck(tas, stop);
+        const std::string iL = "l.xforwardcell.llout_pri#branch";   // both decks name their cell forwardCell
+        const auto& i = vec(rr, iL);
+        double mx = -1e300, mn = 1e300;
+        for (size_t k = 0; k < rr.time.size(); ++k)
+            if (rr.time[k] >= stop - 0.1e-3) { mx = std::max(mx, i[k]); mn = std::min(mn, i[k]); }
+        INFO("simulated Lout ripple " << (mx - mn) << " A");
+        CHECK_THAT(mx - mn, WithinRel(loutRipple, 0.03));
+    }
+}

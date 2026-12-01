@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -145,6 +146,27 @@ MAS::OperatingPoint analytical_flyback(double inputVoltage,
                                        double diodeVoltageDrop = 0.0, double efficiency = 1.0,
                                        double currentRippleRatio = std::numeric_limits<double>::quiet_NaN(),
                                        double resonantCapacitance = 0.0);
+
+// Output-inductor ripple ratio ΔI_L/I_out of a buck-derived (forward-family) output at one operating input:
+// the switch duty there is D = n·(Vo+Vd)/Vin and the inductor discharges at -(Vo+Vd) for (1-D)·T, so
+// ΔI_L = (Vo+Vd)·(1-D)/(fsw·Lout). This is the ratio the forward solvers' currentRippleRatio means; the
+// builders pass it instead of the design-time sizing ratio (Lout is sized at Vin_max, so at any lower input the
+// ripple is smaller than that ratio). Throws on a non-physical input instead of returning a ratio.
+inline double forward_output_ripple_ratio(double inputVoltage, double turnsRatio, double outputVoltage,
+                                          double diodeVoltageDrop, double switchingFrequency,
+                                          double outputInductance, double outputCurrent) {
+    if (!(inputVoltage > 0) || !(turnsRatio > 0) || !(switchingFrequency > 0) || !(outputInductance > 0) ||
+        !(outputCurrent > 0))
+        throw std::invalid_argument("forward_output_ripple_ratio: Vin, n, fsw, Lout and Iout must be > 0 (Vin = " +
+                                    std::to_string(inputVoltage) + ", n = " + std::to_string(turnsRatio) +
+                                    ", fsw = " + std::to_string(switchingFrequency) + ", Lout = " +
+                                    std::to_string(outputInductance) + ", Iout = " + std::to_string(outputCurrent) + ")");
+    const double duty = turnsRatio * (outputVoltage + diodeVoltageDrop) / inputVoltage;
+    if (!(duty < 1.0))
+        throw std::invalid_argument("forward_output_ripple_ratio: duty n(Vo+Vd)/Vin = " + std::to_string(duty) +
+                                    " is not below 1");
+    return (outputVoltage + diodeVoltageDrop) * (1.0 - duty) / (switchingFrequency * outputInductance * outputCurrent);
+}
 
 // Single-switch forward (CCM + DCM). `turnsRatios` is [demag(=1), sec0, sec1, …]; the
 // magnetizing inductance and the output-filter inductance (for the DCM boundary) are scalar

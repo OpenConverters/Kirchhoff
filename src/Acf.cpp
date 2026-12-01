@@ -160,7 +160,6 @@ json build_acf_tas(const AcfDesign& d) {
     namespace AN = Kirchhoff::analytical;
     const double Lm = d.magnetizingInductance, fsw = d.switchingFrequency;
     const double T = 1.0 / fsw, Dn = d.dutyCycle, Vin = d.inputVoltage;
-    const double ripple = cfg::get(d.config, "inductorRippleRatio", kRippleRatio);
     const size_t nOut = d.outputs.size();
 
     // Per-output vectors for the multi-secondary FHA solver (ABT #86). No demag winding (active clamp resets):
@@ -193,10 +192,17 @@ json build_acf_tas(const AcfDesign& d) {
             worstVouts[i] = d.requestedVoltages[i];
             worstIouts[i] = d.requestedPowers[i] / d.requestedVoltages[i];
         }
+    // Each solver call gets the main output inductor's ACTUAL ripple ratio at its own input,
+    // (Vo+Vd)(1-D)/(fsw·Lout·Io): Lout is sized at Vin_max with the configured ratio, so that ratio overstated the
+    // transformer's ripple at every lower input (the inline Lout excitation below already used the actual one).
+    const double rippleWorst = AN::forward_output_ripple_ratio(d.inputVoltageMin, turnsRatios.at(0), worstVouts.at(0),
+                                   d.outputs[0].diodeDrop, fsw, d.outputs[0].outputInductance, worstIouts.at(0));
+    const double rippleNom   = AN::forward_output_ripple_ratio(Vin, turnsRatios.at(0), Vouts.at(0),
+                                   d.outputs[0].diodeDrop, fsw, d.outputs[0].outputInductance, iouts.at(0));
     const MAS::OperatingPoint aopWorst = AN::analytical_active_clamp_forward(d.inputVoltageMin, worstVouts, worstIouts,
-                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, ripple, d.outputs[0].diodeDrop);
+                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, rippleWorst, d.outputs[0].diodeDrop);
     const MAS::OperatingPoint aopNom   = AN::analytical_active_clamp_forward(Vin, Vouts, iouts,
-                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, ripple, d.outputs[0].diodeDrop);
+                                            turnsRatios, fsw, Lm, d.outputs[0].outputInductance, rippleNom, d.outputs[0].diodeDrop);
     auto rating = [&](const char* what) {
         const double worst = AN::winding_current(aopWorst, 0, what);
         return d.dutyPinned ? std::max(worst, AN::winding_current(aopNom, 0, what)) : worst;
