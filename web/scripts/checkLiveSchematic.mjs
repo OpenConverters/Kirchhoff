@@ -8,7 +8,7 @@
 import init from '../../build-wasm-ng/kirchhoff.js'
 import { TOPOLOGIES, buildSpec, auditOptions, applyAuditOption } from '../src/topologies.js'
 import { renderForAudit } from '../src/ciasSchematic.js'
-import { buildLiveModel } from '../src/liveSchematic.js'
+import { buildLiveModel, partsTable, converterSummary, energyLedger } from '../src/liveSchematic.js'
 
 const M = await init()
 const ids = process.argv.slice(2).length ? process.argv.slice(2) : ['buck', 'flyback', 'llc']
@@ -44,5 +44,13 @@ for (const id of ids) {
   // voltages must vary over the period somewhere (a switching converter)
   const varies = model.wires.some((w) => w.voltage && Math.max(...w.voltage) - Math.min(...w.voltage) > 1e-3)
   if (!varies) { failed++; console.log('   FAIL: no wire voltage changes over the period') }
+  // power balance of the same period (the live view's summary + energy ledger)
+  const parts = partsTable({ waves, tas })
+  const sum = converterSummary({ waves, tas, topology: id, parts })
+  const led = energyLedger({ summary: sum, parts })
+  console.log(`   power: Pin ${sum.Pin?.toFixed(3)} W, Pout ${sum.Pout?.toFixed(3)} W, parts ${sum.Pparts.toFixed(3)} W, ` +
+    `efficiency ${sum.eff?.toFixed(4)}, residual ${sum.residual?.toExponential(2)} W (${(100 * sum.residualRel).toFixed(4)} % of Pin), ledger total ${led.total.toExponential(2)} W`)
+  if (!(sum.eff > 0 && sum.eff < 1)) { failed++; console.log('   FAIL: efficiency outside (0, 1)') }
+  if (sum.residual === null || Math.abs(sum.residualRel) > 0.02) { failed++; console.log('   FAIL: the power balance does not close within 2 % of Pin') }
 }
 process.exit(failed ? 1 : 0)

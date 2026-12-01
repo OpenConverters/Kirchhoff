@@ -486,3 +486,308 @@ export function mean(arr) {
   for (const x of arr) s += x
   return s / arr.length
 }
+
+// ══ Live-sim panels (ABT #2724, part 2): measurements, converter summary, parts table, energy ledger and
+// the scope's plotting maths. Every function below reads exactly ONE switching period — the window the
+// component run returns (`referencePeriod`, sampled on the 128-point schematic grid) — so a "mean" is the
+// average over one period of the simulated steady state. A quantity the data does not carry is null with
+// a reason string next to it; the view prints "—" and the reason, never 0.
+
+// A dimensional value ({nominal, minimum, maximum} or a bare number) collapsed the way PEAS
+// resolve_dimensional_values does with the default NOMINAL preference: nominal → (min+max)/2 → max → min.
+// null when none is present (the caller reports the missing value; nothing is substituted).
+export function resolveDim(v) {
+  if (v === null || v === undefined) return null
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null
+  if (typeof v.nominal === 'number') return v.nominal
+  if (typeof v.minimum === 'number' && typeof v.maximum === 'number') return (v.minimum + v.maximum) / 2
+  if (typeof v.maximum === 'number') return v.maximum
+  if (typeof v.minimum === 'number') return v.minimum
+  return null
+}
+
+// Measurements of one periodic trace sampled uniformly over one period T (N samples at k·T/N).
+//   min, max, mean, rms, pp (peak-to-peak), peak (largest |value|)
+//   freq   rising edges per period / T (edges with 10 %/90 % hysteresis of the p-p span), null when the
+//          trace has no edge in the period (a DC or a slowly varying trace)
+//   duty   share of the period above the 50 % level, null without an edge
+//   rise / fall   mean 10–90 % (90–10 %) transition time over the period's edges, linearly interpolated
+//          between samples (resolution T/N), null without an edge
+//   ripple p-p of the trace; rippleRel = pp/|mean|, only for a DC-dominated trace (|mean| > pp)
+// `why` carries the reason for each null.
+export function signalStats(y, T) {
+  if (!Array.isArray(y) || !y.length) throw new Error('signalStats: empty trace')
+  if (!(T > 0)) throw new Error('signalStats: the period must be positive')
+  const N = y.length, dt = T / N
+  let min = Infinity, max = -Infinity, s = 0, s2 = 0
+  for (const v of y) { min = Math.min(min, v); max = Math.max(max, v); s += v; s2 += v * v }
+  const mean = s / N, rms = Math.sqrt(s2 / N), pp = max - min
+  const out = { min, max, mean, rms, pp, peak: Math.max(Math.abs(min), Math.abs(max)), freq: null, duty: null, rise: null, fall: null,
+    ripple: pp, rippleRel: Math.abs(mean) > pp && Math.abs(mean) > 0 ? pp / Math.abs(mean) : null, edges: 0, why: {} }
+  if (!(Math.abs(mean) > pp)) out.why.rippleRel = 'not a DC-dominated trace (|mean| ≤ p-p)'
+  const flat = pp <= 1e-9 * Math.max(1, Math.abs(max), Math.abs(min))
+  const noEdge = flat ? 'the trace is flat over the period' : 'no 10 %→90 % transition in the period'
+  if (flat) { out.why.freq = out.why.duty = out.why.rise = out.why.fall = noEdge; return out }
+  const L10 = min + 0.1 * pp, L50 = min + 0.5 * pp, L90 = min + 0.9 * pp
+  // time at which the segment k→k+1 (periodic) crosses level L, as an absolute sample position
+  const cross = (k, L) => { const a = y[k % N], b = y[(k + 1) % N]; return k + (b === a ? 0 : (L - a) / (b - a)) }
+  // start in a known state: the first sample at or below the 10 % level (exists: min ≤ L10)
+  const k0 = y.findIndex((v) => v <= L10)
+  let state = 'low', last10Up = null, last90Down = null
+  const rises = [], falls = []
+  for (let j = 0; j < N; j++) {
+    const k = k0 + j, a = y[k % N], b = y[(k + 1) % N]
+    if (state === 'low') {
+      if (a <= L10 && b > L10) last10Up = cross(k, L10)
+      if (b >= L90) { const t90 = a < L90 ? cross(k, L90) : k + 1; rises.push(t90 - (last10Up ?? t90)); state = 'high' }
+    } else {
+      if (a >= L90 && b < L90) last90Down = cross(k, L90)
+      if (b <= L10) { const t10 = a > L10 ? cross(k, L10) : k + 1; falls.push(t10 - (last90Down ?? t10)); state = 'low' }
+    }
+  }
+  out.edges = rises.length
+  if (!rises.length) { out.why.freq = out.why.duty = out.why.rise = out.why.fall = noEdge; return out }
+  out.freq = rises.length / T
+  let above = 0
+  for (let k = 0; k < N; k++) {
+    // the share of segment k→k+1 above L50 (linear between samples)
+    const a = y[k], b = y[(k + 1) % N]
+    if (a >= L50 && b >= L50) above += 1
+    else if (a >= L50 || b >= L50) above += a >= L50 ? (L50 - a) / (b - a) : (b - L50) / (b - a)
+  }
+  out.duty = above / N
+  out.rise = rises.reduce((p, x) => p + x, 0) / rises.length * dt
+  if (falls.length) out.fall = falls.reduce((p, x) => p + x, 0) / falls.length * dt
+  else out.why.fall = 'no 90 %→10 % transition in the period'
+  return out
+}
+
+const meanOf = (a) => a.reduce((p, x) => p + x, 0) / a.length
+const meanProduct = (a, b) => { let s = 0; for (let k = 0; k < a.length; k++) s += a[k] * b[k]; return s / a.length }
+const railData = (sig, N) => (sig && Array.isArray(sig.data) && sig.data.length === N ? sig.data : null)
+
+// The TAS component record (designRequirements) of every part, by ref.
+export function tasRequirements(tas) {
+  const out = new Map()
+  for (const stage of tas?.topology?.stages ?? [])
+    for (const c of stage.circuit?.components ?? []) out.set(c.name, c.data?.inputs?.designRequirements ?? {})
+  return out
+}
+
+// Which requirement keys rate each device kind, and against what basis the simulated stress is compared:
+// a voltage rating is an absolute maximum (peak |V|); a MOSFET's continuous drain current is thermal (RMS);
+// a diode's forward current is an average (|mean|); a resistor is power-limited (mean P). A capacitor's
+// ripple-current figure is a demand on the part, not a rating, so only its voltage is compared.
+export const RATING = {
+  mosfet: { v: 'ratedDrainSourceVoltage', i: 'ratedContinuousDrainCurrent' },
+  diode: { v: 'ratedReverseVoltage', i: 'ratedForwardCurrent' },
+  capacitor: { v: 'ratedVoltage' },
+  resistor: { p: 'powerRating' },
+}
+
+// Per-part V/I/P table: one row per simulated component (body diodes and numerical aids included and
+// flagged — the power balance needs them) and one per magnetic winding. V and I are the run's own signals
+// (component: headline voltage and device current; winding: V(start) − V(end) and the current into its
+// start pin); P = V·I per sample, its period mean the power the part ABSORBS (passive sign convention).
+// margin = stress / rating on the basis RATING describes; `limit` = the design's derating when it carries
+// one (warn above it), the rating itself (1) otherwise.
+export function partsTable({ waves, tas, derating = null }) {
+  const sch = waves?.schematic
+  const N = sch?.time?.length ?? 0
+  if (!N) throw new Error('partsTable: the component run carries no schematic time grid')
+  const reqs = tasRequirements(tas)
+  const rows = []
+  const stat = (a) => (a ? signalStats(a, waves.referencePeriod) : null)
+  for (const c of waves.components ?? []) {
+    const V = c.voltage?.waveform?.data ?? null, I = c.current?.waveform?.data ?? null
+    const req = reqs.get(c.ref) ?? {}
+    const row = {
+      id: c.ref, ref: c.ref, label: c.voltage?.label ?? 'V', kind: c.kind,
+      note: req.role === 'bodyDiode' ? 'body diode' : req.name === '__kh_numerical_aid__' ? 'numerical aid' : null,
+      V, I, P: V && I && V.length === N && I.length === N ? V.map((v, k) => v * I[k]) : null,
+    }
+    rows.push(row)
+    row.ratings = ratingsFor(c.kind, req, row, stat, derating)
+  }
+  for (const w of sch.windings ?? []) {
+    const a = sch.nodes[sch.pins[`${w.ref}|${w.start}`]], b = sch.nodes[sch.pins[`${w.ref}|${w.end}`]]
+    const V = a && b ? a.map((x, k) => x - b[k]) : null
+    const name = w.start.replace(/_start$/, '')
+    const row = { id: `${w.ref}|${name}`, ref: w.ref, label: name, kind: 'winding', note: null, V, I: w.current, P: V ? V.map((v, k) => v * w.current[k]) : null }
+    row.ratings = { v: null, i: null, why: 'the design carries no rating for a magnetic winding' }
+    rows.push(row)
+  }
+  for (const r of rows) {
+    r.vs = stat(r.V); r.is = stat(r.I)
+    r.pMean = r.P ? meanOf(r.P) : null
+    r.why = {
+      V: r.V ? null : 'the run carries no voltage for this part', I: r.I ? null : 'the run carries no current for this part',
+      P: r.P ? null : 'needs both V and I over the period',
+    }
+  }
+  return rows
+}
+
+function ratingsFor(kind, req, row, stat, derating) {
+  const map = RATING[kind]
+  if (!map) return { v: null, i: null, why: `the design carries no rating for a ${kind}` }
+  const limit = derating ?? 1
+  const level = (ratio) => (ratio === null ? null : ratio > 1 ? 'bad' : ratio > limit ? 'warn' : 'ok')
+  const one = (key, stress, basis, unit) => {
+    const rated = resolveDim(req[key])
+    if (rated === null) return { stress, rated: null, ratio: null, basis, unit, level: null, why: `no ${key} in the design` }
+    if (stress === null) return { stress, rated, ratio: null, basis, unit, level: null, why: 'the run carries no signal to compare' }
+    const ratio = Math.abs(stress) / rated
+    return { stress, rated, ratio, basis, unit, level: level(ratio), why: null }
+  }
+  const vs = stat(row.V), is = stat(row.I)
+  const out = { v: null, i: null, why: null, limit }
+  if (map.v) out.v = one(map.v, vs ? vs.peak : null, 'peak', 'V')
+  if (map.i) out.i = one(map.i, is ? (kind === 'mosfet' ? is.rms : Math.abs(is.mean)) : null, kind === 'mosfet' ? 'rms' : 'mean', 'A')
+  if (map.p) out.i = one(map.p, row.P ? meanOf(row.P) : null, 'mean', 'W')
+  return out
+}
+
+// Converter summary from the simulated waveforms: fsw, the switches' duty and phase, Vin, Vout (mean,
+// ripple p-p) per output, Iin, Iout, Pin, Pout, efficiency, and the power-balance residual
+// Pin − ΣPout − ΣP(parts) (≈ 0 when the run conserves energy; shown, never hidden).
+export function converterSummary({ waves, tas, topology, parts }) {
+  const sch = waves?.schematic
+  const N = sch?.time?.length ?? 0
+  const T = waves?.referencePeriod
+  if (!N || !(T > 0)) throw new Error('converterSummary: the component run carries no period / time grid')
+  const why = {}
+  const vin = railData(waves.inputVoltage, N), iin = railData(waves.inputCurrent, N)
+  if (!vin) why.vin = 'the run carries no input-voltage trace'
+  if (!iin) why.iin = 'the run carries no input-current trace'
+  const Pin = vin && iin ? meanProduct(vin, iin) : null
+  const outs = (waves.outputVoltages ?? []).map((ov, k) => {
+    const v = railData(ov, N), i = railData(waves.outputCurrents?.[k], N)
+    const vs = v ? signalStats(v, T) : null
+    return {
+      name: (sch.ports ?? []).filter((p) => p.direction === 'output')[k]?.name ?? `out ${k + 1}`,
+      vMean: vs?.mean ?? null, vPp: vs?.pp ?? null, iMean: i ? meanOf(i) : null, P: v && i ? meanProduct(v, i) : null,
+      why: v ? (i ? null : 'the run carries no current for this output') : 'the run carries no voltage for this output',
+    }
+  })
+  const Pout = outs.length && outs.every((o) => o.P !== null) ? outs.reduce((p, o) => p + o.P, 0) : null
+  if (Pout === null) why.pout = outs.length ? 'an output has no V or I trace' : 'the run carries no output'
+  const pParts = parts.filter((r) => r.pMean !== null)
+  const partsMissing = parts.filter((r) => r.pMean === null).map((r) => r.id)
+  const Pparts = pParts.reduce((p, r) => p + r.pMean, 0)
+  const residual = Pin !== null && Pout !== null && !partsMissing.length ? Pin - Pout - Pparts : null
+  if (residual === null) why.residual = partsMissing.length ? `no power for ${partsMissing.join(', ')}` : 'needs Pin and Pout'
+  const eff = Pin !== null && Pout !== null && Pin > 0 ? Pout / Pin : null
+  if (eff === null) why.eff = why.pout ?? why.iin ?? why.vin ?? 'the input delivers no power'
+  // switches: on-state = V_DS below 10 % of its span; duty = on share, phase = turn-on vs the first switch
+  const fets = (waves.components ?? []).filter((c) => c.kind === 'mosfet' && c.voltage?.waveform?.data?.length === N)
+  const sw = fets.map((c) => {
+    const v = c.voltage.waveform.data
+    const st = signalStats(v, T)
+    if (st.edges === 0) return { ref: c.ref, duty: null, onStart: null }
+    const lo = st.min + 0.1 * st.pp
+    const on = v.map((x) => x <= lo)
+    const k = on.findIndex((x, j) => x && !on[(j - 1 + N) % N])
+    return { ref: c.ref, duty: on.filter(Boolean).length / N, onStart: k < 0 ? null : k }
+  })
+  const ref0 = sw.find((s) => s.onStart !== null)
+  for (const s of sw) s.phaseDeg = ref0 && s.onStart !== null ? (((s.onStart - ref0.onStart) / N) * 360 + 360) % 360 : null
+  const dr = tas?.inputs?.designRequirements ?? {}
+  return {
+    topology, T, fsw: 1 / T, fswDesign: resolveDim(dr.switchingFrequency),
+    switches: sw,
+    vin: vin ? meanOf(vin) : null, iin: iin ? meanOf(iin) : null, Pin, outputs: outs, Pout, eff,
+    Pparts, residual, residualRel: residual !== null && Pin ? residual / Pin : null, why,
+  }
+}
+
+// Energy ledger: every power flow of the period with the sign "delivered INTO the circuit" — the source
+// positive, each load negative, each part minus what it absorbs (a magnetic is summed over its windings).
+// The entries sum to the power-balance residual, which is returned, not absorbed into any entry.
+export function energyLedger({ summary, parts }) {
+  const entries = []
+  if (summary.Pin !== null) entries.push({ name: 'Vin (source)', kind: 'source', P: summary.Pin })
+  for (const o of summary.outputs) if (o.P !== null) entries.push({ name: `${o.name} (load)`, kind: 'load', P: -o.P })
+  const byRef = new Map()
+  for (const r of parts) {
+    if (r.pMean === null) continue
+    const e = byRef.get(r.ref) ?? { name: r.ref, kind: r.kind === 'winding' ? 'magnetic' : r.kind, note: r.note, P: 0 }
+    e.P -= r.pMean
+    byRef.set(r.ref, e)
+  }
+  entries.push(...byRef.values())
+  entries.sort((a, b) => Math.abs(b.P) - Math.abs(a.P))
+  const total = entries.reduce((p, e) => p + e.P, 0)
+  const scale = summary.Pin !== null ? Math.abs(summary.Pin) : Math.max(0, ...entries.map((e) => Math.abs(e.P)))
+  return { entries, total, totalRel: scale > 0 ? total / scale : null, complete: summary.residual !== null }
+}
+
+// ── scope maths ──────────────────────────────────────────────────────────────────────────────────────
+// A trace is periodic: samples y[k] at times t[k] in [0, period) (sorted). valueAt reads it at any time
+// (wrapping by the period, linear between samples, across the wrap too).
+export function valueAt(trace, t) {
+  const { t: ts, y, period } = trace
+  const n = ts.length
+  let x = ((t % period) + period) % period
+  // binary search: last sample at or before x
+  let lo = 0, hi = n - 1
+  if (x < ts[0]) { const a = y[n - 1], b = y[0], span = ts[0] + period - ts[n - 1]; return a + (b - a) * (x + period - ts[n - 1]) / span }
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (ts[m] <= x) lo = m; else hi = m - 1 }
+  const i1 = lo + 1
+  const t1 = i1 < n ? ts[i1] : ts[0] + period, y1 = i1 < n ? y[i1] : y[0]
+  return y[lo] + (y1 - y[lo]) * (x - ts[lo]) / (t1 - ts[lo])
+}
+
+// Min/max per pixel column over the time view [t0, t1] (periodic trace, any number of periods): every
+// sample that falls in a column counts, so a one-sample spike or edge is kept however far the view is
+// zoomed out; a column holding no sample gets the interpolated value at its edges (zoomed in).
+export function decimateMinMax(trace, t0, t1, cols) {
+  if (!(cols > 0) || !(t1 > t0)) throw new Error('decimateMinMax: empty view')
+  const { t: ts, y, period } = trace
+  const n = ts.length
+  const lo = new Float64Array(cols), hi = new Float64Array(cols)
+  const w = (t1 - t0) / cols
+  for (let c = 0; c < cols; c++) {
+    const a = t0 + c * w, b = a + w
+    let mn = Math.min(valueAt(trace, a), valueAt(trace, b)), mx = Math.max(valueAt(trace, a), valueAt(trace, b))
+    // samples inside (a, b): walk the periods the column spans
+    for (let p = Math.floor(a / period); p * period < b; p++) {
+      const base = p * period
+      // first sample index with base + ts[i] > a
+      let i = 0, j = n
+      while (i < j) { const m = (i + j) >> 1; if (base + ts[m] > a) j = m; else i = m + 1 }
+      for (; i < n && base + ts[i] < b; i++) { if (y[i] < mn) mn = y[i]; if (y[i] > mx) mx = y[i] }
+    }
+    lo[c] = mn; hi[c] = mx
+  }
+  return { lo, hi }
+}
+
+// The two measurement cursors on one trace: Δt, ΔV (value at B − value at A) and 1/Δt.
+export function cursorDelta(trace, ta, tb) {
+  const dt = tb - ta
+  return { dt, dv: valueAt(trace, tb) - valueAt(trace, ta), inv: dt !== 0 ? 1 / Math.abs(dt) : null }
+}
+
+// "Nice" axis ticks over [lo, hi] (≈ count of them): 1-2-5 steps.
+export function niceTicks(lo, hi, count = 5) {
+  if (!(hi > lo)) return [lo]
+  const raw = (hi - lo) / count, mag = 10 ** Math.floor(Math.log10(raw))
+  const step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw)
+  const out = []
+  for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-9; v += step) out.push(Math.abs(v) < step * 1e-9 ? 0 : v)
+  return out
+}
+
+// The analytical solver's waveform of a magnetic winding (the design's own analyticalWaveforms), as a
+// periodic scope trace, or null with the reason. `index` is the winding's position on that magnetic
+// (the schematic's winding order: primary, secondary1, ...), `quantity` 'current' or 'voltage'.
+export function analyticalTrace(analytical, ref, index, quantity) {
+  const exc = analytical?.[ref]?.excitationsPerWinding
+  if (!exc) return { trace: null, why: `the analytical solver gives no waveforms for ${ref}` }
+  const e = exc[index]
+  if (!e) return { trace: null, why: `the analytical solver has no winding ${index + 1} for ${ref}` }
+  const wf = e[quantity]?.waveform
+  if (!wf?.time?.length || !wf?.data?.length || !(e.frequency > 0)) return { trace: null, why: `no analytical ${quantity} waveform for ${ref} ${e.name}` }
+  return { trace: { t: wf.time, y: wf.data, period: 1 / e.frequency, name: e.name }, why: null }
+}
