@@ -796,8 +796,10 @@ TEST_CASE("Assembler [int]: a control stage with a TL431 is rendered; its PWM co
     const std::string deck = Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl, pwm_on("pwr", "Q1", "gate")), kReq,
                                                        Kirchhoff::AssemblyOptions{}, report);
     INFO(deck);
-    // The TL431 shunt atom: I_k = max(0, (V(ref,anode) - 2.495) / 0.2) (V_ref and Z_ka from the record).
-    CHECK(deck.find("I=max(0,(V(ref,GND)-(2.495))/(0.2))") != std::string::npos);
+    // The TL431 shunt atom (CTAS 3a627e8, cathode compliance, decision 5.2a):
+    // I_k = min(max(0, (V(ref,anode) - 2.495) / 0.2), max(0, (V(cathode,anode) - 0) / 0.2)) — V_ref and Z_ka from the
+    // record; the TL431 record states no adjustableRange minimum, so the cathode floor is 0 V.
+    CHECK(deck.find("I=min(max(0,(V(ref,GND)-(2.495))/(0.2)),max(0,(V(k,GND)-(0))/(0.2)))") != std::string::npos);
     REQUIRE(report.bomOnlyControllers.size() == 1);
     CHECK(report.bomOnlyControllers[0].stage == "ctl");
     CHECK(report.bomOnlyControllers[0].component == "U1");
