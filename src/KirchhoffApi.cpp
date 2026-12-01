@@ -572,9 +572,24 @@ std::string generate_ngspice_circuit(const std::string& tas, const std::string& 
 
 std::string generate_ngspice_circuit(const std::string& tas, const std::string& fidelity,
                                      const std::string& catalogueDir) {
+    return generate_ngspice_circuit(tas, fidelity, catalogueDir, LeakageProviderJson());
+}
+
+namespace {
+Kirchhoff::AssemblyOptions assembly_options(const std::string& catalogueDir, const LeakageProviderJson& provider) {
+    Kirchhoff::AssemblyOptions o;
+    o.catalogueDir = catalogueDir;
+    if (provider)
+        o.leakageProvider = [provider](const json& record, double f) { return provider(record.dump(), f); };
+    return o;
+}
+}  // namespace
+
+std::string generate_ngspice_circuit(const std::string& tas, const std::string& fidelity,
+                                     const std::string& catalogueDir, const LeakageProviderJson& leakageProvider) {
     return guarded([&] {
         return Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
-                                         catalogueDir);
+                                         assembly_options(catalogueDir, leakageProvider));
     });
 }
 
@@ -589,13 +604,18 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
 }
 
 std::string simulate_ngspice(const std::string& tas, const std::string& fidelity, const std::string& catalogueDir) {
+    return simulate_ngspice(tas, fidelity, catalogueDir, LeakageProviderJson());
+}
+
+std::string simulate_ngspice(const std::string& tas, const std::string& fidelity, const std::string& catalogueDir,
+                             const LeakageProviderJson& leakageProvider) {
     return guarded([&] {
         if (!Kirchhoff::ngspice_in_process_available())
             return json{{"success", false}, {"error", "Kirchhoff built without libngspice"}}.dump();
         std::string deck;
         try {
             deck = Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
-                                             catalogueDir);
+                                             assembly_options(catalogueDir, leakageProvider));
         } catch (const Kirchhoff::CatalogueUriException& e) {
             // Reported as data with the typed reason per URI (callers switch on `reason`, not the text).
             json fails = json::array();

@@ -176,6 +176,7 @@ struct LeafContext {
     std::string ref;                            // the component's name in its brick
     std::optional<size_t> wiredSecondaries;     // magnetics: highest secondary{i} with a wired pin (0: none)
     std::optional<double> ambientTemperature;   // operatingPoints[0].ambientTemperature, degC (thermistors)
+    MAS::LeakageOf leakageOf;                   // CMC leakage from the caller's provider (empty: none given)
 };
 
 // Dispatch a PEAS component to its family to_cias generator (decision 5: the orchestrator expands).
@@ -192,7 +193,7 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
     if (data.contains("protection"))    return protection_to_leaf(data, f, ctx.ref);
     if (data.contains("capacitor"))     return CAS::cas_to_cias(data, f);
     if (data.contains("semiconductor")) return SAS::sas_to_cias(data, f);
-    if (data.contains("magnetic"))      return MAS::mas_to_cias(data, f, "transformer", ctx.wiredSecondaries);
+    if (data.contains("magnetic"))      return MAS::mas_to_cias(data, f, "transformer", ctx.wiredSecondaries, ctx.leakageOf);
     if (data.contains("analog"))        return AAS::aas_to_cias(data, f);    // AAS analog block
     if (data.contains("controller"))    return CTAS::ctas_to_cias(data, f);  // CTAS controller
     if (data.contains("timeBase"))      return timebase_to_leaf(data);       // TDAS time base
@@ -371,7 +372,7 @@ bool stage_has_analog_control_law(const json& stage) {
 static std::string to_lower(std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
 
 static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fidelity,
-                                CIAS::SpiceDialect dialect) {
+                                CIAS::SpiceDialect dialect, const LeakageProvider& leakageProvider = {}) {
     const bool lt = (dialect == CIAS::SpiceDialect::Ltspice);
     const json& topo = tasDoc.at("topology");
     const json& stages = topo.at("stages");
@@ -436,6 +437,27 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             && in.at("operatingPoints").at(0).contains("ambientTemperature"))
             ambient = PEAS::resolve_dimensional_values(in.at("operatingPoints").at(0).at("ambientTemperature"));
     }
+
+    // The frequency a leakage provider evaluates at (see LeakageProvider): the stated design-wide switching
+    // frequency, else the pwm stimuli's common frequency. Looked up only when a choke needs the provider.
+    auto leakage_frequency = [&]() -> double {
+        const json& in = tasDoc.at("inputs");
+        if (in.contains("designRequirements") && in.at("designRequirements").contains("switchingFrequency"))
+            return PEAS::resolve_dimensional_values(in.at("designRequirements").at("switchingFrequency"));
+        std::set<double> fs;
+        for (const auto& st : sim.value("stimulus", json::array()))
+            if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm")
+                fs.insert(st.at("waveform").at("frequency").get<double>());
+        if (fs.size() == 1) return *fs.begin();
+        throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.switchingFrequency"},
+                             "TasAssembler: a common-mode choke's leakage comes from the leakage provider at the "
+                             "switching frequency, and the document states none (no designRequirements."
+                             "switchingFrequency, and " + std::to_string(fs.size()) + " distinct pwm stimulus "
+                             "frequencies)");
+    };
+    MAS::LeakageOf leakageOf;
+    if (leakageProvider)
+        leakageOf = [&](const json& record) { return leakageProvider(record, leakage_frequency()); };
 
     // A per-component fidelity override naming a ref that exists nowhere in the TAS is a caller
     // error (typo / stale ref) — validate up front rather than silently ignoring the directive.
@@ -594,6 +616,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             LeafContext ctx;
             ctx.ref = cname;
             ctx.ambientTemperature = ambient;
+            ctx.leakageOf = leakageOf;
             {   // highest secondary winding index this brick wires on the component (0: primary only)
                 size_t wired = 0;
                 for (const auto& [cp, net] : pinNet) {
@@ -979,6 +1002,16 @@ std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, c
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
     if (catalogueDir.empty()) return tas_to_ltspice(tasDoc, fidelity);
     return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ltspice);
+}
+
+std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
+    const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.leakageProvider);
+}
+
+std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
+    const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.leakageProvider);
 }
 
 // Second backend: the SAME assembled circuit rendered in the LTspice dialect. Proves the CIAS→backend

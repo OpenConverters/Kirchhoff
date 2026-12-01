@@ -116,17 +116,35 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         }
     });
 
+    // A Python leakage provider (ABT #2705): callable(record: dict, frequency: float) -> list[float], one
+    // primary-referred short-circuit leakage per secondary; it raises when it cannot compute. None -> no provider.
+    // scripts/pyom_leakage.py builds one from PyOpenMagnetics.
+    static auto py_values = [](const py::object& r) {
+        std::vector<double> v;
+        for (const py::handle& x : py::iter(r)) v.push_back(x.cast<double>());
+        return v;
+    };
+    auto py_leakage_provider = [](const py::object& f) -> Kirchhoff::LeakageProvider {
+        if (f.is_none()) return {};
+        return [f](const json& record, double hz) { return py_values(f(record, hz)); };
+    };
+
     m.def("tas_to_ngspice",
-          [](const json& tas, const json& fidelity, const std::string& catalogueDir) {
-              return Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), catalogueDir);
+          [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
+                                const py::object& leakageProvider) {
+              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider)};
+              return Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o);
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
+          py::arg("leakage_provider") = py::none(),
           "Assemble any TAS topology document into a runnable ngspice deck (string).\n"
           "fidelity selects the component models, e.g. {\"origin\": \"REQUIREMENTS\"} for an\n"
           "ideal-component deck (other origins: \"DATASHEET\", \"MKF_MODEL\").\n"
           "catalogue_dir: directory of the catalogue NDJSON files; brick components whose data is a URI\n"
           "'TAS/data/<catalogue>.ndjson?partNumber=<pn>' are resolved against it in memory (exact match on\n"
-          "partNumber or reference). Raises CatalogueUriError when a URI cannot be resolved.");
+          "partNumber or reference). Raises CatalogueUriError when a URI cannot be resolved.\n"
+          "leakage_provider: callable(record, frequency) -> [leakage per secondary, H, primary-referred\n"
+          "short-circuit value], used for a common-mode choke that states no leakage (scripts/pyom_leakage.py).");
 
     m.def("run_ngspice_console",
           [](const std::string& deck, double timeout) {
@@ -267,10 +285,13 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "passed, message}]. capacitance 0 = auto-size from spec filterCapacitance / fsw.");
 
     m.def("tas_to_ltspice",
-          [](const json& tas, const json& fidelity, const std::string& catalogueDir) {
-              return Kirchhoff::tas_to_ltspice(tas, PEAS::fidelity_from_json(fidelity), catalogueDir);
+          [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
+                                const py::object& leakageProvider) {
+              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider)};
+              return Kirchhoff::tas_to_ltspice(tas, PEAS::fidelity_from_json(fidelity), o);
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
+          py::arg("leakage_provider") = py::none(),
           "Same assembly rendered in the LTspice dialect (a second SPICE backend).");
 
     // --- Kelvin component sourcing (real parts from the TAS DB, via the shared selector) ---
@@ -308,11 +329,17 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "Topology-dispatching entry point — the generic form of design_<topo>_tas.");
 
     m.def("simulate_ngspice",
-          [unwrap](const json& tas, const json& fidelity, const std::string& catalogueDir) {
-              return unwrap(Kirchhoff::api::simulate_ngspice(tas.dump(), fidelity.dump(), catalogueDir));
+          [unwrap](const json& tas, const json& fidelity, const std::string& catalogueDir,
+                   const py::object& leakageProvider) {
+              Kirchhoff::api::LeakageProviderJson lp;
+              if (!leakageProvider.is_none())
+                  lp = [leakageProvider](const std::string& record, double hz) {
+                      return py_values(leakageProvider(json::parse(record), hz));
+                  };
+              return unwrap(Kirchhoff::api::simulate_ngspice(tas.dump(), fidelity.dump(), catalogueDir, lp));
           },
           py::arg("tas"), py::arg("fidelity") = json{{"origin", "REQUIREMENTS"}},
-          py::arg("catalogue_dir") = std::string(),
+          py::arg("catalogue_dir") = std::string(), py::arg("leakage_provider") = py::none(),
           "Assemble and run a TAS through the IN-PROCESS libngspice, returning the parsed\n"
           "transient result rather than raw console text. catalogue_dir resolves catalogue URIs in\n"
           "memory (see tas_to_ngspice); an unresolved URI returns success False with\n"

@@ -13,7 +13,9 @@
 // the boundary. Topology is a string arg (the 24-row dispatcher), so there is one entry point per verb, not
 // per topology.
 
+#include <functional>
 #include <string>
+#include <vector>
 
 // Export macro: when KH is built as the shared libKirchhoffApi (KIRCHHOFF_BUILD_SHARED_API), ONLY these
 // functions get default visibility; everything else (all of KH's MAS::/internal symbols) stays hidden
@@ -62,6 +64,17 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // Ambiguous. An empty catalogueDir is the two-argument form.
 KH_API std::string simulate_ngspice(const std::string& tasJson, const std::string& fidelityJson,
                                     const std::string& catalogueDir);
+
+// The leakage provider across the string boundary (ABT #2705): called with the PEAS magnetic record as a JSON
+// string and the frequency in Hz; returns one primary-referred short-circuit leakage inductance per secondary
+// (see Kirchhoff::LeakageProvider in TasAssembler.hpp), or throws. MKF passes its own computation here
+// (magnetic_autocomplete + calculate_leakage_inductance); Kirchhoff never computes leakage. A provider exception
+// is reported like any other failure ("Exception: ..." / success false).
+using LeakageProviderJson = std::function<std::vector<double>(const std::string& magneticRecordJson, double frequencyHz)>;
+KH_API std::string generate_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,
+                                            const std::string& catalogueDir, const LeakageProviderJson& leakageProvider);
+KH_API std::string simulate_ngspice(const std::string& tasJson, const std::string& fidelityJson,
+                                    const std::string& catalogueDir, const LeakageProviderJson& leakageProvider);
 
 // Run a RAW .ac deck string in-process and return the complex sweep:
 //   {success, error, frequenciesHz:[...], vectors:{"<name>":{re:[...], im:[...]}}}

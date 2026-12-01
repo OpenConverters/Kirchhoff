@@ -448,7 +448,7 @@ TEST_CASE("MAS: in an assembled deck the winding keeps its L<comp>_pri name next
     REQUIRE(r.success);
 }
 
-TEST_CASE("MAS: a common-mode choke with no stated leakage throws LeakageUnavailable (MKF not reachable)",
+TEST_CASE("MAS: a common-mode choke with no stated leakage and no provider throws LeakageUnavailable",
           "[abt2705][mas][cmc]") {
     const json rec = record("magnetics", "744824310");
     const PEAS::Fidelity ds(PEAS::Fidelity::Origin::DATASHEET);
@@ -460,13 +460,137 @@ TEST_CASE("MAS: a common-mode choke with no stated leakage throws LeakageUnavail
     const auto e = expect_mas_error([&] { MAS::mas_to_cias(rec, ds, "L1", 1); });
     CHECK(e.reason() == MAS::MasErrorReason::LeakageUnavailable);
 
-    json stated = rec;
-    stated["magnetic"]["manufacturerInfo"]["datasheetInfo"]["electrical"][0]["leakageInductance"] = json{{"nominal", 5e-6}};
-    CHECK(expect_mas_error([&] { MAS::mas_to_cias(stated, ds, "L1", 1); }).reason()
-          == MAS::MasErrorReason::LeakageMappingUndefined);
-
     json turns = rec;
     turns["magnetic"]["coil"]["functionalDescription"][1]["numberTurns"] = 47;
     CHECK(expect_mas_error([&] { MAS::mas_to_cias(turns, ds, "L1", 1); }).reason() == MAS::MasErrorReason::WindingMismatch);
     CHECK(expect_mas_error([&] { MAS::mas_to_cias(rec, ds, "L1", 2); }).reason() == MAS::MasErrorReason::WindingMismatch);
+}
+
+namespace {
+// The K value of the card "K<comp>_01" in a deck.
+double k_card(const std::string& deck, const std::string& comp) {
+    const std::string key = "K" + comp + "_01 ";
+    const auto pos = deck.find(key);
+    REQUIRE(pos != std::string::npos);
+    std::istringstream line(deck.substr(pos, deck.find('\n', pos) - pos));
+    std::string name, l1, l2;
+    double k = 0.0;
+    line >> name >> l1 >> l2 >> k;
+    return k;
+}
+// A two-line choke as an AC line filter: LINE -> line 1 -> VOUT, GND -> line 2 -> NEUTRAL (differential current
+// opposes in the two windings), into the operating point's resistive load.
+json cmc_line_filter_tas(const json& rec, std::optional<double> fsw) {
+    json comps = json::array({json{{"name", "L1"}, {"data", rec}}});
+    json conns = json::array({
+        net("a", {{"L1", "primary_start"}}, "LINE"), net("b", {{"L1", "primary_end"}}, "VOUT"),
+        net("c", {{"L1", "secondary1_start"}}, "NEUTRAL"), net("d", {{"L1", "secondary1_end"}}, "GND")});
+    json tas = ac_line_tas(10.0, 9.0, 9.0, comps, conns);
+    if (fsw) tas["inputs"]["designRequirements"]["switchingFrequency"] = json{{"nominal", *fsw}};
+    return tas;
+}
+struct StubLeakageError : std::runtime_error { using std::runtime_error::runtime_error; };
+}  // namespace
+
+TEST_CASE("MAS: a common-mode choke without stated leakage takes it from the caller's provider (stub)",
+          "[abt2705][mas][cmc]") {
+    const json rec = record("magnetics", "744824310");   // L_cm 10 mH per line, 48/48 turns, Rdc max 0.105 ohm
+    const PEAS::Fidelity req(PEAS::Fidelity::Origin::REQUIREMENTS);
+    // The stub stands in for MKF: it records what it was asked and returns 90.8 uH (the value PyOpenMagnetics
+    // 1.7.43 computes for this record, energy method, winding 1 referred to winding 0).
+    json seen;
+    double seenHz = 0.0;
+    int calls = 0;
+    Kirchhoff::AssemblyOptions opt;
+    opt.leakageProvider = [&](const json& r, double hz) {
+        seen = r; seenHz = hz; ++calls;
+        return std::vector<double>{90.8e-6};
+    };
+    const std::string deck = Kirchhoff::tas_to_ngspice(cmc_line_filter_tas(rec, 100e3), req, opt);
+    INFO(deck);
+    REQUIRE(calls == 1);
+    CHECK(seenHz == Approx(100e3));
+    CHECK(seen.at("magnetic").at("manufacturerInfo").at("reference") == "744824310");
+    CHECK(k_card(deck, "L1") == Approx(std::sqrt(1.0 - 90.8e-6 / 0.01)).epsilon(1e-9));
+    // Series-opposed (differential-mode) inductance of the emitted pair: 2*L*(1-k) = 90.9 uH for this k.
+    CHECK(2.0 * 0.01 * (1.0 - k_card(deck, "L1")) == Approx(90.8e-6).epsilon(0.01));
+    CHECK(deck.find("RL1_Rpri ") != std::string::npos);    // the stated per-line Rdc, on both lines
+    CHECK(deck.find("RL1_Rsec1 ") != std::string::npos);
+    const auto run = Kirchhoff::run_ngspice_in_process(deck, 60.0);
+    INFO("ngspice: " << run.error);
+    REQUIRE(run.success);
+
+    // The provider's frequency: designRequirements.switchingFrequency; without it (and no pwm stimulus) the
+    // choke cannot be asked about and the assembler throws MissingField.
+    try {
+        Kirchhoff::tas_to_ngspice(cmc_line_filter_tas(rec, std::nullopt), req, opt);
+        FAIL("no throw");
+    } catch (const Kirchhoff::AssemblerError& e) {
+        CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+        REQUIRE(e.fields().size() == 1);
+        CHECK(e.fields()[0] == "inputs.designRequirements.switchingFrequency");
+    }
+    // No provider: LeakageUnavailable surfaces through the assembler.
+    try {
+        Kirchhoff::tas_to_ngspice(cmc_line_filter_tas(rec, 100e3), req, Kirchhoff::AssemblyOptions{});
+        FAIL("no throw");
+    } catch (const MAS::MasConversionError& e) {
+        CHECK(e.reason() == MAS::MasErrorReason::LeakageUnavailable);
+    }
+    // The provider's own exception reaches the caller unchanged.
+    Kirchhoff::AssemblyOptions failing;
+    failing.leakageProvider = [](const json&, double) -> std::vector<double> { throw StubLeakageError("MKF failed"); };
+    CHECK_THROWS_AS(Kirchhoff::tas_to_ngspice(cmc_line_filter_tas(rec, 100e3), req, failing), StubLeakageError);
+    // A provider answer that cannot be realised is LeakageInvalid: wrong count, or not below L_cm.
+    const PEAS::Fidelity ds(PEAS::Fidelity::Origin::DATASHEET);
+    auto with = [](std::vector<double> v) { return MAS::LeakageOf([v](const json&) { return v; }); };
+    CHECK(expect_mas_error([&] { MAS::mas_to_cias(rec, ds, "L1", 1, with({1e-6, 1e-6})); }).reason()
+          == MAS::MasErrorReason::LeakageInvalid);
+    CHECK(expect_mas_error([&] { MAS::mas_to_cias(rec, ds, "L1", 1, with({0.01})); }).reason()
+          == MAS::MasErrorReason::LeakageInvalid);
+}
+
+TEST_CASE("MAS: a stated CMC leakageInductance is the total differential-mode inductance (PLT10HN401100P0)",
+          "[abt2705][mas][cmc]") {
+    const json rec = record("magnetics", "PLT10HN401100P0");
+    // Premise: one commonModeChoke entry stating L_cm = 6 uH and leakageInductance = 6 uH; no coil described.
+    const json& el = rec.at("magnetic").at("manufacturerInfo").at("datasheetInfo").at("electrical");
+    REQUIRE(el.size() == 1);
+    REQUIRE(el.at(0).at("subtype") == "commonModeChoke");
+    const double lcm = PEAS::resolve_dimensional_values(el.at(0).at("inductance"));
+    const double ldm = PEAS::resolve_dimensional_values(el.at(0).at("leakageInductance"));
+    REQUIRE(lcm == Approx(6e-6));
+    REQUIRE(ldm == Approx(6e-6));
+    REQUIRE_FALSE(rec.at("magnetic").contains("coil"));
+
+    // Each line's leakage is ldm/2 = 3 uH: k = 1 - 3/6 = 0.5. The atom carries the emitter's primary-referred
+    // short-circuit value Lp*(1-k^2) = 4.5 uH.
+    const PEAS::Fidelity ds(PEAS::Fidelity::Origin::DATASHEET);
+    const json leaf = MAS::mas_to_cias(rec, ds, "L1", 1);
+    const json& dr = leaf_atom(leaf, "T")->at("inputs").at("designRequirements");
+    CHECK(dr.at("turnsRatios").at(0).at("nominal").get<double>() == Approx(1.0));
+    CHECK(dr.at("leakageInductance").at(0).at("nominal").get<double>() == Approx(4.5e-6));
+
+    // In the emitted deck the series-opposed inductance 2*L*(1-k) is the stated 6 uH, and the deck runs. A
+    // provider is never asked when the record states leakage.
+    Kirchhoff::AssemblyOptions opt;
+    int calls = 0;
+    opt.leakageProvider = [&](const json&, double) { ++calls; return std::vector<double>{1e-9}; };
+    const std::string deck = Kirchhoff::tas_to_ngspice(cmc_line_filter_tas(rec, 100e3),
+                                                       PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS), opt);
+    INFO(deck);
+    CHECK(calls == 0);
+    const double k = k_card(deck, "L1");
+    CHECK(k == Approx(0.5));
+    CHECK(2.0 * lcm * (1.0 - k) == Approx(ldm));
+    const auto run = Kirchhoff::run_ngspice_in_process(deck, 60.0);
+    INFO("ngspice: " << run.error);
+    REQUIRE(run.success);
+
+    // A DM inductance of 2*L_cm or more cannot be realised; on a three-line choke the pairwise mapping is undefined.
+    json big = rec;
+    big["magnetic"]["manufacturerInfo"]["datasheetInfo"]["electrical"][0]["leakageInductance"] = json{{"nominal", 12e-6}};
+    CHECK(expect_mas_error([&] { MAS::mas_to_cias(big, ds, "L1", 1); }).reason() == MAS::MasErrorReason::LeakageInvalid);
+    CHECK(expect_mas_error([&] { MAS::mas_to_cias(rec, ds, "L1", 2); }).reason()
+          == MAS::MasErrorReason::MultiLineLeakageUnmapped);
 }

@@ -18,6 +18,7 @@
 //   * each (stage,component,pin) maps to its node; component pins == the atom terminals from to_cias.
 
 #include <nlohmann/json.hpp>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -88,5 +89,29 @@ std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& f
                            const std::string& catalogueDir);
 std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity,
                            const std::string& catalogueDir);
+
+/**
+ * @brief Caller-injected leakage source (ABT #2705, Alf 2026-12-01 round 3).
+ *
+ * Called for a bound common-mode choke whose record states no leakageInductance, with the whole PEAS magnetic
+ * record and the frequency (Hz) to evaluate at. Returns one leakage inductance per secondary (secondary 1..n,
+ * henries), each referred to the primary as the short-circuit inductance Lp*(1 - k^2): what MKF's
+ * calculate_leakage_inductance(magnetic_autocomplete(record), f, 0) returns per winding after the source winding.
+ * It THROWS when it cannot compute the value. Kirchhoff never computes leakage itself: MKF (which links
+ * Kirchhoff) passes its own; PyKirchhoff takes a Python callable (scripts/pyom_leakage.py wraps PyOpenMagnetics).
+ *
+ * The frequency is the design's switching frequency: inputs.designRequirements.switchingFrequency (resolved
+ * with the PEAS resolver) when stated, else the frequency of the deck's pwm stimuli when they all agree; with
+ * neither, a choke that needs the provider throws AssemblerError(MissingField).
+ */
+using LeakageProvider = std::function<std::vector<double>(const nlohmann::json& magneticRecord, double frequencyHz)>;
+
+struct AssemblyOptions {
+    std::string catalogueDir;          // empty: no catalogue URI resolution
+    LeakageProvider leakageProvider;   // empty: a CMC without stated leakage throws MAS LeakageUnavailable
+};
+
+std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
+std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
 
 } // namespace Kirchhoff
