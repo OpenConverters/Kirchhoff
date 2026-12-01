@@ -16,6 +16,8 @@
 #include "CatalogueResolver.hpp"
 #include "RasConverter.hpp"
 #include "MasConverter.hpp"
+#include "SasConverter.hpp"
+#include "CtasConverter.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 #include "DimensionJson.hpp"
@@ -25,6 +27,7 @@
 #include <catch2/catch_approx.hpp>
 
 #include <cmath>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
@@ -630,4 +633,284 @@ TEST_CASE("Assembler: a skipped control stage reports its controllers in bomOnly
     CHECK(j.at("bomOnlyControllers").at(0) == json{{"stage", "control"}, {"component", "U1"},
                                                    {"reason", "MissingBehavioralModel"},
                                                    {"missing", {"controller.behavioral"}}});
+}
+
+// ════════════════════════════════════════════════════════════════════════════════════════════════════════
+// [int]: TasAssembler items that need agent B's SAS / CTAS (SAS::leaf_port_for_pin, record-lowered shunt
+// regulator and gate driver, CtasContext from the oscillator programming pin). Records: the CTAS fixtures
+// (exact copies of TAS/data/controllers.ndjson rows) and the SAS worked example VO617A-3 (TAS/data holds no
+// optocoupler yet). Where a record lacks a field the lowering needs, the test adds it and says so: those are
+// TEST INPUTS, not catalogue data.
+#ifndef KH_PSMA_ROOT
+#define KH_PSMA_ROOT ""
+#endif
+namespace {
+json psma_file(const std::string& rel) {
+    const std::string path = std::string(KH_PSMA_ROOT) + "/" + rel;
+    INFO("fixture " << path);
+    std::ifstream f(path);
+    REQUIRE(f.good());
+    return json::parse(f);
+}
+json ctas_fixture(const std::string& file) { return psma_file("CTAS/tests/fixtures/" + file); }
+json vo617a3() { return json{{"semiconductor", psma_file("SAS/examples/11_optocoupler_vo617a_3.json")}}; }
+
+json comp(const std::string& name, const json& data) { return json{{"name", name}, {"data", data}}; }
+
+json mosfet_seed() {
+    json d;
+    d["semiconductor"]["mosfet"] = json::object();
+    d["inputs"]["designRequirements"] = json{{"channel", "nChannel"}, {"deviceType", "mosfet"},
+                                             {"maximumOnResistance", 0.05}, {"ratedContinuousDrainCurrent", 2.0},
+                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"}};
+    return d;
+}
+
+json brick_stage(const std::string& name, const std::string& role, const std::vector<std::string>& ports,
+                 const json& comps, const json& conns) {
+    json s;
+    s["name"] = name;
+    s["role"] = role;
+    json p = json::array();
+    for (const auto& n : ports) p.push_back(json{{"name", n}});
+    s["circuit"] = json{{"name", name + "-brick"}, {"ports", p}, {"components", comps}, {"connections", conns}};
+    return s;
+}
+
+json stage_net(const std::string& name, const std::string& kind, const std::string& dir,
+               const std::vector<std::pair<std::string, std::string>>& eps) {
+    json e = json::array();
+    for (const auto& [s, p] : eps) e.push_back(json{{"stage", s}, {"port", p}});
+    json c{{"name", name}, {"kind", kind}, {"endpoints", e}};
+    if (!dir.empty()) c["direction"] = dir;
+    return c;
+}
+
+// A pwm stimulus (D = 0.5, 0/5 V) on stage.component.pin (the pin must sit on a stage port).
+json pwm_on(const std::string& stage, const std::string& component, const std::string& pin, double f = 100e3) {
+    return json{{"stage", stage}, {"component", component}, {"signal", pin},
+                {"waveform", json{{"type", "pwm"}, {"frequency", f}, {"dutyCycle", 0.5}}}};
+}
+
+// A 12 V DC deck: stage "pwr" (ports VIN, VOUT, GND, GATE) and optionally a role:control stage "ctl"
+// (ports VS = Vout, VSUP = Vin, GND, GATE, plus its own). Vout carries the operating point's load (5 V, 1 mW -> 25 kohm).
+json dc_deck(const json& pwrComps, const json& pwrConns, const json* ctl = nullptr, const json& stimulus = json()) {
+    json tas;
+    json& dr = tas["inputs"]["designRequirements"];
+    dr["efficiency"] = 0.9;
+    dr["inputType"] = "dc";
+    dr["inputVoltage"] = json{{"nominal", 12.0}};
+    dr["outputs"] = json::array({json{{"name", "out"}, {"voltage", json{{"nominal", 5.0}}}, {"regulation", "unregulated"}}});
+    tas["inputs"]["operatingPoints"] = json::array({json{{"name", "op"}, {"inputVoltage", 12.0}, {"ambientTemperature", 25.0},
+                                                         {"outputs", json::array({json{{"name", "out"}, {"power", 1e-3}}})}}});
+    json stages = json::array({brick_stage("pwr", "switchingCell", {"VIN", "VOUT", "GND", "GATE"}, pwrComps, pwrConns)});
+    stages[0]["inputPort"] = json{{"port", "VIN"}, {"type", "dcBus"}};
+    stages[0]["outputPort"] = json{{"port", "VOUT"}, {"type", "dcOutput"}};
+    json isc = json::array();
+    if (ctl) {
+        stages.push_back(*ctl);
+        isc.push_back(stage_net("Vin", "externalPort", "input", {{"pwr", "VIN"}, {"ctl", "VSUP"}}));
+        isc.push_back(stage_net("Vout", "externalPort", "output", {{"pwr", "VOUT"}, {"ctl", "VS"}}));
+        isc.push_back(stage_net("GND", "externalPort", "bidirectional", {{"pwr", "GND"}, {"ctl", "GND"}}));
+        isc.push_back(stage_net("gate", "wire", "", {{"pwr", "GATE"}, {"ctl", "GATE"}}));
+    } else {
+        isc.push_back(stage_net("Vin", "externalPort", "input", {{"pwr", "VIN"}}));
+        isc.push_back(stage_net("Vout", "externalPort", "output", {{"pwr", "VOUT"}}));
+        isc.push_back(stage_net("GND", "externalPort", "bidirectional", {{"pwr", "GND"}}));
+    }
+    tas["topology"]["stages"] = stages;
+    tas["topology"]["interStageConnections"] = isc;
+    tas["simulation"]["analyses"] = json::array({json{{"type", "transient"}, {"stopTime", 2e-4}, {"maximumTimeStep", 5e-8}}});
+    if (!stimulus.is_null()) tas["simulation"]["stimulus"] = json::array({stimulus});
+    return tas;
+}
+
+// The switch stage: Q1 pulls VOUT (fed from VIN through R2 = 1 kohm) to GND; its gate is the GATE port.
+json switch_comps() { return json::array({comp("Q1", mosfet_seed()), comp("R2", resistor_seed(1e3))}); }
+json switch_conns() {
+    return json::array({net("vin", {{"R2", "1"}}, "VIN"), net("vout", {{"R2", "2"}, {"Q1", "drain"}}, "VOUT"),
+                        net("gnd", {{"Q1", "source"}}, "GND"), net("g", {{"Q1", "gate"}}, "GATE")});
+}
+
+double run_avg(const std::string& deck, const std::string& vec, double t0, double t1) {
+    const auto r = Kirchhoff::run_ngspice_in_process(deck);
+    INFO(deck << "\nngspice: " << r.error);
+    REQUIRE(r.success);
+    const auto v = r.average(vec, t0, t1);
+    REQUIRE(v.has_value());
+    return *v;
+}
+
+template <class E, class F>
+E expect_error(F&& f) {
+    try { f(); } catch (const E& e) { return e; }
+    FAIL("expected the typed exception");
+    throw std::logic_error("unreachable");
+}
+
+const PEAS::Fidelity kReq(PEAS::Fidelity::Origin::REQUIREMENTS);
+}  // namespace
+
+TEST_CASE("Assembler [int]: an optocoupler wired by package pins 1..4 maps them through its pinout",
+          "[abt2705][int][pinout]") {
+    // VO617A-3 pinout: 1 anode, 2 cathode, 3 emitter, 4 collector. LED: a 0/5 V, 10 kHz, D = 0.5 pwm on the GATE port
+    // -> R1 1 kohm -> pin 1, pin 2 -> GND; transistor: pin 4 on VOUT (VIN -> R2 10 kohm), pin 3 on GND.
+    auto deck_of = [](const json& opto) {
+        const json comps = json::array({comp("U3", opto), comp("R1", resistor_seed(1e3)), comp("R2", resistor_seed(10e3))});
+        const json conns = json::array({net("vin", {{"R2", "1"}}, "VIN"), net("drv", {{"R1", "1"}}, "GATE"),
+                                        net("led", {{"R1", "2"}, {"U3", "1"}}), net("vout", {{"R2", "2"}, {"U3", "4"}}, "VOUT"),
+                                        net("gnd", {{"U3", "2"}, {"U3", "3"}}, "GND")});
+        return Kirchhoff::tas_to_ngspice(dc_deck(comps, conns, nullptr, pwm_on("pwr", "R1", "1", 10e3)), kReq);
+    };
+    const std::string deck = deck_of(vo617a3());
+    // LED on: (5 - ~1.35) V / 1 kohm = 3.65 mA; CTR >= 1 asks >= 3.65 mA of the collector while R2 supplies <= 1.2 mA,
+    // so the transistor saturates. LED off: VOUT = 12 V * 25k / 35k = 8.57 V. Over one period Vout averages
+    // ~0.5 * (8.57 V + V_CE(sat)); the 2-3 us switching times are small against the 50 us half period.
+    const double vout = run_avg(deck, "v(vout)", 1e-4, 2e-4);
+    INFO("Vout = " << vout);
+    CHECK(vout > 0.5 * 8.571 * 0.97);
+    CHECK(vout < 0.5 * (8.571 + 0.4) * 1.03);
+    // The same part without a pinout cannot map '1': SAS's typed PinoutRequired.
+    json bare = vo617a3();
+    bare["semiconductor"]["optocoupler"]["manufacturerInfo"]["datasheetInfo"]["mechanical"].erase("pinout");
+    CHECK(expect_error<SAS::SasConversionError>([&] { deck_of(bare); }).reason() == SAS::SasErrorReason::PinoutRequired);
+}
+
+TEST_CASE("Assembler [int]: a control stage with a TL431 is rendered; its PWM controller stays BOM-only and reported",
+          "[abt2705][int][controller]") {
+    // ctl: VS -> Rk 100 ohm -> TL431 cathode, anode GND, ref on a 10k/10k divider of VS. U1 LM3478 (no behavioral
+    // block) has its VIN pin on VS. The TL431 is wired by its leaf ports (decision round 3 item 3). Rk is small enough
+    // that the cathode stays above the anode at the clamp current (~6.5 mA): CTAS's shunt law has no cathode
+    // compliance, so a larger Rk would drive the cathode negative and the result would depend on node capacitance.
+    const json ctlComps = json::array({comp("U4", ctas_fixture("tl431.json")), comp("U1", ctas_fixture("lm3478.json")),
+                                       comp("Rk", resistor_seed(100.0)), comp("Rt", resistor_seed(10e3)),
+                                       comp("Rb", resistor_seed(10e3))});
+    const json ctlConns = json::array({net("vs", {{"Rk", "1"}, {"Rt", "1"}, {"U1", "VIN"}}, "VS"),
+                                       net("k", {{"Rk", "2"}, {"U4", "cathode"}}), net("ref", {{"Rt", "2"}, {"Rb", "1"}, {"U4", "ref"}}),
+                                       net("gnd", {{"U4", "anode"}, {"Rb", "2"}}, "GND"), net("gate", {}, "GATE"),
+                                       net("vsup", {}, "VSUP")});
+    const json ctl = brick_stage("ctl", "control", {"VS", "VSUP", "GND", "GATE"}, ctlComps, ctlConns);
+
+    // Under a pwm stimulus: U4 lowered from its record, U1 left out and reported.
+    Kirchhoff::AssemblyReport report;
+    const std::string deck = Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl, pwm_on("pwr", "Q1", "gate")), kReq,
+                                                       Kirchhoff::AssemblyOptions{}, report);
+    INFO(deck);
+    // The TL431 shunt atom: I_k = max(0, (V(ref,anode) - 2.495) / 0.2) (V_ref and Z_ka from the record).
+    CHECK(deck.find("I=max(0,(V(ref,GND)-(2.495))/(0.2))") != std::string::npos);
+    REQUIRE(report.bomOnlyControllers.size() == 1);
+    CHECK(report.bomOnlyControllers[0].stage == "ctl");
+    CHECK(report.bomOnlyControllers[0].component == "U1");
+    CHECK(report.bomOnlyControllers[0].reason == Kirchhoff::BomOnlyReason::MissingBehavioralModel);
+    // Q1 at D = 0.5. While Q1 is off the TL431 clamps Vout where V(ref) = Vout/2 reaches 2.495 V, so Vout averages
+    // about 0.5 * 2 * 2.495 V; without the TL431 it would average 0.5 * 11.5 V.
+    const double vout = run_avg(deck, "v(vout)", 1e-4, 2e-4);
+    INFO("Vout = " << vout);
+    CHECK(vout == Approx(2.495).epsilon(0.02));
+
+    // No stimulus: nothing else drives the gate, so U1 is rendered and CTAS says why it cannot be.
+    const auto e = expect_error<CTAS::CtasConversionError>(
+        [&] { Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl), kReq); });
+    CHECK(e.reason() == CTAS::CtasConversionReason::MissingBehavioralModel);
+}
+
+namespace {
+// TC4420 record + the four gate-driver fields the catalogue row does not state (TEST INPUTS, as in CTAS's own test):
+// V_IH 2.4 V, V_IL 0.8 V, TTL thresholds, 55 ns.
+json tc4420_test() {
+    json d = ctas_fixture("tc4420.json");
+    json& g = d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["gateDrive"];
+    g["inputThresholdHigh"] = 2.4;
+    g["inputThresholdLow"] = 0.8;
+    g["inputLogic"] = "ttl";
+    g["propagationDelay"] = 55e-9;
+    return d;
+}
+}  // namespace
+
+TEST_CASE("Assembler [int]: a gate driver needs its vdd and gnd wired; its output follows V(vdd, gnd)",
+          "[abt2705][int][gatedriver]") {
+    // ctl: U2 in on the stage port IN (a 0/5 V, 100 kHz, D = 0.5 pwm stimulus), out on GATE (Q1), vdd on VSUP
+    // (12 V), gnd on GND.
+    auto ctl_with = [](bool wireVdd) {
+        json vsup = net("vsup", {}, "VSUP");
+        if (wireVdd) vsup["endpoints"].push_back(json{{"component", "U2"}, {"pin", "vdd"}});
+        const json conns = json::array({vsup, net("in", {{"U2", "in"}}, "IN"), net("gate", {{"U2", "out"}}, "GATE"),
+                                        net("gnd", {{"U2", "gnd"}}, "GND"), net("vs", {}, "VS")});
+        return brick_stage("ctl", "control", {"VS", "VSUP", "GND", "GATE", "IN"},
+                           json::array({comp("U2", tc4420_test())}), conns);
+    };
+    const json bad = ctl_with(false);
+    const auto e = expect_error<Kirchhoff::AssemblerError>(
+        [&] { Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &bad, pwm_on("ctl", "U2", "in")), kReq); });
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+    CHECK(e.fields() == std::vector<std::string>{"U2.vdd"});
+
+    const json good = ctl_with(true);
+    const std::string deck = Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &good, pwm_on("ctl", "U2", "in")), kReq);
+    INFO(deck);
+    CHECK(deck.find("BU2_Out GATE GND V=V(VSUP,GND)*V(U2__qd,GND)") != std::string::npos);   // vdd = the VSUP net
+    // The driver switches Q1 at D = 0.5 with a 12 V gate: Vout averages 0.5 * 12 V * 25k / (25k + 1k).
+    const double vout = run_avg(deck, "v(vout)", 1e-4, 2e-4);
+    INFO("Vout = " << vout);
+    CHECK(vout == Approx(0.5 * 12.0 * 25e3 / 26e3).epsilon(0.03));
+}
+
+namespace {
+// LM3478 record + an R_T-programmed oscillator curve (TEST INPUT, as in CTAS's own test: f_SW = 1 MHz / 300 kHz /
+// 120 kHz at R_T = 10k / 40k / 100k) + a voltageModePWM behavioral law at the curve's 20 kohm value, sqrt(1e6*3e5).
+json lm3478_test() {
+    json d = ctas_fixture("lm3478.json");
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["oscillator"] = {
+        {"programming", "resistor"}, {"programmingPin", "FA/SD"},
+        {"frequencyCurve", {{"xData", {10e3, 40e3, 100e3}}, {"yData", {1e6, 300e3, 120e3}}}}};
+    d["controller"]["behavioral"] = {{"controlScheme", "voltageModePWM"}, {"switchingFrequency", std::sqrt(1e6 * 3e5)},
+                                     {"rampAmplitude", 1.0}, {"driveHigh", 10.0}, {"driveLow", 0.0}};
+    return d;
+}
+// ctl: U1 errP on a 1/24 divider of VSUP (12 V -> 0.5 V), errM on GND, gate on GATE (Q1), FA/SD -> the given R_Ts -> GND.
+json lm3478_ctl(const std::vector<double>& rts) {
+    json comps = json::array({comp("U1", lm3478_test()), comp("Ra", resistor_seed(23e3)), comp("Rb", resistor_seed(1e3))});
+    json fa = net("fa", {{"U1", "FA/SD"}});
+    json gnd = net("gnd", {{"U1", "errM"}, {"Rb", "2"}}, "GND");
+    for (size_t i = 0; i < rts.size(); ++i) {
+        const std::string n = "RT" + std::to_string(i + 1);
+        comps.push_back(comp(n, resistor_seed(rts[i])));
+        fa["endpoints"].push_back(json{{"component", n}, {"pin", "1"}});
+        gnd["endpoints"].push_back(json{{"component", n}, {"pin", "2"}});
+    }
+    const json conns = json::array({net("vs", {}, "VS"), net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                                    fa, gnd, net("gate", {{"U1", "gate"}}, "GATE"), net("vsup", {{"Ra", "1"}}, "VSUP")});
+    return brick_stage("ctl", "control", {"VS", "VSUP", "GND", "GATE"}, comps, conns);
+}
+}  // namespace
+
+TEST_CASE("Assembler [int]: the R_T on the oscillator programming pin becomes the CtasContext",
+          "[abt2705][int][oscillator]") {
+    // R_T 20 kohm: the curve gives sqrt(1e6 * 3e5) = 547.7 kHz, which the law states -> lowers.
+    const json ctl = lm3478_ctl({20e3});
+    const std::string deck = Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl), kReq);
+    INFO(deck);
+    CHECK(deck.find("RRT1 ") != std::string::npos);   // R_T stays in the circuit; only its value is read
+    // No pwm stimulus: the deck runs at the rendered controller's 547.7 kHz, and the voltage-mode law (0.5 V error
+    // against a 1 V ramp) switches Q1 at D = 0.5, so Vout averages 0.5 * 12 V * 25k / 26k.
+    const double vout = run_avg(deck, "v(vout)", 1e-4, 2e-4);
+    INFO("Vout = " << vout);
+    CHECK(vout == Approx(0.5 * 12.0 * 25e3 / 26e3).epsilon(0.03));
+    // R_T 40 kohm: the curve gives 300 kHz, not the law's 547.7 kHz -> CTAS InvalidDatasheetValue.
+    const json ctl40 = lm3478_ctl({40e3});
+    CHECK(expect_error<CTAS::CtasConversionError>(
+              [&] { Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl40), kReq); })
+              .reason() == CTAS::CtasConversionReason::InvalidDatasheetValue);
+}
+
+TEST_CASE("Assembler [int]: two resistors on the programming pin are AmbiguousTimingComponent, even at equal values",
+          "[abt2705][int][oscillator]") {
+    for (const auto& rts : std::vector<std::vector<double>>{{20e3, 10e3}, {40e3, 40e3}}) {
+        const json ctl = lm3478_ctl(rts);
+        const auto e = expect_error<Kirchhoff::AssemblerError>(
+            [&] { Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl), kReq); });
+        CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::AmbiguousTimingComponent);
+        CHECK(e.fields() == std::vector<std::string>{"U1.FA/SD"});
+    }
 }

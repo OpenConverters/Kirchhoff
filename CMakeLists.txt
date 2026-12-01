@@ -278,7 +278,8 @@ target_link_libraries(test_control_stage PRIVATE kirchhoff Catch2::Catch2WithMai
 set(KH_TAS_CATALOGUE_DIR "" CACHE PATH "TAS catalogue directory (TAS/data) for test_abt2705")
 add_executable(test_abt2705 tests/test_abt2705.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_abt2705 PRIVATE kirchhoff Catch2::Catch2WithMain)
-target_compile_definitions(test_abt2705 PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")
+target_compile_definitions(test_abt2705 PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}"
+                           KH_PSMA_ROOT="${PSMA_ROOT}")
 
 add_executable(pfc_demo examples/pfc_demo.cpp)
 target_link_libraries(pfc_demo PRIVATE kirchhoff)

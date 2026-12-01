@@ -492,6 +492,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     std::set<std::string> seenMagRefs;
     // (stage,component,pin) -> the stage port it is exposed on (for the stimulus to reach it).
     std::map<std::tuple<std::string, std::string, std::string>, std::string> pinPort;
+    // Switching frequencies of the controllers rendered into the deck (controller.behavioral.switchingFrequency, which
+    // CTAS has checked against the part's oscillator): the deck's timescale when no pwm stimulus sets one.
+    std::set<double> controllerFrequencies;
     bool deckHasRealComponent = false;   // any real part (DATASHEET semi OR MKF_MODEL magnetic) -> gets cshunt
     bool deckHasPwmStimulus = false;
     for (const auto& st : sim.value("stimulus", json::array()))
@@ -732,7 +735,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                             const PEAS::Fidelity nf = infer_fidelity(cp.first, nd, fidelity);
                             auto set_once = [&](std::optional<double>& slot, std::optional<double> v,
                                                 const char* what) {
-                                if (!v || (slot && *slot != *v))
+                                // A second R (or C) on the pin is ambiguous even at an equal value: two equal
+                                // resistors in parallel are R/2, so no single one of them is R_T.
+                                if (!v || slot)
                                     throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + ppin},
                                                          std::string("TasAssembler: no single ") + what + " on the "
                                                          "oscillator programming pin '" + ppin + "' of controller '" +
@@ -766,6 +771,11 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 ctx.wiredSecondaries = wired;
             }
             json leaf = component_to_leaf(data, compFidelity, ctx);
+            if (data.contains("controller") && data.at("controller").is_object()
+                && data.at("controller").contains("behavioral")
+                && data.at("controller").at("behavioral").contains("switchingFrequency"))
+                controllerFrequencies.insert(PEAS::resolve_dimensional_values(
+                    data.at("controller").at("behavioral").at("switchingFrequency")));
             const bool single = leaf.at("components").size() == 1;
             // A magnetic's winding atom ("T") keeps the component's name even when the leaf adds atoms (the
             // DATASHEET winding resistances, MAS Rpri/Rsec<i>): every consumer of the deck reads the winding
@@ -1034,10 +1044,18 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         refPeriod = 1.0 / fsw;
     } else if ((inputType == "acSinglePhase" || inputType == "acThreePhase") && dreq.contains("lineFrequency")) {
         refPeriod = 1.0 / PEAS::resolve_dimensional_values(dreq.at("lineFrequency"));
+    } else if (controllerFrequencies.size() == 1) {
+        // ABT #2705: a DC deck driven by its own rendered controller (no pwm stimulus) switches at that
+        // controller's frequency. Reached only where the deck had no timescale before (no stimulus, no line).
+        fsw = *controllerFrequencies.begin();
+        fswKnown = true;
+        refPeriod = 1.0 / fsw;
     }
     if (refPeriod <= 0)
         throw std::runtime_error("TasAssembler: cannot determine a reference period — the deck has no pwm "
-                                 "stimulus frequency and no lineFrequency to size the transient / averaging window");
+                                 "stimulus frequency, no lineFrequency and not exactly one rendered controller "
+                                 "switching frequency (" + std::to_string(controllerFrequencies.size()) +
+                                 " distinct) to size the transient / averaging window");
     if (stopTime <= 0) stopTime = 600 * refPeriod;
     if (maxStep <= 0) maxStep = refPeriod / 200.0;
     // End a switching deck on a WHOLE number of switching periods (ABT #1525). The extraction reads the LAST
