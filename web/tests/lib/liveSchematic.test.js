@@ -110,6 +110,8 @@ test('summary + ledger: Pin, Pout, efficiency and a residual that the ledger rep
   near(s.Pin, 48, 1e-12, 'Pin'); near(s.Pout, 48, 1e-12, 'Pout'); near(s.eff, 1, 1e-12, 'efficiency')
   near(s.residual, 0, 1e-12, 'residual = Pin − Pout − ΣP(parts)')
   near(s.fsw, 1e5, 1e-6, 'fsw from the period')
+  near(s.Pdiss, 1.5, 1e-12, 'dissipated: Q1 0.5 + D1 1 W'); near(s.Pstored, -1.5, 1e-12, 'L1 gives back 1.5 W')
+  assert.equal(s.steady, false, '1.5 W of 48 W out of storage: not steady state')
   near(s.switches[0].duty, 0.5, 1e-12, 'Q1 on half the period')
   const l = energyLedger({ summary: s, parts })
   near(l.total, s.residual, 1e-12, 'ledger total = residual')

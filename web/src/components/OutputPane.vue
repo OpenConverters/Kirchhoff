@@ -36,8 +36,10 @@ const {
   deviceExcitation, deviceComp, componentWaves, componentBusy, fetchComponentWaves, componentWindow, lineCycleRun,
   componentStress, stressSummary, verdict, mainExcNames, form, visualSim, visualScopeSet,
   deck, deckFlavor, deckFidelity, simStop, simStep, deckBusy, designStop, designStep, periodsShown,
-  makeDeck, copyDeck, downloadDeck, si, pct, componentRun,
+  makeDeck, copyDeck, downloadDeck, si, pct, componentRun, lastSpec,
 } = kh
+// the design's voltage-derating factor, when its spec sets one (the live view warns above it)
+const specDerating = computed(() => { const v = lastSpec?.value?.config?.vDerate; return typeof v === 'number' ? v : null })
 
 // Which component is open is marked ON THE DRAWING too (KhSchematic's selectedRef): opening a part —
 // by clicking its symbol or its BOM row — used to highlight only the BOM row, so on a 20-part resonant
@@ -333,7 +335,8 @@ const windowResolved = computed(() => {
       <div v-else-if="view === 'live'" class="view-fill">
         <div v-if="!result" class="wave-empty">Solve a design to see it live.</div>
         <div v-else-if="!hasCiasSchematic(topoId)" class="wave-empty">No schematic layout for <code>{{ topo.name }}</code>, so nothing to animate.</div>
-        <LiveSchematic v-else :topology="topoId" :tas="result.tas" :waves="componentRun">
+        <LiveSchematic v-else :topology="topoId" :tas="result.tas" :waves="componentRun"
+                       :analytical="result.analyticalWaveforms ?? null" :derating="specDerating">
           <template #empty>
             <div class="wave-empty">
               <template v-if="componentBusy">Running the ngspice transient…</template>

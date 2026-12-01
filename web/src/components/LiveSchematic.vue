@@ -15,14 +15,28 @@
 // e2e hooks: the frame carries data-sample (current sample index), data-playing; every wire path gets
 // data-volts ("" = no data); every dot group g.live-dots carries data-edge and data-amps; the dots are
 // circles whose r grows with |I|.
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+//
+// Around the drawing (part 2): a maximize toggle (fills the browser window; Esc or the button restores)
+// and the browser's fullscreen; wheel-zoom / drag-pan of the drawing (double-click fits); side panels
+// (summary, sortable parts table with rating margins, energy ledger — LivePanels.vue); a multi-trace scope
+// docked under the drawing (LiveScope.vue). Click a wire = probe its node voltage, click a part = probe its
+// current (or power / voltage, per the "Part probe" choice); Shift/Alt+click adds instead of replacing.
+// Each probe is marked on the drawing in its trace colour.
+//   analytical   the design's analyticalWaveforms (dashed overlay on a probed winding), or null
+//   derating     the design's voltage-derating factor when its spec carries one, else null
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { renderForAudit } from '../ciasSchematic.js'
-import { buildLiveModel, voltageColor, sampleAt, mean, LEGEND_TICKS, V_MIN, V_MAX } from '../liveSchematic.js'
+import { buildLiveModel, voltageColor, sampleAt, V_MIN, V_MAX,
+  partsTable, converterSummary, energyLedger, analyticalTrace } from '../liveSchematic.js'
+import LiveScope from './LiveScope.vue'
+import LivePanels from './LivePanels.vue'
 
 const props = defineProps({
   topology: { type: String, required: true },
   tas: { type: Object, default: null },
   waves: { type: Object, default: null },
+  analytical: { type: Object, default: null },
+  derating: { type: Number, default: null },
 })
 
 const error = ref(null)
@@ -106,7 +120,11 @@ async function attach() {
     dotGroups.push({ g, circles, offset: 0, n })
   })
   svg?.appendChild(layer)
+  vb0 = svg?.getAttribute('viewBox')?.split(/[\s,]+/).map(Number) ?? null
+  vbAspect.value = vb0 ? String(vb0[2] / vb0[3]) : null
+  vb.value = vb0 ? [...vb0] : null
   paint(0)
+  decorate()
 }
 
 // Recolour wires and move dots for the current s; dt advances the dot phase.
@@ -168,7 +186,8 @@ function togglePlay() {
 function onScrub(ev) { playing.value = false; s.value = Number(ev.target.value) }
 
 // ── per-part readout (hover / keyboard focus) ──
-const hoverRef = ref(null)
+const hoverRef = ref(null)        // the part under the pointer on the drawing, or the hovered table row
+const selectedRef = ref(null)
 function partOf(ev) { return ev.target.closest?.('g.sch-hot[data-ref]')?.dataset.ref ?? null }
 function onOver(ev) { const r = partOf(ev); if (r) hoverRef.value = r }
 function onFocusIn(ev) { const r = partOf(ev); if (r) hoverRef.value = r }
@@ -184,43 +203,187 @@ const readout = computed(() => {
       V: r.V ? sampleAt(r.V, s.value) : null,
       I: r.I ? sampleAt(r.I, s.value) : null,
       P: r.P ? sampleAt(r.P, s.value) : null,
-      Pavg: r.P ? mean(r.P) : null,
+      Pavg: r.P ? r.P.reduce((a, x) => a + x, 0) / r.P.length : null,
     })),
   }
 })
 
-// ── probes + scope ──
-const probes = ref([])            // node names
-const PROBE_COLORS = ['#4fc3f7', '#ffb74d', '#ba68c8', '#81c784']
-function onClick(ev) {
-  const p = ev.target.closest?.('path.sch-wire')
-  if (!p || p.dataset.wire === undefined) return
-  const w = model.value?.wires[Number(p.dataset.wire)]
-  if (!w || w.node === null || !w.voltage) return
-  if (probes.value.includes(w.node)) return
-  probes.value = [...probes.value, w.node].slice(-PROBE_COLORS.length)
-}
-function unprobe(n) { probes.value = probes.value.filter((x) => x !== n) }
-const SCOPE_W = 600, SCOPE_H = 80
-const scope = computed(() => {
-  const m = model.value
-  if (!m || !probes.value.length) return null
-  const traces = probes.value.map((n) => ({ node: n, data: m.nodes[n] }))
-  let lo = Infinity, hi = -Infinity
-  for (const t of traces) for (const v of t.data) { lo = Math.min(lo, v); hi = Math.max(hi, v) }
-  if (hi - lo < 1e-9) { hi += 1; lo -= 1 }
-  const y = (v) => SCOPE_H - 6 - (v - lo) / (hi - lo) * (SCOPE_H - 12)
-  const x = (i) => i / (m.N - 1) * SCOPE_W
-  return {
-    lo, hi, zeroY: lo < 0 && hi > 0 ? y(0) : null,
-    traces: traces.map((t, k) => ({
-      node: t.node, color: PROBE_COLORS[k],
-      d: t.data.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join(' '),
-      now: sampleAt(t.data, s.value),
-    })),
-  }
+// ── panels: summary, parts table, energy ledger (pure functions in liveSchematic.js) ──
+const panels = computed(() => {
+  if (!props.waves || !model.value) return null
+  try {
+    const parts = partsTable({ waves: props.waves, tas: props.tas, derating: props.derating })
+    const summary = converterSummary({ waves: props.waves, tas: props.tas, topology: props.topology, parts })
+    return { parts, summary, ledger: energyLedger({ summary, parts }), error: null }
+  } catch (e) { return { parts: [], summary: null, ledger: null, error: e?.message ?? String(e) } }
 })
-const cursorX = computed(() => (model.value ? (s.value / (model.value.N - 1)) * SCOPE_W : 0))
+const instant = (row) => ({
+  V: row.V ? sampleAt(row.V, s.value) : null, I: row.I ? sampleAt(row.I, s.value) : null, P: row.P ? sampleAt(row.P, s.value) : null,
+})
+
+// ── probes + scope ──
+// probe: { id, node } (a node voltage) or { id, row, q } (a part row's V / I / P)
+const probes = ref([])
+const probeNote = ref(null)
+const partProbe = ref('I')
+const PROBE_COLORS = ['#4fc3f7', '#ffb74d', '#ba68c8', '#81c784', '#f06292', '#fff176', '#4db6ac', '#e0e0e0']
+function addProbes(list, additive) {
+  const next = additive ? [...probes.value] : []
+  for (const p of list) if (!next.some((x) => x.id === p.id)) next.push(p)
+  probes.value = next.slice(-PROBE_COLORS.length)
+  if (scopeDock.value === 'side') sideTab.value = 'scope'     // a probe click shows the scope
+}
+function probePart(ref_, additive) {
+  const rows = panels.value?.parts.filter((r) => r.ref === ref_) ?? []
+  const qs = partProbe.value === 'IP' ? ['I', 'P'] : [partProbe.value]
+  const list = []
+  const missing = []
+  for (const r of rows) for (const q of qs) (r[q] ? list.push({ id: `${q}:${r.id}`, row: r.id, q }) : missing.push(`${q} of ${r.id}`))
+  probeNote.value = !rows.length ? `${ref_}: the run carries no signal for this part` : missing.length ? `not in the run: ${missing.join(', ')}` : null
+  if (list.length) addProbes(list, additive)
+}
+let suppressClick = false
+function onClick(ev) {
+  if (suppressClick) { suppressClick = false; return }
+  const additive = ev.shiftKey || ev.altKey
+  const p = ev.target.closest?.('path.sch-wire')
+  if (p && p.dataset.wire !== undefined) {
+    const w = model.value?.wires[Number(p.dataset.wire)]
+    if (!w || w.node === null || !w.voltage) { probeNote.value = 'this wire has no simulated voltage'; return }
+    probeNote.value = null
+    addProbes([{ id: `V:${w.node}`, node: w.node }], additive)
+    return
+  }
+  const r = partOf(ev)
+  if (r) { selectedRef.value = r; probePart(r, additive) }
+}
+const hidden = ref(new Set())
+const traces = computed(() => {
+  const m = model.value
+  if (!m) return []
+  const rows = new Map((panels.value?.parts ?? []).map((r) => [r.id, r]))
+  const out = []
+  probes.value.forEach((p, k) => {
+    const color = PROBE_COLORS[k % PROBE_COLORS.length]
+    const base = { t: m.time, period: m.period }
+    if (p.node) { out.push({ id: p.id, color, unit: 'V', label: `V(${p.node})`, trace: { ...base, y: m.nodes[p.node] }, overlay: null, hidden: hidden.value.has(p.id), target: { node: p.node } }); return }
+    const r = rows.get(p.row)
+    if (!r || !r[p.q]) return
+    let overlay = null
+    if (r.kind === 'winding' && p.q !== 'P') {
+      const idx = panels.value.parts.filter((x) => x.ref === r.ref && x.kind === 'winding').indexOf(r)
+      overlay = analyticalTrace(props.analytical, r.ref, idx, p.q === 'I' ? 'current' : 'voltage').trace
+    }
+    out.push({ id: p.id, color, unit: { V: 'V', I: 'A', P: 'W' }[p.q], label: `${p.q}(${r.id.replace('|', '·')})`,
+      trace: { ...base, y: r[p.q] }, overlay, hidden: hidden.value.has(p.id), target: { ref: r.ref } })
+  })
+  return out
+})
+function removeTrace(id) { probes.value = probes.value.filter((p) => p.id !== id) }
+function toggleTrace(id) { const h = new Set(hidden.value); h.has(id) ? h.delete(id) : h.add(id); hidden.value = h }
+const tPeriod = computed(() => (model.value ? sampleAt(model.value.time, s.value) - model.value.time[0] : 0))
+
+// ── drawing decorations: probe markers in trace colours, selection, hover highlight ──
+function decorate() {
+  const el = frame.value
+  const svg = el?.querySelector('svg')
+  if (!svg) return
+  svg.querySelector('g.live-probe-marks')?.remove()
+  const g = document.createElementNS(SVGNS, 'g')
+  g.setAttribute('class', 'live-probe-marks')
+  const done = new Set()
+  for (const t of traces.value) {
+    const key = t.target.node ? `n:${t.target.node}` : `r:${t.target.ref}`
+    if (done.has(key)) continue
+    done.add(key)
+    if (t.target.node) {
+      const path = wireEls.find((p) => p.dataset.node === t.target.node)
+      if (!path) continue
+      const L = path.getTotalLength?.() ?? 0
+      const pt = path.getPointAtLength?.(L / 2)
+      if (!pt) continue
+      const c = document.createElementNS(SVGNS, 'circle')
+      c.setAttribute('cx', pt.x); c.setAttribute('cy', pt.y); c.setAttribute('r', '6')
+      c.setAttribute('stroke', t.color); c.setAttribute('class', 'live-mark'); c.dataset.trace = t.id
+      g.appendChild(c)
+    } else {
+      const box = el.querySelector(`g.sch-hot[data-ref="${CSS.escape(t.target.ref)}"] rect.sch-hitbox`)
+      if (!box) continue
+      const r = document.createElementNS(SVGNS, 'rect')
+      const x = +box.getAttribute('x'), y = +box.getAttribute('y'), w = +box.getAttribute('width'), h = +box.getAttribute('height')
+      r.setAttribute('x', x - 3); r.setAttribute('y', y - 3); r.setAttribute('width', w + 6); r.setAttribute('height', h + 6)
+      r.setAttribute('rx', '3'); r.setAttribute('stroke', t.color); r.setAttribute('class', 'live-mark'); r.dataset.trace = t.id
+      g.appendChild(r)
+    }
+  }
+  svg.appendChild(g)
+  for (const hot of el.querySelectorAll('g.sch-hot[data-ref]')) {
+    hot.classList.toggle('selected', hot.dataset.ref === selectedRef.value)
+    hot.classList.toggle('live-hl', hot.dataset.ref === hoverRef.value)
+  }
+}
+watch([traces, selectedRef, hoverRef], () => decorate(), { flush: 'post' })
+function onSelect(ref_) { selectedRef.value = ref_ }
+
+// ── drawing zoom / pan (the svg's viewBox) ──
+let vb0 = null
+const vb = ref(null)
+watch(vb, (v) => { const svg = frame.value?.querySelector('svg'); if (svg && v) svg.setAttribute('viewBox', v.map((x) => +x.toFixed(2)).join(' ')) })
+function svgPoint(ev) {
+  const r = frame.value.querySelector('svg').getBoundingClientRect()
+  // the drawing is fitted (meet): find the drawn area inside the element
+  const [x, y, w, h] = vb.value
+  const k = Math.min(r.width / w, r.height / h)
+  const ox = r.left + (r.width - w * k) / 2, oy = r.top + (r.height - h * k) / 2
+  return { x: x + (ev.clientX - ox) / k, y: y + (ev.clientY - oy) / k, k }
+}
+function onWheelDrawing(ev) {
+  if (!vb.value) return
+  ev.preventDefault()
+  const p = svgPoint(ev)
+  const f = ev.deltaY > 0 ? 1.2 : 1 / 1.2
+  const [x, y, w, h] = vb.value
+  const nw = Math.min(vb0[2] * 4, Math.max(vb0[2] / 12, w * f)), g = nw / w
+  vb.value = [p.x - (p.x - x) * g, p.y - (p.y - y) * g, w * g, h * g]
+}
+let pan = null
+function onDownDrawing(ev) { if (vb.value && ev.button === 0) pan = { x: ev.clientX, y: ev.clientY, vb: [...vb.value], k: svgPoint(ev).k, moved: false } }
+function onMoveDrawing(ev) {
+  if (!pan) return
+  const dx = ev.clientX - pan.x, dy = ev.clientY - pan.y
+  if (!pan.moved && Math.hypot(dx, dy) < 4) return
+  pan.moved = true
+  vb.value = [pan.vb[0] - dx / pan.k, pan.vb[1] - dy / pan.k, pan.vb[2], pan.vb[3]]
+}
+function onUpDrawing() { if (pan?.moved) suppressClick = true; pan = null }
+function fitDrawing() { if (vb0) vb.value = [...vb0] }
+const vbAspect = ref(null)
+const zoomed = computed(() => vb.value && vb0 && vb.value.some((x, i) => Math.abs(x - vb0[i]) > 1e-6))
+
+// ── maximize (fills the window) and the browser's fullscreen ──
+const root = ref(null)
+const maximized = ref(false)
+function onKey(e) { if (e.key === 'Escape' && maximized.value && !document.fullscreenElement) maximized.value = false }
+onMounted(() => document.addEventListener('keydown', onKey))
+onBeforeUnmount(() => document.removeEventListener('keydown', onKey))
+async function fullscreen() {
+  if (document.fullscreenElement) { await document.exitFullscreen(); return }
+  maximized.value = true
+  await root.value?.requestFullscreen?.()
+}
+// Where the scope sits: under the drawing (the maximized default: there is room for both) or in the side
+// column's "Scope" tab (the pane default: a pane is wide and short, and the drawing needs its height).
+const scopeDockPref = ref(null)          // null = follow the mode
+const scopeDock = computed(() => scopeDockPref.value ?? (maximized.value ? 'under' : 'side'))
+const sideTab = ref('summary')
+watch(scopeDock, (d) => { if (d === 'under' && sideTab.value === 'scope') sideTab.value = 'summary'; if (d === 'side' && probes.value.length) sideTab.value = 'scope' })
+const narrow = ref(false)
+let ro = null
+onMounted(() => {
+  ro = new ResizeObserver(([e]) => { narrow.value = e.contentRect.width < 760 })
+  if (root.value) ro.observe(root.value)
+})
+onBeforeUnmount(() => ro?.disconnect())
 
 // ── legend ──
 const legend = computed(() => {
@@ -229,12 +392,22 @@ const legend = computed(() => {
     const v = sign * 10 ** (Math.log10(V_MIN) + i / n * (Math.log10(V_MAX) - Math.log10(V_MIN)))
     return `${voltageColor(v, palette.value)} ${(i / n * 100).toFixed(1)}%`
   }).join(', ')
-  return { pos: `linear-gradient(90deg, ${stops(1)})`, neg: `linear-gradient(90deg, ${stops(-1)})`, zero: voltageColor(0, palette.value) }
+  const neg = Array.from({ length: n + 1 }, (_, i) => {
+    const v = -(10 ** (Math.log10(V_MAX) - i / n * (Math.log10(V_MAX) - Math.log10(V_MIN))))
+    return `${voltageColor(v, palette.value)} ${(i / n * 50).toFixed(2)}%`
+  })
+  const pos = Array.from({ length: n + 1 }, (_, i) => {
+    const v = 10 ** (Math.log10(V_MIN) + i / n * (Math.log10(V_MAX) - Math.log10(V_MIN)))
+    return `${voltageColor(v, palette.value)} ${(50 + i / n * 50).toFixed(2)}%`
+  })
+  return { bar: `linear-gradient(90deg, ${neg.join(', ')}, ${pos.join(', ')})`, zero: voltageColor(0, palette.value) }
 })
+// legend tick position on the symmetric bar (−1 kV … ±1 mV … +1 kV)
+const tickPos2 = (v) => `${(50 + Math.sign(v) * (Math.log10(Math.abs(v)) + 3) / 6 * 50).toFixed(1)}%`
+const LEGEND_LABELS = [[-1e3, '−1k'], [-48, '−48'], [-1, '−1'], [1e-3, '0'], [1, '1'], [48, '48'], [1e3, '1k V']]
 // (re)build the DOM hooks whenever the drawing or the run changes — after every ref above exists
-watch(built, async () => { s.value = 0; probes.value = []; await attach(); start() }, { immediate: true, flush: 'post' })
+watch(built, async () => { s.value = 0; probes.value = []; probeNote.value = null; selectedRef.value = null; await attach(); start() }, { immediate: true, flush: 'post' })
 
-const tickPos = (v) => `${((Math.log10(v) + 3) / 6 * 100).toFixed(1)}%`
 const coverage = computed(() => {
   const m = model.value
   if (!m) return null
@@ -246,7 +419,8 @@ const coverage = computed(() => {
 </script>
 
 <template>
-  <div class="live-sch" data-testid="live-schematic">
+  <div ref="root" class="live-sch" :class="{ 'live-max': maximized, 'live-narrow': narrow }" data-testid="live-schematic"
+       :data-maximized="maximized ? '1' : '0'">
     <div v-if="error" class="wave-empty sch-error" role="alert">Live schematic unavailable: {{ error }}</div>
     <template v-else-if="built">
       <div class="live-toolbar">
@@ -260,107 +434,136 @@ const coverage = computed(() => {
           <input type="range" min="-1" max="1" step="0.01" v-model.number="rateExp" aria-label="Playback rate">
           <span class="live-num">{{ fmtX(rate) }}</span>
         </label>
-        <label class="live-fld">Dot speed
+        <label class="live-fld">Dots
           <input data-testid="live-speed" type="range" min="-2" max="2" step="0.01" v-model.number="speedExp" aria-label="Current dot speed">
           <span class="live-num">{{ fmtX(speed) }}</span>
         </label>
-        <label class="live-fld"><input type="checkbox" v-model="loop"> Loop period</label>
+        <label class="live-fld"><input type="checkbox" v-model="loop"> Loop</label>
         <label class="live-fld">Palette
           <select class="fld-in" v-model="palette" data-testid="live-palette">
             <option value="log">Log scale</option>
             <option value="classic">Classic</option>
           </select>
         </label>
+        <label class="live-fld" title="What a click on a part probes (Shift/Alt+click adds to the scope)">Part probe
+          <select class="fld-in" v-model="partProbe" data-testid="live-part-probe">
+            <option value="I">current</option><option value="P">power</option><option value="IP">current + power</option><option value="V">voltage</option>
+          </select>
+        </label>
+        <span class="live-spacer"></span>
+        <button v-if="zoomed" class="live-btn" @click="fitDrawing" title="Fit the drawing (or double-click it)">Fit</button>
+        <button class="live-btn" data-testid="live-scope-dock" @click="scopeDockPref = scopeDock === 'under' ? 'side' : 'under'"
+                :title="scopeDock === 'under' ? 'Move the scope into the side column' : 'Dock the scope under the drawing'">Scope {{ scopeDock === 'under' ? '→' : '↓' }}</button>
+        <button class="live-btn" data-testid="live-maximize" @click="maximized = !maximized"
+                :title="maximized ? 'Restore (Esc)' : 'Fill the browser window'">{{ maximized ? '✕ Restore' : '⛶ Maximize' }}</button>
+        <button class="live-btn" data-testid="live-fullscreen" @click="fullscreen" title="Browser fullscreen">⤢</button>
       </div>
 
-      <div ref="frame" class="schematic-frame fit live-frame" :data-playing="playing ? '1' : '0'" v-html="built.svg"
-           @mouseover="onOver" @focusin="onFocusIn" @click="onClick"></div>
+      <div class="live-main">
+        <div class="live-left" :class="{ 'with-scope': traces.length && scopeDock === 'under' }" :style="vbAspect ? { '--vb-aspect': vbAspect } : null">
+          <div ref="frame" class="schematic-frame fit live-frame" :data-playing="playing ? '1' : '0'" v-html="built.svg"
+               @mouseover="onOver" @focusin="onFocusIn" @click="onClick"
+               @wheel="onWheelDrawing" @pointerdown="onDownDrawing" @pointermove="onMoveDrawing" @pointerup="onUpDrawing" @dblclick="fitDrawing"></div>
 
-      <div class="live-legend" aria-hidden="true">
-        <div class="live-bar-row"><span class="live-bar-lbl">+V</span><div class="live-bar" :style="{ background: legend.pos }"></div></div>
-        <div class="live-bar-row"><span class="live-bar-lbl">−V</span><div class="live-bar" :style="{ background: legend.neg }"></div></div>
-        <div class="live-bar-row"><span class="live-bar-lbl"></span>
-          <div class="live-ticks"><span v-for="[v, l] in LEGEND_TICKS" :key="l" :style="{ left: tickPos(v), transform: v >= V_MAX ? 'translateX(-100%)' : v <= V_MIN ? 'none' : 'translateX(-50%)' }">{{ l }}</span></div>
+          <div class="live-legend" aria-hidden="true">
+            <span class="live-bar-wrap">
+              <span class="live-bar" :style="{ background: legend.bar }"></span>
+              <span class="live-ticks"><span v-for="[v, l] in LEGEND_LABELS" :key="l" :style="{ left: tickPos2(v) }">{{ l }}</span></span>
+            </span>
+            <span class="live-swatch nodata"></span> no data
+            · dots ∝ I (ref {{ si(model.iRef, 'A') }})
+          </div>
+
+          <div class="live-readout" aria-live="polite" data-testid="live-readout">
+            <template v-if="readout">
+              <b>{{ readout.ref }}</b> at {{ si(tNow, 's') }}:
+              <span v-if="!readout.rows.length">no data in the run for this part</span>
+              <span v-for="r in readout.rows" :key="r.label" class="live-row">
+                {{ r.label }}: V {{ si(r.V, 'V') }} · I {{ si(r.I, 'A') }} · P {{ si(r.P, 'W') }} (period mean {{ si(r.Pavg, 'W') }})
+              </span>
+            </template>
+            <span v-else-if="probeNote" class="live-warn">{{ probeNote }}</span>
+            <span v-else>Click a wire (its voltage) or a part (its {{ { I: 'current', P: 'power', IP: 'current and power', V: 'voltage' }[partProbe] }}) to scope it; Shift/Alt+click adds. Wheel zooms, drag pans.</span>
+          </div>
+
+          <div v-if="traces.length && scopeDock === 'under'" class="live-scope-dock">
+            <LiveScope :traces="traces" :period="model.period" :cursor-t="tPeriod" @remove="removeTrace" @toggle="toggleTrace" />
+          </div>
         </div>
-        <div class="live-legend-note">
-          <span class="live-swatch" :style="{ background: legend.zero }"></span> |V| &lt; 1 mV
-          <span class="live-swatch nodata"></span> no data
-          · dots: current direction, speed ∝ I, size ∝ √|I| (reference {{ si(model.iRef, 'A') }})
-        </div>
-      </div>
 
-      <div class="live-readout" aria-live="polite" data-testid="live-readout">
-        <template v-if="readout">
-          <b>{{ readout.ref }}</b> at {{ si(tNow, 's') }}:
-          <span v-if="!readout.rows.length">no data in the run for this part</span>
-          <span v-for="r in readout.rows" :key="r.label" class="live-row">
-            {{ r.label }}: V {{ si(r.V, 'V') }} · I {{ si(r.I, 'A') }} · P {{ si(r.P, 'W') }} (period mean {{ si(r.Pavg, 'W') }})
-          </span>
-        </template>
-        <span v-else>Hover or tab to a part for V, I, P. Click a wire to probe its node.</span>
+        <aside class="live-side">
+          <LivePanels :summary="panels?.summary" :parts="panels?.parts ?? []" :ledger="panels?.ledger" :error="panels?.error ?? null"
+                      :selected-ref="selectedRef" :hover-ref="hoverRef" :instant="instant" :t-instant="tNow" :derating="derating"
+                      :scope-tab="scopeDock === 'side'" v-model:tab="sideTab"
+                      @select="onSelect" @hover="(r) => (hoverRef = r)">
+            <template #scope>
+              <LiveScope v-if="traces.length" :traces="traces" :period="model.period" :cursor-t="tPeriod" @remove="removeTrace" @toggle="toggleTrace" />
+              <div v-else class="live-empty-scope">Click a wire or a part on the drawing to scope it.</div>
+            </template>
+          </LivePanels>
+          <div class="sch-caption live-caption">
+            ngspice transient, one period replayed ({{ coverage.v }}/{{ coverage.wires }} wires with a voltage,
+            {{ coverage.i }}/{{ coverage.edges }} segments with a current).
+            <span v-if="wireMismatch" class="live-warn">{{ wireMismatch }}</span>
+            <details v-if="model.gaps.length" class="live-gaps" data-testid="live-gaps">
+              <summary>{{ model.gaps.length }} part(s) of the drawing without simulated data</summary>
+              <ul><li v-for="g in model.gaps" :key="g">{{ g }}</li></ul>
+            </details>
+          </div>
+        </aside>
       </div>
-
-      <div v-if="scope" class="live-scope">
-        <div class="live-probes">
-          <button v-for="t in scope.traces" :key="t.node" class="live-probe" :style="{ borderColor: t.color, color: t.color }"
-                  @click="unprobe(t.node)" :title="`Remove probe ${t.node}`">{{ t.node }}: {{ si(t.now, 'V') }} ✕</button>
-          <span class="live-num">{{ si(scope.lo, 'V') }} … {{ si(scope.hi, 'V') }}</span>
-        </div>
-        <svg :viewBox="`0 0 ${SCOPE_W} ${SCOPE_H}`" preserveAspectRatio="none" class="live-scope-svg" data-testid="live-scope">
-          <line v-if="scope.zeroY !== null" x1="0" :x2="SCOPE_W" :y1="scope.zeroY" :y2="scope.zeroY" class="live-zero" />
-          <path v-for="t in scope.traces" :key="t.node" :d="t.d" :stroke="t.color" fill="none" stroke-width="1.5" vector-effect="non-scaling-stroke" />
-          <line :x1="cursorX" :x2="cursorX" y1="0" :y2="SCOPE_H" class="live-cursor" />
-        </svg>
-      </div>
-
-      <div class="sch-caption">
-        ngspice transient of this design, one switching period replayed ({{ coverage.v }}/{{ coverage.wires }} wires with a voltage,
-        {{ coverage.i }}/{{ coverage.edges }} segments with a current).
-        <span v-if="wireMismatch" class="live-warn">{{ wireMismatch }}</span>
-      </div>
-      <details v-if="model.gaps.length" class="live-gaps" data-testid="live-gaps">
-        <summary>{{ model.gaps.length }} part(s) of the drawing without simulated data</summary>
-        <ul><li v-for="g in model.gaps" :key="g">{{ g }}</li></ul>
-      </details>
     </template>
     <slot v-else name="empty" />
   </div>
 </template>
 
 <style scoped>
-.live-sch { display: flex; flex-direction: column; gap: 0.4rem; flex: 1; min-height: 0; }
-.live-sch > :not(.live-frame) { flex: 0 0 auto; }
-.live-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.9rem; }
-.live-fld { display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.78rem; color: var(--kh-amber-deep); }
-.live-fld input[type=range] { width: 110px; }
-.live-fld .fld-in { width: auto; }
-.live-num { font-variant-numeric: tabular-nums; min-width: 4.5em; color: var(--kh-text, inherit); }
-.live-btn, .live-probe {
+.live-sch { display: flex; flex-direction: column; gap: 0.35rem; flex: 1; min-height: 0; }
+.live-sch.live-max { position: fixed; inset: 0; z-index: 1000; padding: 0.6rem 0.8rem; background: var(--kh-bg); }
+.live-sch:fullscreen { padding: 0.6rem 0.8rem; background: var(--kh-bg); }
+.live-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.6rem; flex: 0 0 auto; }
+.live-spacer { flex: 1; }
+.live-fld { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.76rem; color: var(--kh-amber-deep); }
+.live-fld input[type=range] { width: 62px; }
+.live-fld .fld-in { width: auto; max-width: 9em; font-size: 0.74rem; padding: 0.05rem 0.2rem; height: auto; min-height: 0; }
+.live-num { font-variant-numeric: tabular-nums; min-width: 4.2em; color: var(--kh-text, inherit); }
+.live-btn {
   font-family: var(--kh-disp); font-size: 0.74rem; letter-spacing: 0.06em; cursor: pointer;
   color: var(--kh-amber); background: rgba(var(--kh-amber-rgb), 0.06);
   border: 1px solid var(--kh-amber-deep); border-radius: 4px; padding: 0.2rem 0.55rem;
 }
-.live-probe { background: transparent; }
-.live-frame { min-height: 180px; }
+.live-main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 36%); gap: 0.6rem; }
+.live-max .live-main { grid-template-columns: minmax(0, 1fr) minmax(320px, 28%); }
+.live-empty-scope { color: var(--kh-ink-dim); font-size: 0.74rem; padding: 0.5rem 0; }
+.live-narrow .live-main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+.live-narrow .live-side { max-height: 40vh; }
+.live-left { display: flex; flex-direction: column; min-height: 0; gap: 0.25rem; }
+.live-left > :not(.live-frame):not(.live-scope-dock) { flex: 0 0 auto; }
+.live-frame { flex: 1 1 64%; min-height: 160px; cursor: grab; touch-action: none; }
+.live-scope-dock { flex: 1 1 36%; min-height: 170px; display: flex; flex-direction: column; }
+.live-max .live-scope-dock { flex-basis: 42%; }
+/* maximized with the scope under it: the drawing takes exactly the height its aspect needs (≤ 62 %),
+   the scope the rest — no letterbox band inside the frame */
+.live-max .live-left.with-scope .live-frame { flex: 0 1 auto; aspect-ratio: var(--vb-aspect, 2.8); max-height: 62%; }
+.live-max .live-left.with-scope .live-scope-dock { flex: 1 1 0; }
+.live-side { min-height: 0; display: flex; flex-direction: column; gap: 0.3rem; overflow: hidden; border-left: 1px solid var(--kh-line-soft); padding-left: 0.6rem; }
+.live-side > :first-child { flex: 1; min-height: 0; }
+.live-caption { flex: 0 0 auto; font-size: 0.68rem; }
 .live-frame :deep(path.sch-wire) { stroke-width: 2.2; pointer-events: stroke; cursor: crosshair; transition: none; }
 .live-frame :deep(path.sch-wire.live-nodata) { stroke: #777 !important; stroke-dasharray: 4 3; }
-.live-frame :deep(.live-dot-layer) { pointer-events: none; }
+.live-frame :deep(.live-dot-layer), .live-frame :deep(.live-probe-marks) { pointer-events: none; }
 .live-frame :deep(.live-dots circle) { fill: #ffe082; stroke: #3e2723; stroke-width: 0.5; }
-.live-legend { font-size: 0.7rem; }
-.live-bar-row { display: flex; align-items: center; gap: 0.4rem; }
-.live-bar-lbl { width: 1.6em; text-align: right; }
-.live-bar { flex: 1; height: 5px; border-radius: 2px; }
-.live-ticks { flex: 1; position: relative; height: 1.1em; }
-.live-ticks span { position: absolute; white-space: nowrap; }
-.live-legend-note { margin-top: 0.2rem; display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; }
-.live-swatch { display: inline-block; width: 18px; height: 6px; border-radius: 2px; }
+.live-frame :deep(.live-mark) { fill: none; stroke-width: 2; stroke-dasharray: 3 2; }
+.live-frame :deep(g.sch-hot.live-hl .sch-hitbox) { fill: rgba(var(--kh-amber-rgb), 0.12); }
+.live-frame :deep(g.sch-hot.selected .sch-hitbox) { fill: rgba(var(--kh-amber-rgb), 0.18); stroke: var(--kh-amber); stroke-width: 1; }
+.live-legend { font-size: 0.66rem; display: flex; align-items: center; gap: 0.35rem; color: var(--kh-ink-dim); }
+.live-bar-wrap { position: relative; flex: 0 1 340px; min-width: 160px; height: 1.25em; margin: 0 0.9rem 0 0.4rem; }
+.live-bar { position: absolute; left: 0; right: 0; top: 0; height: 5px; border-radius: 2px; }
+.live-ticks span { position: absolute; top: 5px; transform: translateX(-50%); white-space: nowrap; line-height: 1; }
+.live-swatch { display: inline-block; width: 16px; height: 5px; border-radius: 2px; }
 .live-swatch.nodata { background: repeating-linear-gradient(90deg, #777 0 4px, transparent 4px 7px); }
-.live-readout { font-size: 0.8rem; min-height: 1.4em; }
-.live-row { margin-left: 0.6rem; }
-.live-scope-svg { width: 100%; height: 80px; display: block; border: 1px solid var(--kh-line-soft); border-radius: 4px; }
-.live-probes { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-bottom: 0.25rem; }
-.live-zero { stroke: var(--kh-line-soft); stroke-dasharray: 3 3; }
-.live-cursor { stroke: var(--kh-amber-hi, #fff); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.live-gaps { font-size: 0.75rem; }
+.live-readout { font-size: 0.76rem; min-height: 1.3em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live-row { margin-left: 0.5rem; }
+.live-gaps { font-size: 0.7rem; }
 .live-warn { color: #e57373; }
 </style>

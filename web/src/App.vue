@@ -628,7 +628,7 @@ provide('kh', {
   deviceExcitation, deviceComp, componentWaves, componentRun, componentBusy, fetchComponentWaves, componentWindow, lineCycleRun,
   componentStress, stressSummary, verdict, mainExcNames, form,
   deck, deckFlavor, deckFidelity, simStop, simStep, deckBusy, designStop, designStep, periodsShown,
-  makeDeck, copyDeck, downloadDeck, si, pct, visualSim, visualScopeSet,
+  makeDeck, copyDeck, downloadDeck, si, pct, visualSim, visualScopeSet, lastSpec,
 })
 </script>
 

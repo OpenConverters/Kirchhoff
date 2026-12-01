@@ -675,6 +675,15 @@ export function converterSummary({ waves, tas, topology, parts }) {
   const pParts = parts.filter((r) => r.pMean !== null)
   const partsMissing = parts.filter((r) => r.pMean === null).map((r) => r.id)
   const Pparts = pParts.reduce((p, r) => p + r.pMean, 0)
+  // capacitors and windings store energy and return it: over a steady-state period their net power is ~0.
+  // A clear net flow into them means the replayed period is not yet steady state, so Pin also pays for
+  // energy being stored and the efficiency reads low — flagged, not corrected.
+  const STORE = new Set(['capacitor', 'winding'])
+  const Pstored = pParts.filter((r) => STORE.has(r.kind)).reduce((p, r) => p + r.pMean, 0)
+  const Pdiss = Pparts - Pstored
+  // the numerical aids of an ideal-switch deck (convergence snubbers) dissipate too; their share is shown
+  const Paids = pParts.filter((r) => r.note === 'numerical aid').reduce((p, r) => p + r.pMean, 0)
+  const steady = Pin ? Math.abs(Pstored) <= 0.01 * Math.abs(Pin) : null
   const residual = Pin !== null && Pout !== null && !partsMissing.length ? Pin - Pout - Pparts : null
   if (residual === null) why.residual = partsMissing.length ? `no power for ${partsMissing.join(', ')}` : 'needs Pin and Pout'
   const eff = Pin !== null && Pout !== null && Pin > 0 ? Pout / Pin : null
@@ -697,7 +706,7 @@ export function converterSummary({ waves, tas, topology, parts }) {
     topology, T, fsw: 1 / T, fswDesign: resolveDim(dr.switchingFrequency),
     switches: sw,
     vin: vin ? meanOf(vin) : null, iin: iin ? meanOf(iin) : null, Pin, outputs: outs, Pout, eff,
-    Pparts, residual, residualRel: residual !== null && Pin ? residual / Pin : null, why,
+    Pparts, Pstored, Pdiss, Paids, steady, residual, residualRel: residual !== null && Pin ? residual / Pin : null, why,
   }
 }
 

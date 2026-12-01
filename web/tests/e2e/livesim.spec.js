@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { boot, selectTopology, solve, expect } from './helpers.js'
 
 const SHOTS = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'test-results', 'livesim')
+// where the panel/scope screenshots go (LIVESIM_SHOTS overrides, e.g. a scratch folder)
+const SHOTS2 = process.env.LIVESIM_SHOTS ?? path.join(SHOTS, 'panels')
 
 // What the drawing shows at the slider's current sample.
 const snapshot = (page) => page.evaluate(() => {
@@ -88,6 +90,106 @@ for (const id of ['buck', 'flyback', 'llc']) {
     await page.locator('[data-testid=live-schematic]').screenshot({ path: path.join(SHOTS, `${id}-t${samples[0]}.png`) })
     await setSample(page, samples[2])
     await page.locator('[data-testid=live-schematic]').screenshot({ path: path.join(SHOTS, `${id}-t${samples[2]}.png`) })
+
+    // ── panels (part 2): summary, parts table, energy ledger ──
+    const live = page.locator('[data-testid=live-schematic]')
+    // (in the pane the scope sits in the side column's Scope tab, opened by the probe above)
+    await page.getByTestId('live-tab-summary').click()
+    const summary = page.getByTestId('live-summary')
+    await expect(summary).toBeVisible()
+    const eff = Number(await summary.getAttribute('data-eff'))
+    const resRel = Number(await summary.getAttribute('data-residual-rel'))
+    console.log(`${id}: efficiency ${eff.toFixed(4)}, power-balance residual ${(100 * resRel).toFixed(4)} % of Pin`)
+    expect(eff, 'simulated efficiency').toBeGreaterThan(0)
+    expect(eff, 'simulated efficiency').toBeLessThan(1)
+    expect(Math.abs(resRel), 'power balance residual').toBeLessThan(0.02)
+
+    await page.getByTestId('live-tab-parts').click()
+    const run = await page.evaluate(() => ({ comps: window.__bench.componentRun.components.length, windings: window.__bench.componentRun.schematic.windings.length }))
+    const rows = page.getByTestId('live-part-row')
+    await expect(rows).toHaveCount(run.comps + run.windings)
+    const vip = await rows.evaluateAll((els) => els.map((e) => [e.dataset.id, e.dataset.v, e.dataset.i, e.dataset.p]))
+    for (const [rid, v, i, p] of vip) for (const [q, x] of [['V', v], ['I', i], ['P', p]]) expect(Number.isFinite(Number(x)) && x !== '', `${rid} ${q} = '${x}'`).toBe(true)
+    // a row click selects that part on the drawing
+    const pick = vip.find(([rid]) => !rid.includes('|') && !/^Csw|^Rsn|^Csn|^Dq/.test(rid))[0]
+    await page.locator(`[data-testid=live-part-row][data-id="${pick}"]`).click()
+    await expect(live.locator(`g.sch-hot.selected[data-ref="${pick}"]`)).toHaveCount(1)
+    await live.screenshot({ path: path.join(SHOTS2, `${id}-parts.png`) })
+
+    await page.getByTestId('live-tab-ledger').click()
+    const totalRel = Number(await page.getByTestId('live-ledger').getAttribute('data-total-rel'))
+    expect(Math.abs(totalRel), 'ledger total (= residual) relative to Pin').toBeLessThan(0.02)
+    await live.screenshot({ path: path.join(SHOTS2, `${id}-ledger.png`) })
+    await page.getByTestId('live-tab-summary').click()
+
+    // ── scope: click a wire replaces, Shift+click a part / another wire adds; each trace marked on the drawing ──
+    const byVolts = a.volts.map((_, i) => i).filter((i) => a.volts[i] !== '').sort((x, y) => swing(y) - swing(x))
+    const nodeOf = async (i) => page.locator(`[data-testid=live-schematic] path.sch-wire[data-wire="${i}"]`).getAttribute('data-node')
+    const second = []
+    for (const i of byVolts.slice(1)) if ((await nodeOf(i)) !== (await nodeOf(wi))) { second.push(i); break }
+    await page.locator(`[data-testid=live-schematic] path.sch-wire[data-wire="${wi}"]`).dispatchEvent('click')
+    await expect(page.getByTestId('live-chip')).toHaveCount(1)
+    await live.locator(`g.sch-hot[data-ref="${pick}"]`).dispatchEvent('click', { shiftKey: true })
+    await page.locator(`[data-testid=live-schematic] path.sch-wire[data-wire="${second[0]}"]`).dispatchEvent('click', { altKey: true })
+    const nChips = await page.getByTestId('live-chip').count()
+    expect(nChips, 'traces added by Shift/Alt+click').toBeGreaterThanOrEqual(3)
+    expect(await live.locator('g.live-probe-marks .live-mark').count(), 'every probed target marked on the drawing').toBeGreaterThanOrEqual(3)
+    await expect(page.getByTestId('live-meas-row')).toHaveCount(nChips)
+    // the chips read each trace at the playback cursor: they follow the slider
+    const chipVals = () => page.getByTestId('live-chip').evaluateAll((els) => els.map((e) => Number(e.dataset.value)))
+    await setSample(page, samples[0]); const c0 = await chipVals()
+    await setSample(page, samples[2]); const c2 = await chipVals()
+    for (const v of [...c0, ...c2]) expect(Number.isFinite(v)).toBe(true)
+    expect(c0.some((v, i) => v !== c2[i]), 'no chip value moved with the time slider').toBe(true)
+    // the measurement cursors give a Δ column
+    await page.getByTestId('live-cursors').check()
+    await expect(page.getByTestId('live-meas-row').first().locator('td[data-k=dv]')).toHaveCount(1)
+
+    // ── zoom: the wheel zooms the drawing (its viewBox) and the scope's time axis; double-click fits both ──
+    const frameEl = live.locator('.live-frame')
+    const vbOf = () => live.locator('.live-frame svg').getAttribute('viewBox')
+    const vbFit = await vbOf()
+    const fb = await frameEl.boundingBox()
+    await page.mouse.move(fb.x + fb.width / 2, fb.y + fb.height / 2)
+    await page.mouse.wheel(0, -300)
+    await expect.poll(vbOf).not.toBe(vbFit)
+    await frameEl.dblclick({ position: { x: 5, y: 5 } })
+    await expect.poll(vbOf).toBe(vbFit)
+    const scopeEl = page.getByTestId('live-scope')
+    const viewFit = await scopeEl.getAttribute('data-view')
+    const cb = await page.getByTestId('live-scope-canvas').boundingBox()
+    await page.mouse.move(cb.x + cb.width / 2, cb.y + cb.height / 2)
+    await page.mouse.wheel(0, -300)
+    await expect.poll(() => scopeEl.getAttribute('data-view')).not.toBe(viewFit)
+    await page.getByTestId('live-scope-canvas').dblclick()
+    await expect.poll(() => scopeEl.getAttribute('data-view')).toBe(viewFit)
+
+    // ── maximize / restore: the drawing grows, Esc restores ──
+    const area = async () => { const b = await live.locator('.live-frame svg').boundingBox(); return b.width * b.height }
+    const before = await area()
+    await page.locator('[data-testid=live-schematic] .live-frame').screenshot({ path: path.join(SHOTS2, `${id}-normal-drawing.png`) })
+    await live.screenshot({ path: path.join(SHOTS2, `${id}-normal.png`) })
+    await page.getByTestId('live-maximize').click()
+    await expect(live).toHaveAttribute('data-maximized', '1')
+    // maximized: the scope docks under the drawing with every trace still there
+    await expect(page.getByTestId('live-chip')).toHaveCount(nChips)
+    await page.waitForTimeout(200)
+    const big = await area()
+    console.log(`${id}: drawing area ${before.toFixed(0)} px² -> maximized ${big.toFixed(0)} px²`)
+    expect(big, 'maximized drawing is larger').toBeGreaterThan(before * 1.2)
+    await page.screenshot({ path: path.join(SHOTS2, `${id}-maximized.png`) })
+    // a magnetic the analytical solver also gives waveforms for: its probed current carries the dashed overlay
+    const anaRefs = await page.evaluate(() => Object.keys(window.__bench.result?.analyticalWaveforms ?? {}))
+    const anaRef = anaRefs.find((r) => vip.some(([rid]) => rid.startsWith(`${r}|`)))
+    if (anaRef) {
+      await live.locator(`g.sch-hot[data-ref="${anaRef}"]`).dispatchEvent('click', { shiftKey: true })
+      await expect(page.getByTestId('live-chip').filter({ hasText: '+ana' }).first()).toBeVisible()
+      await page.screenshot({ path: path.join(SHOTS2, `${id}-maximized-analytical.png`) })
+    }
+    await page.keyboard.press('Escape')
+    await expect(live).toHaveAttribute('data-maximized', '0')
+    await page.waitForTimeout(200)
+    expect(Math.abs(await area() - before) / before, 'restored to its pane size').toBeLessThan(0.05)
     expect(errors, `console errors: ${errors.join(' | ')}`).toEqual([])
   })
 }
