@@ -298,3 +298,66 @@ TEST_CASE("Active-clamp forward: sized with the SR drop, the deck delivers Vout"
     }
 }
 
+namespace {
+// The name of the acfCell net a component pin is on.
+std::string net_of(const json& tas, const std::string& comp, const std::string& pinName) {
+    for (const auto& stage : tas.at("topology").at("stages"))
+        if (stage.contains("circuit") && stage.at("circuit").contains("connections"))
+            for (const auto& c : stage.at("circuit").at("connections"))
+                for (const auto& ep : c.at("endpoints"))
+                    if (ep.value("component", "") == comp && ep.value("pin", "") == pinName)
+                        return c.at("name").get<std::string>();
+    FAIL("no connection for " << comp << "." << pinName);
+    return {};
+}
+
+double max_over(const Kirchhoff::NgspiceRunResult& r, const std::vector<double>& v, double from, double to) {
+    double m = -1e300;
+    for (size_t i = 0; i < r.time.size(); ++i)
+        if (r.time[i] >= from && r.time[i] <= to) m = std::max(m, v[i]);
+    return m;
+}
+}  // namespace
+
+// ── The active-clamp switch blocks the clamp voltage; both primary FETs carry body diodes ──────────────────
+// Sc was wired drain = Vin, source = clamp_node. The clamp node rides Vc = Vin/(1-D) above the switching node,
+// so during the on-time V(clamp) - Vin = +Vc: Sc's body diode would have conducted for the whole on-time and
+// shorted the clamp capacitor (the ideal switch without one hid it). Q1 and Sc had no body diodes at all.
+TEST_CASE("Active-clamp forward: Sc oriented to block Vc, Q1 and Sc carry body diodes",
+          "[forward-family][acf][acf-clamp-switch]") {
+    const json r = process("acf", web_spec(kVinMin));
+    const json& tas = r.at("tas");
+    CHECK(net_of(tas, "Sc", "drain") == "clamp_node");
+    CHECK(net_of(tas, "Sc", "source") == "vin_net");
+    CHECK(net_of(tas, "DSc", "anode") == "vin_net");
+    CHECK(net_of(tas, "DSc", "cathode") == "clamp_node");
+    CHECK(net_of(tas, "DQ1", "anode") == "sw_node");
+    CHECK(net_of(tas, "DQ1", "cathode") == "vin_net");
+    CHECK(component(tas, "DQ1").at("data").at("inputs").at("designRequirements").at("role") == "bodyDiode");
+    CHECK(component(tas, "DSc").at("data").at("inputs").at("designRequirements").at("role") == "bodyDiode");
+
+    // In the deck the clamp holds: Vc = V(clamp) - V(sw) ~ Vin/(1-D), Q1 and Sc both block it, and Sc's
+    // body diode is never reverse-driven past its drop (V(clamp) - Vin >= -1 V).
+    const double D = r.at("diagnostics").at("dutyCycle").get<double>();
+    const double vc = kVinMin / (1.0 - D);
+    const double stop = 4e-3, from = stop - 0.1e-3;
+    const auto rr = run_deck(tas, stop);
+    const auto& vin = vec(rr, "vin");
+    const auto& sw = vec(rr, "xacfcell.sw_node");
+    const auto& cl = vec(rr, "xacfcell.clamp_node");
+    std::vector<double> vdsQ1(vin.size()), vdsSc(vin.size()), vcap(vin.size());
+    double scMin = 1e300;
+    for (size_t i = 0; i < vin.size(); ++i) {
+        vdsQ1[i] = vin[i] - sw[i];
+        vdsSc[i] = cl[i] - vin[i];
+        vcap[i] = cl[i] - sw[i];
+        if (rr.time[i] >= from) scMin = std::min(scMin, vdsSc[i]);
+    }
+    INFO("Vc model " << vc << " V; Q1 Vds peak " << max_over(rr, vdsQ1, from, stop) << ", Sc Vds peak "
+         << max_over(rr, vdsSc, from, stop) << ", Sc Vds min " << scMin);
+    CHECK_THAT(average(rr, "xacfcell.clamp_node", from, stop) - average(rr, "xacfcell.sw_node", from, stop),
+               WithinRel(vc, 0.03));
+    CHECK_THAT(max_over(rr, vdsQ1, from, stop), WithinRel(vc, 0.05));
+    CHECK_THAT(max_over(rr, vdsSc, from, stop), WithinRel(vc, 0.05));
+    CHECK(scMin >= -1.0);
+}

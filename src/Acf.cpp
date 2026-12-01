@@ -270,12 +270,20 @@ json build_acf_tas(const AcfDesign& d) {
     // Active-clamp forward cell: main switch Q1 (vin->sw), transformer (sw->gnd primary), the clamp leg
     // (Sc: vin->clamp_node, Cc: clamp_node->sw), and per-output synchronous forward output (SRfwd_i + SRfw_i
     // + Lout_i). Main rail keeps its Cout in the output-filter stage; extra rails carry Cout_i in the cell.
-    std::vector<json> comps{comp("Q1", mainSw), comp("Sc", clampSw), comp("Cc", cc), comp("T1", xfmr)};
+    // The clamp switch Sc sits between Vin and the clamp node, which rides Vc = Vin/(1-D) ABOVE the switching
+    // node: during the on-time (sw_node = Vin) it must block V(clamp_node) - Vin = +Vc, so its DRAIN is on the
+    // clamp node and its source on Vin (drain on Vin forward-biased its body diode for the whole on-time).
+    // Both primary FETs carry their body diodes (DQ1: sw_node -> vin, DSc: vin -> clamp_node), as the SRs do:
+    // in the dead times the primary current commutates into them instead of only slewing the node snubbers.
+    std::vector<json> comps{comp("Q1", mainSw), comp("Sc", clampSw), comp("Cc", cc), comp("T1", xfmr),
+                            comp("DQ1", bodyDio(VdsStress, IpkPri)), comp("DSc", bodyDio(VdsStress, ImagPk))};
     std::vector<json> cports{port("vin"), port("gnd"), port("sgnd"), port("vout"), port("gate_main"), port("gate_clamp")};
     std::vector<json> conns;
-    conns.push_back(conn("vin_net",  {pin("Q1", "drain"), pin("Sc", "drain"), prt("vin")}));
-    conns.push_back(conn("sw_node",  {pin("Q1", "source"), pin("T1", "primary_start"), pin("Cc", "2"), pin("Csn", "1")}));
-    conns.push_back(conn("clamp_node", {pin("Sc", "source"), pin("Cc", "1"), pin("Csn2", "1")}));
+    conns.push_back(conn("vin_net",  {pin("Q1", "drain"), pin("DQ1", "cathode"), pin("Sc", "source"), pin("DSc", "anode"),
+                                      prt("vin")}));
+    conns.push_back(conn("sw_node",  {pin("Q1", "source"), pin("DQ1", "anode"), pin("T1", "primary_start"), pin("Cc", "2"),
+                                      pin("Csn", "1")}));
+    conns.push_back(conn("clamp_node", {pin("Sc", "drain"), pin("DSc", "cathode"), pin("Cc", "1"), pin("Csn2", "1")}));
     std::vector<json> gndEps{pin("T1", "primary_end")};
     // The secondary return is its OWN node (ABT #778): one gnd_net put both sides of T1 together, so
     // the drawn isolation barrier was a fiction. The clamp snubbers stay primary-side.
