@@ -115,4 +115,34 @@ struct AssemblyOptions {
 std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
 std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
 
+/**
+ * @brief Why a controller was left out of the deck and kept for the BOM only (ABT #2705, Alf 2026-12-01 round 4).
+ *
+ * A role:control stage is skipped when none of its controllers can be lowered: no controller.behavioral block, no
+ * AAS analog law, and not a shunt regulator / gate driver CTAS lowers from its record. Inside a control stage that
+ * IS rendered (it holds a law or a record-lowered controller), a law-less controller is skipped while a pwm stimulus
+ * drives the gate. Each skipped controller is reported, never dropped silently. Callers switch on the enum.
+ */
+enum class BomOnlyReason {
+    MissingBehavioralModel   // no behavioral block, and its category is not lowered from the record
+};
+const char* to_string(BomOnlyReason reason);
+
+struct BomOnlyController {
+    std::string stage;                 // the TAS stage name
+    std::string component;             // the component ref inside the stage's brick
+    BomOnlyReason reason;
+    std::vector<std::string> missing;  // document paths that would make it lowerable, e.g. "controller.behavioral"
+};
+
+struct AssemblyReport {
+    std::vector<BomOnlyController> bomOnlyControllers;
+};
+
+// The same assembly, also filling `report` (cleared first) with what was left out of the deck.
+std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,
+                           AssemblyReport& report);
+std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,
+                           AssemblyReport& report);
+
 } // namespace Kirchhoff

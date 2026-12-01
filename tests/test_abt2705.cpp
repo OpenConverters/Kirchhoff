@@ -12,6 +12,7 @@
 // Run directly:  ./build/test_abt2705 "[abt2705]"
 
 #include "TasAssembler.hpp"
+#include "KirchhoffApi.hpp"
 #include "CatalogueResolver.hpp"
 #include "RasConverter.hpp"
 #include "MasConverter.hpp"
@@ -593,4 +594,40 @@ TEST_CASE("MAS: a stated CMC leakageInductance is the total differential-mode in
     CHECK(expect_mas_error([&] { MAS::mas_to_cias(big, ds, "L1", 1); }).reason() == MAS::MasErrorReason::LeakageInvalid);
     CHECK(expect_mas_error([&] { MAS::mas_to_cias(rec, ds, "L1", 2); }).reason()
           == MAS::MasErrorReason::MultiLineLeakageUnmapped);
+}
+
+// ─── Decision round 4 item 1: a control stage whose controller cannot be lowered is skipped, BUT REPORTED ───
+// The PFC design (the deck tests/test_extract.cpp:723/751 simulate) carries a role:control stage "control" holding
+// the PFC controller-IC seed U1 (controller, no behavioral block), plus the "pfcControl" stage with the AAS analog
+// law that actually drives the switch. The seed stage is left out of the deck (as before ABT #2705) and U1 must be
+// listed in bomOnlyControllers with the typed reason; the law stage is rendered and not listed.
+TEST_CASE("Assembler: a skipped control stage reports its controllers in bomOnlyControllers (PFC U1)",
+          "[abt2705][bom-only]") {
+    const std::string spec = R"KH({"designRequirements":{"inputType":"acSinglePhase","inputVoltage":{"minimum":85,"maximum":265},"switchingFrequency":{"nominal":65000},"outputs":[{"name":"out","voltage":{"nominal":400},"regulation":"voltage"}],"efficiency":0.95,"lineFrequency":{"nominal":50}},"operatingPoints":[{"name":"full_load","inputVoltage":230,"ambientTemperature":25,"outputs":[{"name":"out","power":500}]}]})KH";
+    const std::string tasText = Kirchhoff::api::design_tas("pfc", spec);
+    REQUIRE(tasText.rfind("Exception:", 0) != 0);
+    const json tas = json::parse(tasText);
+
+    Kirchhoff::AssemblyReport report;
+    report.bomOnlyControllers.push_back({"stale", "stale", Kirchhoff::BomOnlyReason::MissingBehavioralModel, {}});
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS), Kirchhoff::AssemblyOptions{}, report);
+    REQUIRE(report.bomOnlyControllers.size() == 1);   // the stale entry is cleared, U1 is the only one
+    const auto& b = report.bomOnlyControllers.front();
+    CHECK(b.stage == "control");
+    CHECK(b.component == "U1");
+    CHECK(b.reason == Kirchhoff::BomOnlyReason::MissingBehavioralModel);
+    CHECK(b.missing == std::vector<std::string>{"controller.behavioral"});
+    // The deck is the one the two-argument overload emits (the report changes nothing in it).
+    CHECK(deck == Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS)));
+
+    // The same list across the API's JSON boundary.
+    const std::string api = Kirchhoff::api::assemble_ngspice_circuit(tas.dump(), R"({"origin":"REQUIREMENTS"})", "",
+                                                                     Kirchhoff::api::LeakageProviderJson());
+    REQUIRE(api.rfind("Exception:", 0) != 0);
+    const json j = json::parse(api);
+    CHECK(j.at("deck").get<std::string>() == deck);
+    REQUIRE(j.at("bomOnlyControllers").size() == 1);
+    CHECK(j.at("bomOnlyControllers").at(0) == json{{"stage", "control"}, {"component", "U1"},
+                                                   {"reason", "MissingBehavioralModel"},
+                                                   {"missing", {"controller.behavioral"}}});
 }

@@ -146,6 +146,26 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "leakage_provider: callable(record, frequency) -> [leakage per secondary, H, primary-referred\n"
           "short-circuit value], used for a common-mode choke that states no leakage (scripts/pyom_leakage.py).");
 
+    m.def("assemble_ngspice",
+          [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
+                                const py::object& leakageProvider) {
+              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider)};
+              Kirchhoff::AssemblyReport report;
+              std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o, report);
+              json list = json::array();
+              for (const auto& b : report.bomOnlyControllers)
+                  list.push_back(json{{"stage", b.stage}, {"component", b.component},
+                                      {"reason", Kirchhoff::to_string(b.reason)}, {"missing", b.missing}});
+              return json{{"deck", std::move(deck)}, {"bomOnlyControllers", std::move(list)}};
+          },
+          py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
+          py::arg("leakage_provider") = py::none(),
+          "tas_to_ngspice that also reports what the assembly left out of the deck:\n"
+          "{'deck': str, 'bomOnlyControllers': [{'stage', 'component', 'reason', 'missing'}]}.\n"
+          "A role:control stage whose controllers cannot be lowered (no controller.behavioral, not a shunt\n"
+          "regulator / gate driver lowered from its record) is skipped and listed here; reason is the\n"
+          "Kirchhoff BomOnlyReason name ('MissingBehavioralModel'). simulate_ngspice returns the same list.");
+
     m.def("run_ngspice_console",
           [](const std::string& deck, double timeout) {
               return Kirchhoff::run_ngspice_console(deck, timeout);

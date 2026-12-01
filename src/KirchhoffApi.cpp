@@ -576,6 +576,15 @@ std::string generate_ngspice_circuit(const std::string& tas, const std::string& 
 }
 
 namespace {
+// The controllers the assembly left out of the deck (ABT #2705 round 4), with the typed reason as its enum name.
+json bom_only_controllers_json(const Kirchhoff::AssemblyReport& report) {
+    json list = json::array();
+    for (const auto& b : report.bomOnlyControllers)
+        list.push_back(json{{"stage", b.stage}, {"component", b.component},
+                            {"reason", Kirchhoff::to_string(b.reason)}, {"missing", b.missing}});
+    return list;
+}
+
 Kirchhoff::AssemblyOptions assembly_options(const std::string& catalogueDir, const LeakageProviderJson& provider) {
     Kirchhoff::AssemblyOptions o;
     o.catalogueDir = catalogueDir;
@@ -590,6 +599,16 @@ std::string generate_ngspice_circuit(const std::string& tas, const std::string& 
     return guarded([&] {
         return Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
                                          assembly_options(catalogueDir, leakageProvider));
+    });
+}
+
+std::string assemble_ngspice_circuit(const std::string& tas, const std::string& fidelity,
+                                     const std::string& catalogueDir, const LeakageProviderJson& leakageProvider) {
+    return guarded([&] {
+        Kirchhoff::AssemblyReport report;
+        std::string deck = Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
+                                                     assembly_options(catalogueDir, leakageProvider), report);
+        return json{{"deck", std::move(deck)}, {"bomOnlyControllers", bom_only_controllers_json(report)}}.dump();
     });
 }
 
@@ -613,9 +632,10 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         if (!Kirchhoff::ngspice_in_process_available())
             return json{{"success", false}, {"error", "Kirchhoff built without libngspice"}}.dump();
         std::string deck;
+        Kirchhoff::AssemblyReport report;
         try {
             deck = Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
-                                             assembly_options(catalogueDir, leakageProvider));
+                                             assembly_options(catalogueDir, leakageProvider), report);
         } catch (const Kirchhoff::CatalogueUriException& e) {
             // Reported as data with the typed reason per URI (callers switch on `reason`, not the text).
             json fails = json::array();
@@ -628,6 +648,7 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         json out;
         out["success"] = r.success;
         out["error"] = r.error;
+        out["bomOnlyControllers"] = bom_only_controllers_json(report);
         if (r.success && !r.time.empty()) {
             out["tStart"] = r.time.front();
             out["tEnd"] = r.time.back();

@@ -276,7 +276,7 @@ target_link_libraries(test_control_stage PRIVATE kirchhoff Catch2::Catch2WithMai
 # ABT #2705: catalogue-URI resolution + the parts real reference designs contain. Its fixtures are real records of
 # the TAS catalogue directory (TAS/data); the tests FAIL when it is not given, they never skip.
 set(KH_TAS_CATALOGUE_DIR "" CACHE PATH "TAS catalogue directory (TAS/data) for test_abt2705")
-add_executable(test_abt2705 tests/test_abt2705.cpp)
+add_executable(test_abt2705 tests/test_abt2705.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_abt2705 PRIVATE kirchhoff Catch2::Catch2WithMain)
 target_compile_definitions(test_abt2705 PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")
 

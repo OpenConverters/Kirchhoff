@@ -420,8 +420,27 @@ bool stage_has_analog_control_law(const json& stage) {
 
 static std::string to_lower(std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
 
+const char* to_string(BomOnlyReason reason) {
+    switch (reason) {
+        case BomOnlyReason::MissingBehavioralModel: return "MissingBehavioralModel";
+    }
+    throw std::logic_error("to_string(BomOnlyReason): unknown enumerator");
+}
+
 static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fidelity,
-                                CIAS::SpiceDialect dialect, const LeakageProvider& leakageProvider = {}) {
+                                CIAS::SpiceDialect dialect, const LeakageProvider& leakageProvider = {},
+                                AssemblyReport* report = nullptr) {
+    // Every controller left out of the deck is recorded (ABT #2705 round 4: skip, but report it).
+    auto report_bom_only = [&](const std::string& stageName, const json& brick, bool lawlessOnly) {
+        if (!report) return;
+        for (const auto& c : brick.value("components", json::array())) {
+            if (!c.contains("data") || !c.at("data").is_object() || !c.at("data").contains("controller")) continue;
+            if (lawlessOnly && !controller_is_bom_only(c.at("data"))) continue;
+            report->bomOnlyControllers.push_back(BomOnlyController{
+                stageName, c.at("name").get<std::string>(), BomOnlyReason::MissingBehavioralModel,
+                {"controller.behavioral"}});
+        }
+    };
     const bool lt = (dialect == CIAS::SpiceDialect::Ltspice);
     const json& topo = tasDoc.at("topology");
     const json& stages = topo.at("stages");
@@ -534,14 +553,15 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         // lowered into the deck. Without this the PFC/Vienna switch gate floats and the converter
         // delivers ~0 V (a regression from emitting a control-IC seed in every topology and skipping
         // every role:control stage).
-        // ABT #2705 (Alf 2026-12-01): the BOM-only skip holds only while an explicit PWM stimulus drives the power
-        // stage. Without one, the control stage IS the converter's drive, so it is rendered like any other stage:
-        // the CTAS lowering realises the controller, or throws its typed error naming what the part lacks.
-        // A control stage holding a bound shunt regulator or gate driver (CTAS lowers those from the record) is
-        // rendered; inside it, under a pwm stimulus, the controllers without a law stay BOM-only (bomOnly below).
-        if (stage.value("role", "") == "control" && !stage_has_analog_control_law(stage) && deckHasPwmStimulus
-            && !stage_has_record_lowered_controller(stage))
+        // ABT #2705 (Alf 2026-12-01, round 4): SKIP, BUT REPORT IT. A control stage holding a bound shunt
+        // regulator or gate driver (CTAS lowers those from the record) is rendered too; inside it, under a pwm
+        // stimulus, the controllers without a law stay BOM-only (bomOnly below). Every controller of a skipped
+        // stage goes to report->bomOnlyControllers (reason MissingBehavioralModel), so the skip is never silent.
+        if (stage.value("role", "") == "control" && !stage_has_analog_control_law(stage)
+            && !stage_has_record_lowered_controller(stage)) {
+            report_bom_only(stage.at("name").get<std::string>(), stage.at("circuit"), true);
             continue;
+        }
         const std::string sname = stage.at("name").get<std::string>();
         const json& brick = stage.at("circuit");
 
@@ -653,6 +673,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             const std::string cname = comp.at("name").get<std::string>();
             if (stage.value("role", "") == "control" && deckHasPwmStimulus && controller_is_bom_only(comp.at("data"))) {
                 bomOnly.insert(cname);
+                if (report)
+                    report->bomOnlyControllers.push_back(BomOnlyController{
+                        sname, cname, BomOnlyReason::MissingBehavioralModel, {"controller.behavioral"}});
                 continue;
             }
             if (stripSnubbers && is_numerical_snubber(comp.at("data"))) { strippedNumericalAids.insert(cname); continue; }
@@ -1145,6 +1168,20 @@ std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, c
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
     return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.leakageProvider);
+}
+
+std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,
+                           AssemblyReport& report) {
+    report = AssemblyReport{};
+    const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.leakageProvider, &report);
+}
+
+std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,
+                           AssemblyReport& report) {
+    report = AssemblyReport{};
+    const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.leakageProvider, &report);
 }
 
 // Second backend: the SAME assembled circuit rendered in the LTspice dialect. Proves the CIAS→backend

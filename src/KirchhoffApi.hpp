@@ -75,6 +75,12 @@ KH_API std::string generate_ngspice_circuit(const std::string& tasJson, const st
                                             const std::string& catalogueDir, const LeakageProviderJson& leakageProvider);
 KH_API std::string simulate_ngspice(const std::string& tasJson, const std::string& fidelityJson,
                                     const std::string& catalogueDir, const LeakageProviderJson& leakageProvider);
+// The assembled deck together with what the assembly left out (ABT #2705 round 4):
+//   {"deck": "<ngspice deck>", "bomOnlyControllers": [{stage, component, reason, missing[]}]}
+// reason is a Kirchhoff::BomOnlyReason name (today only "MissingBehavioralModel"). simulate_ngspice reports the same
+// list under "bomOnlyControllers". A failure is reported as "Exception: ..." like generate_ngspice_circuit.
+KH_API std::string assemble_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,
+                                            const std::string& catalogueDir, const LeakageProviderJson& leakageProvider);
 
 // Run a RAW .ac deck string in-process and return the complex sweep:
 //   {success, error, frequenciesHz:[...], vectors:{"<name>":{re:[...], im:[...]}}}
