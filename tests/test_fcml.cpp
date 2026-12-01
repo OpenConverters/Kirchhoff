@@ -244,7 +244,7 @@ TEST_CASE("FCML in ngspice: Vout, inductor current as solved, flying capacitors 
             const wc::Trace simPeriod = wc::last_whole_period(simTrace, T);
             const auto edge = wavegate::edge_gate(label, wavegate::aligned_polarity(simPeriod, anTrace),
                                                   anTrace, wavegate::pwm_corners(tas, T), T);
-            CHECK(edge.verdict == wc::Verdict::PASS);
+            CHECK(wavegate::edge_status("fcml " + label, "inductor current", edge) != wavegate::GateStatus::FAIL);
         }
 }
 

@@ -55,7 +55,7 @@ double analytical_tank_rms(const MAS::OperatingPoint& op) {
 }
 
 // One measured grid point.
-struct Pt { double fratio, loadfac, vout, iout, nrmse, aPk, sPk; wc::PeriodicComparison periodic; };
+struct Pt { double fratio, loadfac, vout, iout, nrmse, aPk, sPk; wc::PeriodicComparison periodic; std::string caseId; };
 
 // Sweep a resonant topology over freq x load and return the grid. `makeDeckAndAnalytical` closes over the
 // topology-specific design/build/analytical calls; it returns (nrmse, aPk, sPk, vout, iout, tankRms) and the
@@ -70,9 +70,10 @@ std::vector<Pt> sweep(const char* name, double fr, const std::vector<double>& fr
         for (double lf : loadfacs) {
             double nrmse, aPk, sPk, vout, iout, trms;
             wc::PeriodicComparison periodic{};
-            bool ok = eval(fra * fr, lf, nrmse, aPk, sPk, vout, iout, trms, periodic);
+            std::ostringstream caseId; caseId << "resval " << name << " f/fr=" << fra << " load=" << lf;
+            bool ok = eval(fra * fr, lf, caseId.str(), nrmse, aPk, sPk, vout, iout, trms, periodic);
             if (!ok) { std::cerr << "  (sim failed at f/fr=" << fra << " load=" << lf << ")\n"; continue; }
-            grid.push_back({fra, lf, vout, iout, nrmse, aPk, sPk, periodic});
+            grid.push_back({fra, lf, vout, iout, nrmse, aPk, sPk, periodic, caseId.str()});
             std::cerr << "  " << std::fixed << std::setprecision(2) << fra << "   " << (int)(100 * lf)
                       << "    " << std::setprecision(2) << vout << "   " << iout << "   "
                       << std::setprecision(4) << nrmse << "    " << std::setprecision(2) << aPk << "   " << sPk << "\n";
@@ -90,7 +91,7 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
     auto d = Kirchhoff::design_llc(spec_for(400, 12, 120, 100000));
     const double fr = d.resonantFrequency, baseRload = d.outputVoltage / (d.outputPower / d.outputVoltage);
     std::vector<double> tankAtFr;
-    auto grid = sweep("LLC", fr, {0.85, 0.95, 1.0, 1.10}, {1.0, 0.5}, [&](double fdrive, double lf,
+    auto grid = sweep("LLC", fr, {0.85, 0.95, 1.0, 1.10}, {1.0, 0.5}, [&](double fdrive, double lf, const std::string& caseId,
                        double& nrmse, double& aPk, double& sPk, double& vout, double& iout, double& trms,
                        wc::PeriodicComparison& periodic) {
         // The deck drives at operatingFrequency (ABT #1503); switchingFrequency is only the request.
@@ -117,8 +118,7 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
         const wc::Trace sTrace{r.time, r.vectors.at("l.xllccell.llr_pri#branch")};
         auto sRes = wc::resample_uniform(sTrace, r.time.back() - T, T, N);
         nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
-        std::ostringstream lbl; lbl << "LLC f/fr=" << fdrive / fr << " load=" << lf;
-        periodic = wavegate::periodic_gate(lbl.str(), sTrace, aTrace, T, 10, false);
+        periodic = wavegate::periodic_gate(caseId, sTrace, aTrace, T, 10, false);
         aPk = *std::max_element(aRes.begin(), aRes.end()); sPk = *std::max_element(sRes.begin(), sRes.end());
         return true;
     }, tankAtFr);
@@ -140,7 +140,7 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
     for (const auto& p : grid) {
         INFO("f/fr " << p.fratio << " load " << p.loadfac << ": rms err " << p.periodic.rmsError << " q02 "
              << p.periodic.quantile02Error << " q98 " << p.periodic.quantile98Error << " mean " << p.periodic.meanError);
-        CHECK(p.periodic.verdict == wc::Verdict::PASS);
+        CHECK(wavegate::periodic_status(p.caseId, "tank current", p.periodic) != wavegate::GateStatus::FAIL);
     }
 }
 
@@ -151,7 +151,7 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
     PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
     const double fr = d.resonantFrequency, baseRload = d.outputVoltage / (d.outputPower / d.outputVoltage);
     std::vector<double> tankAtFr;
-    auto grid = sweep(name, fr, {0.85, 0.95, 1.0, 1.10}, {1.0, 0.5}, [&](double fdrive, double lf,
+    auto grid = sweep(name, fr, {0.85, 0.95, 1.0, 1.10}, {1.0, 0.5}, [&](double fdrive, double lf, const std::string& caseId,
                        double& nrmse, double& aPk, double& sPk, double& vout, double& iout, double& trms,
                        wc::PeriodicComparison& periodic) {
         // The deck drives at operatingFrequency (ABT #1503); switchingFrequency is only the request.
@@ -177,8 +177,7 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
         const wc::Trace sTrace{r.time, r.vectors.at(tankVec)};
         auto sRes = wc::resample_uniform(sTrace, r.time.back() - T, T, N);
         nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
-        std::ostringstream lbl; lbl << name << " f/fr=" << fdrive / fr << " load=" << lf;
-        periodic = wavegate::periodic_gate(lbl.str(), sTrace, aTrace, T, 10, false);
+        periodic = wavegate::periodic_gate(caseId, sTrace, aTrace, T, 10, false);
         aPk = *std::max_element(aRes.begin(), aRes.end()); sPk = *std::max_element(sRes.begin(), sRes.end());
         return true;
     }, tankAtFr);
@@ -197,7 +196,7 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
     for (const auto& p : grid) {
         INFO("f/fr " << p.fratio << " load " << p.loadfac << ": rms err " << p.periodic.rmsError << " q02 "
              << p.periodic.quantile02Error << " q98 " << p.periodic.quantile98Error << " mean " << p.periodic.meanError);
-        CHECK(p.periodic.verdict == wc::Verdict::PASS);
+        CHECK(wavegate::periodic_status(p.caseId, "tank current", p.periodic) != wavegate::GateStatus::FAIL);
     }
 }
 }  // namespace

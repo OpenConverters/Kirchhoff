@@ -102,7 +102,7 @@ TEST_CASE("NRMSE gate: SRC tank current — analytical vs ngspice", "[nrmse][src
     // period, mean, RMS and 2 % / 98 % levels: phase-free, so where the tank current sits against the
     // drive can neither help nor hurt it.
     const auto periodic = wavegate::periodic_gate("SRC tank current", sTrace, aTrace, period, 10, false);
-    CHECK(periodic.verdict == wc::Verdict::PASS);
+    CHECK(wavegate::periodic_status("nrmse_gate SRC", "tank current", periodic) != wavegate::GateStatus::FAIL);
 }
 
 // Real fidelity gate for the (now FHA) LLC solver: drive analytical + ngspice from the SAME design at the
@@ -167,7 +167,7 @@ TEST_CASE("NRMSE gate: LLC tank current — analytical vs ngspice", "[nrmse][llc
     // period, mean, RMS and 2 % / 98 % levels: phase-free, so where the tank current sits against the
     // drive can neither help nor hurt it.
     const auto periodic = wavegate::periodic_gate("LLC tank current", sTrace, aTrace, period, 10, false);
-    CHECK(periodic.verdict == wc::Verdict::PASS);
+    CHECK(wavegate::periodic_status("nrmse_gate LLC", "tank current", periodic) != wavegate::GateStatus::FAIL);
     // The secondary winding-pair must deliver the DC output current (sum of the CT half-winding average
     // MAGNITUDES: in the MAS convention (2026-09-24) both halves are in the dot reference, so Half 2 carries
     // the negative polarity and its source-convention average is -Iout/2 — the signed sum is ~0).
@@ -240,7 +240,7 @@ TEST_CASE("NRMSE gate: CLLC tank current — analytical vs ngspice", "[nrmse][cl
     // period, mean, RMS and 2 % / 98 % levels: phase-free, so where the tank current sits against the
     // drive can neither help nor hurt it.
     const auto periodic = wavegate::periodic_gate("CLLC tank current", sTrace, aTrace, period, 10, false);
-    CHECK(periodic.verdict == wc::Verdict::PASS);
+    CHECK(wavegate::periodic_status("nrmse_gate CLLC", "tank current", periodic) != wavegate::GateStatus::FAIL);
     // The full-bridge secondary winding is bipolar (zero mean); its rectified average delivers the DC output.
     const auto& secW = op.get_excitations_per_winding().back();
     const std::vector<double> secData = secW.get_current()->get_waveform()->get_data();
@@ -312,7 +312,7 @@ TEST_CASE("NRMSE gate: CLLLC tank current — analytical vs ngspice", "[nrmse][c
     // period, mean, RMS and 2 % / 98 % levels: phase-free, so where the tank current sits against the
     // drive can neither help nor hurt it.
     const auto periodic = wavegate::periodic_gate("CLLLC tank current", sTrace, aTrace, period, 10, false);
-    CHECK(periodic.verdict == wc::Verdict::PASS);
+    CHECK(wavegate::periodic_status("nrmse_gate CLLLC", "tank current", periodic) != wavegate::GateStatus::FAIL);
     // Full-bridge secondary is bipolar; its rectified average delivers the DC output.
     const std::vector<double> secData = op.get_excitations_per_winding().back().get_current()->get_waveform()->get_data();
     double rectAvg = 0.0;

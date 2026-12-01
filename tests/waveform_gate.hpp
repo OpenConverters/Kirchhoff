@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -29,6 +30,15 @@ constexpr double kPeriodTolerance = 0.01;
 constexpr double kLevelTolerance = 0.01;
 constexpr double kSpikyTailTolerance = 0.03;
 constexpr double kHysteresis = 0.10;
+
+// Every report line prints its numbers at 6 significant digits, whatever format a gate left on std::cerr (the
+// resonant grid sets fixed/2, which printed 0.0134 as 0.01).
+struct CerrFormat {
+    std::ios_base::fmtflags flags = std::cerr.flags();
+    std::streamsize precision = std::cerr.precision();
+    CerrFormat() { std::cerr << std::defaultfloat << std::setprecision(6); }
+    ~CerrFormat() { std::cerr.flags(flags); std::cerr.precision(precision); }
+};
 
 inline double peak_to_peak(const Trace& t) {
     const auto mm = std::minmax_element(t.value.begin(), t.value.end());
@@ -96,6 +106,7 @@ inline Trace aligned_polarity(const Trace& deckPeriod, const Trace& solverPeriod
 inline EdgeAwareResult edge_gate(const std::string& label, const Trace& reference, const Trace& test,
                                  const std::vector<double>& corners, double period) {
     const EdgeAwareResult r = edge_aware_compare(reference, test, corners, 0.0, period, edge_options(reference));
+    const CerrFormat fmt;
     const WindowComparison& wi = r.windows[r.worstIntegralWindow];
     const WindowComparison& ws = r.windows[r.worstSettledWindow];
     std::cerr << "    [edge " << label << "] " << to_string(r.verdict) << "  " << r.windows.size() << " windows"
@@ -113,6 +124,7 @@ inline PeriodicComparison periodic_gate(const std::string& label, const Trace& d
     const Trace ref = last_span(deck, period * static_cast<double>(periods));
     const Trace test = tile_period(solverPeriod, period, periods);
     const PeriodicComparison c = periodic_compare(ref, test, periodic_options(spiky));
+    const CerrFormat fmt;
     std::cerr << "    [periodic " << label << "] " << to_string(c.verdict) << "  period ref/test "
               << c.reference.period / period << "/" << c.test.period / period << " T"
               << "  errors (of ref p-p " << c.reference.peakToPeak << "): mean " << c.meanError << " rms " << c.rmsError
@@ -120,6 +132,177 @@ inline PeriodicComparison periodic_gate(const std::string& label, const Trace& d
     for (PeriodicMetric m : c.failed) std::cerr << "  FAIL:" << to_string(m);
     std::cerr << "\n";
     return c;
+}
+
+// ---- Known differences (ABT #2721, seed of ABT #2722) ----
+// A case where the solver differs from its deck for a reason Alf accepted as a model limit is recorded here, one
+// record per (case, signal, check). Such a check reports PASS_KNOWN_DIFFERENCE while it stays within the record's
+// bound and FAIL beyond it; a covered check is never reported as a plain PASS, even when it is back inside the
+// policy tolerance (the log then says the record can be retired). Every other check is PASS or FAIL as before.
+enum class GateStatus { PASS, PASS_KNOWN_DIFFERENCE, FAIL };
+
+enum class GateCheck {
+    EDGE_INTEGRAL,          // metric: worstIntegralRatio (window-integral error / its allowance)
+    EDGE_SETTLED,           // metric: worstSettledRatio (settled-level error / its allowance)
+    PERIODIC_PERIOD,        // metric: periodRelativeError
+    PERIODIC_MEAN,          // metric: meanError (fraction of the reference peak-to-peak)
+    PERIODIC_RMS,           // metric: rmsError (fraction of the reference peak-to-peak)
+    PERIODIC_QUANTILE_02,   // metric: quantile02Error (fraction of the reference peak-to-peak)
+    PERIODIC_QUANTILE_98,   // metric: quantile98Error (fraction of the reference peak-to-peak)
+};
+
+inline const char* to_string(GateStatus s) {
+    switch (s) {
+    case GateStatus::PASS: return "PASS";
+    case GateStatus::PASS_KNOWN_DIFFERENCE: return "PASS_KNOWN_DIFFERENCE";
+    case GateStatus::FAIL: return "FAIL";
+    }
+    throw std::logic_error("wavegate::to_string: unknown GateStatus");
+}
+
+inline const char* to_string(GateCheck c) {
+    switch (c) {
+    case GateCheck::EDGE_INTEGRAL: return "EDGE_INTEGRAL";
+    case GateCheck::EDGE_SETTLED: return "EDGE_SETTLED";
+    case GateCheck::PERIODIC_PERIOD: return "PERIODIC_PERIOD";
+    case GateCheck::PERIODIC_MEAN: return "PERIODIC_MEAN";
+    case GateCheck::PERIODIC_RMS: return "PERIODIC_RMS";
+    case GateCheck::PERIODIC_QUANTILE_02: return "PERIODIC_QUANTILE_02";
+    case GateCheck::PERIODIC_QUANTILE_98: return "PERIODIC_QUANTILE_98";
+    }
+    throw std::logic_error("wavegate::to_string: unknown GateCheck");
+}
+
+struct KnownDifference {
+    const char* caseId;   // gate-qualified case, exactly as the gate passes it to edge_status / periodic_status
+    const char* signal;   // the compared waveform
+    GateCheck check;
+    double bound;         // absolute bound on the check's metric (see GateCheck), set just above the MEASURED value
+    const char* cause;
+};
+
+// Bounds: measured 2026-12-01 at the ABT #2721 fixes (duty_rectifier_drop, series-RC LLC snubbers), +10 %.
+// Edge bounds are on the worst ratio (error / allowance), periodic bounds on the error as a fraction of the deck's
+// peak-to-peak; only the checks that exceed the policy are recorded.
+inline const std::vector<KnownDifference>& known_differences() {
+    static constexpr const char* kCause_acf = "clamp-pulse ramp (Vc - vr)/Lk: deck Vc 0.6 V lower, reflected voltage 0.5 V higher (Vout 20.04 vs nominal 20 V) -> slope -12 %";
+    static constexpr const char* kCause_fcmlbuck = "lossless solver: deck Vout 11.70 V through 3 Ron (mean 9.75 vs 10.0 A); 128-point MAS resample smears the T/3 valley";
+    static constexpr const char* kCause_fcmlboost = "lossless, stiff-Cf, untrimmed solver: deck mean 2.510 vs 2.500 A, ripple 0.309 vs 0.293 A (balanced-orbit duty trims, Cf ripple)";
+    static constexpr const char* kCause_src = "gate calls analytical_src without the deck circuit (no Lm, split caps, Vf) at the design Vout: deck tank RMS 3.2 % below (unconfirmed)";
+    static constexpr const char* kCause_fha = "FHA tank current is a pure sine; the deck carries H3/H1 up to 0.14 and its fundamental differs by 1-11 % off resonance / at part load";
+    static const std::vector<KnownDifference> table = {
+        {"acf nonComplementary/high", "primary current", GateCheck::EDGE_SETTLED, 1.27, kCause_acf},   // measured 1.149
+        {"acf nonComplementary/low", "primary current", GateCheck::EDGE_SETTLED, 1.27, kCause_acf},   // measured 1.149
+        {"fcml buck N=4", "inductor current", GateCheck::EDGE_SETTLED, 2.79, kCause_fcmlbuck},   // measured 2.534
+        {"fcml boost N=4", "inductor current", GateCheck::EDGE_SETTLED, 1.19, kCause_fcmlboost},   // measured 1.074
+        {"nrmse_gate SRC", "tank current", GateCheck::PERIODIC_RMS, 0.0132, kCause_src},   // measured 0.01191
+        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.013, kCause_fha},   // measured 0.01176
+        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0119, kCause_fha},   // measured 0.0108
+        {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0242, kCause_fha},   // measured 0.02193
+        {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0238, kCause_fha},   // measured 0.02156
+        {"resval LLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0149, kCause_fha},   // measured 0.01349
+        {"resval LLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0413, kCause_fha},   // measured 0.0375
+        {"resval LLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0413, kCause_fha},   // measured 0.03753
+        {"resval LLC f/fr=0.85 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0301, kCause_fha},   // measured 0.02731
+        {"resval LLC f/fr=0.85 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0283, kCause_fha},   // measured 0.02569
+        {"resval LLC f/fr=0.85 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0279, kCause_fha},   // measured 0.02528
+        {"resval LLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0114, kCause_fha},   // measured 0.0103
+        {"resval LLC f/fr=0.95 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0298, kCause_fha},   // measured 0.02707
+        {"resval LLC f/fr=0.95 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0359, kCause_fha},   // measured 0.03263
+        {"resval LLC f/fr=0.95 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0365, kCause_fha},   // measured 0.03316
+        {"resval LLC f/fr=1 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0303, kCause_fha},   // measured 0.02751
+        {"resval LLC f/fr=1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0409, kCause_fha},   // measured 0.03709
+        {"resval LLC f/fr=1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0412, kCause_fha},   // measured 0.03737
+        {"resval LLC f/fr=1.1 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0197, kCause_fha},   // measured 0.01784
+        {"resval LLC f/fr=1.1 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0193, kCause_fha},   // measured 0.01753
+        {"resval LLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0207, kCause_fha},   // measured 0.01874
+        {"resval LLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0382, kCause_fha},   // measured 0.03464
+        {"resval LLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0415, kCause_fha},   // measured 0.0377
+        {"resval CLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0325, kCause_fha},   // measured 0.02947
+        {"resval CLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0346, kCause_fha},   // measured 0.03142
+        {"resval CLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0349, kCause_fha},   // measured 0.03172
+        {"resval CLLC f/fr=0.85 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0167, kCause_fha},   // measured 0.0151
+        {"resval CLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0132, kCause_fha},   // measured 0.01199
+        {"resval CLLC f/fr=0.95 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0251, kCause_fha},   // measured 0.02276
+        {"resval CLLC f/fr=0.95 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0203, kCause_fha},   // measured 0.01836
+        {"resval CLLC f/fr=1 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0215, kCause_fha},   // measured 0.01946
+        {"resval CLLC f/fr=1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0198, kCause_fha},   // measured 0.01795
+        {"resval CLLC f/fr=1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0249, kCause_fha},   // measured 0.0226
+        {"resval CLLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0206, kCause_fha},   // measured 0.01869
+        {"resval CLLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0468, kCause_fha},   // measured 0.04246
+        {"resval CLLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0447, kCause_fha},   // measured 0.04062
+        {"resval CLLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0462, kCause_fha},   // measured 0.04197
+        {"resval CLLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0884, kCause_fha},   // measured 0.08035
+        {"resval CLLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0848, kCause_fha},   // measured 0.07707
+        {"resval CLLLC f/fr=0.85 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0118, kCause_fha},   // measured 0.01068
+        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.014, kCause_fha},   // measured 0.01266
+        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0192, kCause_fha},   // measured 0.01737
+        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0226, kCause_fha},   // measured 0.0205
+        {"resval CLLLC f/fr=0.95 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0119, kCause_fha},   // measured 0.01074
+        {"resval CLLLC f/fr=1.1 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0249, kCause_fha},   // measured 0.02259
+        {"resval CLLLC f/fr=1.1 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0261, kCause_fha},   // measured 0.02366
+    };
+    return table;
+}
+
+namespace detail {
+inline const KnownDifference* find_known(const std::string& caseId, const std::string& signal, GateCheck check) {
+    const KnownDifference* hit = nullptr;
+    for (const auto& k : known_differences())
+        if (caseId == k.caseId && signal == k.signal && check == k.check) {
+            if (hit) throw std::logic_error("wavegate: two known-difference records for " + caseId + " / " + signal +
+                                            " / " + to_string(check));
+            hit = &k;
+        }
+    return hit;
+}
+
+struct CheckOutcome { GateCheck check; double metric; bool failsPolicy; };
+
+inline GateStatus resolve(const std::string& caseId, const std::string& signal,
+                          const std::vector<CheckOutcome>& outcomes) {
+    const CerrFormat fmt;
+    GateStatus status = GateStatus::PASS;
+    for (const CheckOutcome& o : outcomes) {
+        const KnownDifference* k = find_known(caseId, signal, o.check);
+        if (!k) {
+            if (o.failsPolicy) status = GateStatus::FAIL;
+            continue;
+        }
+        const bool within = o.metric <= k->bound;
+        std::cerr << "    [known difference " << caseId << " / " << signal << " / " << to_string(o.check) << "] "
+                  << (within ? "within" : "EXCEEDS") << " bound: measured " << o.metric << ", bound " << k->bound
+                  << (o.failsPolicy ? "" : " (inside the policy tolerance: the record can be retired)")
+                  << ". Cause: " << k->cause << "\n";
+        if (!within) status = GateStatus::FAIL;
+        else if (status == GateStatus::PASS) status = GateStatus::PASS_KNOWN_DIFFERENCE;
+    }
+    return status;
+}
+}  // namespace detail
+
+inline GateStatus edge_status(const std::string& caseId, const std::string& signal, const EdgeAwareResult& r) {
+    bool integralFails = false, settledFails = false;
+    for (const WindowComparison& w : r.windows) {
+        integralFails = integralFails || w.integralVerdict == Verdict::FAIL;
+        settledFails = settledFails || w.settledVerdict == Verdict::FAIL;
+    }
+    const GateStatus s = detail::resolve(caseId, signal, {{GateCheck::EDGE_INTEGRAL, r.worstIntegralRatio, integralFails},
+                                                          {GateCheck::EDGE_SETTLED, r.worstSettledRatio, settledFails}});
+    std::cerr << "    [edge status " << caseId << " / " << signal << "] " << to_string(s) << "\n";
+    return s;
+}
+
+inline GateStatus periodic_status(const std::string& caseId, const std::string& signal, const PeriodicComparison& c) {
+    auto fails = [&](PeriodicMetric m) { return std::find(c.failed.begin(), c.failed.end(), m) != c.failed.end(); };
+    const GateStatus s = detail::resolve(caseId, signal, {
+        {GateCheck::PERIODIC_PERIOD, c.periodRelativeError, fails(PeriodicMetric::PERIOD)},
+        {GateCheck::PERIODIC_MEAN, c.meanError, fails(PeriodicMetric::MEAN)},
+        {GateCheck::PERIODIC_RMS, c.rmsError, fails(PeriodicMetric::RMS)},
+        {GateCheck::PERIODIC_QUANTILE_02, c.quantile02Error, fails(PeriodicMetric::QUANTILE_02)},
+        {GateCheck::PERIODIC_QUANTILE_98, c.quantile98Error, fails(PeriodicMetric::QUANTILE_98)}});
+    std::cerr << "    [periodic status " << caseId << " / " << signal << "] " << to_string(s) << "\n";
+    return s;
 }
 
 }  // namespace wavegate

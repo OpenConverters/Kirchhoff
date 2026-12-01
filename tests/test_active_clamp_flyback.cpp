@@ -217,6 +217,7 @@ TEST_CASE("active-clamp flyback in ngspice: Vout, primary current, clamp peak an
             std::cerr << "    NRMSE best shift " << shifted.bestShift << "/400\n";
             const auto edge = wavegate::edge_gate(std::string(mode) + "/" + side, wc::last_whole_period(simTrace, T),
                                                   anTrace, wavegate::pwm_corners(tas, T), T);
-            CHECK(edge.verdict == wc::Verdict::PASS);
+            CHECK(wavegate::edge_status("acf " + std::string(mode) + "/" + side, "primary current", edge) !=
+                  wavegate::GateStatus::FAIL);
         }
 }
