@@ -114,7 +114,7 @@ function draw() {
     const yOf = (v) => y1 - 3 - (v - lane.lo) / (lane.hi - lane.lo) * (laneH - 6)
     g.strokeStyle = grid; g.strokeRect(M.l + 0.5, Math.round(y0) + 0.5, plotW, Math.round(laneH) - 1)
     g.textAlign = 'right'; g.textBaseline = 'middle'; g.fillStyle = ink
-    const yt = niceTicks(lane.lo, lane.hi, Math.max(2, Math.floor(laneH / 30)))
+    const yt = niceTicks(lane.lo, lane.hi, Math.max(2, Math.floor(laneH / 70)))   // ~one gridline per 70 px, at any height
     const yd = tickDigits(yt)
     for (const v of yt) {
       const y = Math.round(yOf(v)) + 0.5
