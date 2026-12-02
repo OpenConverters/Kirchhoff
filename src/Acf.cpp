@@ -398,8 +398,14 @@ json build_acf_tas(const AcfDesign& d) {
             conns.push_back(conn((voutP + "_net").c_str(), railEps));
         }
         for (const auto& ep : secGndEps) sgndEps.push_back(ep);
-        gateMainEps.push_back(pin(srfwdN.c_str(), "gate"));
-        gateClampEps.push_back(pin(srfwN.c_str(), "gate"));
+        // Each synchronous rectifier has its OWN gate net and port, driven by its own pwm stimulus (below):
+        // a switch is controlled by its gate-to-source voltage, and the SRs' sources (sec_in_i, the
+        // secondary return) are not Q1's or Sc's, so one drive cannot serve them all.
+        for (const std::string& sr : {srfwdN, srfwN}) {
+            const std::string gp = "gate_" + sr;
+            cports.push_back(port(gp.c_str()));
+            conns.push_back(conn((gp + "_net").c_str(), {pin(sr.c_str(), "gate"), prt(gp.c_str())}));
+        }
     }
     comps.push_back(comp("Csn", nodeSnubber(VsnStress)));
     comps.push_back(comp("Csn2", nodeSnubber(Vsn2Stress)));
@@ -476,9 +482,16 @@ json build_acf_tas(const AcfDesign& d) {
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fsw;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
         return st; };
-    tas["simulation"]["stimulus"] = json::array({
-        stim("Q1", "gate", D, 0.0),
-        stim("Sc", "gate", tr.clampGateInterval * fsw, (D + tr.mainOffToClampOn * fsw) * 360.0)});
+    // One stimulus per switch: each synchronous rectifier repeats the timing of the primary switch it used to
+    // share a gate net with (SRfwd_i with Q1, SRfw_i with Sc), same levels, referenced to its own source.
+    const double clampDuty = tr.clampGateInterval * fsw, clampPhase = (D + tr.mainOffToClampOn * fsw) * 360.0;
+    json stims = json::array({stim("Q1", "gate", D, 0.0), stim("Sc", "gate", clampDuty, clampPhase)});
+    for (size_t i = 0; i < nOut; ++i) {
+        const std::string sfx = (i == 0) ? std::string() : std::to_string(i + 1);
+        stims.push_back(stim(("SRfwd" + sfx).c_str(), "gate", D, 0.0));
+        stims.push_back(stim(("SRfw" + sfx).c_str(), "gate", clampDuty, clampPhase));
+    }
+    tas["simulation"]["stimulus"] = stims;
     // Start AT the operating point (the converter view reads one deck run, with no settle loop). Q1 turns on at
     // t = 0, so the switching node sits at Vin and the clamp node a clamp-capacitor voltage Vc = Vin + Vr above
     // it; the magnetizing current is at its negative extreme -Im/2 (Im = Vin·D·T/Lm, zero mean: the clamp
