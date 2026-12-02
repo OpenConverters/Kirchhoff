@@ -72,6 +72,26 @@ void NgspiceRunResult::drop_samples_before(double tStart) {
     }
 }
 
+const char* to_string(NgspiceRunStatus status) {
+    switch (status) {
+        case NgspiceRunStatus::COMPLETED: return "COMPLETED";
+        case NgspiceRunStatus::TIMESTEP_TOO_SMALL: return "TIMESTEP_TOO_SMALL";
+        case NgspiceRunStatus::SINGULAR_MATRIX: return "SINGULAR_MATRIX";
+        case NgspiceRunStatus::ABORTED: return "ABORTED";
+        case NgspiceRunStatus::FATAL_ERROR: return "FATAL_ERROR";
+        case NgspiceRunStatus::EXITED_WITH_ERROR: return "EXITED_WITH_ERROR";
+        case NgspiceRunStatus::TIMED_OUT: return "TIMED_OUT";
+        case NgspiceRunStatus::NO_DATA: return "NO_DATA";
+    }
+    throw std::logic_error("to_string(NgspiceRunStatus): unknown status " + std::to_string(static_cast<int>(status)));
+}
+
+NgspiceRunError::NgspiceRunError(NgspiceRunStatus status, const std::string& message, std::string console)
+    : std::runtime_error(message), status_(status), console_(std::move(console)) {
+    if (status == NgspiceRunStatus::COMPLETED)
+        throw std::logic_error("NgspiceRunError: a completed run is not an error");
+}
+
 } // namespace Kirchhoff
 
 #ifdef ENABLE_NGSPICE
@@ -100,18 +120,32 @@ struct Capture {
     std::atomic<bool> complete{false};
     std::atomic<bool> error{false};
     std::string errorMessage;
+    NgspiceRunStatus status = NgspiceRunStatus::COMPLETED;    // the FIRST failure seen (guarded by mtx)
 };
 
 // Definitive ngspice signatures that the transient did NOT complete correctly. ngspice does not always
 // call controlled_exit on a mid-run abort (the bg thread just stops), so these are detected from the
-// character output — otherwise a crashed run returns partial data that looks like success.
-bool line_is_fatal(const char* out) {
-    static const char* const sigs[] = {
-        "Timestep too small", "simulation(s) aborted", "singular matrix", "Fatal error"
+// character output — otherwise a crashed run returns partial data that looks like success. This is the ONE
+// place ngspice's text is read; it becomes a NgspiceRunStatus and nothing downstream looks at the text.
+std::optional<NgspiceRunStatus> fatal_status(const char* out) {
+    static const std::pair<const char*, NgspiceRunStatus> sigs[] = {
+        {"Timestep too small", NgspiceRunStatus::TIMESTEP_TOO_SMALL},
+        {"singular matrix", NgspiceRunStatus::SINGULAR_MATRIX},
+        {"simulation(s) aborted", NgspiceRunStatus::ABORTED},
+        {"Fatal error", NgspiceRunStatus::FATAL_ERROR},
     };
-    for (const char* sig : sigs)
-        if (std::strstr(out, sig)) return true;
-    return false;
+    for (const auto& [sig, status] : sigs)
+        if (std::strstr(out, sig)) return status;
+    return std::nullopt;
+}
+
+// Record a failure; the first one is the cause (ngspice prints "Timestep too small" before "simulation(s)
+// aborted"). Caller holds c.mtx.
+void record_failure(Capture& c, NgspiceRunStatus status, const std::string& message) {
+    if (c.error) return;
+    c.status = status;
+    c.errorMessage = message;
+    c.error = true;
 }
 
 // The capture of the run in progress. libngspice is initialised ONCE per process (see
@@ -148,10 +182,7 @@ extern "C" int kh_send_char(char* out, int /*id*/, void* /*ud*/) {
         c->recentErr.emplace_back(text);
         if (c->recentErr.size() > kRecentErrLines) c->recentErr.pop_front();
     }
-    if (line_is_fatal(out)) {
-        c->error = true;
-        if (c->errorMessage.empty()) c->errorMessage = out;
-    }
+    if (auto status = fatal_status(out)) record_failure(*c, *status, out);
     return 0;
 }
 
@@ -166,12 +197,10 @@ extern "C" int kh_controlled_exit(int status, bool /*immediate*/, bool /*quit*/,
     if (Capture* c = g_runCapture.load()) {
         if (status != 0) {
             std::lock_guard<std::mutex> lk(c->mtx);
-            c->error = true;
-            if (c->errorMessage.empty()) {
-                c->errorMessage = "ngspice exit status " + std::to_string(status);
-                const std::string why = recent_err_text(*c);
-                c->errorMessage += why.empty() ? std::string(" (ngspice printed no error text)") : ": " + why;
-            }
+            const std::string why = recent_err_text(*c);
+            record_failure(*c, NgspiceRunStatus::EXITED_WITH_ERROR,
+                           "ngspice exit status " + std::to_string(status) +
+                               (why.empty() ? std::string(" (ngspice printed no error text)") : ": " + why));
         }
         c->complete = true;
     }
@@ -404,6 +433,7 @@ NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutS
             for (int i = 0; i < 500 && ngSpice_running(); ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             end_run();
+            result.status = NgspiceRunStatus::TIMED_OUT;
             result.error = "timeout after " + std::to_string(timeoutSeconds) + "s";
             return result;
         }
@@ -421,13 +451,18 @@ NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutS
         result.vectors = cap->vectors;
         result.vectorsImag = cap->vectorsImag;
         result.error = cap->errorMessage;
+        // an .ac run carries its sweep in `vectors` ("frequency"), never in `time`
+        if (cap->error) result.status = cap->status;
+        else if (result.time.empty() && result.vectors.empty()) {
+            result.status = NgspiceRunStatus::NO_DATA;
+            result.error = "ngspice reported no error but returned no samples";
+        } else result.status = NgspiceRunStatus::COMPLETED;
     }
-    // an .ac run carries its sweep in `vectors` ("frequency"), never in `time`
-    result.success = !cap->error && (!result.time.empty() || !result.vectors.empty());
+    result.success = result.status == NgspiceRunStatus::COMPLETED;
     return result;
 }
 
-std::string run_ngspice_console(const std::string& deck, double timeoutSeconds) {
+NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeoutSeconds) {
     // In-process replacement for `ngspice -b <deck>`: load the deck INCLUDING its
     // `.control … .endc` block, which libngspice executes on load (run/meas/wrdata),
     // and return the captured console text so the caller can parse `.meas` results.
@@ -450,11 +485,13 @@ std::string run_ngspice_console(const std::string& deck, double timeoutSeconds) 
     // time it returns the sim + meas + wrdata have completed. Guard with a watchdog
     // thread that halts a runaway sim after the timeout (best-effort).
     std::atomic<bool> done{false};
+    std::atomic<bool> timedOut{false};
     std::thread watchdog([&] {
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(static_cast<long>(timeoutSeconds * 1000.0));
         while (!done) {
             if (std::chrono::steady_clock::now() > deadline) {
+                timedOut = true;
                 ngSpice_Command(const_cast<char*>("bg_halt"));
                 break;
             }
@@ -473,8 +510,26 @@ std::string run_ngspice_console(const std::string& deck, double timeoutSeconds) 
 
     end_run();
 
+    NgspiceConsoleRun run;
     std::lock_guard<std::mutex> lk(cap->mtx);
-    return cap->console;
+    run.console = cap->console;
+    if (timedOut) {
+        run.status = NgspiceRunStatus::TIMED_OUT;
+        run.message = "timeout after " + std::to_string(timeoutSeconds) + "s";
+    } else if (cap->error) {
+        run.status = cap->status;
+        run.message = cap->errorMessage;
+    }
+    return run;
+}
+
+std::string run_ngspice_console(const std::string& deck, double timeoutSeconds) {
+    NgspiceConsoleRun run = run_ngspice_console_run(deck, timeoutSeconds);
+    if (run.status != NgspiceRunStatus::COMPLETED)
+        throw NgspiceRunError(run.status,
+                              std::string("ngspice run did not complete (") + to_string(run.status) + "): " + run.message,
+                              std::move(run.console));
+    return std::move(run.console);
 }
 
 } // namespace Kirchhoff
@@ -486,6 +541,10 @@ bool ngspice_in_process_available() { return false; }
 NgspiceRunResult run_ngspice_in_process(const std::string&, double) {
     throw std::runtime_error("Kirchhoff was built without libngspice (ENABLE_NGSPICE off); "
                              "use the ngspice CLI or rebuild with -DENABLE_NGSPICE=ON");
+}
+NgspiceConsoleRun run_ngspice_console_run(const std::string&, double) {
+    throw std::runtime_error("Kirchhoff was built without libngspice (ENABLE_NGSPICE off); "
+                             "rebuild with -DENABLE_NGSPICE=ON");
 }
 std::string run_ngspice_console(const std::string&, double) {
     throw std::runtime_error("Kirchhoff was built without libngspice (ENABLE_NGSPICE off); "

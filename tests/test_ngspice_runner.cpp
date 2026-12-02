@@ -319,3 +319,57 @@ TEST_CASE("repeated in-process runs do not grow the heap", "[ngspice][leak]") {
     CHECK(grownPerRun < 16.0 * 1024.0);
 }
 #endif
+
+// ABT #2729: a run that stops short must not be readable as a measurement. After "Timestep too small" ngspice
+// still runs the deck's .meas over a window the transient never reached and prints a number (it printed
+// "vout = 0.000000e+00" for an aborted LLC deck, read as a rectifier delivering 0 V). The console runner reports
+// the abort as a typed status and run_ngspice_console throws.
+namespace {
+// A 100 V step into an inductor shorted by an ideal switch that closes on its own voltage: the switch toggles at the
+// step edge (t = 10 us) and the time step collapses to ~1e-18 s ("Timestep too small ... trouble with sw1-instance
+// s1"), long before the 0.9-1 ms window, over which ngspice then prints "vlate = 0" (from=0.9m to=1.001e-05).
+std::string aborting_deck() {
+    return "* inductor into a self-gated ideal switch\n"
+           "V1 in 0 PULSE(0 100 10u 0 0 1 2)\n"
+           "L1 in c 1m\n"
+           "S1 c 0 c 0 sw1\n"
+           ".model sw1 SW(Ron=1e-6 Roff=1e15 Vt=1 Vh=0)\n"
+           ".tran 1u 1m 0 1u\n"
+           ".control\n"
+           "run\n"
+           "meas tran vlate AVG v(c) from=0.9m to=1m\n"
+           ".endc\n"
+           ".end\n";
+}
+}  // namespace
+
+TEST_CASE("a transient that stops short reports a typed status, never a measurement", "[ngspice][runner][abort]") {
+    if (!Kirchhoff::ngspice_in_process_available())
+        SKIP("Kirchhoff built without libngspice (ENABLE_NGSPICE off) — in-process runner not exercised");
+
+    const Kirchhoff::NgspiceConsoleRun run = Kirchhoff::run_ngspice_console_run(aborting_deck(), 60.0);
+    INFO(run.console);
+    CHECK(run.status == Kirchhoff::NgspiceRunStatus::TIMESTEP_TOO_SMALL);
+    CHECK_FALSE(run.message.empty());
+
+    try {
+        (void)Kirchhoff::run_ngspice_console(aborting_deck(), 60.0);
+        FAIL("run_ngspice_console returned the console of a run that stopped short");
+    } catch (const Kirchhoff::NgspiceRunError& e) {
+        CHECK(e.status() == Kirchhoff::NgspiceRunStatus::TIMESTEP_TOO_SMALL);
+        CHECK_FALSE(e.console().empty());
+    }
+
+    // The in-process (vector) runner classifies the same abort the same way.
+    const Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(aborting_deck(), 60.0);
+    CHECK_FALSE(r.success);
+    CHECK(r.status == Kirchhoff::NgspiceRunStatus::TIMESTEP_TOO_SMALL);
+
+    // A deck that completes still reads as COMPLETED, and the next run is not tainted by the abort.
+    const Kirchhoff::NgspiceConsoleRun ok = Kirchhoff::run_ngspice_console_run(
+        strip_control_and_end(rc_deck()) +
+            ".control\nrun\nmeas tran v_end AVG v(out) from=9.5m to=10m\n.endc\n.end\n", 60.0);
+    CHECK(ok.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    CHECK(ok.message.empty());
+    CHECK(ok.console.find("v_end") != std::string::npos);
+}

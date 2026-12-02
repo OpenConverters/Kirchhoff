@@ -636,6 +636,8 @@ def attach_simulated_excitations(tas, fidelity, tag="attach"):
     # In-process via Kirchhoff's integrated libngspice — NEVER the external `ngspice`
     # CLI (see the global rule). Same console output as `ngspice -b`, so the `.meas`
     # parsing below is unchanged; wrdata still writes its file for the caller to read.
+    # Raises PyKirchhoff.NgspiceRunError when the run stops short (ABT #2729): its .meas values would cover
+    # time it never reached, and the excitations below must come from a completed run.
     text = PyKirchhoff.run_ngspice_console(deck, 300.0)
 
     # Stream the wrdata window into per-element current time-series {element_index: [(t, i), ...]} then discard.
@@ -780,9 +782,12 @@ def _simulate(tas, fidelity, tag):
     # In-process via Kirchhoff's integrated libngspice — NEVER the external `ngspice`
     # CLI (see the global rule). Same console output as `ngspice -b`, so the `.meas`
     # parsing below is unchanged; wrdata still writes its file for the caller to read.
-    text = PyKirchhoff.run_ngspice_console(deck, 300.0)
-    if "Timestep too small" in text or "simulation(s) aborted" in text:
+    # A run that stopped short is "no operating point here", decided on the typed status (ABT #2729), never
+    # on the console text: its .meas values cover time the run never reached.
+    run = PyKirchhoff.run_ngspice_console_run(deck, 300.0)
+    if run["status"] != PyKirchhoff.NgspiceRunStatus.COMPLETED:
         return None
+    text = run["console"]
     def grab(name):
         m = re.search(rf"\b{name}\s*=\s*([-\d.eE+]+)", text)
         return float(m.group(1)) if m else None
@@ -898,9 +903,12 @@ def _simulate_self_regulated(tas, fidelity, line_freq, tag):
         ctrl.append(f"meas tran m_vld{i} avg m_vldv{i} from={frm:.12g} to={to:.12g}")
     deck += "\n.control\n" + "\n".join(ctrl) + "\n.endc\n.end\n"
     # In-process via Kirchhoff's integrated libngspice — NEVER the external CLI.
-    text = PyKirchhoff.run_ngspice_console(deck, 600.0)
-    if "Timestep too small" in text or "simulation(s) aborted" in text:
+    # A run that stopped short is "no operating point here", decided on the typed status (ABT #2729), never
+    # on the console text: its .meas values cover time the run never reached.
+    run = PyKirchhoff.run_ngspice_console_run(deck, 600.0)
+    if run["status"] != PyKirchhoff.NgspiceRunStatus.COMPLETED:
         return None
+    text = run["console"]
 
     def grab(name):
         m = re.search(rf"\b{name}\s*=\s*([-\d.eE+]+)", text)

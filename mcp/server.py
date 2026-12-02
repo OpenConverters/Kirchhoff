@@ -1501,8 +1501,9 @@ def pfc_mode(spec: dict, inductance: float) -> CallToolResult:
     title="Run a raw SPICE deck",
     description=(
         "Run any ngspice deck through the IN-PROCESS libngspice, executing its "
-        "`.control … .endc` block, and return the console output (with .meas results). "
-        "The in-process replacement for `ngspice -b deck.cir`."
+        "`.control … .endc` block, and return the console output (with .meas results) and how "
+        "the run ended (document.status: COMPLETED, TIMESTEP_TOO_SMALL, SINGULAR_MATRIX, ABORTED, "
+        "FATAL_ERROR, EXITED_WITH_ERROR, TIMED_OUT). The in-process replacement for `ngspice -b deck.cir`."
     ),
     structured_output=False,
 )
@@ -1518,14 +1519,24 @@ def run_deck(deck: str | None = None, timeout_s: float = 600.0,
             long deck never travels through the tool arguments.
     """
     deck = _deck_text(deck, deck_ref)
-    output = kh.run_ngspice_console(deck, timeout_s)
+    run = kh.run_ngspice_console_run(deck, timeout_s)
+    output = run["console"]
+    status = run["status"].name
     lines = output.splitlines()
     measured = [l for l in lines if "=" in l and not l.strip().startswith("*")]
     tail = "\n".join(measured[-25:]) or "\n".join(lines[-25:])
+    if status == "COMPLETED":
+        summary = f"Deck ran in-process ({len(lines)} lines of console output). Tail:\n{tail}"
+    else:
+        # ngspice still prints .meas values over a window an aborted run never reached (ABT #2729):
+        # say the run stopped short before anyone reads them as results.
+        summary = (f"Deck did NOT complete ({status}: {run['message']}). Any .meas values below cover "
+                   f"time the run never reached and are not results. Tail:\n{tail}")
     return _document_result(
-        f"Deck ran in-process ({len(lines)} lines of console output). Tail:\n{tail}",
+        summary,
         schema="ngspice-console", operation="produced",
-        document={"text": output, "lines": len(lines)},
+        document={"text": output, "lines": len(lines), "status": status,
+                  **({"message": run["message"]} if run["message"] else {})},
         # The .meas lines are the reason anyone runs a raw deck; naming them saves a consumer
         # re-deciding which of 400 console lines were measurements.
         diagnostics=measured[-25:] or None)

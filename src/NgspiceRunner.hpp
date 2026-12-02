@@ -16,12 +16,43 @@
 #include <vector>
 #include <map>
 #include <optional>
+#include <stdexcept>
 
 namespace Kirchhoff {
 
+// How a run ended, as a fixed code (ABT #2729). Callers decide on this, never on the message or the console
+// text. The runner classifies ngspice's own output in ONE place (ngspice offers nothing but text for a mid-run
+// abort); everything downstream switches on the code.
+enum class NgspiceRunStatus : int {
+    COMPLETED = 0,           // the analysis ran to its end
+    TIMESTEP_TOO_SMALL = 1,  // the transient's time step collapsed ("Timestep too small"); the run stopped short
+    SINGULAR_MATRIX = 2,     // the matrix could not be solved (floating node, loop of voltage sources, ...)
+    ABORTED = 3,             // ngspice reported the simulation aborted, without one of the causes above
+    FATAL_ERROR = 4,         // ngspice reported a fatal error
+    EXITED_WITH_ERROR = 5,   // ngspice left its command loop with a non-zero status
+    TIMED_OUT = 6,           // the run did not finish within the caller's time limit and was halted
+    NO_DATA = 7,             // the run reported no error but produced no samples (in-process runs only)
+};
+
+const char* to_string(NgspiceRunStatus status);
+
+// A run that did not complete, thrown by run_ngspice_console. status() says why; console() is everything ngspice
+// printed, so a caller can still show the .meas lines it reached. Never thrown with COMPLETED.
+class NgspiceRunError : public std::runtime_error {
+public:
+    NgspiceRunError(NgspiceRunStatus status, const std::string& message, std::string console);
+    NgspiceRunStatus status() const noexcept { return status_; }
+    const std::string& console() const noexcept { return console_; }
+
+private:
+    NgspiceRunStatus status_;
+    std::string console_;
+};
+
 struct NgspiceRunResult {
-    bool success = false;
-    std::string error;
+    bool success = false;                                     // status == COMPLETED
+    NgspiceRunStatus status = NgspiceRunStatus::NO_DATA;
+    std::string error;                                        // for people: what ngspice said (empty on success)
     std::vector<double> time;                                 // transient time vector
     std::map<std::string, std::vector<double>> vectors;       // RAW ngspice vector name -> samples
                                                               // (look up via average(), which canonicalizes)
@@ -50,11 +81,23 @@ bool ngspice_in_process_available();
 // for the background simulation thread. Throws std::runtime_error if libngspice is unavailable.
 NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutSeconds = 300.0);
 
-// In-process replacement for `ngspice -b <deck>`: run the deck INCLUDING its
-// `.control … .endc` block (libngspice executes run/meas/wrdata on load) and return
-// the captured console text — so callers that parse `.meas` results (e.g.
-// Kirchhoff/scripts/regulate.py) work unchanged without the external CLI. Throws if
-// libngspice is unavailable.
+// A console run: how it ended and everything ngspice printed.
+struct NgspiceConsoleRun {
+    NgspiceRunStatus status = NgspiceRunStatus::COMPLETED;
+    std::string message;                                      // for people; empty when COMPLETED
+    std::string console;
+};
+
+// In-process replacement for `ngspice -b <deck>`: run the deck INCLUDING its `.control … .endc` block
+// (libngspice executes run/meas/wrdata on load) and return how it ended plus the captured console text. A run
+// that stops short is reported through `status`, not thrown: a .meas over a window the run never reached still
+// prints a number (ngspice prints "vout = 0" after "Timestep too small"), so read the console only when status is
+// COMPLETED. Throws if libngspice is unavailable or the deck does not load.
+NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeoutSeconds = 600.0);
+
+// The same run, returning only the console text — for callers that parse `.meas` results (e.g.
+// Kirchhoff/scripts/regulate.py). Throws NgspiceRunError when the run did not complete, so an aborted run can
+// never be read as a measurement.
 std::string run_ngspice_console(const std::string& deck, double timeoutSeconds = 600.0);
 
 } // namespace Kirchhoff

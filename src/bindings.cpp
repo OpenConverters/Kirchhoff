@@ -221,6 +221,32 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "regulator / gate driver lowered from its record) is skipped and listed here; reason is the\n"
           "Kirchhoff BomOnlyReason name ('MissingBehavioralModel'). simulate_ngspice returns the same list.");
 
+    py::enum_<Kirchhoff::NgspiceRunStatus>(m, "NgspiceRunStatus",
+                                           "How an ngspice run ended (decide on this, never on the console text).")
+        .value("COMPLETED", Kirchhoff::NgspiceRunStatus::COMPLETED)
+        .value("TIMESTEP_TOO_SMALL", Kirchhoff::NgspiceRunStatus::TIMESTEP_TOO_SMALL)
+        .value("SINGULAR_MATRIX", Kirchhoff::NgspiceRunStatus::SINGULAR_MATRIX)
+        .value("ABORTED", Kirchhoff::NgspiceRunStatus::ABORTED)
+        .value("FATAL_ERROR", Kirchhoff::NgspiceRunStatus::FATAL_ERROR)
+        .value("EXITED_WITH_ERROR", Kirchhoff::NgspiceRunStatus::EXITED_WITH_ERROR)
+        .value("TIMED_OUT", Kirchhoff::NgspiceRunStatus::TIMED_OUT)
+        .value("NO_DATA", Kirchhoff::NgspiceRunStatus::NO_DATA);
+
+    // A run that stops short raises NgspiceRunError (a RuntimeError) carrying .status and .console.
+    static py::object ngspiceRunError =
+        py::reinterpret_borrow<py::object>(py::exception<Kirchhoff::NgspiceRunError>(
+            m, "NgspiceRunError", PyExc_RuntimeError));
+    py::register_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const Kirchhoff::NgspiceRunError& e) {
+            py::object inst = ngspiceRunError(e.what());
+            inst.attr("status") = py::cast(e.status());
+            inst.attr("console") = e.console();
+            PyErr_SetObject(ngspiceRunError.ptr(), inst.ptr());
+        }
+    });
+
     m.def("run_ngspice_console",
           [](const std::string& deck, double timeout) {
               return Kirchhoff::run_ngspice_console(deck, timeout);
@@ -229,7 +255,23 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "Run an ngspice deck IN-PROCESS via the integrated libngspice, executing its\n"
           "`.control … .endc` block (run/meas/wrdata), and return the captured console\n"
           "output. The in-process replacement for `ngspice -b <deck>` — no external\n"
-          "binary. Parse `.meas` results from the returned text.");
+          "binary. Parse `.meas` results from the returned text. Raises NgspiceRunError\n"
+          "(with .status, a NgspiceRunStatus, and .console) when the run did not complete:\n"
+          "ngspice still prints .meas values over a window an aborted run never reached.");
+
+    m.def("run_ngspice_console_run",
+          [](const std::string& deck, double timeout) {
+              Kirchhoff::NgspiceConsoleRun r = Kirchhoff::run_ngspice_console_run(deck, timeout);
+              py::dict d;
+              d["status"] = py::cast(r.status);
+              d["message"] = r.message;
+              d["console"] = r.console;
+              return d;
+          },
+          py::arg("deck"), py::arg("timeout") = 600.0,
+          "Like run_ngspice_console, but a run that stops short is returned, not raised:\n"
+          "{'status': NgspiceRunStatus, 'message': str, 'console': str}. Read .meas values\n"
+          "only when status is COMPLETED.");
 
     m.def("run_ngspice_ac",
           [](const std::string& deck) { return unwrap_api(Kirchhoff::api::run_ngspice_ac(deck)); },
