@@ -16,7 +16,9 @@
 
 #include <cmath>
 #include <map>
+#include <regex>
 #include <set>
+#include <sstream>
 #include <string>
 
 using json = nlohmann::json;
@@ -346,4 +348,82 @@ TEST_CASE("live-schematic signals close KCL on a transformer converter", "[compo
          << ", largest current " << k.scale << " A");
     CHECK(k.closedNodes >= 3);
     CHECK(k.worst < 0.1);
+}
+
+// ── ABT #2731 / #2732: the web's default flyback (36/48/60 V -> 12 V, 24 W, 100 kHz, 1.5 kV isolation) ─────────
+namespace {
+json default_flyback_spec(double periods) {
+    json s;
+    s["designRequirements"] = {{"efficiency", 0.9}, {"inputType", "dc"},
+                               {"inputVoltage", {{"nominal", 48}, {"minimum", 36}, {"maximum", 60}}},
+                               {"switchingFrequency", {{"nominal", 100e3}}}, {"isolationVoltage", 1500},
+                               {"outputs", json::array({{{"name", "out"}, {"voltage", {{"nominal", 12}}},
+                                                         {"regulation", "voltage"}}})}};
+    s["operatingPoints"] = json::array({{{"name", "full_load"}, {"inputVoltage", 48}, {"ambientTemperature", 25},
+                                         {"outputs", json::array({{{"name", "out"}, {"power", 24}}})}}});
+    s["config"]["tranStopTime"] = periods / 100e3;
+    return s;
+}
+json default_flyback_tas(double periods) {
+    const json r = json::parse(Kirchhoff::api::process_converter("flyback", default_flyback_spec(periods).dump(), "ngspice"));
+    return r.at("tas");
+}
+}  // namespace
+
+TEST_CASE("component_waveforms settles a DC run itself and refuses one capped short of steady state",
+          "[components][steady]") {
+    if (!Kirchhoff::ngspice_in_process_available()) SKIP("Kirchhoff built without libngspice");
+    const json tas = default_flyback_tas(102);   // the TAS's own stop time no longer bounds the component run
+    // Capped at 102 periods (the web's former 100 + 2): the open-loop start-up still overshoots (Vout 12.5 V on
+    // its way to 12.0 V) and about a quarter of the input power goes into Cout.
+    const std::string cut = Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})",
+                                                                R"({"maxPeriods":102})");
+    REQUIRE(cut.rfind("Exception: ", 0) == 0);
+    const json err = json::parse(cut.substr(std::string("Exception: ").size())).at("error");
+    CHECK(err.at("code") == "NOT_STEADY_STATE");
+    CHECK(err.at("data").at("storedFraction").get<double>() > 0.1);
+    CHECK(err.at("data").at("storedLimit").get<double>() == Catch::Approx(0.01));
+    CHECK(err.at("data").at("simulatedTime").get<double>() == Catch::Approx(102 / 100e3).epsilon(1e-3));
+
+    // Uncapped (default 6000): the run stops at the first steady check, long before the cap. The flyback's
+    // Vout reaches 11.98 V within ~350 periods (raw ngspice: 12.12 V at 300, 11.98 V from 350 on).
+    const json ok = json::parse(Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})", "{}"));
+    REQUIRE(ok.contains("steadyState"));
+    const json& st = ok.at("steadyState");
+    CHECK(st.at("storedFraction").get<double>() <= 0.01);
+    CHECK(st.at("outputDrift").get<double>() <= 0.01);
+    const double periods = st.at("simulatedTime").get<double>() * 100e3;
+    INFO("stopped after " << periods << " periods");
+    CHECK(periods >= 100.0);
+    CHECK(periods < 1000.0);
+}
+
+TEST_CASE("component period statistics come from the raw run, not the 128-point grid", "[components][stats]") {
+    if (!Kirchhoff::ngspice_in_process_available()) SKIP("Kirchhoff built without libngspice");
+    // The clamp RC across the flyback primary (100 ohm, 140 pF) switches in tau = 14 ns, a fifth of the grid's
+    // 78 ns spacing: read off the grid its resistor took 0.42 W (196 % of its 0.24 W rating). The reference here is
+    // independent of component_waveforms: ngspice's own INTEG of v^2/R over the same window of the same deck.
+    const json tas = default_flyback_tas(1000);   // the reference deck runs past the auto-settled stop
+    const json w = json::parse(Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})", "{}"));
+    const json* rclmp = nullptr;
+    for (const auto& c : w.at("components")) if (c.at("ref") == "Rclmp") rclmp = &c;
+    REQUIRE(rclmp != nullptr);
+    const double pStats = rclmp->at("periodStats").at("powerMean").get<double>();
+
+    const double t0 = w.at("window").at("start").get<double>(), t1 = w.at("window").at("end").get<double>();
+    std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
+    deck = deck.substr(0, deck.find(".control"));
+    // the assembler's names: the clamp sits in stage "inverter" between its internal node clmp_mid and the
+    // switch node (deck node sw_node); R = 100 ohm in the TAS
+    std::ostringstream ctl;
+    ctl.precision(15);
+    ctl << ".control\nrun\nlet vr = v(xinverter.clmp_mid)-v(sw_node)\nlet pr = vr*vr/100\n"
+        << "meas tran er INTEG pr from=" << t0 << " to=" << t1 << "\n.endc\n.end\n";
+    const std::string out = Kirchhoff::run_ngspice_console(deck + ctl.str());
+    std::smatch m;
+    REQUIRE(std::regex_search(out, m, std::regex(R"(\ber\s*=\s*([-0-9.eE+]+))")));
+    const double pRef = std::stod(m[1].str()) / (t1 - t0);
+    INFO("periodStats " << pStats << " W, ngspice INTEG " << pRef << " W");
+    CHECK(pStats == Catch::Approx(pRef).epsilon(0.02));
+    CHECK(pStats < 0.24);   // the design's rating 2*C*Vds^2*f; dissipated C*dV^2*f = 0.096 W
 }

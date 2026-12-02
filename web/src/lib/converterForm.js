@@ -45,7 +45,9 @@ export function useConverterForm({ engine = null, topology = 'flyback', onReset 
   // is highlighted until the user actually picks one (reset whenever the topology changes).
   const variantTouched = ref(false)
   // ngspice by default: the real transient is the reference; analytical stays one
-  // click away for instant iteration. 100 periods settle the converter, 2 shown.
+  // click away for instant iteration. 100 periods start the solve's run, 2 shown (the solve's magnetic
+  // extraction checks steady state itself and runs longer when it must). The component run (live view, parts)
+  // settles on its own: the engine stops it at the first steady period (ABT #2731).
   // models: 'ideal' switches, or 'datasheet' — real-conduction semiconductor models
   // derived from the design requirements (real Rds(on) / forward drop).
   const form = reactive({ engine: 'ngspice', settlePeriods: 100, showPeriods: 2, models: 'ideal' })

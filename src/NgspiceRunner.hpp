@@ -12,6 +12,7 @@
 // returns the raw transient vectors. The real-magnetic co-simulation (MKF's simulate_magnetic_circuit /
 // extract_operating_point(Magnetic)) deliberately stays in MKF and is NOT ported here.
 
+#include <functional>
 #include <string>
 #include <vector>
 #include <map>
@@ -80,6 +81,18 @@ bool ngspice_in_process_available();
 // only needs the circuit + `.options`/`.ic`/`.tran` analysis + `.end`. `timeoutSeconds` bounds the wait
 // for the background simulation thread. Throws std::runtime_error if libngspice is unavailable.
 NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutSeconds = 300.0);
+
+// Run a transient deck in-process in chunks of `chunkSeconds` of simulated time (ABT #2731): ngspice's own
+// breakpoints pause the ONE transient (`stop when time > t`, then `resume`), so the result is the same run, not a
+// series of restarts. After each pause `keepRunning` sees every sample kept so far; it returns false to end the
+// run there (status COMPLETED, the run simply ends early), and it may drop samples it no longer needs
+// (drop_samples_before) to bound memory on a long run. The run also ends at the deck's own stop time.
+// `timeoutSeconds` is checked between chunks (TIMED_OUT). Works without a background thread (the WASM build).
+// The pauses sit at breakOffset + k * chunkSeconds (k = 1, 2, ...): pass the offset that keeps them clear of gate
+// edges, as the assembler does for the stop time.
+NgspiceRunResult run_ngspice_in_process_chunked(const std::string& deck, double chunkSeconds, double breakOffset,
+                                                const std::function<bool(NgspiceRunResult&)>& keepRunning,
+                                                double timeoutSeconds = 300.0);
 
 // A console run: how it ended and everything ngspice printed.
 struct NgspiceConsoleRun {

@@ -13,7 +13,9 @@
 //     carries UNCLASSIFIED / 0.
 //   * message           — what() for people; free to be reworded.
 //   * data              — the code's numeric fields (FORWARD_DUTY_ABOVE_RESET_LIMIT: required, limit,
-//                         maximumTurnsRatio); {} for UNCLASSIFIED.
+//                         maximumTurnsRatio; NOT_STEADY_STATE: capacitorPower, inputPower, storedFraction,
+//                         storedLimit, windingStep, windingStepLimit, outputDrift, driftLimit, driftPeriods,
+//                         simulatedTime); {} for UNCLASSIFIED.
 
 #include "KirchhoffError.hpp"
 
@@ -33,6 +35,8 @@ inline nlohmann::json error_data(const KirchhoffError& e) {
     switch (e.code()) {
         case KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT:
             return {{"required", e.required()}, {"limit", e.limit()}, {"maximumTurnsRatio", e.maximumTurnsRatio()}};
+        case KirchhoffErrorCode::NOT_STEADY_STATE:
+            return nlohmann::json(e.fields());
         case KirchhoffErrorCode::UNCLASSIFIED:   // never thrown (the constructor refuses it); it has no fields
             return nlohmann::json::object();
     }

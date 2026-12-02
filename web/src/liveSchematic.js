@@ -562,9 +562,6 @@ export function signalStats(y, T) {
   return out
 }
 
-const meanOf = (a) => a.reduce((p, x) => p + x, 0) / a.length
-const meanProduct = (a, b) => { let s = 0; for (let k = 0; k < a.length; k++) s += a[k] * b[k]; return s / a.length }
-const railData = (sig, N) => (sig && Array.isArray(sig.data) && sig.data.length === N ? sig.data : null)
 
 // The TAS component record (designRequirements) of every part, by ref.
 export function tasRequirements(tas) {
@@ -585,50 +582,73 @@ export const RATING = {
   resistor: { p: 'powerRating' },
 }
 
+// Stats of one side of a part: the edge measurements (frequency, duty, rise/fall) of the drawn 128-point
+// trace, with min / max / mean / RMS / peak / p-p replaced by the engine's figures integrated over the
+// simulator's own time points (`periodStats`, ABT #2732). The grid point-samples the period: a clamp RC's 14 ns
+// edge on a 10 us period fell between two samples and its resistor read 0.42 W instead of 0.096 W. A side the
+// run lacks is null; a run without periodStats is refused (an engine older than the panel).
+function sideStats(trace, raw, T, what) {
+  if (!trace) return null
+  if (!raw) throw new Error(`partsTable: ${what} has no periodStats from the engine (rebuild the engine)`)
+  const s = signalStats(trace, T)
+  const pp = raw.max - raw.min
+  return { ...s, min: raw.min, max: raw.max, mean: raw.mean, rms: raw.rms, peak: raw.peak, pp, ripple: pp,
+    rippleRel: Math.abs(raw.mean) > pp && Math.abs(raw.mean) > 0 ? pp / Math.abs(raw.mean) : null }
+}
+
 // Per-part V/I/P table: one row per simulated component (body diodes and numerical aids included and
 // flagged — the power balance needs them) and one per magnetic winding. V and I are the run's own signals
 // (component: headline voltage and device current; winding: V(start) − V(end) and the current into its
-// start pin); P = V·I per sample, its period mean the power the part ABSORBS (passive sign convention).
+// start pin), drawn from the 128-point grid; the numbers (means, RMS, peaks and the mean power P, positive =
+// the part ABSORBS, passive sign convention) are the engine's periodStats over the raw run.
 // margin = stress / rating on the basis RATING describes; `limit` = the design's derating when it carries
 // one (warn above it), the rating itself (1) otherwise.
 export function partsTable({ waves, tas, derating = null }) {
   const sch = waves?.schematic
   const N = sch?.time?.length ?? 0
   if (!N) throw new Error('partsTable: the component run carries no schematic time grid')
+  const T = waves.referencePeriod
   const reqs = tasRequirements(tas)
   const rows = []
-  const stat = (a) => (a ? signalStats(a, waves.referencePeriod) : null)
+  const powerOf = (ps, what) => {
+    if (!ps) throw new Error(`partsTable: ${what} has no periodStats from the engine (rebuild the engine)`)
+    return typeof ps.powerMean === 'number' ? ps.powerMean : null
+  }
   for (const c of waves.components ?? []) {
     const V = c.voltage?.waveform?.data ?? null, I = c.current?.waveform?.data ?? null
     const req = reqs.get(c.ref) ?? {}
+    const ps = c.periodStats
     const row = {
       id: c.ref, ref: c.ref, label: c.voltage?.label ?? 'V', kind: c.kind,
       note: req.role === 'bodyDiode' ? 'body diode' : req.name === '__kh_numerical_aid__' ? 'numerical aid' : null,
       V, I, P: V && I && V.length === N && I.length === N ? V.map((v, k) => v * I[k]) : null,
+      vs: sideStats(V, ps?.voltage, T, c.ref), is: sideStats(I, ps?.current, T, c.ref), pMean: powerOf(ps, c.ref),
     }
     rows.push(row)
-    row.ratings = ratingsFor(c.kind, req, row, stat, derating)
+    row.ratings = ratingsFor(c.kind, req, row, derating)
   }
   for (const w of sch.windings ?? []) {
     const a = sch.nodes[sch.pins[`${w.ref}|${w.start}`]], b = sch.nodes[sch.pins[`${w.ref}|${w.end}`]]
     const V = a && b ? a.map((x, k) => x - b[k]) : null
     const name = w.start.replace(/_start$/, '')
-    const row = { id: `${w.ref}|${name}`, ref: w.ref, label: name, kind: 'winding', note: null, V, I: w.current, P: V ? V.map((v, k) => v * w.current[k]) : null }
+    const what = `${w.ref} ${name}`
+    const row = { id: `${w.ref}|${name}`, ref: w.ref, label: name, kind: 'winding', note: null, V, I: w.current,
+      P: V ? V.map((v, k) => v * w.current[k]) : null,
+      vs: sideStats(V, w.periodStats?.voltage, T, what), is: sideStats(w.current, w.periodStats?.current, T, what),
+      pMean: powerOf(w.periodStats, what) }
     row.ratings = { v: null, i: null, why: 'the design carries no rating for a magnetic winding' }
     rows.push(row)
   }
   for (const r of rows) {
-    r.vs = stat(r.V); r.is = stat(r.I)
-    r.pMean = r.P ? meanOf(r.P) : null
     r.why = {
       V: r.V ? null : 'the run carries no voltage for this part', I: r.I ? null : 'the run carries no current for this part',
-      P: r.P ? null : 'needs both V and I over the period',
+      P: r.pMean !== null ? null : 'needs both V and I over the period',
     }
   }
   return rows
 }
 
-function ratingsFor(kind, req, row, stat, derating) {
+function ratingsFor(kind, req, row, derating) {
   const map = RATING[kind]
   if (!map) return { v: null, i: null, why: `the design carries no rating for a ${kind}` }
   const limit = derating ?? 1
@@ -640,11 +660,11 @@ function ratingsFor(kind, req, row, stat, derating) {
     const ratio = Math.abs(stress) / rated
     return { stress, rated, ratio, basis, unit, level: level(ratio), why: null }
   }
-  const vs = stat(row.V), is = stat(row.I)
+  const vs = row.vs, is = row.is
   const out = { v: null, i: null, why: null, limit }
   if (map.v) out.v = one(map.v, vs ? vs.peak : null, 'peak', 'V')
   if (map.i) out.i = one(map.i, is ? (kind === 'mosfet' ? is.rms : Math.abs(is.mean)) : null, kind === 'mosfet' ? 'rms' : 'mean', 'A')
-  if (map.p) out.i = one(map.p, row.P ? meanOf(row.P) : null, 'mean', 'W')
+  if (map.p) out.i = one(map.p, row.pMean, 'mean', 'W')
   return out
 }
 
@@ -657,16 +677,20 @@ export function converterSummary({ waves, tas, topology, parts }) {
   const T = waves?.referencePeriod
   if (!N || !(T > 0)) throw new Error('converterSummary: the component run carries no period / time grid')
   const why = {}
-  const vin = railData(waves.inputVoltage, N), iin = railData(waves.inputCurrent, N)
-  if (!vin) why.vin = 'the run carries no input-voltage trace'
-  if (!iin) why.iin = 'the run carries no input-current trace'
-  const Pin = vin && iin ? meanProduct(vin, iin) : null
+  // rail figures are the engine's railStats over the raw run (ABT #2732), not the 128-point grid
+  const rs = waves.railStats
+  if (!rs) throw new Error('converterSummary: the component run has no railStats (rebuild the engine)')
+  const inRaw = rs.input ?? null
+  if (!inRaw?.voltage) why.vin = 'the run carries no input-voltage trace'
+  if (!inRaw?.current) why.iin = 'the run carries no input-current trace'
+  const Pin = typeof inRaw?.powerMean === 'number' ? inRaw.powerMean : null
   const outs = (waves.outputVoltages ?? []).map((ov, k) => {
-    const v = railData(ov, N), i = railData(waves.outputCurrents?.[k], N)
-    const vs = v ? signalStats(v, T) : null
+    const raw = rs.outputs?.[k] ?? null
+    const v = raw?.voltage ?? null, i = raw?.current ?? null
     return {
       name: (sch.ports ?? []).filter((p) => p.direction === 'output')[k]?.name ?? `out ${k + 1}`,
-      vMean: vs?.mean ?? null, vPp: vs?.pp ?? null, iMean: i ? meanOf(i) : null, P: v && i ? meanProduct(v, i) : null,
+      vMean: v?.mean ?? null, vPp: v ? v.max - v.min : null, iMean: i?.mean ?? null,
+      P: typeof raw?.powerMean === 'number' ? raw.powerMean : null,
       why: v ? (i ? null : 'the run carries no current for this output') : 'the run carries no voltage for this output',
     }
   })
@@ -683,7 +707,11 @@ export function converterSummary({ waves, tas, topology, parts }) {
   const Pdiss = Pparts - Pstored
   // the numerical aids of an ideal-switch deck (convergence snubbers) dissipate too; their share is shown
   const Paids = pParts.filter((r) => r.note === 'numerical aid').reduce((p, r) => p + r.pMean, 0)
-  const steady = Pin ? Math.abs(Pstored) <= 0.01 * Math.abs(Pin) : null
+  // Steady state is the engine's verdict (ABT #2731): a DC run it shows has passed its charge-balance, winding and
+  // drift tests (it refuses one that has not). Pstored is not that test: a real magnetic's winding loss and a
+  // capacitor's ESR loss are net power into those parts in a perfectly periodic run. AC runs are not judged.
+  const steady = waves.steadyState ? true : null
+  if (steady === null) why.steady = 'the engine judges steady state for DC-input runs only'
   const residual = Pin !== null && Pout !== null && !partsMissing.length ? Pin - Pout - Pparts : null
   if (residual === null) why.residual = partsMissing.length ? `no power for ${partsMissing.join(', ')}` : 'needs Pin and Pout'
   const eff = Pin !== null && Pout !== null && Pin > 0 ? Pout / Pin : null
@@ -705,7 +733,7 @@ export function converterSummary({ waves, tas, topology, parts }) {
   return {
     topology, T, fsw: 1 / T, fswDesign: resolveDim(dr.switchingFrequency),
     switches: sw,
-    vin: vin ? meanOf(vin) : null, iin: iin ? meanOf(iin) : null, Pin, outputs: outs, Pout, eff,
+    vin: inRaw?.voltage?.mean ?? null, iin: inRaw?.current?.mean ?? null, Pin, outputs: outs, Pout, eff,
     Pparts, Pstored, Pdiss, Paids, steady, residual, residualRel: residual !== null && Pin ? residual / Pin : null, why,
   }
 }

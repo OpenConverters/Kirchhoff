@@ -93,8 +93,8 @@ const ledgerMax = computed(() => Math.max(1e-12, ...(props.ledger?.entries ?? []
           <tr v-if="summary.Paids !== 0" data-testid="live-aids"><th title="convergence snubbers of the ideal-switch deck: not board parts, but their dissipation is in Pin">· of which numerical aids</th>
             <td>{{ si(summary.Paids, 'W') }} <span class="lp-dim">({{ pct(summary.Pin ? summary.Paids / summary.Pin : null, 1) }} of P<sub>in</sub>)</span></td></tr>
           <tr :class="{ 'lp-warnrow': summary.steady === false }" data-testid="live-stored" :data-steady="String(summary.steady)">
-            <th title="capacitors and windings: ~0 over a steady-state period">Into storage (C, L)</th>
-            <td :title="summary.steady === false ? 'more than 1 % of Pin goes into stored energy: the replayed period is not yet steady state, so the efficiency reads low' : 'steady state: storage nets ~0 over the period'">
+            <th title="net power into capacitors and windings: ~0 for ideal parts in steady state; a real magnetic's or capacitor's own loss shows here too">Into storage (C, L)</th>
+            <td :title="summary.steady ? 'the engine found the period steady (charge balance, winding currents and outputs settled)' : summary.why.steady">
               {{ si(summary.Pstored, 'W') }}<span v-if="summary.steady === false"> · not steady state</span></td></tr>
           <tr><th title="Pin − ΣPout − ΣP(parts): what the books do not account for">Power-balance residual</th>
             <td :title="summary.why.residual">{{ si(summary.residual, 'W') }} <span class="lp-dim">({{ pct(summary.residualRel, 3) }} of P<sub>in</sub>)</span></td></tr>

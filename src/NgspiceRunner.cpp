@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <sstream>
 #include <new>
 #include <stdexcept>
@@ -462,6 +463,132 @@ NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutS
     return result;
 }
 
+NgspiceRunResult run_ngspice_in_process_chunked(const std::string& deck, double chunkSeconds, double breakOffset,
+                                                const std::function<bool(NgspiceRunResult&)>& keepRunning,
+                                                double timeoutSeconds) {
+    if (!(chunkSeconds > 0.0))
+        throw std::invalid_argument("run_ngspice_in_process_chunked: the chunk must be a positive time");
+    NgspiceRunResult result;
+    auto cap = std::make_shared<Capture>();
+    begin_run(cap);
+
+    std::vector<std::string> lines;
+    lines.emplace_back("* kirchhoff in-process chunked run");
+    std::istringstream in(strip_control_block(deck));
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(line);
+    std::vector<char*> cir;
+    cir.reserve(lines.size() + 1);
+    for (auto& l : lines) cir.push_back(const_cast<char*>(l.c_str()));
+    cir.push_back(nullptr);
+    if (ngSpice_Circ(cir.data()) != 0) {
+        end_run();
+        throw std::runtime_error("libngspice: ngSpice_Circ failed to load the deck");
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(static_cast<long>(timeoutSeconds * 1000.0));
+    // One command of the run; ngspice runs `run`/`resume` in the foreground here, but wait out a background
+    // thread too in case a build runs it there.
+    auto command = [&](const std::string& c) {
+        try {
+            ngSpice_Command(const_cast<char*>(c.c_str()));
+        } catch (const std::bad_alloc&) {
+            g_needsInit = true;
+            g_runCapture = nullptr;
+            throw std::runtime_error("ngspice ran out of memory during the chunked transient");
+        }
+        while (ngSpice_running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    // The pause is a `stop when time > t` debug. It must be deleted by its own number: `delete all` would also
+    // delete the `save @dev[i]` entries .options savecurrents creates in the same debug list, and the run would
+    // stream no device currents from then on. ngspice reports the number only in the `status` listing
+    // ("11   stop when time > 0.001"), read here.
+    int stopNumber = -1;
+    auto breakpoint = [&](double t) {
+        if (stopNumber >= 0) command("delete " + std::to_string(stopNumber));
+        std::ostringstream c;
+        c.precision(17);
+        c << "stop when time > " << t;
+        command(c.str());
+        stopNumber = -1;
+        std::istringstream listing(command_output("status"));
+        for (std::string l; std::getline(listing, l);) {
+            std::istringstream fields(l);
+            int n = 0;
+            std::string w1, w2, w3;
+            if (fields >> n >> w1 >> w2 >> w3 && w1 == "stop" && w2 == "when" && w3 == "time") stopNumber = n;
+        }
+        if (stopNumber < 0)
+            throw std::runtime_error("libngspice: the chunk breakpoint does not appear in ngspice's status listing");
+    };
+
+    double next = breakOffset + chunkSeconds;
+    breakpoint(next);
+    command("run");
+    bool timedOut = false;
+    for (;;) {
+        double lastT = 0.0;
+        bool failed = false;
+        {
+            std::lock_guard<std::mutex> lk(cap->mtx);
+            failed = cap->error;
+            if (!cap->time.empty()) lastT = cap->time.back();
+        }
+        if (failed) break;
+        // ngspice paused at the first time point past the breakpoint; stopping short of it means the transient
+        // reached the deck's stop time.
+        const bool finished = lastT < next * (1.0 - 1e-12);
+        bool more = false;
+        std::exception_ptr callerError;
+        {
+            // paused: nothing writes the capture; hand its data to the caller without copying
+            std::lock_guard<std::mutex> lk(cap->mtx);
+            result.time = std::move(cap->time);
+            result.vectors = std::move(cap->vectors);
+            result.vectorsImag = std::move(cap->vectorsImag);
+            try {
+                more = keepRunning(result);
+            } catch (...) {
+                callerError = std::current_exception();
+            }
+            cap->time = std::move(result.time);
+            cap->vectors = std::move(result.vectors);
+            cap->vectorsImag = std::move(result.vectorsImag);
+        }
+        if (callerError) {
+            // leave ngspice clean (no breakpoint, no circuit) before the caller's exception goes on; outside the
+            // capture lock, which ngspice's output callback takes
+            if (stopNumber >= 0) ngSpice_Command(const_cast<char*>(("delete " + std::to_string(stopNumber)).c_str()));
+            end_run();
+            std::rethrow_exception(callerError);
+        }
+        if (!more || finished) break;
+        if (std::chrono::steady_clock::now() > deadline) { timedOut = true; break; }
+        next += chunkSeconds;
+        breakpoint(next);
+        command("resume");
+    }
+    if (stopNumber >= 0) command("delete " + std::to_string(stopNumber));
+    end_run();
+
+    std::lock_guard<std::mutex> lk(cap->mtx);
+    result.time = cap->time;
+    result.vectors = cap->vectors;
+    result.vectorsImag = cap->vectorsImag;
+    result.error = cap->errorMessage;
+    if (timedOut) {
+        result.status = NgspiceRunStatus::TIMED_OUT;
+        result.error = "timeout after " + std::to_string(timeoutSeconds) + "s";
+    } else if (cap->error) result.status = cap->status;
+    else if (result.time.empty()) {
+        result.status = NgspiceRunStatus::NO_DATA;
+        result.error = "ngspice reported no error but returned no samples";
+    } else result.status = NgspiceRunStatus::COMPLETED;
+    result.success = result.status == NgspiceRunStatus::COMPLETED;
+    return result;
+}
+
 NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeoutSeconds) {
     // In-process replacement for `ngspice -b <deck>`: load the deck INCLUDING its
     // `.control … .endc` block, which libngspice executes on load (run/meas/wrdata),
@@ -541,6 +668,11 @@ bool ngspice_in_process_available() { return false; }
 NgspiceRunResult run_ngspice_in_process(const std::string&, double) {
     throw std::runtime_error("Kirchhoff was built without libngspice (ENABLE_NGSPICE off); "
                              "use the ngspice CLI or rebuild with -DENABLE_NGSPICE=ON");
+}
+NgspiceRunResult run_ngspice_in_process_chunked(const std::string&, double, double,
+                                                const std::function<bool(NgspiceRunResult&)>&, double) {
+    throw std::runtime_error("Kirchhoff was built without libngspice (ENABLE_NGSPICE off); "
+                             "rebuild with -DENABLE_NGSPICE=ON");
 }
 NgspiceConsoleRun run_ngspice_console_run(const std::string&, double) {
     throw std::runtime_error("Kirchhoff was built without libngspice (ENABLE_NGSPICE off); "

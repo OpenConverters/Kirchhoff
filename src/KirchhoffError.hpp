@@ -8,6 +8,7 @@
 // catch site for refusals still catches it. At the string api it crosses as data (ApiError.hpp): the code's name
 // and number plus its numeric fields, next to the message.
 
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -20,12 +21,20 @@ enum class KirchhoffErrorCode : int {
     // the period (single-switch forward: n_d/(1+n_d), n_d = Np/Nd of the demagnetizing winding). limit() is that
     // duty limit, required() the duty asked for, maximumTurnsRatio() the largest Np/Ns that runs at this input.
     FORWARD_DUTY_ABOVE_RESET_LIMIT = 1,
+    // A DC-input run's replayed switching period is not steady state (ABT #2731), judged loss-independently: the
+    // capacitors still gain charge at more than storedLimit of the input power (capacitorPower = sum of mean(v) x
+    // mean(i)), a winding current misses its value one period earlier by more than windingStepLimit of its peak, or
+    // an output's per-period mean still moves by more than driftLimit over the last driftPeriods periods (a slow swing
+    // passes the other tests at its crest). fields(): capacitorPower [W], inputPower [W], storedFraction,
+    // storedLimit, windingStep, windingStepLimit, outputDrift, driftLimit, driftPeriods, simulatedTime [s].
+    NOT_STEADY_STATE = 2,
 };
 
 inline const char* to_string(KirchhoffErrorCode code) {
     switch (code) {
         case KirchhoffErrorCode::UNCLASSIFIED: return "UNCLASSIFIED";
         case KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT: return "FORWARD_DUTY_ABOVE_RESET_LIMIT";
+        case KirchhoffErrorCode::NOT_STEADY_STATE: return "NOT_STEADY_STATE";
     }
     throw std::logic_error("to_string(KirchhoffErrorCode): unknown code " + std::to_string(static_cast<int>(code)));
 }
@@ -40,19 +49,34 @@ public:
             throw std::logic_error("KirchhoffError: UNCLASSIFIED is the api's code for an uncoded exception; "
                                    "a KirchhoffError must carry a real code");
     }
+    // A refusal whose numeric fields are named per code (see the code's comment for the names).
+    KirchhoffError(KirchhoffErrorCode code, const std::string& message, std::map<std::string, double> fields)
+        : std::invalid_argument(message), code_(code), required_(0.0), limit_(0.0), maximumTurnsRatio_(0.0),
+          fields_(std::move(fields)) {
+        if (code == KirchhoffErrorCode::UNCLASSIFIED)
+            throw std::logic_error("KirchhoffError: UNCLASSIFIED is the api's code for an uncoded exception; "
+                                   "a KirchhoffError must carry a real code");
+        if (code == KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
+            throw std::logic_error("KirchhoffError: FORWARD_DUTY_ABOVE_RESET_LIMIT carries required/limit/"
+                                   "maximumTurnsRatio, not named fields");
+    }
     // The same refusal, its code and numbers intact, with context put ahead of its message (a caller that adds where
     // the refusal happened must not turn it back into an uncoded exception).
     KirchhoffError with_context(const std::string& context) const {
-        return KirchhoffError(code_, context + what(), required_, limit_, maximumTurnsRatio_);
+        KirchhoffError e(*this);
+        static_cast<std::invalid_argument&>(e) = std::invalid_argument(context + what());
+        return e;
     }
     KirchhoffErrorCode code() const noexcept { return code_; }
     double required() const noexcept { return required_; }
     double limit() const noexcept { return limit_; }
     double maximumTurnsRatio() const noexcept { return maximumTurnsRatio_; }
+    const std::map<std::string, double>& fields() const noexcept { return fields_; }
 
 private:
     KirchhoffErrorCode code_;
     double required_, limit_, maximumTurnsRatio_;
+    std::map<std::string, double> fields_;
 };
 
 }  // namespace Kirchhoff

@@ -63,11 +63,35 @@ test('signalStats on a DC rail with ripple: relative ripple, no edge on a flat t
 //   L1   V(sw) − V(out) = [23.5,23.5,-25,-25] · 2 A         → −1.5 W (gives back stored energy)
 //   Pout = 24 V · 2 A                                       = 48 W
 //   residual = 48 − 48 − (0.5 + 1 − 1.5)                   = 0 W
+// The engine's periodStats (ABT #2732) of a sampled side: here the samples ARE the run, so the figures are their
+// plain means (the hand-balance above is written in those).
+const sideOf = (y) => {
+  const mean = y.reduce((p, x) => p + x, 0) / y.length
+  const min = Math.min(...y), max = Math.max(...y)
+  return { min, max, mean, rms: Math.sqrt(y.reduce((p, x) => p + x * x, 0) / y.length), peak: Math.max(Math.abs(min), Math.abs(max)) }
+}
+const statsOf = (v, i) => ({
+  ...(v ? { voltage: sideOf(v) } : {}), ...(i ? { current: sideOf(i) } : {}),
+  ...(v && i ? { powerMean: v.reduce((p, x, k) => p + x * i[k], 0) / v.length } : {}),
+})
+// Add what the engine sends next to the drawn traces: periodStats per component and winding, railStats per rail.
+function withEngineStats(w) {
+  for (const c of w.components) c.periodStats = statsOf(c.voltage?.waveform?.data, c.current?.waveform?.data)
+  const sch = w.schematic
+  for (const x of sch.windings) {
+    const a = sch.nodes[sch.pins[`${x.ref}|${x.start}`]], b = sch.nodes[sch.pins[`${x.ref}|${x.end}`]]
+    x.periodStats = statsOf(a.map((y, k) => y - b[k]), x.current)
+  }
+  w.railStats = { input: statsOf(w.inputVoltage.data, w.inputCurrent.data),
+    outputs: w.outputVoltages.map((ov, k) => statsOf(ov.data, w.outputCurrents[k].data)) }
+  return w
+}
+
 function syntheticBuck() {
   const N = 4
   const time = [0, 1, 2, 3].map((k) => k * T / N)
   const wf = (data) => ({ waveform: { data, time } })
-  return {
+  return withEngineStats({
     referencePeriod: T,
     inputVoltage: { data: [48, 48, 48, 48] }, inputCurrent: { data: [2, 2, 0, 0] },
     outputVoltages: [{ data: [24, 24, 24, 24] }], outputCurrents: [{ data: [2, 2, 2, 2] }],
@@ -81,7 +105,7 @@ function syntheticBuck() {
       nodes: { sw: [47.5, 47.5, -1, -1], vout: [24, 24, 24, 24] },
       windings: [{ ref: 'L1', start: 'primary_start', end: 'primary_end', current: [2, 2, 2, 2] }],
     },
-  }
+  })
 }
 const tas = { inputs: { designRequirements: { switchingFrequency: { nominal: 1e5 } } }, topology: { stages: [{ circuit: { components: [
   { name: 'Q1', data: { inputs: { designRequirements: { ratedDrainSourceVoltage: { nominal: 60 }, ratedContinuousDrainCurrent: { nominal: 1 } } } } },
@@ -111,7 +135,10 @@ test('summary + ledger: Pin, Pout, efficiency and a residual that the ledger rep
   near(s.residual, 0, 1e-12, 'residual = Pin − Pout − ΣP(parts)')
   near(s.fsw, 1e5, 1e-6, 'fsw from the period')
   near(s.Pdiss, 1.5, 1e-12, 'dissipated: Q1 0.5 + D1 1 W'); near(s.Pstored, -1.5, 1e-12, 'L1 gives back 1.5 W')
-  assert.equal(s.steady, false, '1.5 W of 48 W out of storage: not steady state')
+  // steady is the engine's verdict (ABT #2731), not the 1.5 W the parts' net power shows here
+  assert.equal(s.steady, null, 'no engine steadyState in this payload: not judged')
+  assert.ok(s.why.steady)
+  assert.equal(converterSummary({ waves: { ...waves, steadyState: { storedFraction: 0 } }, tas, topology: 'buck', parts }).steady, true)
   near(s.switches[0].duty, 0.5, 1e-12, 'Q1 on half the period')
   const l = energyLedger({ summary: s, parts })
   near(l.total, s.residual, 1e-12, 'ledger total = residual')
@@ -121,6 +148,25 @@ test('summary + ledger: Pin, Pout, efficiency and a residual that the ledger rep
   const p2 = partsTable({ waves: w2, tas })
   const s2 = converterSummary({ waves: w2, tas, topology: 'buck', parts: p2 })
   near(s2.residual, 1, 1e-12, 'a missing loss shows up as residual')
+})
+
+test('parts table and summary read the engine periodStats, not the drawn grid (ABT #2732)', () => {
+  // the grid of an RC whose 14 ns edge falls between samples: one sample carries the whole edge
+  const waves = syntheticBuck()
+  const q = waves.components[0]
+  q.periodStats = { ...q.periodStats, powerMean: 0.25, voltage: { ...q.periodStats.voltage, peak: 55 } }
+  waves.railStats.input.powerMean = 47.75
+  const rows = partsTable({ waves, tas })
+  const Q1 = rows.find((r) => r.id === 'Q1')
+  near(Q1.pMean, 0.25, 1e-12, 'mean power from periodStats')
+  near(Q1.ratings.v.ratio, 55 / 60, 1e-12, 'V margin from the raw peak')
+  const s = converterSummary({ waves, tas, topology: 'buck', parts: rows })
+  near(s.Pin, 47.75, 1e-12, 'Pin from railStats')
+  // an engine without periodStats is refused, not read off the grid
+  const old = syntheticBuck(); delete old.components[0].periodStats
+  assert.throws(() => partsTable({ waves: old, tas }), /periodStats/)
+  const noRails = syntheticBuck(); delete noRails.railStats
+  assert.throws(() => converterSummary({ waves: noRails, tas, topology: 'buck', parts: partsTable({ waves: noRails, tas }) }), /railStats/)
 })
 
 // periodic trace: 128 zeros with a one-sample 5 V spike at sample 37

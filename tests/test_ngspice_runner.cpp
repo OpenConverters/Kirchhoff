@@ -373,3 +373,42 @@ TEST_CASE("a transient that stops short reports a typed status, never a measurem
     CHECK(ok.message.empty());
     CHECK(ok.console.find("v_end") != std::string::npos);
 }
+
+// ABT #2731: a transient run in chunks (ngspice breakpoints, `resume`) is the same run as a straight one, keeps
+// streaming every saved vector after each pause (the device currents of .options savecurrents live in the same
+// debug list as the breakpoint: deleting it with `delete all` silently dropped them), and ends where the caller says.
+TEST_CASE("a chunked transient is the straight run, keeps every vector, and stops on request", "[ngspice][runner][chunked]") {
+    if (!Kirchhoff::ngspice_in_process_available())
+        SKIP("Kirchhoff built without libngspice (ENABLE_NGSPICE off) — in-process runner not exercised");
+    const std::string deck = std::regex_replace(rc_deck(), std::regex(R"(\.options reltol=1e-4)"),
+                                                ".options reltol=1e-4 savecurrents");
+    const Kirchhoff::NgspiceRunResult straight = Kirchhoff::run_ngspice_in_process(deck, 60.0);
+    REQUIRE(straight.success);
+    const std::string resistorCurrent = "@r1[i]";
+    REQUIRE(straight.vectors.count(resistorCurrent));
+
+    int pauses = 0;
+    const Kirchhoff::NgspiceRunResult chunked = Kirchhoff::run_ngspice_in_process_chunked(
+        deck, 1e-3, 1e-6, [&](Kirchhoff::NgspiceRunResult& part) {
+            ++pauses;
+            CHECK(part.vectors.count(resistorCurrent) == 1);   // still saved after every pause
+            return true;
+        }, 60.0);
+    REQUIRE(chunked.success);
+    CHECK(pauses >= 9);
+    CHECK(chunked.time.back() == Catch::Approx(straight.time.back()).epsilon(1e-9));
+    REQUIRE(chunked.vectors.count(resistorCurrent));
+    CHECK(chunked.vectors.at(resistorCurrent).size() == chunked.time.size());
+    CHECK(*chunked.average("v(out)", 9.5e-3, 10e-3) == Catch::Approx(*straight.average("v(out)", 9.5e-3, 10e-3)).epsilon(1e-4));
+
+    // stop after the third pause: the run ends there, COMPLETED, and the next run is not left paused
+    int seen = 0;
+    const Kirchhoff::NgspiceRunResult early = Kirchhoff::run_ngspice_in_process_chunked(
+        deck, 1e-3, 1e-6, [&](Kirchhoff::NgspiceRunResult&) { return ++seen < 3; }, 60.0);
+    CHECK(early.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    CHECK(early.time.back() > 3e-3);
+    CHECK(early.time.back() < 3.2e-3);
+    const Kirchhoff::NgspiceRunResult after = Kirchhoff::run_ngspice_in_process(deck, 60.0);
+    CHECK(after.success);
+    CHECK(after.time.back() == Catch::Approx(straight.time.back()).epsilon(1e-9));
+}

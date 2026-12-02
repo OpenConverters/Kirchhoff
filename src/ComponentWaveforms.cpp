@@ -6,9 +6,13 @@
 #include "NgspiceNodes.hpp"          // shared TAS->ngspice node/name reconstruction (sanitize/node_of_pin/...)
 #include "DimensionJson.hpp"         // PEAS::resolve_dimensional_values (nlohmann::json overload)
 #include "processors/WaveformProcessor.h"  // shared DSP (harmonics/processed) — reused, not re-implemented
+#include "KirchhoffError.hpp"        // NOT_STEADY_STATE
 
 #include <algorithm>
 #include <cctype>
+#include <map>
+#include <optional>
+#include <regex>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -89,6 +93,111 @@ MAS::Waveform resample_period(const std::vector<double>& time, const std::vector
     return wf;
 }
 
+// ── Period statistics from the RAW run (ABT #2732) ─────────────────────────────────────────────────────
+// The 128-point grid above is for drawing. A part whose edge is shorter than T/128 (a clamp RC of 14 ns on a
+// 10 us period) is mis-measured on it: one point sample stands for 78 ns of the edge, and a 0.096 W resistor
+// read 0.42 W. Means, RMS, peaks and mean power are therefore integrated over the simulator's own time points
+// (trapezoid; ngspice refines its step at every edge), with the window ends interpolated.
+
+// Linear interpolation of a raw signal at time t (time ascending).
+double raw_at(const std::vector<double>& time, const std::vector<double>& sig, double t) {
+    auto it = std::upper_bound(time.begin(), time.end(), t);
+    if (it == time.begin()) return sig.front();
+    if (it == time.end()) return sig[std::min(sig.size(), time.size()) - 1];
+    const size_t j = static_cast<size_t>(it - time.begin());
+    const double t0 = time[j - 1], t1 = time[j];
+    const double f = t1 > t0 ? (t - t0) / (t1 - t0) : 0.0;
+    return sig[j - 1] + f * (sig[j] - sig[j - 1]);
+}
+
+// The raw samples of [t0, t1]: the interpolated end points and every simulated point strictly between them.
+std::vector<std::pair<double, double>> raw_window(const std::vector<double>& time, const std::vector<double>& sig,
+                                                  double t0, double t1) {
+    if (sig.size() < time.size())
+        throw std::runtime_error("component_waveforms: a vector is shorter than the run's time vector");
+    std::vector<std::pair<double, double>> w;
+    w.emplace_back(t0, raw_at(time, sig, t0));
+    for (auto it = std::upper_bound(time.begin(), time.end(), t0); it != time.end() && *it < t1; ++it)
+        w.emplace_back(*it, sig[static_cast<size_t>(it - time.begin())]);
+    w.emplace_back(t1, raw_at(time, sig, t1));
+    return w;
+}
+
+// min / max / peak (largest |x|) / mean / rms of a raw signal over [t0, t0 + T].
+json raw_stats(const std::vector<double>& time, const std::vector<double>& sig, double t0, double T) {
+    const auto w = raw_window(time, sig, t0, t0 + T);
+    double mn = w.front().second, mx = mn, s1 = 0.0, s2 = 0.0;
+    for (size_t k = 0; k < w.size(); ++k) {
+        mn = std::min(mn, w[k].second);
+        mx = std::max(mx, w[k].second);
+        if (k == 0) continue;
+        const double dt = w[k].first - w[k - 1].first, a = w[k - 1].second, b = w[k].second;
+        s1 += 0.5 * (a + b) * dt;
+        s2 += 0.5 * (a * a + b * b) * dt;
+    }
+    return json{{"min", mn}, {"max", mx}, {"peak", std::max(std::abs(mn), std::abs(mx))},
+                {"mean", s1 / T}, {"rms", std::sqrt(std::max(0.0, s2 / T))}};
+}
+
+// Mean of v·i over [t0, t0 + T] on the raw points (positive = power absorbed, passive sign convention).
+double raw_mean_power(const std::vector<double>& time, const std::vector<double>& v, const std::vector<double>& i,
+                      double t0, double T) {
+    const auto wv = raw_window(time, v, t0, t0 + T), wi = raw_window(time, i, t0, t0 + T);
+    double s = 0.0;
+    for (size_t k = 1; k < wv.size(); ++k)
+        s += 0.5 * (wv[k - 1].second * wi[k - 1].second + wv[k].second * wi[k].second) * (wv[k].first - wv[k - 1].first);
+    return s / T;
+}
+
+// {voltage, current, powerMean} period statistics of one two-terminal quantity; a side the run lacks is absent.
+json period_stats(const std::vector<double>& time, const std::vector<double>* v, const std::vector<double>* i,
+                  double t0, double T) {
+    json ps = json::object();
+    if (v) ps["voltage"] = raw_stats(time, *v, t0, T);
+    if (i) ps["current"] = raw_stats(time, *i, t0, T);
+    if (v && i) ps["powerMean"] = raw_mean_power(time, *v, *i, t0, T);
+    return ps;
+}
+
+// Share of the input power the capacitors may still be charging with over the period (ABT #2731): the charge each
+// gains, mean(v) x mean(i), as power. Charge balance, not mean(v.i): a part's own loss (ESR, a real magnetic's winding
+// resistance and core) is v.i too and is periodic, so a net-power test refused perfectly periodic runs (a bound WE
+// transformer: output drift 2e-11, yet 1.4 % "into storage").
+constexpr double kSteadyStateStoredFraction = 0.01;
+// How far each winding current may be from its value one period earlier, relative to its peak over the period: a
+// winding's stored energy returns when its current does, whatever the winding loses on the way.
+constexpr double kSteadyStateWindingStep = 0.01;
+// How far an output's per-period mean may still move, relative to the last period's, over the last part of the
+// run (ABT #2731). The energy test alone passes a slow swing at its crest, where the stored energy turns round:
+// the default synchronous boost wanders 47.7-54.5 V for ~4000 periods with ~0 % stored in some of them.
+constexpr double kSteadyStateOutputDrift = 0.01;
+// The drift is read over the last kDriftRunShare of the run, and over at least kDriftMinPeriods periods.
+constexpr double kDriftRunShare = 0.1;
+constexpr int kDriftMinPeriods = 10;
+// Auto settle (ABT #2731): a DC run goes to at most maxPeriods (window spec, default below) and is checked every
+// kCheckPeriods from kMinSettlePeriods on; it ends at the first check that finds the period steady. The default
+// cap covers the slowest web default (the synchronous boost swings for ~4000 periods and settles by 5000).
+constexpr double kDefaultMaxPeriods = 6000.0;
+constexpr double kCheckPeriods = 25.0;
+constexpr double kMinSettlePeriods = 100.0;
+
+// Largest spread (max - min) of the per-period means of `v` over the last `periods` whole periods ending at tEnd,
+// relative to the last period's mean.
+double output_drift(const std::vector<double>& time, const std::vector<double>& v, double tEnd, double period,
+                    int periods) {
+    double lo = 0.0, hi = 0.0, last = 0.0;
+    for (int k = 0; k < periods; ++k) {
+        const double m = raw_stats(time, v, tEnd - (k + 1) * period, period).at("mean").get<double>();
+        if (k == 0) { lo = hi = last = m; continue; }
+        lo = std::min(lo, m);
+        hi = std::max(hi, m);
+    }
+    if (!(std::abs(last) > 0.0))
+        throw std::runtime_error("component_waveforms: an output's last-period mean is 0 V, so its drift cannot be "
+                                 "judged relative to it");
+    return (hi - lo) / std::abs(last);
+}
+
 // A resampled waveform + its processed stats, serialized to the same shape the frontend already reads
 // from an excitation's current/voltage side ({waveform:{data,time}, processed:{...}}).
 json signal_json(const MAS::Waveform& wf, double fsw) {
@@ -113,7 +222,7 @@ Window resolve_window(const json& tas, const json& spec, const NgspiceRunResult&
     if (!spec.is_object())
         throw std::runtime_error("component_waveforms: window must be a JSON object, got " + spec.dump());
     for (const auto& kv : spec.items())
-        if (kv.key() != "at" && kv.key() != "magnetic" && kv.key() != "linePhaseDegrees")
+        if (kv.key() != "at" && kv.key() != "magnetic" && kv.key() != "linePhaseDegrees" && kv.key() != "maxPeriods")
             throw std::runtime_error("component_waveforms: unknown window key '" + kv.key() + "'");
     std::string at = spec.value("at", std::string("auto"));
     if (at == "auto") at = linePeriod > 0 ? "inductorPeak" : "end";
@@ -250,8 +359,21 @@ json schematic_signals(const json& tas, const NgspiceRunResult& r, double tBeg, 
                     if (it != r.vectors.end()) { cur = &it->second; break; }
                 }
                 if (!cur) continue;
-                windings.push_back(json{{"ref", ref}, {"stage", sname}, {"start", start}, {"end", end},
-                                        {"current", sampled(*cur)}});
+                json wj{{"ref", ref}, {"stage", sname}, {"start", start}, {"end", end}, {"current", sampled(*cur)}};
+                // V(start) - V(end) on the raw points, for the winding's period statistics (ABT #2732)
+                std::vector<double> vw;
+                const std::string nS = node_of_pin(sname, ref, start, bn, is), nE = node_of_pin(sname, ref, end, bn, is);
+                if (!nS.empty() && !nE.empty()) {
+                    bool okS = false, okE = false;
+                    const std::vector<double> VS = node_voltage(nS, r, okS), VE = node_voltage(nE, r, okE);
+                    if (okS && okE) {
+                        vw.assign(r.time.size(), 0.0);
+                        for (size_t k = 0; k < vw.size(); ++k)
+                            vw[k] = (k < VS.size() ? VS[k] : 0.0) - (k < VE.size() ? VE[k] : 0.0);
+                    }
+                }
+                wj["periodStats"] = period_stats(r.time, vw.empty() ? nullptr : &vw, cur, tBeg, period);
+                windings.push_back(std::move(wj));
             }
         }
     }
@@ -269,6 +391,148 @@ json schematic_signals(const json& tas, const NgspiceRunResult& r, double tBeg, 
                 {"windings", std::move(windings)}, {"ports", std::move(ports)}};
 }
 
+// What the steady-state rule reads, resolved from the TAS against a run's vector names: every storage element
+// (capacitor, magnetic winding) as its current vector and terminal nodes, the input rail (node + source branch, the
+// current the converter draws is its negation) and the output nodes. The same names component_waveforms reports.
+struct SteadyProbes {
+    struct Storage { std::string what, iKey, nPos, nNeg; bool isCapacitor; };
+    std::vector<Storage> storage;
+    std::string vinNode, iinKey;
+    std::vector<std::string> outNodes;
+};
+
+// The device-current vector of a component's main atom ("" when the run does not carry it): the exact
+// "@<L>.<inst>.<L><ref>[<key>]" of an ideal leaf, else the "<L><ref>_..." atom of a real multi-atom leaf.
+std::string device_current_key(const NgspiceRunResult& r, const std::string& inst, const DeviceType& dt,
+                               const std::string& ref) {
+    const std::string base = std::string("@") + dt.letter + "." + inst + "." + dt.letter + lower(sanitize(ref));
+    const std::string exact = base + "[" + dt.key + "]";
+    if (r.vectors.count(exact)) return exact;
+    const std::string pre = base + "_", suf = std::string("[") + dt.key + "]";
+    for (const auto& kv : r.vectors)
+        if (kv.first.rfind(pre, 0) == 0 && kv.first.size() >= suf.size() &&
+            kv.first.compare(kv.first.size() - suf.size(), suf.size(), suf) == 0)
+            return kv.first;
+    return "";
+}
+
+SteadyProbes steady_probes(const json& tas, const NgspiceRunResult& r) {
+    SteadyProbes p;
+    const json& topo = tas.at("topology");
+    const InterStage is = read_inter_stage(topo);
+    for (const auto& stage : topo.at("stages")) {
+        if (!stage.contains("circuit") || !stage.at("circuit").is_object()) continue;
+        const json& brick = stage.at("circuit");
+        if (!brick.contains("components") || !brick.contains("connections")) continue;
+        const std::string sname = stage.at("name").get<std::string>();
+        const std::string inst = "x" + lower(sanitize(sname));
+        const BrickNets bn = read_brick_nets(brick);
+        for (const auto& comp : brick.at("components")) {
+            if (!comp.contains("data") || !comp.at("data").is_object()) continue;
+            const json& data = comp.at("data");
+            const std::string ref = comp.value("name", std::string{});
+            if (data.contains("capacitor")) {
+                const std::string key = device_current_key(r, inst, DeviceType{'c', "i"}, ref);
+                if (key.empty())   // never skipped: a missing storage term would make the sum look steady
+                    throw std::runtime_error("component_waveforms: capacitor " + ref + " has no current vector in "
+                                             "the run, so steady state cannot be judged");
+                p.storage.push_back({"capacitor " + ref, key, node_of_pin(sname, ref, "1", bn, is),
+                                     node_of_pin(sname, ref, "2", bn, is), true});
+            } else if (data.contains("magnetic")) {
+                for (int w = 0;; ++w) {
+                    const std::string start = w == 0 ? "primary_start" : "secondary" + std::to_string(w) + "_start";
+                    const std::string end   = w == 0 ? "primary_end"   : "secondary" + std::to_string(w) + "_end";
+                    if (!bn.pinNet.count({ref, start}) && !bn.pinNet.count({ref, end})) break;
+                    const std::string dev = lower(sanitize(ref)) + "_" + (w == 0 ? std::string("pri") : "sec" + std::to_string(w));
+                    std::string key;
+                    for (const std::string k : {"l." + inst + ".l" + dev + "#branch", "v." + inst + ".vl" + dev + "_sense#branch"})
+                        if (r.vectors.count(k)) { key = k; break; }
+                    if (key.empty())
+                        throw std::runtime_error("component_waveforms: winding " + ref + " " + start + " has no current "
+                                                 "vector in the run, so steady state cannot be judged");
+                    p.storage.push_back({"winding " + ref + " " + start, key, node_of_pin(sname, ref, start, bn, is),
+                                         node_of_pin(sname, ref, end, bn, is), false});
+                }
+            }
+        }
+    }
+    for (const auto& ic : topo.value("interStageConnections", json::array())) {
+        if (ic.value("kind", std::string{}) != "externalPort") continue;
+        const std::string nm = ic.value("name", std::string{});
+        const std::string dir = ic.value("direction", std::string{});
+        if (dir == "output") p.outNodes.push_back(lower(sanitize(nm)));
+        else if (dir == "input" && p.vinNode.empty() && nm != "GND" && nm != "SGND") {
+            p.vinNode = lower(sanitize(nm));
+            for (const std::string k : {"@v" + p.vinNode + "[i]", "v" + p.vinNode + "#branch"})
+                if (r.vectors.count(k)) { p.iinKey = k; break; }
+        }
+    }
+    return p;
+}
+
+// The steady-state figures of the period ending at the run's last sample (see NOT_STEADY_STATE): capacitorPower,
+// inputPower, storedFraction, storedLimit, windingStep, windingStepLimit, outputDrift, driftLimit, driftPeriods,
+// simulatedTime. Throws when a
+// figure cannot be measured (a storage element or rail without its vectors): never judged on a partial sum.
+std::map<std::string, double> steady_measure(const SteadyProbes& p, const NgspiceRunResult& r, double period) {
+    const double tEnd = r.time.back(), t0 = tEnd - period;
+    auto node = [&](const std::string& n, const std::string& what) {
+        if (n.empty()) throw std::runtime_error("component_waveforms: " + what + " has an unconnected terminal, so "
+                                                "steady state cannot be judged");
+        bool ok = false;
+        std::vector<double> v = node_voltage(n, r, ok);
+        if (!ok) throw std::runtime_error("component_waveforms: node " + n + " of " + what + " is not in the run, "
+                                          "so steady state cannot be judged");
+        return v;
+    };
+    double capacitorPower = 0.0, windingStep = 0.0;
+    for (const auto& e : p.storage) {
+        const std::vector<double>& i = r.vectors.at(e.iKey);
+        if (e.isCapacitor) {
+            const std::vector<double> a = node(e.nPos, e.what), b = node(e.nNeg, e.what);
+            std::vector<double> v(r.time.size());
+            for (size_t k = 0; k < v.size(); ++k) v[k] = a[k] - b[k];
+            capacitorPower += raw_stats(r.time, v, t0, period).at("mean").get<double>() *
+                              raw_stats(r.time, i, t0, period).at("mean").get<double>();
+        } else {
+            const double peak = raw_stats(r.time, i, t0, period).at("peak").get<double>();
+            if (peak > 0.0) windingStep = std::max(windingStep, std::abs(raw_at(r.time, i, tEnd) - raw_at(r.time, i, t0)) / peak);
+        }
+    }
+    if (p.vinNode.empty() || p.iinKey.empty())
+        throw std::runtime_error("component_waveforms: the run has no input voltage and current, so steady state "
+                                 "cannot be judged");
+    const std::vector<double> vin = node(p.vinNode, "the input");
+    std::vector<double> iin = r.vectors.at(p.iinKey);
+    for (double& x : iin) x = -x;   // the source's branch current, negated: what the converter draws
+    const double pin = raw_mean_power(r.time, vin, iin, t0, period);
+    if (!(std::abs(pin) > 0.0))
+        throw std::runtime_error("component_waveforms: the input delivers no power over the period, so steady "
+                                 "state cannot be judged");
+    const int runPeriods = static_cast<int>(std::floor(tEnd / period + 1e-9));
+    const int keptPeriods = static_cast<int>(std::floor((tEnd - r.time.front()) / period + 1e-9));
+    const int driftPeriods = std::min(keptPeriods,
+        std::max(kDriftMinPeriods, static_cast<int>(std::ceil(kDriftRunShare * runPeriods))));
+    if (driftPeriods < 2)
+        throw std::runtime_error("component_waveforms: the run holds fewer than two whole periods, so steady state "
+                                 "cannot be judged");
+    if (p.outNodes.empty())
+        throw std::runtime_error("component_waveforms: the run has no output voltage, so steady state cannot be "
+                                 "judged");
+    double drift = 0.0;
+    for (const auto& n : p.outNodes) drift = std::max(drift, output_drift(r.time, node(n, "an output"), tEnd, period, driftPeriods));
+    return {{"capacitorPower", capacitorPower}, {"inputPower", pin},
+            {"storedFraction", std::abs(capacitorPower) / std::abs(pin)}, {"storedLimit", kSteadyStateStoredFraction},
+            {"windingStep", windingStep}, {"windingStepLimit", kSteadyStateWindingStep}, {"outputDrift", drift},
+            {"driftLimit", kSteadyStateOutputDrift}, {"driftPeriods", static_cast<double>(driftPeriods)},
+            {"simulatedTime", tEnd}};
+}
+
+bool is_steady(const std::map<std::string, double>& f) {
+    return f.at("storedFraction") <= kSteadyStateStoredFraction && f.at("windingStep") <= kSteadyStateWindingStep &&
+           f.at("outputDrift") <= kSteadyStateOutputDrift;
+}
+
 double switching_frequency(const json& tas) {
     const json& dr = tas.at("inputs").at("designRequirements");
     if (dr.contains("switchingFrequency"))
@@ -284,18 +548,9 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
     if (!tas.contains("topology") || !tas.at("topology").contains("stages"))
         throw std::runtime_error("component_waveforms: TAS has no topology.stages");
 
-    const std::string deck = tas_to_ngspice(tas, fidelity);
-    NgspiceRunResult r = run_ngspice_in_process(deck);
-    if (!r.success)
-        throw std::runtime_error("component_waveforms: ngspice run failed: " + r.error);
-    if (r.time.size() < 2)
-        throw std::runtime_error("component_waveforms: ngspice produced no transient data");
-
     const double fsw = switching_frequency(tas);
     if (!(fsw > 0)) throw std::runtime_error("component_waveforms: non-positive switching frequency");
     const double period = 1.0 / fsw;
-    if (r.time.back() < period)
-        throw std::runtime_error("component_waveforms: transient shorter than one switching period");
 
     // AC-input converters (PFC, Vienna) carry a line cycle; the window may be placed inside it.
     const json& dreq = tas.at("inputs").at("designRequirements");
@@ -306,6 +561,51 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
             throw std::runtime_error("component_waveforms: AC-input TAS without lineFrequency");
         linePeriod = 1.0 / PEAS::resolve_dimensional_values(dreq.at("lineFrequency"));
     }
+
+    NgspiceRunResult r;
+    std::optional<SteadyProbes> probes;
+    if (linePeriod > 0) {
+        // AC input: the TAS's own run length (its line cycles), read whole
+        r = run_ngspice_in_process(tas_to_ngspice(tas, fidelity));
+    } else {
+        // DC input, auto settle (ABT #2731): the run goes to at most maxPeriods and ends at the first check that
+        // finds the period steady, so each design runs as long as it needs. The TAS's own stop time is replaced
+        // by the cap; the pauses sit at the phase the assembler gives the stop time (clear of every gate edge).
+        double maxPeriods = kDefaultMaxPeriods;
+        if (windowSpec.is_object() && windowSpec.contains("maxPeriods")) {
+            const json& m = windowSpec.at("maxPeriods");
+            if (!m.is_number() || !(m.get<double>() >= kMinSettlePeriods))
+                throw std::invalid_argument("component_waveforms: window.maxPeriods must be a number of periods >= " +
+                                            std::to_string(kMinSettlePeriods) + ", got " + m.dump());
+            maxPeriods = m.get<double>();
+        }
+        json capped = tas;
+        bool hasTran = false;
+        for (auto& an : capped.at("simulation").at("analyses"))
+            if (an.value("type", "") == "transient") { an["stopTime"] = maxPeriods * period; hasTran = true; }
+        if (!hasTran) throw std::runtime_error("component_waveforms: the TAS has no transient analysis");
+        const std::string deck = tas_to_ngspice(capped, fidelity);
+        std::smatch m;
+        if (!std::regex_search(deck, m, std::regex(R"(\n\.tran\s+\S+\s+(\S+))")))
+            throw std::runtime_error("component_waveforms: the assembled deck has no .tran line");
+        const double stop = std::stod(m[1].str());
+        const double offset = stop - std::round(stop / period) * period;
+        r = run_ngspice_in_process_chunked(deck, kCheckPeriods * period, offset, [&](NgspiceRunResult& part) {
+            if (part.time.size() < 2 || part.time.back() < kMinSettlePeriods * period) return true;
+            if (!probes) probes = steady_probes(tas, part);
+            const auto f = steady_measure(*probes, part, period);
+            if (is_steady(f)) return false;
+            // keep what the next checks read (the drift span grows with the run) and the last period
+            part.drop_samples_before(part.time.back() - (f.at("driftPeriods") + 2.0) * period);
+            return true;
+        });
+    }
+    if (!r.success)
+        throw std::runtime_error("component_waveforms: ngspice run failed: " + r.error);
+    if (r.time.size() < 2)
+        throw std::runtime_error("component_waveforms: ngspice produced no transient data");
+    if (r.time.back() < period)
+        throw std::runtime_error("component_waveforms: transient shorter than one switching period");
     const Window win = resolve_window(tas, windowSpec, r, period, linePeriod);
     const double tBeg = win.start;
 
@@ -330,23 +630,11 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
             const std::string ref = comp.value("name", std::string{});
             const std::string kind = kind_of(data);
 
-            // savecurrents token for this device's main atom. A single-atom (ideal) leaf is
-            // "@<L>.<inst>.<L><ref>[<key>]"; a real multi-atom leaf suffixes the atom name
-            // ("<L><ref>_q" for the switch of a mosfet = Q + Coss + body-diode). The parasitic atoms
-            // sit under OTHER device letters (Coss->c, body diode->d), so within letter <L> the
-            // "<L><ref>" / "<L><ref>_…" match uniquely picks the device's own conduction branch.
-            const std::string base = std::string("@") + dt.letter + "." + inst + "." + dt.letter + lower(sanitize(ref));
-            const std::vector<double>* cur = nullptr;
-            auto exact = r.vectors.find(base + "[" + dt.key + "]");
-            if (exact != r.vectors.end()) cur = &exact->second;
-            else {
-                const std::string pre = base + "_", suf = std::string("[") + dt.key + "]";
-                for (const auto& kv : r.vectors)
-                    if (kv.first.rfind(pre, 0) == 0 && kv.first.size() >= suf.size()
-                        && kv.first.compare(kv.first.size() - suf.size(), suf.size(), suf) == 0) {
-                        cur = &kv.second; break;
-                    }
-            }
+            // savecurrents token for this device's main atom (device_current_key: the ideal leaf's exact
+            // "@<L>.<inst>.<L><ref>[<key>]", or a real multi-atom leaf's "<L><ref>_..." conduction branch; its
+            // parasitic atoms sit under other device letters).
+            const std::string curKey = device_current_key(r, inst, dt, ref);
+            const std::vector<double>* cur = curKey.empty() ? nullptr : &r.vectors.at(curKey);
             if (!cur) continue;   // stripped / not simulated -> omit (honest)
 
             json cj;
@@ -354,6 +642,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
             cj["stage"] = sname;
             cj["kind"] = kind;
             cj["current"] = signal_json(resample_period(r.time, *cur, tBeg, period), fsw);
+            std::vector<double> vdiff;   // the headline voltage on the raw time points, when resolvable
 
             // voltage across the headline terminals, when both nodes are resolvable
             VoltagePins vp;
@@ -364,7 +653,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
                 std::vector<double> A = node_voltage(np, r, okP);
                 std::vector<double> B = node_voltage(nn, r, okN);
                 if (okP && okN) {
-                    std::vector<double> vdiff(r.time.size());
+                    vdiff.assign(r.time.size(), 0.0);
                     for (size_t i = 0; i < vdiff.size(); ++i)
                         vdiff[i] = (i < A.size() ? A[i] : 0.0) - (i < B.size() ? B[i] : 0.0);
                     json vj = signal_json(resample_period(r.time, vdiff, tBeg, period), fsw);
@@ -372,6 +661,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
                     cj["voltage"] = std::move(vj);
                 }
             }
+            cj["periodStats"] = period_stats(r.time, vdiff.empty() ? nullptr : &vdiff, cur, tBeg, period);
             components.push_back(std::move(cj));
         }
     }
@@ -423,10 +713,12 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
         {"components", std::move(components)},
     };
 
+    json railStats = json::object();
     if (!inPort.empty()) {
         bool ok = false;
         const std::vector<double> vin = node_voltage(lower(sanitize(inPort)), r, ok);
         if (ok) out["inputVoltage"] = rail_signal(vin);
+        std::vector<double> drawnIn;
         bool iok = false;
         // The synthesized DC source is V<port> (e.g. port "Vin" -> element VVin -> vector vvin).
         // SPICE reports a source's branch current INTO its + terminal, so a supply delivering power
@@ -435,10 +727,13 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
             std::vector<double> drawn(iin->size());
             for (size_t k = 0; k < iin->size(); ++k) drawn[k] = -(*iin)[k];
             out["inputCurrent"] = rail_signal(drawn);
+            drawnIn = std::move(drawn);
         }
+        railStats["input"] = period_stats(r.time, ok ? &vin : nullptr, drawnIn.empty() ? nullptr : &drawnIn,
+                                          tBeg, period);
     }
 
-    json outV = json::array(), outI = json::array();
+    json outV = json::array(), outI = json::array(), outStats = json::array();
     for (size_t i = 0; i < outPorts.size(); ++i) {
         bool ok = false;
         const std::vector<double> v = node_voltage(lower(sanitize(outPorts[i])), r, ok);
@@ -448,11 +743,43 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
         bool iok = false;
         const std::vector<double>* iv = branch_current(load, iok);
         outI.push_back(iok ? rail_signal(*iv) : json(nullptr));
+        outStats.push_back(period_stats(r.time, ok ? &v : nullptr, iok ? iv : nullptr, tBeg, period));
     }
     if (!outV.empty()) out["outputVoltages"] = std::move(outV);
     if (!outI.empty()) out["outputCurrents"] = std::move(outI);
+    if (!outStats.empty()) railStats["outputs"] = std::move(outStats);
+    // Period statistics of the rails on the raw points (input: the current the converter DRAWS; outputs: the
+    // load current), in the components' periodStats shape.
+    out["railStats"] = std::move(railStats);
 
     out["schematic"] = schematic_signals(tas, r, tBeg, period);
+
+    // ── Steady state (ABT #2731) ─────────────────────────────────────────────────────────────────────────
+    // A DC-input converter's replayed period is its operating point only if nothing is still settling: over a
+    // steady-state period the capacitors and windings hand back what they take, and the outputs stand still. The
+    // run above stopped at the first steady check; one that reached its cap unsettled is refused with a code
+    // instead of being shown. AC-input converters store and return energy over the line cycle, so one switching
+    // period of theirs is not expected to net zero: not judged here.
+    if (!(linePeriod > 0)) {
+        if (!probes) probes = steady_probes(tas, r);
+        const std::map<std::string, double> fields = steady_measure(*probes, r, period);
+        out["steadyState"] = json(fields);
+        if (!is_steady(fields))
+            throw KirchhoffError(
+                KirchhoffErrorCode::NOT_STEADY_STATE,
+                "component_waveforms: the replayed period is not steady state after " +
+                    std::to_string(fields.at("simulatedTime")) + " s (" +
+                    std::to_string(fields.at("simulatedTime") / period) + " periods): " +
+                    std::to_string(100.0 * fields.at("storedFraction")) +
+                    " % of the input power still charges the capacitors (limit " +
+                    std::to_string(100.0 * kSteadyStateStoredFraction) + " %), a winding current misses its value one "
+                    "period earlier by " + std::to_string(100.0 * fields.at("windingStep")) + " % of its peak (limit " +
+                    std::to_string(100.0 * kSteadyStateWindingStep) + " %) and the output mean moves by " +
+                    std::to_string(100.0 * fields.at("outputDrift")) + " % over the last " +
+                    std::to_string(static_cast<int>(fields.at("driftPeriods"))) + " periods (limit " +
+                    std::to_string(100.0 * kSteadyStateOutputDrift) + " %); allow a longer run (window.maxPeriods)",
+                fields);
+    }
     return out;
 }
 

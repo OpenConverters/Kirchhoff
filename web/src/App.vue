@@ -165,6 +165,21 @@ async function fetchMagneticOps() {
   }
 }
 
+// The engine ran the component transient to its limit without reaching steady state (ABT #2731): say why, in numbers.
+function notSteadyMessage(d) {
+  const periods = d.simulatedTime * form.fs
+  const why = []
+  if (d.storedFraction > d.storedLimit)
+    why.push(`${(100 * d.storedFraction).toFixed(1)} % of the input power (${d.capacitorPower.toPrecision(3)} W of ` +
+      `${d.inputPower.toPrecision(3)} W) still charges the capacitors`)
+  if (d.windingStep > d.windingStepLimit)
+    why.push(`a winding current still changes by ${(100 * d.windingStep).toFixed(1)} % of its peak from one period to the next`)
+  if (d.outputDrift > d.driftLimit)
+    why.push(`the output still moves by ${(100 * d.outputDrift).toFixed(1)} % over the last ${d.driftPeriods} periods`)
+  return `The component run did not reach steady state within ${Math.round(periods)} periods: ${why.join('; ')}. ` +
+    `Its period is not an operating point, so it is not shown.`
+}
+
 async function fetchComponentWaves() {
   if (!result.value) return
   const gen = ++cwGen
@@ -180,7 +195,7 @@ async function fetchComponentWaves() {
     componentWaves.value = cw?.success === false ? null : filtered
     componentRun.value = cw?.success === false ? null : cw
   } catch (e) {
-    if (gen === cwGen) runError.value = e.message
+    if (gen === cwGen) runError.value = e.code === 'NOT_STEADY_STATE' ? notSteadyMessage(e.data) : e.message
   } finally {
     if (gen === cwGen) componentBusy.value = false
   }
@@ -433,29 +448,34 @@ const componentStress = computed(() => {
   for (const c of comps) {
     const req = reqByRef.get(c.ref) ?? {}
     const map = RATING[c.kind] ?? {}
-    const vp = c.voltage?.processed ?? {}
-    const ip = c.current?.processed ?? {}
+    // The engine's periodStats: integrated over the simulator's own time points, not the 128-point drawing
+    // grid, which misses edges shorter than T/128 (ABT #2732: a clamp RC read 196 % of its power rating
+    // there, 40 % in fact). A side the run lacks gives no ratio, never a 0.
+    const ps = c.periodStats
+    if (!ps) throw new Error(`component ${c.ref}: the engine returned no periodStats (rebuild the engine)`)
+    const vp = ps.voltage ?? null
+    const ip = ps.current ?? null
     const row = { ref: c.ref, kind: c.kind }
     // VOLTAGE is limited by the absolute-max rating → compare the peak.
     if (map.v) {
       const vRated = ratedOf(req, map.v)
-      const vStress = Math.abs(vp.peak ?? NaN)
-      row.v = { stress: vStress, rated: vRated, ratio: vRated ? vStress / vRated : null }
+      const vStress = vp ? vp.peak : NaN
+      row.v = { stress: vStress, rated: vRated, ratio: vRated && vp ? vStress / vRated : null }
     }
     // CURRENT ratings are NOT peak: a MOSFET's continuous rating is thermal (compare RMS); a diode's
     // forward-current rating is an average (compare the mean). Comparing the instantaneous peak against
     // either would spuriously read "over" on every switching part.
     if (map.i) {
       const iRated = ratedOf(req, map.i)
-      const iStress = c.kind === 'mosfet' ? Math.abs(ip.rms ?? NaN) : Math.abs(ip.average ?? NaN)
+      const iStress = ip ? (c.kind === 'mosfet' ? ip.rms : Math.abs(ip.mean)) : NaN
       const basis = c.kind === 'mosfet' ? 'rms' : 'avg'
-      row.i = { stress: iStress, rated: iRated, ratio: iRated ? iStress / iRated : null, unit: 'A', basis }
+      row.i = { stress: iStress, rated: iRated, ratio: iRated && ip ? iStress / iRated : null, unit: 'A', basis }
     }
-    // POWER limit (resistor): V and I are in phase across an R, so P_avg = Vrms·Irms.
+    // POWER limit (resistor): the mean of v·i over the period.
     if (map.p) {
-      const p = (vp.rms ?? 0) * (ip.rms ?? 0)
+      const p = typeof ps.powerMean === 'number' ? ps.powerMean : NaN
       const pRated = ratedOf(req, map.p)
-      row.i = { stress: p, rated: pRated, ratio: pRated ? p / pRated : null, unit: 'W', basis: 'avg' }
+      row.i = { stress: p, rated: pRated, ratio: pRated && Number.isFinite(p) ? p / pRated : null, unit: 'W', basis: 'avg' }
     }
     row.worst = Math.max(row.v?.ratio ?? 0, row.i?.ratio ?? 0)
     row.verdict = verdict(row.worst || null)
