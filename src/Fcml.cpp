@@ -439,6 +439,7 @@ json build_fcml_tas(const FcmlCell& c) {
         tas["simulation"]["initialConditions"] = ics;
     }
     req::finalize_control_seeds(tas, c.boost ? Topology::BOOST_CONVERTER : Topology::BUCK_CONVERTER);
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

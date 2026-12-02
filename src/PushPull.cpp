@@ -454,6 +454,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
         return st; };
     tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q2", 180.0)});
     req::finalize_control_seeds(tas, Topology::PUSH_PULL_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

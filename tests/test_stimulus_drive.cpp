@@ -3,6 +3,8 @@
 // source from offLevel to onLevel between the gate's node and the reference node, and refuses a drive it
 // cannot place with a typed AssemblerErrorReason.
 #include "TasAssembler.hpp"
+#include "IdealGateDrive.hpp"
+#include "SasConverter.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 #include <nlohmann/json.hpp>
@@ -90,6 +92,15 @@ json pfet_comps() { return json::array({comp("Q1", mosfet("pChannel")), comp("R1
 json pfet_conns() {
     return json::array({net("vin", {{"R1", "1"}}, "VIN"), net("N_Q1_1", {{"R1", "2"}, {"Q1", "source"}}),
                         net("vout", {{"Q1", "drain"}}, "VOUT"), net("g", {{"Q1", "gate"}}), net("gnd", {}, "GND")});
+}
+
+// High-side N-channel (a buck's upper switch): VIN -> R1 0.1 ohm -> Q1 drain; Q1 source on VOUT (the 100 ohm
+// load). With gatePort the gate net is also on the GATE port, so a ground reference can reach it.
+json nfet_hs_comps() { return json::array({comp("Q1", mosfet("nChannel")), comp("R1", resistor(0.1))}); }
+json nfet_hs_conns(bool gatePort) {
+    return json::array({net("vin", {{"R1", "1"}}, "VIN"), net("N_Q1_1", {{"R1", "2"}, {"Q1", "drain"}}),
+                        net("vout", {{"Q1", "source"}}, "VOUT"), net("g", {{"Q1", "gate"}}, gatePort ? "GATE" : ""),
+                        net("gnd", {}, "GND")});
 }
 
 const PEAS::Fidelity kReq(PEAS::Fidelity::Origin::REQUIREMENTS);
@@ -243,4 +254,68 @@ TEST_CASE("Stimulus drive: typed refusals", "[stimulus][drive][refusal]") {
         CHECK(e.reason() == R::PinNotExposed);
         CHECK(e.fields() == std::vector<std::string>{"pwr.Q1.gate"});
     }
+}
+
+// The switch is controlled by V(gate) - V(source) with its channel's polarity (CIAS, Alf 2026-12-02). Duty 1 holds
+// the on level, duty 0 the off level, so each case is one steady state.
+TEST_CASE("Stimulus drive: N and P switches turn on and off on their gate-to-source voltage",
+          "[stimulus][drive][channel][switching]") {
+    const json fromSource{{"kind", "componentPin"}, {"component", "Q1"}, {"pin", "source"}};
+    const json ground{{"kind", "ground"}};
+    const double divider = 12.0 * 100.0 / 1100.0;   // low-side: VIN -> 1 kohm -> VOUT, 100 ohm load
+    SECTION("low-side nChannel, 5 V from ground (its source): on pulls VOUT to 0, off leaves the divider") {
+        CHECK(avg(run(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, pwm(5.0, 0.0, ground, 1.0)))), "vout")
+              == Approx(0.0).margin(0.01));
+        CHECK(avg(run(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, pwm(5.0, 0.0, ground, 0.0)))), "vout")
+              == Approx(divider).margin(0.01));
+    }
+    SECTION("high-side nChannel, 5 V from its source: on passes VIN, off blocks it") {
+        CHECK(avg(run(deck_of(deck_doc(nfet_hs_comps(), nfet_hs_conns(false), false, pwm(5.0, 0.0, fromSource, 1.0)))),
+                  "vout") == Approx(12.0 * 100.0 / 100.11).margin(0.02));
+        CHECK(avg(run(deck_of(deck_doc(nfet_hs_comps(), nfet_hs_conns(false), false, pwm(5.0, 0.0, fromSource, 0.0)))),
+                  "vout") == Approx(0.0).margin(0.01));
+    }
+    SECTION("high-side nChannel: the switch's control is its gate-to-source voltage, not gate-to-ground") {
+        // (Not simulated: an ideal switch held at V_G = 5 V from ground with its source on the load is a source
+        // follower that chatters around Vt and does not converge.)
+        const std::string deck =
+            deck_of(deck_doc(nfet_hs_comps(), nfet_hs_conns(true), true, pwm(5.0, 0.0, ground, 1.0)));
+        INFO(deck);
+        CHECK(pwr_subckt(deck).find("\nSQ1 N_Q1_1 VOUT GATE VOUT SW_Q1\n") != std::string::npos);
+    }
+    SECTION("high-side pChannel, -8 V from its source: on passes VIN, 0 V blocks it") {
+        CHECK(avg(run(deck_of(deck_doc(pfet_comps(), pfet_conns(), false, pwm(-8.0, 0.0, fromSource, 1.0)))), "vout")
+              == Approx(12.0 * 100.0 / 100.11).margin(0.02));
+        CHECK(avg(run(deck_of(deck_doc(pfet_comps(), pfet_conns(), false, pwm(-8.0, 0.0, fromSource, 0.0)))), "vout")
+              == Approx(0.0).margin(0.01));
+    }
+}
+
+TEST_CASE("Stimulus drive: a mosfet that states no channel is refused (typed, no default)", "[stimulus][drive][channel]") {
+    json q = mosfet("nChannel");
+    q["inputs"]["designRequirements"].erase("channel");
+    const json doc = deck_doc(json::array({comp("Q1", q), comp("R2", resistor(1e3))}), lowside_conns(), true,
+                              pwm(5.0, 0.0, json{{"kind", "ground"}}));
+    bool threw = false;
+    try { deck_of(doc); }
+    catch (const SAS::SasConversionError& e) {
+        threw = true;
+        CHECK(e.reason() == SAS::SasErrorReason::MissingField);
+    }
+    CHECK(threw);
+}
+
+// The builders' drive (IdealGateDrive.hpp): a switch whose source is the deck's ground keeps the ground reference;
+// any other switch is driven from its own source pin. Levels are untouched.
+TEST_CASE("Stimulus drive: builder drives are referenced to the switch's source unless it is ground",
+          "[stimulus][drive][builders]") {
+    json low = deck_doc(lowside_comps(), lowside_conns(), true, pwm(5.0, 0.0, json{{"kind", "ground"}}));
+    Kirchhoff::reference_ideal_gate_drives(low);
+    CHECK(low["simulation"]["stimulus"][0]["waveform"]["reference"] == json{{"kind", "ground"}});
+    json high = deck_doc(nfet_hs_comps(), nfet_hs_conns(true), true, pwm(5.0, 0.0, json{{"kind", "ground"}}));
+    Kirchhoff::reference_ideal_gate_drives(high);
+    const json& wf = high["simulation"]["stimulus"][0]["waveform"];
+    CHECK(wf["reference"] == json{{"kind", "componentPin"}, {"component", "Q1"}, {"pin", "source"}});
+    CHECK(wf["onLevel"] == 5.0);
+    CHECK(wf["offLevel"] == 0.0);
 }

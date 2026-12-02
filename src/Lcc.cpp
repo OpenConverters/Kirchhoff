@@ -626,6 +626,7 @@ json build_lcc_tas(const LccDesign& d) {
     else
         tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q2", 180.0)});
     req::finalize_control_seeds(tas, Topology::LCC_RESONANT_CONVERTER);
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

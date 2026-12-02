@@ -289,6 +289,7 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
       st["waveform"]["dutyCycle"] = d.dutyCycle; st["waveform"]["phase"] = 0.0;
       tas["simulation"]["stimulus"] = json::array({st}); }
     req::finalize_control_seeds(tas, Topology::ISOLATED_BUCK_BOOST_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 
@@ -461,6 +462,7 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
       st["waveform"]["dutyCycle"] = d.dutyCycle; st["waveform"]["phase"] = 0.0;
       tas["simulation"]["stimulus"] = json::array({st}); }
     req::finalize_control_seeds(tas, Topology::ISOLATED_BUCK_BOOST_CONVERTER);
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

@@ -372,6 +372,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
           ics.push_back(ic); }
       tas["simulation"]["initialConditions"] = ics; }
     req::finalize_control_seeds(tas, Topology::TWO_SWITCH_FORWARD_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

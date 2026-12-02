@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -138,6 +139,7 @@ json build_two_switch_flyback_tas(const TwoSwitchFlybackDesign& d) {
     tas["simulation"]["stimulus"].push_back(q2stim);
 
     req::finalize_control_seeds(tas, Topology::TWO_SWITCH_FLYBACK_CONVERTER);
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

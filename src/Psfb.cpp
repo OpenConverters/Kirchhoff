@@ -469,6 +469,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     { json ic; ic["node"] = "Vout"; ic["voltage"] = d.outputVoltage;
       tas["simulation"]["initialConditions"] = json::array({ic}); }
     req::finalize_control_seeds(tas, Topology::PHASE_SHIFTED_FULL_BRIDGE_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

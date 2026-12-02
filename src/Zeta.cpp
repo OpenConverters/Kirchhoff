@@ -263,6 +263,7 @@ json build_zeta_tas(const ZetaDesign& d) {
         tas["simulation"]["stimulus"].push_back(st2);
     }
     req::finalize_control_seeds(tas, Topology::ZETA_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

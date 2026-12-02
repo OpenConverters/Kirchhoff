@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -828,6 +829,7 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
     tas["simulation"]["stimulus"].push_back(q2stim);
 
     req::finalize_control_seeds(tas, Topology::ACTIVE_CLAMP_FLYBACK_CONVERTER);
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

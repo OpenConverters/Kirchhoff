@@ -173,6 +173,7 @@ static json build_buck_interleaved_tas(const BuckDesign& d) {
         d.outputCapacitance, d.outputVoltage / cfg::v_derate_capacitor(d.config), rippleRms,
         cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION) * d.outputVoltage / (d.phaseCount * ipkPhase),
         "outputFilter"));
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 
@@ -320,6 +321,7 @@ json build_buck_tas(const BuckDesign& d) {
         tas["simulation"]["stimulus"].push_back(st2);
     }
     req::finalize_control_seeds(tas, Topology::BUCK_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 

@@ -490,6 +490,7 @@ json build_ahb_tas(const AhbDesign& d) {
       }
       tas["simulation"]["initialConditions"] = ics; }
     req::finalize_control_seeds(tas, Topology::ASYMMETRIC_HALF_BRIDGE_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
+    reference_ideal_gate_drives(tas);
     return tas;
 }
 
