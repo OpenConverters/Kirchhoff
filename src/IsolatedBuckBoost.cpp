@@ -7,6 +7,7 @@
 #include <cmath>
 #include <algorithm>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -284,7 +285,7 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
     tas["simulation"]["analyses"] = json::array({an});
     // Single flyback switch QS1 at duty D (sets |V_pri| = Vin·D/(1−D)).
     { json st; st["stage"] = "flybuckboostCell"; st["component"] = "QS1"; st["signal"] = "gate";
-      st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+      st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
       st["waveform"]["dutyCycle"] = d.dutyCycle; st["waveform"]["phase"] = 0.0;
       tas["simulation"]["stimulus"] = json::array({st}); }
     req::finalize_control_seeds(tas, Topology::ISOLATED_BUCK_BOOST_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
@@ -456,7 +457,7 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.004); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 5e-8);
     tas["simulation"]["analyses"] = json::array({an});
     { json st; st["stage"] = "flybuckboostCell"; st["component"] = "QS1"; st["signal"] = "gate";
-      st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+      st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
       st["waveform"]["dutyCycle"] = d.dutyCycle; st["waveform"]["phase"] = 0.0;
       tas["simulation"]["stimulus"] = json::array({st}); }
     req::finalize_control_seeds(tas, Topology::ISOLATED_BUCK_BOOST_CONVERTER);

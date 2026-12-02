@@ -6,6 +6,7 @@
 #include "DutyPin.hpp"
 #include <cmath>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -472,7 +473,7 @@ json build_acf_tas(const AcfDesign& d) {
     const AN::AcfTransitions& tr = solNom.transitions;
     auto stim = [&](const char* sw, const char* sig, double duty, double phaseDeg) {
         json st; st["stage"] = "acfCell"; st["component"] = sw; st["signal"] = sig;
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = fsw;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fsw;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = json::array({

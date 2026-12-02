@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -416,7 +417,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
     // (2D−1)·Tsw when D>0.5 (the boost storage interval).
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "weinbergCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     std::vector<json> stimuli;
@@ -443,7 +444,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
         const bool swap = cfg::get_bool(d.config, "srPhaseSwap", d.variant == WeinbergVariant::Bridge);
         auto srStim = [&](const char* sw, double phaseDeg) {
             json st; st["stage"] = "weinbergCell"; st["component"] = sw; st["signal"] = "gate";
-            st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+            st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
             st["waveform"]["dutyCycle"] = srDuty; st["waveform"]["phase"] = phaseDeg; return st; };
         stimuli.push_back(srStim("Spos", srPhase + (swap ? 180.0 : 0.0)));
         stimuli.push_back(srStim("Sneg", srPhase + (swap ? 0.0 : 180.0)));

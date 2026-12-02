@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -449,7 +450,7 @@ json build_dab_tas(const DabDesign& d) {
         const double p3 = d.phaseShiftDeg, p2 = d.innerPhaseShift2Deg;
         auto stimR = [&](const std::string& sw, double phaseDeg) {
             json st; st["stage"] = "dabCell"; st["component"] = sw; st["signal"] = "gate";
-            st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+            st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
             st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg; return st; };
         secStim.push_back(stimR(qE, p3 + p2));  secStim.push_back(stimR(qF, 180.0 + p3 + p2));
         secStim.push_back(stimR(qG, 180.0 + p3)); secStim.push_back(stimR(qH, p3));
@@ -554,7 +555,7 @@ json build_dab_tas(const DabDesign& d) {
     // same for the secondary with D2/D3. D1=D2=0 collapses to the original SPS drive.
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "dabCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     const double p1 = d.innerPhaseShift1Deg;

@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <cmath>
 #include <limits>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 
@@ -629,7 +630,7 @@ json build_flyback_tas(const FlybackDesign& d) {
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.006); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 5e-8);
     tas["simulation"]["analyses"] = json::array({an});
     json st; st["stage"] = "inverter"; st["component"] = "Q1"; st["signal"] = "gate";
-    st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+    st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
     st["waveform"]["dutyCycle"] = d.dutyCycle;
     tas["simulation"]["stimulus"] = json::array({st});
     req::finalize_control_seeds(tas, Topology::FLYBACK_CONVERTER);  // CTAS seed: topology+fsw for switching controllers

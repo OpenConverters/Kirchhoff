@@ -705,10 +705,11 @@ json stage_net(const std::string& name, const std::string& kind, const std::stri
     return c;
 }
 
-// A pwm stimulus (D = 0.5, 0/5 V) on stage.component.pin (the pin must sit on a stage port).
+// A pwm stimulus (D = 0.5, 0/5 V from ground) on stage.component.pin (the pin must sit on a stage port).
 json pwm_on(const std::string& stage, const std::string& component, const std::string& pin, double f = 100e3) {
     return json{{"stage", stage}, {"component", component}, {"signal", pin},
-                {"waveform", json{{"type", "pwm"}, {"frequency", f}, {"dutyCycle", 0.5}}}};
+                {"waveform", json{{"type", "pwm"}, {"frequency", f}, {"dutyCycle", 0.5},
+                                  {"onLevel", 5.0}, {"offLevel", 0.0}, {"reference", json{{"kind", "ground"}}}}}};
 }
 
 // A 12 V DC deck: stage "pwr" (ports VIN, VOUT, GND, GATE) and optionally a role:control stage "ctl"

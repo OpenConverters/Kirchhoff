@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -354,7 +355,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
     // Symmetric PWM: the +Vb pair at phase 0, the −Vb pair half a period later, each on for D·T.
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = cellName; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = fsw;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fsw;
         st["waveform"]["dutyCycle"] = d.dutyCycle; st["waveform"]["phase"] = phaseDeg; return st; };
     if (d.fullBridge)
         tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q4", 0.0), stim("Q3", 180.0), stim("Q2", 180.0)});

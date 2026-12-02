@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -618,7 +619,7 @@ json build_lcc_tas(const LccDesign& d) {
     const double duty = 0.5 - d.deadTimeFraction;
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "lccCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = f;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = f;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg; return st; };
     if (d.fullBridge)
         tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q4", 0.0), stim("Q3", 180.0), stim("Q2", 180.0)});

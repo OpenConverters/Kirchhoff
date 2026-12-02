@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <vector>
 #include <sstream>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -592,7 +593,7 @@ json build_clllc_tas(const ClllcDesign& d) {
     // primary-side current sense for an SR there; one diode drop on the HV rail is a small fraction of it.
     auto stim = [&](const char* sw, double phaseDeg, double duty) {
         json st; st["stage"] = "clllcPower"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.operatingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.operatingFrequency;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = d.reverse

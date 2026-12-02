@@ -309,6 +309,10 @@ target_link_libraries(test_pfc_conduction PRIVATE kirchhoff Catch2::Catch2WithMa
 add_executable(test_ngspice_runner tests/test_ngspice_runner.cpp)
 target_link_libraries(test_ngspice_runner PRIVATE kirchhoff Catch2::Catch2WithMain)
 
+# A pwm stimulus states its drive levels and reference node (TAS pwmWaveform onLevel / offLevel / reference).
+add_executable(test_stimulus_drive tests/test_stimulus_drive.cpp)
+target_link_libraries(test_stimulus_drive PRIVATE kirchhoff Catch2::Catch2WithMain)
+
 add_executable(test_analytical tests/test_analytical.cpp)
 target_link_libraries(test_analytical PRIVATE kirchhoff Catch2::Catch2WithMain)
 

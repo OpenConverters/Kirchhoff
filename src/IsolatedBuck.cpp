@@ -7,6 +7,7 @@
 #include <cmath>
 #include <algorithm>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 
 namespace Kirchhoff {
@@ -384,7 +385,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
         const double deadFrac = d.deadFraction;   // config.forcedDeadTime·fs, else 0.02
         auto stim = [&](const char* sw, double duty, double phaseDeg) {
             json st; st["stage"] = "flybuckCell"; st["component"] = sw; st["signal"] = "gate";
-            st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+            st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
             st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
             return st; };
         tas["simulation"]["stimulus"] = json::array({
@@ -531,7 +532,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     const double deadFrac = d.deadFraction;   // config.forcedDeadTime·fs, else 0.02 (200 ns at 100 kHz)
     auto stim = [&](const char* sw, double duty, double phaseDeg) {
         json st; st["stage"] = "flybuckCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = json::array({

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <algorithm>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -353,7 +354,7 @@ json build_fsbb_tas(const FsbbDesign& d) {
     const double dt = d.deadFraction, Dr = d.regionDuty;
     auto stim = [&](const char* sw, double duty, double phaseDeg) {
         json st; st["stage"] = "fsbbCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     auto compl_of = [&](double duty) { return std::max(0.0, (1.0 - duty) - 2.0 * dt); };
@@ -578,7 +579,7 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     auto wrap = [](double p) { double q = std::fmod(p, 360.0); return q < 0.0 ? q + 360.0 : q; };
     auto stim = [&](const std::string& sw, double duty, double phaseDeg) {
         json st; st["stage"] = "fsbbCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = wrap(phaseDeg); return st; };
     auto compl_of = [&](double duty) { return std::max(0.0, (1.0 - duty) - 2.0 * dt); };
     std::vector<json> stimuli;

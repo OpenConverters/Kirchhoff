@@ -12,6 +12,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -674,7 +675,7 @@ json build_cllc_tas(const CllcDesign& d) {
     constexpr double kLeadPhase = 360.0 * (1.0 - 1e-3);
     auto stim = [&](const char* sw, double phaseDeg, double duty) {
         json st; st["stage"] = "cllcCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.operatingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.operatingFrequency;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = d.reverse

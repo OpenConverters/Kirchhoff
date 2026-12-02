@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <vector>
 #include <stdexcept>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -462,7 +463,7 @@ json build_ahb_tas(const AhbDesign& d) {
     const double D = d.dutyCycle, dt = d.deadFraction;
     auto stim = [&](const char* sw, double duty, double phaseDeg) {
         json st; st["stage"] = "ahbCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = json::array({

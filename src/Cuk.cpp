@@ -6,6 +6,7 @@
 #include <cmath>
 #include <algorithm>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -429,12 +430,12 @@ json build_cuk_tas(const CukDesign& d) {
     const char* compSw = d.reverse ? "Q1" : "Q2";
     const double dt = d.deadFraction;
     json st; st["stage"] = "cukCell"; st["component"] = mainSw; st["signal"] = "gate";
-    st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+    st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
     st["waveform"]["dutyCycle"] = d.dutyCycle;
     tas["simulation"]["stimulus"] = json::array({st});
     if (d.synchronousRectifier) {
         json st2; st2["stage"] = "cukCell"; st2["component"] = compSw; st2["signal"] = "gate";
-        st2["waveform"]["type"] = "pwm"; st2["waveform"]["frequency"] = d.switchingFrequency;
+        st2["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st2["waveform"]); st2["waveform"]["frequency"] = d.switchingFrequency;
         st2["waveform"]["dutyCycle"] = std::max(0.0, (1.0 - d.dutyCycle) - 2.0 * dt);
         st2["waveform"]["phase"] = (d.dutyCycle + dt) * 360.0;
         tas["simulation"]["stimulus"].push_back(st2);

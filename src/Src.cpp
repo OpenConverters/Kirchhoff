@@ -9,6 +9,7 @@
 #include <vector>
 #include <stdexcept>
 #include <sstream>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -836,7 +837,7 @@ json build_src_tas(const SrcDesign& d) {
     tas["simulation"]["analyses"] = json::array({an});
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "srcCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q2", 180.0)});

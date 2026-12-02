@@ -6,6 +6,7 @@
 #include "DutyPin.hpp"
 #include <cmath>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -358,7 +359,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.004); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 5e-8);
     tas["simulation"]["analyses"] = json::array({an});
     json st; st["stage"] = "forwardCell"; st["component"] = "Q1"; st["signal"] = "gate";
-    st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+    st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
     st["waveform"]["dutyCycle"] = d.dutyCycle;
     tas["simulation"]["stimulus"] = json::array({st});
     // Precharge the output rail(s) to their design voltage. From 0 V the deck spent its whole simulated

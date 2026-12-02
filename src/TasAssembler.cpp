@@ -860,6 +860,85 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         return capacitor_capacitance(d, pf, ref);
     };
 
+    // --- pwm stimuli: each states its drive (onLevel / offLevel, volts from `reference`) ---
+    // The source runs from offLevel to onLevel between the gate's node and the reference node. A ground or
+    // top-level node reference is emitted at deck level (the gate must then sit on a stage port); a
+    // componentPin or "<stage>.<net>" reference is emitted INSIDE the stimulus's stage subcircuit, between the
+    // two nets there, so neither needs a port (a P-FET's source behind a current-sense shunt).
+    struct PwmDrive { double on, off; std::string kind, refA, refB; };   // refA/refB: node | component, pin
+    std::vector<PwmDrive> pwmDrive;                                       // index = position in stimulus[]
+    std::set<size_t> emittedInStage;                                     // stimulus indices emitted in a subckt
+    {
+        const json stimuli = sim.value("stimulus", json::array());
+        for (size_t i = 0; i < stimuli.size(); ++i) {
+            const json& wf = stimuli.at(i).at("waveform");
+            PwmDrive d{};
+            if (wf.value("type", "") == "pwm") {
+                const std::string at = "simulation.stimulus[" + std::to_string(i) + "].waveform";
+                for (const char* f : {"onLevel", "offLevel", "reference"})
+                    if (!wf.contains(f))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {at + "." + f},
+                                             "TasAssembler: " + at + " states no " + f);
+                d.on = wf.at("onLevel").get<double>();
+                d.off = wf.at("offLevel").get<double>();
+                if (d.on == d.off)
+                    throw AssemblerError(AssemblerErrorReason::InvalidStimulus, {at + ".onLevel", at + ".offLevel"},
+                                         "TasAssembler: " + at + " has onLevel == offLevel; that is not a drive");
+                const json& ref = wf.at("reference");
+                d.kind = ref.value("kind", "");
+                if (d.kind == "node") d.refA = ref.at("node").get<std::string>();
+                else if (d.kind == "componentPin") {
+                    d.refA = ref.at("component").get<std::string>();
+                    d.refB = ref.at("pin").get<std::string>();
+                } else if (d.kind != "ground")
+                    throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus, {at + ".reference.kind"},
+                                         "TasAssembler: " + at + ".reference has kind '" + d.kind +
+                                         "', which is none of ground / node / componentPin");
+            }
+            pwmDrive.push_back(d);
+        }
+    }
+    auto in_stage_reference = [&](const PwmDrive& d) {
+        return d.kind == "componentPin" || (d.kind == "node" && d.refA.find('.') != std::string::npos);
+    };
+    // Every PULSE transition (start time within the period, and the period): used below to keep the
+    // transient's stop time out of a gate edge.
+    std::vector<PulseEdge> pulseEdges;
+    const bool useIcDeck = !sim.value("initialConditions", json::array()).empty();   // .tran … uic (below)
+    // The source card of one pwm stimulus. A statically-held switch (dutyCycle 1.0 / 0.0, e.g. an FSBB leg kept
+    // ON in the buck/boost region, or a gate held OFF) is a constant DC drive: a PULSE with ton == period
+    // glitches at every period boundary (fall coincident with the next rise), briefly opening the switch.
+    auto pwm_card = [&](const std::string& stage, const std::string& comp, const std::string& gateNode,
+                        const std::string& refNode, const json& wf, const PwmDrive& d) {
+        std::ostringstream c;
+        c.precision(10);
+        const double fs = wf.at("frequency").get<double>();      // schema-required on a pwmWaveform
+        const double duty = wf.at("dutyCycle").get<double>();    // schema-required on a pwmWaveform
+        const double period = 1.0 / fs, ton = duty * period;
+        c << "Vstim_" << stage << "_" << comp << " " << gateNode << " " << refNode << " ";
+        if (duty >= 1.0) {
+            c << "DC " << d.on << "\n";
+        } else if (duty <= 0.0) {
+            c << "DC " << d.off << "\n";
+        } else {
+            // Optional phase shift (degrees) -> PULSE delay TD = phaseDeg/360 * period. Enables
+            // interleaved / phase-shifted multi-switch drives (push-pull 180 deg, bridges, etc.).
+            const double phaseDeg = wf.value("phase", 0.0);
+            // Under uic a pulse that wraps the period end (phase + duty > 360°) starts one period early
+            // (ngspice takes a negative TD), else the first period lacks its wrapped head: the switch sits
+            // open where it should conduct, and an undamped mode (an FCML boost's flying capacitors, which
+            // start on their periodic orbit) keeps that kick for the whole run. Never without uic: the
+            // operating point is solved at t = 0, and a gate already on there shorts its inductor through
+            // the switch (12 V / 10 mΩ = 1.2 kA in an interleaved boost, 15 kV on Cout at turn-off).
+            double td = (phaseDeg / 360.0) * period;
+            if (useIcDeck && td + ton > period) td -= period;
+            c << "PULSE(" << d.off << " " << d.on << " " << td << " 1n 1n " << ton << " " << period << ")\n";
+            pulseEdges.push_back({td, period});                          // edge into onLevel
+            pulseEdges.push_back({td + kPulseEdgeTime + ton, period});   // edge back to offLevel
+        }
+        return c.str();
+    };
+
     for (const auto& stage : stages) {
         if (!stage.contains("circuit") || !stage.at("circuit").is_object()) continue;  // control stages (no brick)
         // A physicalControl stage (role "control") DOES carry a circuit (its controller IC),
@@ -1557,6 +1636,68 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 subcktText = out.str();
             }
         }
+        // pwm stimuli of this stage referenced to one of its own nets: the source goes inside the subckt.
+        {
+            // (component, brick pin) -> its net's node name inside the subckt (the port name if the net is
+            // exposed, else the connection name); connection name -> node name, for "<stage>.<net>".
+            std::map<std::pair<std::string, std::string>, std::string> pinNet;
+            std::map<std::string, std::string> connNet;
+            for (const auto& conn : brick.at("connections")) {
+                std::string node = conn.at("name").get<std::string>();
+                for (const auto& ep : conn.at("endpoints"))
+                    if (ep.contains("port")) node = sanitize(ep.at("port").get<std::string>());
+                connNet[conn.at("name").get<std::string>()] = node;
+                for (const auto& ep : conn.at("endpoints"))
+                    if (ep.contains("component"))
+                        pinNet[{ep.at("component").get<std::string>(), ep.at("pin").get<std::string>()}] = node;
+            }
+            std::string cards;
+            const json stimuli = sim.value("stimulus", json::array());
+            for (size_t i = 0; i < stimuli.size(); ++i) {
+                const json& st = stimuli.at(i);
+                const PwmDrive& d = pwmDrive.at(i);
+                if (st.at("waveform").value("type", "") != "pwm" || !in_stage_reference(d)) continue;
+                if (st.at("stage").get<std::string>() != sname) continue;
+                const std::string comp = st.at("component").get<std::string>();
+                const std::string sig = st.at("signal").get<std::string>();
+                const std::string at = "simulation.stimulus[" + std::to_string(i) + "].waveform.reference";
+                std::string refNode;
+                if (d.kind == "componentPin") {
+                    auto r = pinNet.find({d.refA, d.refB});
+                    if (r == pinNet.end())
+                        throw AssemblerError(AssemblerErrorReason::StimulusReferenceNotFound, {at},
+                                             "TasAssembler: " + at + " names " + d.refA + "." + d.refB +
+                                             ", which no connection of stage '" + sname + "' wires");
+                    refNode = r->second;
+                } else {   // "<stage>.<net>"
+                    const auto dot = d.refA.find('.');
+                    if (d.refA.substr(0, dot) != sname)
+                        throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus, {at},
+                                             "TasAssembler: " + at + " '" + d.refA + "' is a net of another stage "
+                                             "than the stimulus's own ('" + sname + "'); the emitter places an "
+                                             "in-stage reference inside that one stage's subcircuit");
+                    auto r = connNet.find(d.refA.substr(dot + 1));
+                    if (r == connNet.end())
+                        throw AssemblerError(AssemblerErrorReason::StimulusReferenceNotFound, {at},
+                                             "TasAssembler: " + at + " '" + d.refA + "' names no connection of "
+                                             "stage '" + sname + "'");
+                    refNode = r->second;
+                }
+                auto g = pinNet.find({comp, sig});
+                if (g == pinNet.end())
+                    throw AssemblerError(AssemblerErrorReason::PinNotExposed, {sname + "." + comp + "." + sig},
+                                         "TasAssembler: stimulus target " + sname + "." + comp + "." + sig +
+                                         " is wired by no connection of its stage");
+                cards += pwm_card(sname, comp, g->second, refNode, st.at("waveform"), d);
+                emittedInStage.insert(i);
+            }
+            if (!cards.empty()) {
+                const auto ends = subcktText.rfind("\n.ends ");
+                if (ends == std::string::npos)
+                    throw std::logic_error("TasAssembler: stage '" + sname + "' subcircuit has no .ends line");
+                subcktText.insert(ends + 1, cards);
+            }
+        }
         subckts << subcktText << "\n";
 
         // instance: X<stage> <node per port, in declaration order> <subcktName>
@@ -1640,49 +1781,40 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
 
     double fsw = 0.0;
     bool fswKnown = false;   // set once a pwm stimulus supplies the switching frequency
-    // Every PULSE transition (start time within the period, and the period): used below to keep the
-    // transient's stop time out of a gate edge.
-    std::vector<PulseEdge> pulseEdges;
-    const bool useIcDeck = !sim.value("initialConditions", json::array()).empty();   // .tran … uic (below)
-    for (const auto& st : sim.value("stimulus", json::array())) {
-        const json& wf = st.at("waveform");
-        if (wf.value("type", "") != "pwm") continue;
-        const std::string stage = st.at("stage").get<std::string>();
-        const std::string comp = st.at("component").get<std::string>();
-        const std::string sig = st.at("signal").get<std::string>();   // schema-required on a stimulus
-        auto it = pinPort.find({stage, comp, sig});
-        if (it == pinPort.end())
-            throw std::runtime_error("TasAssembler: stimulus target " + stage + "." + comp +
-                                     "." + sig + " is not exposed on a stage port");
-        const std::string stimNode = node_for_stage_port(stage, it->second);
-        fsw = wf.at("frequency").get<double>();          // schema-required on a pwmWaveform
-        fswKnown = true;
-        const double duty = wf.at("dutyCycle").get<double>();   // schema-required on a pwmWaveform
-        const double period = 1.0 / fsw, ton = duty * period;
-        // A statically-held synchronous switch (e.g. an FSBB leg kept ON in the buck/boost region, or a
-        // gate held OFF) is expressed as dutyCycle 1.0 / 0.0. A PULSE with ton==period glitches at every
-        // period boundary (fall coincident with the next rise), briefly opening the switch; emit a constant
-        // DC gate instead. Fractional duties keep the normal PULSE drive.
-        if (duty >= 1.0) {
-            os << "Vstim_" << stage << "_" << comp << " " << stimNode << " 0 DC 5\n";
-        } else if (duty <= 0.0) {
-            os << "Vstim_" << stage << "_" << comp << " " << stimNode << " 0 DC 0\n";
-        } else {
-            // Optional phase shift (degrees) -> PULSE delay TD = phaseDeg/360 * period. Enables
-            // interleaved / phase-shifted multi-switch drives (push-pull 180 deg, bridges, etc.).
-            const double phaseDeg = wf.value("phase", 0.0);
-            // Under uic a pulse that wraps the period end (phase + duty > 360°) starts one period early
-            // (ngspice takes a negative TD), else the first period lacks its wrapped head: the switch sits
-            // open where it should conduct, and an undamped mode (an FCML boost's flying capacitors, which
-            // start on their periodic orbit) keeps that kick for the whole run. Never without uic: the
-            // operating point is solved at t = 0, and a gate already on there shorts its inductor through
-            // the switch (12 V / 10 mΩ = 1.2 kA in an interleaved boost, 15 kV on Cout at turn-off).
-            double td = (phaseDeg / 360.0) * period;
-            if (useIcDeck && td + ton > period) td -= period;
-            os << "Vstim_" << stage << "_" << comp << " " << stimNode << " 0 PULSE(0 5 "
-               << td << " 1n 1n " << ton << " " << period << ")\n";
-            pulseEdges.push_back({td, period});                          // rising edge
-            pulseEdges.push_back({td + kPulseEdgeTime + ton, period});   // falling edge
+    {
+        const json stimuli = sim.value("stimulus", json::array());
+        for (size_t i = 0; i < stimuli.size(); ++i) {
+            const json& st = stimuli.at(i);
+            const json& wf = st.at("waveform");
+            if (wf.value("type", "") != "pwm") continue;
+            const std::string stage = st.at("stage").get<std::string>();
+            const std::string comp = st.at("component").get<std::string>();
+            const std::string sig = st.at("signal").get<std::string>();   // schema-required on a stimulus
+            fsw = wf.at("frequency").get<double>();          // schema-required on a pwmWaveform
+            fswKnown = true;
+            const PwmDrive& d = pwmDrive.at(i);
+            if (in_stage_reference(d)) {
+                if (!emittedInStage.count(i))   // its stage was not rendered into the deck
+                    throw AssemblerError(AssemblerErrorReason::PinNotExposed, {stage + "." + comp + "." + sig},
+                                         "TasAssembler: stimulus target " + stage + "." + comp + "." + sig +
+                                         " is in no stage rendered into the deck");
+                continue;
+            }
+            auto it = pinPort.find({stage, comp, sig});
+            if (it == pinPort.end())
+                throw AssemblerError(AssemblerErrorReason::PinNotExposed, {stage + "." + comp + "." + sig},
+                                     "TasAssembler: stimulus target " + stage + "." + comp + "." + sig +
+                                     " is not exposed on a stage port");
+            std::string refNode = "0";
+            if (d.kind == "node") {
+                if (!groupKind.count(d.refA))
+                    throw AssemblerError(AssemblerErrorReason::StimulusReferenceNotFound,
+                                         {"simulation.stimulus[" + std::to_string(i) + "].waveform.reference"},
+                                         "TasAssembler: stimulus reference node '" + d.refA + "' names no "
+                                         "inter-stage connection or external port");
+                refNode = group_node(d.refA);
+            }
+            os << pwm_card(stage, comp, node_for_stage_port(stage, it->second), refNode, wf, d);
         }
     }
 

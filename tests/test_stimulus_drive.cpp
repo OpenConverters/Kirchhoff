@@ -1,0 +1,246 @@
+// A pwm stimulus states its drive: onLevel / offLevel (volts) measured from a reference node
+// (TAS pwmWaveform, proposal pwm-stimulus-relative-to-a-pin, approved 2026-12-02). The assembler emits the
+// source from offLevel to onLevel between the gate's node and the reference node, and refuses a drive it
+// cannot place with a typed AssemblerErrorReason.
+#include "TasAssembler.hpp"
+#include "NgspiceRunner.hpp"
+#include "Fidelity.hpp"
+#include <nlohmann/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+#include <regex>
+#include <string>
+
+using json = nlohmann::json;
+using Catch::Approx;
+
+namespace {
+
+json net(const std::string& name, std::vector<std::pair<std::string, std::string>> pins, const std::string& port = "") {
+    json eps = json::array();
+    for (const auto& [c, p] : pins) eps.push_back(json{{"component", c}, {"pin", p}});
+    if (!port.empty()) eps.push_back(json{{"port", port}});
+    return json{{"name", name}, {"endpoints", eps}};
+}
+json comp(const std::string& name, const json& data) { return json{{"name", name}, {"data", data}}; }
+json resistor(double r) {
+    json d;
+    d["resistor"] = json::object();
+    d["inputs"]["designRequirements"]["deviceType"] = "resistor";
+    d["inputs"]["designRequirements"]["resistance"] = json{{"nominal", r}};
+    return d;
+}
+json mosfet(const std::string& channel) {
+    json d;
+    d["semiconductor"]["mosfet"] = json::object();
+    d["inputs"]["designRequirements"] = json{{"channel", channel}, {"deviceType", "mosfet"},
+                                             {"maximumOnResistance", 0.05}, {"ratedContinuousDrainCurrent", 2.0},
+                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"}};
+    return d;
+}
+json isc(const std::string& name, const std::string& kind, const std::string& dir,
+         std::vector<std::pair<std::string, std::string>> eps) {
+    json e = json::array();
+    for (const auto& [s, p] : eps) e.push_back(json{{"stage", s}, {"port", p}});
+    json c{{"name", name}, {"kind", kind}, {"endpoints", e}};
+    if (!dir.empty()) c["direction"] = dir;
+    return c;
+}
+
+// 12 V in, one stage "pwr" (ports VIN, VOUT, GND, plus GATE when the gate is exposed), a 100 ohm load (5 V, 0.25 W).
+json deck_doc(const json& comps, const json& conns, bool gatePort, const json& stimulus) {
+    json tas;
+    json& dr = tas["inputs"]["designRequirements"];
+    dr["efficiency"] = 0.9;
+    dr["inputType"] = "dc";
+    dr["inputVoltage"] = json{{"nominal", 12.0}};
+    dr["outputs"] = json::array({json{{"name", "out"}, {"voltage", json{{"nominal", 5.0}}}, {"regulation", "unregulated"}}});
+    tas["inputs"]["operatingPoints"] = json::array({json{{"name", "op"}, {"inputVoltage", 12.0}, {"ambientTemperature", 25.0},
+                                                         {"outputs", json::array({json{{"name", "out"}, {"power", 0.25}}})}}});
+    json ports = json::array({json{{"name", "VIN"}}, json{{"name", "VOUT"}}, json{{"name", "GND"}}});
+    if (gatePort) ports.push_back(json{{"name", "GATE"}});
+    json stage{{"name", "pwr"}, {"role", "switchingCell"},
+               {"circuit", json{{"name", "pwr-brick"}, {"ports", ports}, {"components", comps}, {"connections", conns}}},
+               {"inputPort", json{{"port", "VIN"}, {"type", "dcBus"}}},
+               {"outputPort", json{{"port", "VOUT"}, {"type", "dcOutput"}}}};
+    tas["topology"]["stages"] = json::array({stage});
+    tas["topology"]["interStageConnections"] = json::array({
+        isc("Vin", "externalPort", "input", {{"pwr", "VIN"}}), isc("Vout", "externalPort", "output", {{"pwr", "VOUT"}}),
+        isc("GND", "externalPort", "bidirectional", {{"pwr", "GND"}})});
+    tas["simulation"]["analyses"] = json::array({json{{"type", "transient"}, {"stopTime", 2e-4}, {"maximumTimeStep", 5e-8}}});
+    tas["simulation"]["stimulus"] = json::array({stimulus});
+    return tas;
+}
+
+json pwm(double on, double off, const json& reference, double duty = 0.5) {
+    return json{{"stage", "pwr"}, {"component", "Q1"}, {"signal", "gate"},
+                {"waveform", json{{"type", "pwm"}, {"frequency", 100e3}, {"dutyCycle", duty},
+                                  {"onLevel", on}, {"offLevel", off}, {"reference", reference}}}};
+}
+
+// Low-side N-channel: VIN -> R2 1 kohm -> VOUT -> Q1 drain, Q1 source on GND, gate on the GATE port.
+json lowside_comps() { return json::array({comp("Q1", mosfet("nChannel")), comp("R2", resistor(1e3))}); }
+json lowside_conns() {
+    return json::array({net("vin", {{"R2", "1"}}, "VIN"), net("vout", {{"R2", "2"}, {"Q1", "drain"}}, "VOUT"),
+                        net("gnd", {{"Q1", "source"}}, "GND"), net("g", {{"Q1", "gate"}}, "GATE")});
+}
+// High-side P-channel, the PMP7207 arrangement: VIN -> R1 0.1 ohm shunt -> Q1 source (net N_Q1_1, no port),
+// Q1 drain on VOUT; the gate net "g" is on no port either.
+json pfet_comps() { return json::array({comp("Q1", mosfet("pChannel")), comp("R1", resistor(0.1))}); }
+json pfet_conns() {
+    return json::array({net("vin", {{"R1", "1"}}, "VIN"), net("N_Q1_1", {{"R1", "2"}, {"Q1", "source"}}),
+                        net("vout", {{"Q1", "drain"}}, "VOUT"), net("g", {{"Q1", "gate"}}), net("gnd", {}, "GND")});
+}
+
+const PEAS::Fidelity kReq(PEAS::Fidelity::Origin::REQUIREMENTS);
+
+std::string deck_of(const json& doc) { return Kirchhoff::tas_to_ngspice(doc, kReq); }
+
+// The text of the "pwr" subcircuit (between its .subckt and .ends lines).
+std::string pwr_subckt(const std::string& deck) {
+    const auto a = deck.find(".subckt pwr ");
+    const auto b = deck.find("\n.ends pwr", a);
+    REQUIRE(a != std::string::npos);
+    REQUIRE(b != std::string::npos);
+    return deck.substr(a, b + 1 - a);   // keeps the newline that ends its last card
+}
+
+Kirchhoff::NgspiceRunResult run(const std::string& deck) {
+    auto r = Kirchhoff::run_ngspice_in_process(deck);
+    INFO(deck << "\nngspice: " << r.error);
+    REQUIRE(r.success);
+    return r;
+}
+double avg(const Kirchhoff::NgspiceRunResult& r, const std::string& v) {
+    const auto x = r.average(v, 1e-4, 2e-4);
+    INFO("vector " << v);
+    REQUIRE(x.has_value());
+    return *x;
+}
+// Time-average of V(a) - V(b) over the last half of the run.
+double avg_diff(const Kirchhoff::NgspiceRunResult& r, const std::string& a, const std::string& b) {
+    return avg(r, a) - avg(r, b);
+}
+
+Kirchhoff::AssemblerError refusal(const json& doc) {
+    try { deck_of(doc); } catch (const Kirchhoff::AssemblerError& e) { return e; }
+    FAIL("expected an AssemblerError");
+    throw std::logic_error("unreachable");
+}
+
+}  // namespace
+
+TEST_CASE("Stimulus drive: a ground reference emits the stated levels from node 0", "[stimulus][drive]") {
+    const std::string deck = deck_of(deck_doc(lowside_comps(), lowside_conns(), true, pwm(5.0, 0.0, json{{"kind", "ground"}})));
+    INFO(deck);
+    // Byte-for-byte the line every builder-made deck carried before the levels became explicit.
+    CHECK(deck.find("\nVstim_pwr_Q1 pwr__GATE 0 PULSE(0 5 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
+    const auto r = run(deck);
+    CHECK(avg(r, "pwr__gate") == Approx(2.5).margin(0.05));
+    // The low-side switch conducts half the time: VOUT averages about half of the 100 ohm / 1 kohm divider's 1.09 V.
+    CHECK(avg(r, "vout") == Approx(0.5 * 12.0 * 100.0 / 1100.0).margin(0.05));
+}
+
+TEST_CASE("Stimulus drive: a bipolar drive emits off -> on (18 / -5 V)", "[stimulus][drive]") {
+    const std::string deck = deck_of(deck_doc(lowside_comps(), lowside_conns(), true, pwm(18.0, -5.0, json{{"kind", "ground"}})));
+    CHECK(deck.find("\nVstim_pwr_Q1 pwr__GATE 0 PULSE(-5 18 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
+    CHECK(avg(run(deck), "pwr__gate") == Approx(6.5).margin(0.05));
+}
+
+TEST_CASE("Stimulus drive: duty 1 / 0 hold the on / off level as DC", "[stimulus][drive]") {
+    CHECK(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, pwm(-8.0, 0.0, json{{"kind", "ground"}}, 1.0)))
+              .find("\nVstim_pwr_Q1 pwr__GATE 0 DC -8\n") != std::string::npos);
+    CHECK(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, pwm(-8.0, 1.5, json{{"kind", "ground"}}, 0.0)))
+              .find("\nVstim_pwr_Q1 pwr__GATE 0 DC 1.5\n") != std::string::npos);
+}
+
+TEST_CASE("Stimulus drive: a top-level node reference is the source's negative terminal", "[stimulus][drive]") {
+    const std::string deck = deck_of(deck_doc(lowside_comps(), lowside_conns(), true,
+                                              pwm(-8.0, 0.0, json{{"kind", "node"}, {"node", "Vin"}})));
+    INFO(deck);
+    CHECK(deck.find("\nVstim_pwr_Q1 pwr__GATE Vin PULSE(0 -8 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
+    // 12 V + (0 / -8 V at D = 0.5) -> 8 V average.
+    CHECK(avg_diff(run(deck), "pwr__gate", "vin") == Approx(-4.0).margin(0.05));
+}
+
+TEST_CASE("Stimulus drive: a componentPin reference is emitted inside the stage, between the two nets",
+          "[stimulus][drive][pchannel]") {
+    const json doc = deck_doc(pfet_comps(), pfet_conns(), false,
+                              pwm(-8.0, 0.0, json{{"kind", "componentPin"}, {"component", "Q1"}, {"pin", "source"}}));
+    const std::string deck = deck_of(doc);
+    INFO(deck);
+    // Neither the gate net nor Q1's source net is a stage port: the source lives in the subcircuit.
+    CHECK(pwr_subckt(deck).find("\nVstim_pwr_Q1 g N_Q1_1 PULSE(0 -8 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
+    CHECK(deck.find("\nVstim_pwr_Q1", deck.find("\n.ends pwr")) == std::string::npos);   // and only there
+    const auto r = run(deck);
+    // V_GS of the P-FET: 0 V off, -8 V on, D = 0.5 -> -4 V average, with the source riding at ~12 V.
+    CHECK(avg_diff(r, "xpwr.g", "xpwr.n_q1_1") == Approx(-4.0).margin(0.05));
+}
+
+TEST_CASE("Stimulus drive: a '<stage>.<net>' node reference is emitted inside that stage", "[stimulus][drive]") {
+    const std::string deck = deck_of(deck_doc(pfet_comps(), pfet_conns(), false,
+                                              pwm(-8.0, 0.0, json{{"kind", "node"}, {"node", "pwr.N_Q1_1"}})));
+    INFO(deck);
+    CHECK(pwr_subckt(deck).find("\nVstim_pwr_Q1 g N_Q1_1 PULSE(0 -8 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
+    // A net exposed on a port is named by the port inside the subcircuit.
+    const std::string onPort = deck_of(deck_doc(pfet_comps(), pfet_conns(), false,
+                                                pwm(-8.0, 0.0, json{{"kind", "node"}, {"node", "pwr.vin"}})));
+    CHECK(pwr_subckt(onPort).find("\nVstim_pwr_Q1 g VIN PULSE(0 -8 ") != std::string::npos);
+}
+
+TEST_CASE("Stimulus drive: a P-channel FET driven -8 V from its source switches", "[stimulus][drive][pchannel][switching]") {
+    // PMP7207's arrangement. On (V_GS = -8 V) Q1 connects VIN to the 100 ohm load: VOUT ~ 12 V; off: VOUT ~ 0 V.
+    // At D = 0.5 VOUT must average about 6 V; a switch that never opens would hold it at ~12 V.
+    const std::string deck = deck_of(deck_doc(pfet_comps(), pfet_conns(), false,
+                                              pwm(-8.0, 0.0, json{{"kind", "componentPin"}, {"component", "Q1"}, {"pin", "source"}})));
+    INFO(deck);
+    const auto r = run(deck);
+    const double vout = avg(r, "vout");
+    INFO("Vout average = " << vout);
+    CHECK(vout == Approx(6.0).margin(0.5));
+}
+
+TEST_CASE("Stimulus drive: typed refusals", "[stimulus][drive][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    const json ground{{"kind", "ground"}};
+    SECTION("a missing level or reference is MissingField naming it") {
+        for (const char* f : {"onLevel", "offLevel", "reference"}) {
+            json s = pwm(5.0, 0.0, ground);
+            s["waveform"].erase(f);
+            const auto e = refusal(deck_doc(lowside_comps(), lowside_conns(), true, s));
+            CHECK(e.reason() == R::MissingField);
+            CHECK(e.fields() == std::vector<std::string>{std::string("simulation.stimulus[0].waveform.") + f});
+        }
+    }
+    SECTION("onLevel == offLevel is InvalidStimulus") {
+        CHECK(refusal(deck_doc(lowside_comps(), lowside_conns(), true, pwm(5.0, 5.0, ground))).reason() == R::InvalidStimulus);
+    }
+    SECTION("an unknown reference kind is UnsupportedStimulus") {
+        CHECK(refusal(deck_doc(lowside_comps(), lowside_conns(), true, pwm(5.0, 0.0, json{{"kind", "supply"}})))
+                  .reason() == R::UnsupportedStimulus);
+    }
+    SECTION("a '<stage>.<net>' of another stage is UnsupportedStimulus") {
+        CHECK(refusal(deck_doc(pfet_comps(), pfet_conns(), false, pwm(-8.0, 0.0, json{{"kind", "node"}, {"node", "ctl.x"}})))
+                  .reason() == R::UnsupportedStimulus);
+    }
+    SECTION("a componentPin no connection wires is StimulusReferenceNotFound") {
+        const auto e = refusal(deck_doc(pfet_comps(), pfet_conns(), false,
+                                        pwm(-8.0, 0.0, json{{"kind", "componentPin"}, {"component", "Q1"}, {"pin", "S"}})));
+        CHECK(e.reason() == R::StimulusReferenceNotFound);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[0].waveform.reference"});
+        CHECK(refusal(deck_doc(pfet_comps(), pfet_conns(), false,
+                               pwm(-8.0, 0.0, json{{"kind", "componentPin"}, {"component", "Q9"}, {"pin", "source"}})))
+                  .reason() == R::StimulusReferenceNotFound);
+    }
+    SECTION("a node naming nothing is StimulusReferenceNotFound") {
+        CHECK(refusal(deck_doc(lowside_comps(), lowside_conns(), true, pwm(-8.0, 0.0, json{{"kind", "node"}, {"node", "nowhere"}})))
+                  .reason() == R::StimulusReferenceNotFound);
+        CHECK(refusal(deck_doc(pfet_comps(), pfet_conns(), false, pwm(-8.0, 0.0, json{{"kind", "node"}, {"node", "pwr.nowhere"}})))
+                  .reason() == R::StimulusReferenceNotFound);
+    }
+    SECTION("a top-level reference with the gate on no stage port is PinNotExposed") {
+        const auto e = refusal(deck_doc(pfet_comps(), pfet_conns(), false, pwm(-8.0, 0.0, ground)));
+        CHECK(e.reason() == R::PinNotExposed);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.Q1.gate"});
+    }
+}

@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -419,7 +420,7 @@ json build_fcml_tas(const FcmlCell& c) {
         const std::string mainSw = (c.boost ? "QL" : "QH") + std::to_string(k), compSw = (c.boost ? "QH" : "QL") + std::to_string(k);
         auto stim = [&](const std::string& sw, double duty, double phase) {
             json st; st["stage"] = "switchingCell"; st["component"] = sw; st["signal"] = "gate";
-            st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = fs;
+            st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fs;
             st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = std::fmod(phase, 360.0); return st; };
         tas["simulation"]["stimulus"].push_back(stim(mainSw, Dk, phi));
         tas["simulation"]["stimulus"].push_back(stim(compSw, 1.0 - Dk - 2.0 * dt, phi + (Dk + dt) * 360.0));

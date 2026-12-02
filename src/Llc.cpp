@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -869,7 +870,7 @@ json build_llc_tas(const LlcDesign& d) {
         // Vout = k_bridge·Vin/n = spec (MKF's off-resonance rectifier-test config ran at the requirement fsw
         // and floated ~12% high; KH delivers spec by operating at resonance — an intended improvement). With
         // config.driveAtSwitchingFrequency, fr = switchingFrequency, producing above/below-resonance points.
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = fr;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fr;
         st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q2", 180.0)});

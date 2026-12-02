@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <vector>
 #include <stdexcept>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -456,7 +457,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     // leg-to-leg phase phi sets the effective duty (power transfer); both legs run at ~50% duty.
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "psfbCell"; st["component"] = sw; st["signal"] = "gate";
-        st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = json::array({

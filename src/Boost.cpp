@@ -10,6 +10,7 @@
 #include <vector>
 #include <stdexcept>
 #include <string>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -330,7 +331,7 @@ json build_boost_tas(const BoostDesign& d) {
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.004); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 5e-8);
     tas["simulation"]["analyses"] = json::array({an});
     json st; st["stage"] = "switchingCell"; st["component"] = "Q1"; st["signal"] = "gate";
-    st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = d.switchingFrequency;
+    st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
     st["waveform"]["dutyCycle"] = d.dutyCycle;
     tas["simulation"]["stimulus"] = json::array({st});
     if (d.synchronousRectifier) {
@@ -340,7 +341,7 @@ json build_boost_tas(const BoostDesign& d) {
         // (the deck models the switch as a gate-to-ground VC-switch, so the floating source is transparent).
         const double dt = d.deadFraction;
         json st2; st2["stage"] = "switchingCell"; st2["component"] = "Q2"; st2["signal"] = "gate";
-        st2["waveform"]["type"] = "pwm"; st2["waveform"]["frequency"] = d.switchingFrequency;
+        st2["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st2["waveform"]); st2["waveform"]["frequency"] = d.switchingFrequency;
         st2["waveform"]["dutyCycle"] = std::max(0.0, (1.0 - d.dutyCycle) - 2.0 * dt);
         st2["waveform"]["phase"] = (d.dutyCycle + dt) * 360.0;
         tas["simulation"]["stimulus"].push_back(st2);

@@ -47,16 +47,26 @@ enum class AssemblerErrorReason {
     NoReferencePeriod,           // no pwm stimulus, no line frequency and not exactly one rendered controller
                                  // frequency; fields() names the controllers left out of the deck ("stage.ref")
     PinNotExposed,               // a brick wires a component pin its lowered leaf does not have (e.g. a catalogue
-                                 // controller's SS / drive pins, which no lowering models); fields() = {"stage.ref.pin"}
+                                 // controller's SS / drive pins, which no lowering models); fields() = {"stage.ref.pin"}.
+                                 // Also: a pwm stimulus's gate is reachable by no node the source can use: a top-level
+                                 // (ground / node) reference with the gate on no stage port, or a gate pin no
+                                 // connection of its stage wires; fields() = {"stage.component.signal"}
     CurrentSenseShuntNotOnPowerInput, // a shunt on the current-sense path ends neither on the controller's ground (low
                                  // side) nor on a power-stage input port (high side: the converter's input rail, a
                                  // powerStage's inputPort as joined by interStageConnections); fields() = {"stage.ref.pin"
                                  // of the sense pin, "stage.shunt"}  (Alf 2026-12-02)
-    ErrorAmplifierOutputUnclamped // the circuit closes a SWITCHING loop through a part's internal error amplifier (its
+    ErrorAmplifierOutputUnclamped, // the circuit closes a SWITCHING loop through a part's internal error amplifier (its
                                  // gate output reaches a semiconductor), and the record prints no COMP output levels to
                                  // clamp it to (the CTAS schema has no such field): the loop would run unclamped.
                                  // fields() = {"stage.ref.<COMP pin>", "manufacturerInfo.datasheetInfo.electrical.
                                  // errorAmplifier"}  (Alf 2026-12-02)
+    // A pwm stimulus states its drive (TAS pwmWaveform onLevel / offLevel / reference); PinNotExposed above also
+    // covers an unreachable stimulus gate:
+    StimulusReferenceNotFound,   // reference names a component pin, "<stage>.<net>" or node that does not exist;
+                                 // fields() = {"simulation.stimulus[i].waveform.reference"}
+    InvalidStimulus,             // onLevel == offLevel: not a drive; fields() names both
+    UnsupportedStimulus          // a stimulus form the emitter does not lower (an unknown reference kind, a
+                                 // "<stage>.<net>" reference in another stage than the stimulus's own)
 };
 
 class AssemblerError : public std::runtime_error {

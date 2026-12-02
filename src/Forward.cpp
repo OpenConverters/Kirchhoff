@@ -6,6 +6,7 @@
 #include "DutyPin.hpp"
 #include <cmath>
 #include <vector>
+#include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
 using nlohmann::json;
@@ -380,7 +381,7 @@ json build_forward_tas(const ForwardDesign& d) {
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.004); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 5e-8);
     tas["simulation"]["analyses"] = json::array({an});
     json st; st["stage"] = "forwardCell"; st["component"] = "Q1"; st["signal"] = "gate";
-    st["waveform"]["type"] = "pwm"; st["waveform"]["frequency"] = fsw;
+    st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fsw;
     st["waveform"]["dutyCycle"] = d.dutyCycle;
     tas["simulation"]["stimulus"] = json::array({st});
     req::finalize_control_seeds(tas, Topology::SINGLE_SWITCH_FORWARD_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
