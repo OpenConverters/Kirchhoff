@@ -601,6 +601,10 @@ json build_cllc_tas(const CllcDesign& d) {
     } else {
         cell["connections"].push_back(conn("g3_net", {pin("Qa", "gate"), pin("Qd", "gate"), prt("g3")}));
         cell["connections"].push_back(conn("g4_net", {pin("Qb", "gate"), pin("Qc", "gate"), prt("g4")}));
+        // srControl's gate signals are measured from ground (the secondary return sgnd); Qa and Qc have floating
+        // sources (node_c, node_d), so each takes its signal through an ideal isolated gate driver (Alf 2026-12-03).
+        insert_ideal_isolated_gate_driver(cell, "Qa", "sgnd_net");
+        insert_ideal_isolated_gate_driver(cell, "Qc", "sgnd_net");
     }
     // Integrated resonant inductors (MAS cllcResonant.integratedResonantInductor1/2) are realised as T1's
     // leakage (requirement set on T1 above): fold the discrete equivalents out of the cell.

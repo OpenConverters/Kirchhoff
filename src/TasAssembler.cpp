@@ -22,6 +22,7 @@
 #include <cmath>
 #include <optional>
 #include <tuple>
+#include <regex>
 
 namespace Kirchhoff {
 
@@ -178,6 +179,43 @@ json protection_to_leaf(const json& data, const PEAS::Fidelity& f, const std::st
 // the deck's tolerance and the width it implies cannot drift apart.
 constexpr double kDeckVoltageTolerance = 1e-6;
 
+// PEAS behavioral 'controlled' source (an ideal dependent source: a builder's ideal isolated gate driver) -> a
+// one-atom CIAS leaf carrying the component's own behavioral block; the CIAS circuit converter realises it (a native
+// E/G for a linear expression, a B-source otherwise). PEAS-native, so there is no family library: the leaf is the
+// whole lowering. Its pins are the ones the block names: the two 'across' pins and every pin an expression
+// v(p,q) / i(p,q) reads. The other behavioral natures have no lowering here and throw.
+json behavioral_to_leaf(const json& data, const std::string& ref) {
+    const json& b = data.at("behavioral");
+    const std::string nature = b.at("nature").get<std::string>();
+    if (nature != "controlled")
+        throw AssemblerError(AssemblerErrorReason::UnsupportedFamily, {"behavioral.nature"},
+                             "TasAssembler: behavioral component '" + ref + "' has nature '" + nature +
+                             "'; only 'controlled' is lowered");
+    const json& out = b.at("output");
+    std::vector<std::string> pins;
+    auto add = [&](const std::string& p) { if (std::find(pins.begin(), pins.end(), p) == pins.end()) pins.push_back(p); };
+    for (const auto& a : out.at("across")) add(a.get<std::string>());
+    const std::string expr = out.at("expression").get<std::string>();
+    static const std::regex twoArg(R"(\b[vi]\s*\(\s*(\w+)\s*,\s*(\w+)\s*\))", std::regex::icase);
+    for (auto it = std::sregex_iterator(expr.begin(), expr.end(), twoArg); it != std::sregex_iterator(); ++it) {
+        add((*it)[1].str()); add((*it)[2].str());
+    }
+    json atom;
+    atom["behavioral"] = b;
+    atom["inputs"] = data.at("inputs");
+    json leaf;
+    leaf["name"] = "behavioral";
+    leaf["ports"] = json::array();
+    leaf["components"] = json::array({json{{"name", "B"}, {"data", atom}}});
+    leaf["connections"] = json::array();
+    for (const auto& p : pins) {
+        leaf["ports"].push_back(json{{"name", p}});
+        leaf["connections"].push_back(json{{"name", p}, {"endpoints", json::array({
+            json{{"component", "B"}, {"pin", p}}, json{{"port", p}} })}});
+    }
+    return leaf;
+}
+
 // What a family lowering needs from the circuit around the component, beyond its own data.
 struct LeafContext {
     std::string ref;                            // the component's name in its brick
@@ -210,9 +248,10 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
         return CTAS::ctas_to_cias(data, f, "controller", c);
     }
     if (data.contains("timeBase"))      return timebase_to_leaf(data);       // TDAS time base
+    if (data.contains("behavioral"))    return behavioral_to_leaf(data, ctx.ref);  // PEAS-native behavioral
     throw std::runtime_error("TasAssembler: component data has no PEAS discriminator "
                              "(resistor/varistor/thermistor/protection/capacitor/semiconductor/magnetic/analog/"
-                             "controller/timeBase)");
+                             "controller/timeBase/behavioral)");
 }
 
 double op_input_voltage(const json& inputs) {

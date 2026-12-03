@@ -5,6 +5,7 @@
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
 #include "CurrentSenseFilter.hpp"
+#include "IdealGateDrive.hpp"
 #include <cmath>
 #include <vector>
 #include <string>
@@ -256,6 +257,13 @@ json build_vienna_tas(const ViennaDesign& d) {
     ports.push_back(port("nla")); ports.push_back(port("nlb")); ports.push_back(port("nlc"));
     ports.push_back(port("ga")); ports.push_back(port("gb")); ports.push_back(port("gc"));
     pcell["ports"] = ports; pcell["components"] = comps; pcell["connections"] = conns;
+    // The control stage's gate signals g<p> are measured from ground (the midpoint, net mid); both switches of each
+    // common-source pair have the floating source cs<p>, so each takes its signal through an ideal isolated gate
+    // driver (Alf 2026-12-03).
+    for (const char* p : ph) {
+        insert_ideal_isolated_gate_driver(pcell, std::string("SW") + p, "mid");
+        insert_ideal_isolated_gate_driver(pcell, std::string("SQ") + p, "mid");
+    }
 
     // ──────────── CONTROL stage (swappable): per-phase current shaping + outer VOLTAGE loop ────────────
     // INNER per-phase current loop: gate the switch on V(phase)·(g·V(phase) − iL·Rsense) > 0 — same sign as

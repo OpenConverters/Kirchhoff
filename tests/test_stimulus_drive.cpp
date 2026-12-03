@@ -13,10 +13,13 @@
 #include "Acf.hpp"
 #include "Llc.hpp"
 #include "Src.hpp"
+#include "Vienna.hpp"
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 #include <regex>
+#include <array>
+#include <vector>
 #include <string>
 
 using json = nlohmann::json;
@@ -400,4 +403,56 @@ TEST_CASE("Stimulus drive: every stimulus-driven builder switch has its own gate
     check("clllc reverse", Kirchhoff::build_clllc_tas(Kirchhoff::design_clllc(resonant_inputs("reverse"))), 8);
     check("llc full bridge", Kirchhoff::build_llc_tas(Kirchhoff::design_llc(full_bridge_inputs())), 4);
     check("src full bridge", Kirchhoff::build_src_tas(Kirchhoff::design_src(full_bridge_inputs())), 4);
+}
+
+// A floating-source switch whose gate signal comes from a CONTROL STAGE (ground-referenced) takes it through an
+// explicit ideal isolated gate driver: a PEAS behavioral 'controlled' unity-gain VCVS, emitted as a native E
+// between the switch's gate and source, controlled by the control signal and its ground (Alf 2026-12-03).
+TEST_CASE("Stimulus drive: a control-stage-driven floating-source switch has an ideal isolated gate driver",
+          "[stimulus][drive][builders][isolated-driver]") {
+    auto check = [](const char* label, const json& tas, const std::string& stage,
+                    const std::vector<std::array<std::string, 4>>& expect /* switch, source net, ctl net, ref net */) {
+        INFO(label);
+        const json* brick = nullptr;
+        for (const auto& s : tas.at("topology").at("stages")) if (s.at("name") == stage) brick = &s.at("circuit");
+        REQUIRE(brick != nullptr);
+        size_t drivers = 0;
+        for (const auto& c : brick->at("components"))
+            if (c.at("data").is_object() && c.at("data").contains("behavioral")) ++drivers;
+        CHECK(drivers == expect.size());
+        const std::string deck = deck_of(tas);
+        for (const auto& [sw, src, ctl, ref] : expect) {
+            INFO(sw);
+            bool found = false;
+            for (const auto& c : brick->at("components"))
+                if (c.at("name") == "GD" + sw) {
+                    found = true;
+                    CHECK(c.at("data").at("behavioral").at("nature") == "controlled");
+                    CHECK(c.at("data").at("behavioral").at("output").at("expression") == "(1)*v(in,inReference)");
+                }
+            CHECK(found);
+            CHECK(deck.find("EGD" + sw + " gate_" + sw + " " + src + " " + ctl + " " + ref + " 1") != std::string::npos);
+        }
+    };
+    check("cllc forward", Kirchhoff::build_cllc_tas(Kirchhoff::design_cllc(resonant_inputs("forward"))), "cllcCell",
+          {{"Qa", "senseM", "g3", "sgnd"}, {"Qc", "node_d", "g4", "sgnd"}});
+    check("clllc forward", Kirchhoff::build_clllc_tas(Kirchhoff::design_clllc(resonant_inputs("forward"))), "clllcPower",
+          {{"QE", "senseM", "g3", "sgnd"}, {"QG", "node_d", "g4", "sgnd"}});
+    // Reverse, the secondary bridge is stimulus-driven: no driver.
+    check("cllc reverse", Kirchhoff::build_cllc_tas(Kirchhoff::design_cllc(resonant_inputs("reverse"))), "cllcCell", {});
+    // Vienna: each phase's common-source pair (SW<p>, SQ<p>) floats on cs<p>; the control's g<p> is measured from
+    // the midpoint (net mid, on the brick's gnd port, which names it in the deck).
+    json vi;
+    vi["designRequirements"]["efficiency"] = 1.0;
+    vi["designRequirements"]["inputType"] = "acThreePhase";
+    vi["designRequirements"]["inputVoltage"]["nominal"] = 230.0;
+    vi["designRequirements"]["lineFrequency"]["nominal"] = 50.0;
+    vi["designRequirements"]["switchingFrequency"]["nominal"] = 20e3;
+    { json o; o["name"] = "out"; o["voltage"]["nominal"] = 800.0; vi["designRequirements"]["outputs"] = json::array({o}); }
+    { json op; op["inputVoltage"] = 230.0; json o; o["power"] = 5000.0; op["outputs"] = json::array({o});
+      vi["operatingPoints"] = json::array({op}); }
+    check("vienna", Kirchhoff::build_vienna_tas(Kirchhoff::design_vienna(vi)), "viennaPower",
+          {{"SWa", "csa", "ga", "gnd"}, {"SQa", "csa", "ga", "gnd"},
+           {"SWb", "csb", "gb", "gnd"}, {"SQb", "csb", "gb", "gnd"},
+           {"SWc", "csc", "gc", "gnd"}, {"SQc", "csc", "gc", "gnd"}});
 }
