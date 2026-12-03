@@ -5,6 +5,7 @@
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
 #include "CurrentSenseFilter.hpp"
+#include "IdealGateDrive.hpp"
 #include <cmath>
 #include <optional>
 #include <vector>
@@ -691,6 +692,9 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
         conn("acNeutral", {pin("Da","anode"), pin("Db","cathode"), pin("Rref","1"), prt("acNeutral")}),
         conn("gHi_net", {pin("Q1","gate"), prt("gHi")}),
         conn("gLo_net", {pin("Q2","gate"), prt("gLo")})});
+    // The control stage's gHi is measured from ground (gnd_net); the high-side Q1 has its source on swNode, so it
+    // takes that signal through an ideal isolated gate driver (Alf 2026-12-03). Q2's source is ground: driven directly.
+    insert_ideal_isolated_gate_driver(pcell, "Q1", "gnd_net");
 
     // ──────────────── CONTROL stage: bipolar current loop + polarity steering + boost voltage loop ───────
     // Voltage loop (IDENTICAL to the bridged boost): a designed PI produces gv from the bus error.

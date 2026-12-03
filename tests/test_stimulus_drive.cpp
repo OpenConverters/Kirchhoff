@@ -14,6 +14,7 @@
 #include "Llc.hpp"
 #include "Src.hpp"
 #include "Vienna.hpp"
+#include "Pfc.hpp"
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -455,4 +456,18 @@ TEST_CASE("Stimulus drive: a control-stage-driven floating-source switch has an 
           {{"SWa", "csa", "ga", "gnd"}, {"SQa", "csa", "ga", "gnd"},
            {"SWb", "csb", "gb", "gnd"}, {"SQb", "csb", "gb", "gnd"},
            {"SWc", "csc", "gc", "gnd"}, {"SQc", "csc", "gc", "gnd"}});
+    // Totem-pole PFC: the high-side Q1 floats on swNode and takes the control's gHi (measured from ground) through a
+    // driver; the low-side Q2 (source on ground) is driven directly.
+    json tp;
+    tp["designRequirements"]["efficiency"] = 1.0;
+    tp["designRequirements"]["inputType"] = "acSinglePhase";
+    tp["designRequirements"]["inputVoltage"]["nominal"] = 120.0;
+    tp["designRequirements"]["lineFrequency"]["nominal"] = 400.0;
+    tp["designRequirements"]["switchingFrequency"]["nominal"] = 20e3;
+    { json o; o["name"] = "out"; o["voltage"]["nominal"] = 400.0; tp["designRequirements"]["outputs"] = json::array({o}); }
+    { json op; op["inputVoltage"] = 120.0; json o; o["power"] = 300.0; op["outputs"] = json::array({o});
+      tp["operatingPoints"] = json::array({op}); }
+    tp["config"]["topologyVariant"] = "totemPole";
+    check("totem-pole pfc", Kirchhoff::build_pfc_tas(Kirchhoff::design_pfc(tp)), "pfcPower",
+          {{"Q1", "swNode", "gHi", "gnd"}});
 }
