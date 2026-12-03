@@ -306,7 +306,11 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     conns.push_back(conn("gnd_net", gndEps));
     sgndEps.push_back(prt("sgnd"));
     conns.push_back(conn("sgnd_net", sgndEps));
-    conns.push_back(conn("gate_net", {pin("Q1", "gate"), pin("Q2", "gate"), prt("gate")}));
+    // Q1 and Q2 switch together but have different sources (Q1 on sw1_out, Q2 on gnd); a switch is controlled by
+    // its gate-to-source voltage, so each has its OWN gate net and port, driven by its own pwm stimulus (below).
+    conns.push_back(conn("gate_net", {pin("Q1", "gate"), prt("gate")}));
+    cports.push_back(port("gate_Q2"));
+    conns.push_back(conn("gate_Q2_net", {pin("Q2", "gate"), prt("gate_Q2")}));
 
     json cell; cell["name"] = "two-switch-forward-cell";
     cell["ports"] = cports;
@@ -358,10 +362,13 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
 
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.004); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 5e-8);
     tas["simulation"]["analyses"] = json::array({an});
-    json st; st["stage"] = "forwardCell"; st["component"] = "Q1"; st["signal"] = "gate";
-    st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-    st["waveform"]["dutyCycle"] = d.dutyCycle;
-    tas["simulation"]["stimulus"] = json::array({st});
+    // One stimulus per switch: Q2 repeats Q1's timing, same levels, referenced to its own source.
+    auto stim = [&](const char* sw) {
+        json st; st["stage"] = "forwardCell"; st["component"] = sw; st["signal"] = "gate";
+        st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
+        st["waveform"]["dutyCycle"] = d.dutyCycle;
+        return st; };
+    tas["simulation"]["stimulus"] = json::array({stim("Q1"), stim("Q2")});
     // Precharge the output rail(s) to their design voltage. From 0 V the deck spent its whole simulated
     // window in start-up (output capacitors charging through the inductors), and the extracted operating
     // point carried several times the design currents; the extractor now also verifies steady state.

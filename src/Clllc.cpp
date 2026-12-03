@@ -472,7 +472,7 @@ json build_clllc_tas(const ClllcDesign& d) {
         comp("Cout", capBrick(d.outputCapacitance, d.outputVoltage * 2)),
         comp("Rsns", secSnubR()), comp("Csns", secSnubC())});
     pcell["connections"] = json::array({
-        // Primary full bridge. (Q1,Q4) on g1, (Q2,Q3) on g2 -> ±Vin.
+        // Primary full bridge. (Q1,Q4) and (Q2,Q3) switch together -> ±Vin.
         conn("vin_net",  {pin("Q1","drain"), pin("Q3","drain"), pin("DS1","cathode"), pin("DS3","cathode"), prt("vin")}),
         conn("node_a",   {pin("Q1","source"), pin("Q2","drain"), pin("DS1","anode"), pin("DS2","cathode"), pin("Cr1","1")}),
         conn("node_b",   {pin("Q3","source"), pin("Q4","drain"), pin("DS3","anode"), pin("DS4","cathode"), pin("T1","primary_end")}),
@@ -497,14 +497,30 @@ json build_clllc_tas(const ClllcDesign& d) {
                           prt("gnd")}),
         conn("sgnd_net", {pin("QF","source"), pin("QH","source"), pin("DSF","anode"), pin("DSH","anode"),
                           pin("Cout","2"), prt("sgnd")}),
-        // Gates: each bridge has its OWN two gate nets (ABT #1525). Primary diagonals (Q1,Q4) on g1 / (Q2,Q3) on
-        // g2; secondary diagonals (QE,QH) on g3 / (QF,QG) on g4. The SOURCE-side bridge is driven by the stimulus;
-        // forward, the secondary is the current-sensed SR (srControl below drives g3/g4); reverse, the primary's
-        // gates are held off and DS1..DS4 rectify — see the stimulus below.
-        conn("g1_net", {pin("Q1","gate"), pin("Q4","gate"), prt("g1")}),
-        conn("g2_net", {pin("Q2","gate"), pin("Q3","gate"), prt("g2")}),
-        conn("g3_net", {pin("QE","gate"), pin("QH","gate"), prt("g3")}),
-        conn("g4_net", {pin("QF","gate"), pin("QG","gate"), prt("g4")})});
+        // Gates: each bridge has its OWN gate nets (ABT #1525). Primary diagonals (Q1,Q4) / (Q2,Q3), secondary
+        // diagonals (QE,QH) / (QF,QG). The SOURCE-side bridge is driven by the stimulus; forward, the secondary is
+        // the current-sensed SR (srControl below drives g3/g4); reverse, the primary's gates are held off and
+        // DS1..DS4 rectify — see the stimulus below.
+        conn("g1_net", {pin("Q1","gate"), prt("g1")}),
+        conn("g2_net", {pin("Q2","gate"), prt("g2")})});
+    // A switch is controlled by its gate-to-source voltage, and a diagonal pair has two different sources (Q1 on
+    // node_a, Q4 on gnd; QE on node_c, QH on sgnd), so one drive cannot serve both: every stimulus-driven switch
+    // has its OWN gate net and port (gate_<switch>), driven by its own pwm stimulus (below). Forward, the
+    // secondary diagonals stay on g3/g4, the nets srControl drives; reverse, the secondary bridge is the driven
+    // one and is split the same way.
+    auto ownGate = [&](const char* sw) {
+        const std::string gp = std::string("gate_") + sw;
+        pcell["ports"].push_back(port(gp.c_str()));
+        pcell["connections"].push_back(conn((gp + "_net").c_str(), {pin(sw, "gate"), prt(gp.c_str())})); };
+    ownGate("Q4"); ownGate("Q3");
+    if (d.reverse) {
+        pcell["connections"].push_back(conn("g3_net", {pin("QE","gate"), prt("g3")}));
+        pcell["connections"].push_back(conn("g4_net", {pin("QF","gate"), prt("g4")}));
+        ownGate("QH"); ownGate("QG");
+    } else {
+        pcell["connections"].push_back(conn("g3_net", {pin("QE","gate"), pin("QH","gate"), prt("g3")}));
+        pcell["connections"].push_back(conn("g4_net", {pin("QF","gate"), pin("QG","gate"), prt("g4")}));
+    }
     // MAS clllcResonant.integratedResonantInductors: Lr1/Lr2 realised as T1's leakage (requirement set on T1
     // above) — fold the discrete equivalents out of the cell.
     if (cfg::get_bool(d.config, "integratedResonantInductors", false)) {
@@ -591,6 +607,8 @@ json build_clllc_tas(const ClllcDesign& d) {
     // Reverse: the secondary bridge is driven, g3 (QE,QH) phase 0 / g4 (QF,QG) phase 180, and the primary (HV) bridge
     // rectifies through its body diodes (its gates held off: dutyCycle 0 is a DC 0 V gate). The deck has no
     // primary-side current sense for an SR there; one diode drop on the HV rail is a small fraction of it.
+    // ONE stimulus per switch: the second switch of each diagonal (Q4 with Q1, Q3 with Q2; reverse, QH with QE,
+    // QG with QF) repeats its partner's timing on its own gate net, referenced to its own source.
     auto stim = [&](const char* sw, double phaseDeg, double duty) {
         json st; st["stage"] = "clllcPower"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.operatingFrequency;
@@ -598,8 +616,10 @@ json build_clllc_tas(const ClllcDesign& d) {
         return st; };
     tas["simulation"]["stimulus"] = d.reverse
         ? json::array({stim("QE", 0.0, d.switchDuty), stim("QF", 180.0, d.switchDuty),
-                       stim("Q1", 0.0, 0.0), stim("Q2", 0.0, 0.0)})
-        : json::array({stim("Q1", 0.0, d.switchDuty), stim("Q2", 180.0, d.switchDuty)});
+                       stim("QH", 0.0, d.switchDuty), stim("QG", 180.0, d.switchDuty),
+                       stim("Q1", 0.0, 0.0), stim("Q2", 0.0, 0.0), stim("Q4", 0.0, 0.0), stim("Q3", 0.0, 0.0)})
+        : json::array({stim("Q1", 0.0, d.switchDuty), stim("Q2", 180.0, d.switchDuty),
+                       stim("Q4", 0.0, d.switchDuty), stim("Q3", 180.0, d.switchDuty)});
     // Precharge the DELIVERED bus so the SR has a rail to rectify into from the first cycle; forward precharges Vout, reverse Vin (ABT #85).
     { json ic; ic["node"] = d.reverse ? "Vin" : "Vout"; ic["voltage"] = deliverV;
       tas["simulation"]["initialConditions"] = json::array({ic}); }

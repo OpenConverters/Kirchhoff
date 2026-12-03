@@ -552,7 +552,7 @@ json build_cllc_tas(const CllcDesign& d) {
         comp("DSc", diode(req::body_diode(ratedVdsSec, IsecPk))), comp("DSd", diode(req::body_diode(ratedVdsSec, IsecPk))),
         comp("Cout", cout)});
     cell["connections"] = json::array({
-        // ── Primary full bridge. Diagonal pairs (Q1,Q4) on g1, (Q2,Q3) on g2 -> vab=±Vin.
+        // ── Primary full bridge. Diagonal pairs (Q1,Q4) and (Q2,Q3) switch together -> vab=±Vin.
         conn("vin_net",  {pin("Q1", "drain"), pin("Q3", "drain"),
                           pin("DS1", "cathode"), pin("DS3", "cathode"), prt("vin")}),
         conn("node_a",   {pin("Q1", "source"), pin("Q2", "drain"),
@@ -570,8 +570,8 @@ json build_cllc_tas(const CllcDesign& d) {
                           pin("DSa", "anode"), pin("DSb", "cathode"), prt("senseM")}),
         conn("node_d",   {pin("T1", "secondary1_end"), pin("Qc", "source"), pin("Qd", "drain"),
                           pin("DSc", "anode"), pin("DSd", "cathode")}),
-        // ── Secondary active bridge. Diagonal pairs (Qa,Qd) on g3, (Qb,Qc) on g4 — its OWN gate nets, not
-        // the primary's (ABT #1525). Forward, srControl gates them on the sign of the secondary tank current
+        // ── Secondary active bridge. Diagonal pairs (Qa,Qd) and (Qb,Qc) — their OWN gate nets, not the
+        // primary's (ABT #1525). Forward, srControl gates them on the sign of the secondary tank current
         // (synchronous rectifier); the body diodes DSa..DSd carry the dead time around each current zero.
         conn("vout_net", {pin("Qa", "drain"), pin("Qc", "drain"),
                           pin("DSa", "cathode"), pin("DSc", "cathode"), pin("Cout", "1"), prt("vout")}),
@@ -582,10 +582,26 @@ json build_cllc_tas(const CllcDesign& d) {
                           pin("DS2", "anode"), pin("DS4", "anode"), prt("gnd")}),
         conn("sgnd_net", {pin("Qb", "source"), pin("Qd", "source"),
                           pin("DSb", "anode"), pin("DSd", "anode"), pin("Cout", "2"), prt("sgnd")}),
-        conn("g1_net", {pin("Q1", "gate"), pin("Q4", "gate"), prt("g1")}),
-        conn("g2_net", {pin("Q2", "gate"), pin("Q3", "gate"), prt("g2")}),
-        conn("g3_net", {pin("Qa", "gate"), pin("Qd", "gate"), prt("g3")}),
-        conn("g4_net", {pin("Qb", "gate"), pin("Qc", "gate"), prt("g4")})});
+        conn("g1_net", {pin("Q1", "gate"), prt("g1")}),
+        conn("g2_net", {pin("Q2", "gate"), prt("g2")})});
+    // A switch is controlled by its gate-to-source voltage, and a diagonal pair has two different sources (Q1 on
+    // node_a, Q4 on gnd; Qa on node_c, Qd on sgnd), so one drive cannot serve both: every stimulus-driven switch
+    // has its OWN gate net and port (gate_<switch>), driven by its own pwm stimulus (below). Forward, the
+    // secondary diagonals stay on g3/g4, the nets srControl drives; reverse, the secondary bridge is the driven
+    // one and is split the same way.
+    auto ownGate = [&](const char* sw) {
+        const std::string gp = std::string("gate_") + sw;
+        cell["ports"].push_back(port(gp.c_str()));
+        cell["connections"].push_back(conn((gp + "_net").c_str(), {pin(sw, "gate"), prt(gp.c_str())})); };
+    ownGate("Q4"); ownGate("Q3");
+    if (d.reverse) {
+        cell["connections"].push_back(conn("g3_net", {pin("Qa", "gate"), prt("g3")}));
+        cell["connections"].push_back(conn("g4_net", {pin("Qb", "gate"), prt("g4")}));
+        ownGate("Qd"); ownGate("Qc");
+    } else {
+        cell["connections"].push_back(conn("g3_net", {pin("Qa", "gate"), pin("Qd", "gate"), prt("g3")}));
+        cell["connections"].push_back(conn("g4_net", {pin("Qb", "gate"), pin("Qc", "gate"), prt("g4")}));
+    }
     // Integrated resonant inductors (MAS cllcResonant.integratedResonantInductor1/2) are realised as T1's
     // leakage (requirement set on T1 above): fold the discrete equivalents out of the cell.
     if (cfg::get_bool(d.config, "integratedResonantInductor1", false)) req::fold_series_inductor(cell, "Lr1");
@@ -668,7 +684,8 @@ json build_cllc_tas(const CllcDesign& d) {
     // Reverse: the secondary bridge is driven, g3 (Qa,Qd) phase 0 / g4 (Qb,Qc) phase 180, and the primary (HV)
     // bridge rectifies through its body diodes (its gates held off: dutyCycle 0 is a DC 0 V gate). The deck has
     // no primary-side current sense for an SR there; one diode drop on the HV rail is a small fraction of it.
-    // ONE stimulus per gate net (a voltage source per switch would short the net's shared gate node).
+    // ONE stimulus per switch: the second switch of each diagonal (Q4 with Q1, Q3 with Q2; reverse, Qd with Qa,
+    // Qc with Qb) repeats its partner's timing on its own gate net, referenced to its own source.
     // The driven bridge's leading diagonal is already ON at t = 0: its phase sits a hair before the period start, so
     // under uic its pulse wraps and starts in period 0 (TasAssembler). With the start below stated in that conducting
     // state, no node has to jump at the first edge (ABT #1684; see the initial conditions).
@@ -680,8 +697,10 @@ json build_cllc_tas(const CllcDesign& d) {
         return st; };
     tas["simulation"]["stimulus"] = d.reverse
         ? json::array({stim("Qa", kLeadPhase, d.switchDuty), stim("Qb", kLeadPhase - 180.0, d.switchDuty),
-                       stim("Q1", 0.0, 0.0), stim("Q2", 0.0, 0.0)})
-        : json::array({stim("Q1", kLeadPhase, d.switchDuty), stim("Q2", kLeadPhase - 180.0, d.switchDuty)});
+                       stim("Qd", kLeadPhase, d.switchDuty), stim("Qc", kLeadPhase - 180.0, d.switchDuty),
+                       stim("Q1", 0.0, 0.0), stim("Q2", 0.0, 0.0), stim("Q4", 0.0, 0.0), stim("Q3", 0.0, 0.0)})
+        : json::array({stim("Q1", kLeadPhase, d.switchDuty), stim("Q2", kLeadPhase - 180.0, d.switchDuty),
+                       stim("Q4", kLeadPhase, d.switchDuty), stim("Q3", kLeadPhase - 180.0, d.switchDuty)});
     // Precharge the DELIVERED bus to its target so the SR has a rail to rectify into from the first cycle and the deck
     // runs with use-initial-conditions (skipping the resonant tank's singular DC operating point). Forward
     // precharges Vout; reverse precharges Vin (the HV side is now the delivered rail — ABT #85).

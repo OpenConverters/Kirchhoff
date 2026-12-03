@@ -7,6 +7,10 @@
 #include "SasConverter.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "TwoSwitchForward.hpp"
+#include "Cllc.hpp"
+#include "Clllc.hpp"
+#include "Acf.hpp"
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -318,4 +322,69 @@ TEST_CASE("Stimulus drive: builder drives are referenced to the switch's source 
     CHECK(wf["reference"] == json{{"kind", "componentPin"}, {"component", "Q1"}, {"pin", "source"}});
     CHECK(wf["onLevel"] == 5.0);
     CHECK(wf["offLevel"] == 0.0);
+}
+
+// One stimulus per switch (Alf 2026-12-03): a switch is controlled by its gate-to-source voltage, so a pwm stimulus
+// drives ONE switch's gate. Every builder whose gate nets used to join switches with different sources (two-switch
+// forward Q1/Q2, CLLC/CLLLC bridge diagonals, ACF primary + synchronous rectifiers) must give each stimulus-driven
+// switch its own gate net, with one stimulus each.
+namespace {
+// For each pwm stimulus: the gate pins that share its switch's gate net (the switch itself included).
+std::vector<std::pair<std::string, size_t>> gates_on_stimulus_nets(const json& tas) {
+    std::vector<std::pair<std::string, size_t>> out;
+    for (const json& st : tas.at("simulation").at("stimulus")) {
+        if (st.at("waveform").at("type") != "pwm") continue;
+        const std::string stage = st.at("stage"), comp = st.at("component");
+        const json* brick = nullptr;
+        for (const json& s : tas.at("topology").at("stages"))
+            if (s.at("name") == stage) brick = &s.at("circuit");
+        REQUIRE(brick != nullptr);
+        size_t gates = 0; bool found = false;
+        for (const json& n : brick->at("connections")) {
+            bool mine = false; size_t g = 0;
+            for (const json& e : n.at("endpoints")) {
+                if (!e.contains("component") || e.at("pin") != "gate") continue;
+                ++g;
+                if (e.at("component") == comp) mine = true;
+            }
+            if (mine) { found = true; gates = g; }
+        }
+        REQUIRE(found);
+        out.emplace_back(stage + "." + comp, gates);
+    }
+    return out;
+}
+json multi_out_inputs() {
+    return json::parse(R"({"designRequirements": {"efficiency": 1.0, "inputType": "dc",
+        "inputVoltage": {"minimum": 38, "nominal": 40, "maximum": 42}, "switchingFrequency": {"nominal": 100000},
+        "outputs": [{"name": "out", "voltage": {"nominal": 5}, "regulation": "voltage"},
+                    {"name": "aux", "voltage": {"nominal": 12}, "regulation": "voltage"}]},
+        "operatingPoints": [{"name": "f", "inputVoltage": 40, "ambientTemperature": 25,
+                             "outputs": [{"name": "out", "power": 25}, {"name": "aux", "power": 12}]}]})");
+}
+json resonant_inputs(const char* direction) {
+    json j = json::parse(R"({"designRequirements": {"efficiency": 0.9, "inputType": "dc",
+        "inputVoltage": {"minimum": 380, "nominal": 400, "maximum": 420}, "switchingFrequency": {"nominal": 200000},
+        "isolationVoltage": 3000, "outputs": [{"name": "o", "voltage": {"nominal": 48}, "regulation": "voltage"}]},
+        "operatingPoints": [{"name": "f", "inputVoltage": 400, "ambientTemperature": 25,
+                             "outputs": [{"name": "o", "power": 1000}]}]})");
+    j["config"]["powerFlowDirection"] = direction;
+    return j;
+}
+} // namespace
+
+TEST_CASE("Stimulus drive: every stimulus-driven builder switch has its own gate net", "[stimulus][drive][builders][per-switch]") {
+    auto check = [](const char* label, const json& tas, size_t expectStimuli) {
+        INFO(label);
+        const auto nets = gates_on_stimulus_nets(tas);
+        CHECK(nets.size() == expectStimuli);
+        for (const auto& [sw, gates] : nets) { INFO(sw); CHECK(gates == 1); }
+    };
+    check("two-switch forward, 2 outputs",
+          Kirchhoff::build_two_switch_forward_tas(Kirchhoff::design_two_switch_forward(multi_out_inputs())), 2);
+    check("acf, 2 outputs", Kirchhoff::build_acf_tas(Kirchhoff::design_acf(multi_out_inputs())), 6);
+    check("cllc forward", Kirchhoff::build_cllc_tas(Kirchhoff::design_cllc(resonant_inputs("forward"))), 4);
+    check("cllc reverse", Kirchhoff::build_cllc_tas(Kirchhoff::design_cllc(resonant_inputs("reverse"))), 8);
+    check("clllc forward", Kirchhoff::build_clllc_tas(Kirchhoff::design_clllc(resonant_inputs("forward"))), 4);
+    check("clllc reverse", Kirchhoff::build_clllc_tas(Kirchhoff::design_clllc(resonant_inputs("reverse"))), 8);
 }
