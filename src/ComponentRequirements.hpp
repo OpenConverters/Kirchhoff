@@ -166,6 +166,9 @@ inline std::optional<double> provided_secondary_resonant_capacitance(const json&
 }
 
 // --- semiconductor: MOSFET main switch ---
+inline constexpr double kIdealSwitchOnResistance = 0.01;   // ohm, MKF SW1 RON
+inline constexpr double kIdealSwitchGateThreshold = 2.5;   // V, MKF SW1 VT (n-channel)
+
 inline json mosfet(const std::string& role, double ratedVds, double ratedId,
                    double maxRdsOn, double maxTjC) {
     json r;
@@ -179,6 +182,12 @@ inline json mosfet(const std::string& role, double ratedVds, double ratedId,
     r["ratedContinuousDrainCurrent"] = ratedId;
     r["maximumOnResistance"] = maxRdsOn;
     r["maximumJunctionTemperature"] = maxTjC;
+    // The R_DS(on) and V_GS(th) the switch is simulated with until a part is bound (SAS design values; a MOSFET
+    // stating neither is refused, there is no default). The builders simulate MKF's ideal switch
+    // (.model SW1 SW VT=2.5 VH=0.5 RON=0.01 ROFF=1e6): a design choice of the builders' simulation, stated in
+    // the document as the 5 V / 0 V gate drive is (IdealGateDrive.hpp), not a fact about any part.
+    r["onResistance"] = kIdealSwitchOnResistance;
+    r["gateThresholdVoltage"] = kIdealSwitchGateThreshold;
     return r;
 }
 

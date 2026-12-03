@@ -681,7 +681,8 @@ json mosfet_seed() {
     d["semiconductor"]["mosfet"] = json::object();
     d["inputs"]["designRequirements"] = json{{"channel", "nChannel"}, {"deviceType", "mosfet"},
                                              {"maximumOnResistance", 0.05}, {"ratedContinuousDrainCurrent", 2.0},
-                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"}};
+                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"},
+                                             {"onResistance", 0.01}, {"gateThresholdVoltage", 2.5}};
     return d;
 }
 

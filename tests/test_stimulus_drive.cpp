@@ -43,7 +43,9 @@ json mosfet(const std::string& channel) {
     d["semiconductor"]["mosfet"] = json::object();
     d["inputs"]["designRequirements"] = json{{"channel", channel}, {"deviceType", "mosfet"},
                                              {"maximumOnResistance", 0.05}, {"ratedContinuousDrainCurrent", 2.0},
-                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"}};
+                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"},
+                                             {"onResistance", 0.01},
+                                             {"gateThresholdVoltage", channel == "pChannel" ? -2.5 : 2.5}};
     return d;
 }
 json isc(const std::string& name, const std::string& kind, const std::string& dir,
