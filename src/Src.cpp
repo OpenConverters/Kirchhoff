@@ -624,7 +624,7 @@ json build_src_tas(const SrcDesign& d) {
                       pin("Rbal_lo", "2"), pin("Csw1", "2")};
     } else {
         // Full bridge (ABT #91): 4 MOSFETs Q1..Q4 + ZVS body diodes drive the tank at ±Vin between the leg
-        // midpoints node_a/node_b — no split cap. Diagonal pairs (Q1,Q4) on g1, (Q2,Q3) on g2 -> ±Vin (bridge
+        // midpoints node_a/node_b — no split cap. Diagonal pairs (Q1,Q4) and (Q2,Q3) switch together -> ±Vin (bridge
         // factor 1.0). Tank: node_a -> Cr -> Lr -> Lpri(=Lm) -> node_b. Csw1 on node_a (declared with the
         // rectifier below to keep the shared card order), Csw2 on node_b (declared here).
         comps = {
@@ -784,13 +784,16 @@ json build_src_tas(const SrcDesign& d) {
     conns.push_back(conn("gnd_net", gndEps));
     sgndEps.push_back(prt("sgnd"));
     conns.push_back(conn("sgnd_net", sgndEps));
-    // Gate nets: half-bridge Q1->g1, Q2->g2; full-bridge diagonal pairs (Q1,Q4)->g1, (Q2,Q3)->g2 (ABT #91).
-    if (!d.fullBridge) {
-        conns.push_back(conn("g1_net", {pin("Q1", "gate"), prt("g1")}));
-        conns.push_back(conn("g2_net", {pin("Q2", "gate"), prt("g2")}));
-    } else {
-        conns.push_back(conn("g1_net", {pin("Q1", "gate"), pin("Q4", "gate"), prt("g1")}));
-        conns.push_back(conn("g2_net", {pin("Q2", "gate"), pin("Q3", "gate"), prt("g2")}));
+    // Gate nets: Q1->g1, Q2->g2. Full bridge (ABT #91): the diagonal partners Q4 (with Q1) and Q3 (with Q2) switch
+    // together with them but sit on other sources (Q1 on node_a, Q4 on gnd), and a switch is controlled by its
+    // gate-to-source voltage, so each has its OWN gate net and port (gate_Q4, gate_Q3), driven by its own pwm stimulus.
+    conns.push_back(conn("g1_net", {pin("Q1", "gate"), prt("g1")}));
+    conns.push_back(conn("g2_net", {pin("Q2", "gate"), prt("g2")}));
+    if (d.fullBridge) {
+        cports.push_back(port("gate_Q4"));
+        conns.push_back(conn("gate_Q4_net", {pin("Q4", "gate"), prt("gate_Q4")}));
+        cports.push_back(port("gate_Q3"));
+        conns.push_back(conn("gate_Q3_net", {pin("Q3", "gate"), prt("gate_Q3")}));
     }
     cell["ports"] = cports;
     cell["components"] = comps;
@@ -840,7 +843,10 @@ json build_src_tas(const SrcDesign& d) {
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
         return st; };
-    tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q2", 180.0)});
+    // Full bridge: Q4 repeats Q1's timing and Q3 repeats Q2's, each on its own gate net, referenced to its own source.
+    tas["simulation"]["stimulus"] = d.fullBridge
+        ? json::array({stim("Q1", 0.0), stim("Q2", 180.0), stim("Q4", 0.0), stim("Q3", 180.0)})
+        : json::array({stim("Q1", 0.0), stim("Q2", 180.0)});
     req::finalize_control_seeds(tas, Topology::SERIES_RESONANT_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
     return tas;

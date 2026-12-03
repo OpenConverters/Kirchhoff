@@ -11,6 +11,8 @@
 #include "Cllc.hpp"
 #include "Clllc.hpp"
 #include "Acf.hpp"
+#include "Llc.hpp"
+#include "Src.hpp"
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -371,6 +373,13 @@ json resonant_inputs(const char* direction) {
     j["config"]["powerFlowDirection"] = direction;
     return j;
 }
+json full_bridge_inputs() {
+    return json::parse(R"({"designRequirements": {"efficiency": 0.95, "inputType": "dc",
+        "inputVoltage": {"minimum": 380, "nominal": 400, "maximum": 420}, "switchingFrequency": {"nominal": 100000},
+        "outputs": [{"name": "out", "voltage": {"nominal": 12}, "regulation": "voltage"}]},
+        "operatingPoints": [{"name": "f", "inputVoltage": 400, "outputs": [{"name": "out", "power": 500}]}],
+        "config": {"bridgeType": "fullBridge"}})");
+}
 } // namespace
 
 TEST_CASE("Stimulus drive: every stimulus-driven builder switch has its own gate net", "[stimulus][drive][builders][per-switch]") {
@@ -387,4 +396,6 @@ TEST_CASE("Stimulus drive: every stimulus-driven builder switch has its own gate
     check("cllc reverse", Kirchhoff::build_cllc_tas(Kirchhoff::design_cllc(resonant_inputs("reverse"))), 8);
     check("clllc forward", Kirchhoff::build_clllc_tas(Kirchhoff::design_clllc(resonant_inputs("forward"))), 4);
     check("clllc reverse", Kirchhoff::build_clllc_tas(Kirchhoff::design_clllc(resonant_inputs("reverse"))), 8);
+    check("llc full bridge", Kirchhoff::build_llc_tas(Kirchhoff::design_llc(full_bridge_inputs())), 4);
+    check("src full bridge", Kirchhoff::build_src_tas(Kirchhoff::design_src(full_bridge_inputs())), 4);
 }
