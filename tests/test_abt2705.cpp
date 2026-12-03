@@ -859,15 +859,16 @@ TEST_CASE("Assembler [int]: a gate driver needs its vdd and gnd wired; its outpu
 }
 
 namespace {
-// LM3478 record + an R_T-programmed oscillator curve (TEST INPUT, as in CTAS's own test: f_SW = 1 MHz / 300 kHz /
-// 120 kHz at R_T = 10k / 40k / 100k) + a voltageModePWM behavioral law at the curve's 20 kohm value, sqrt(1e6*3e5).
+// LM3478 record in its current-mode PART FORM (Alf 2026-12-03, ABT #2730 decision 1): peakCurrentMode with the current
+// sense on the record's ISEN pin, pins[] and the R_T oscillator curve (RFA 15k..195k -> 924.5..103.3 kHz) from LM3478's
+// TAS row (ca7dff9). LM3478's row states no behavioral.currentSense.internalGain, which the CTAS part form requires:
+// none is added. driveHigh / driveLow stay as the original fixture set them.
 json lm3478_test() {
     json d = ctas_fixture("lm3478.json");
-    d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["oscillator"] = {
-        {"programming", "resistor"}, {"programmingPin", "FA/SD"},
-        {"frequencyCurve", {{"xData", {10e3, 40e3, 100e3}}, {"yData", {1e6, 300e3, 120e3}}}}};
-    d["controller"]["behavioral"] = {{"controlScheme", "voltageModePWM"}, {"switchingFrequency", std::sqrt(1e6 * 3e5)},
-                                     {"rampAmplitude", 1.0}, {"driveHigh", 10.0}, {"driveLow", 0.0}};
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"}, {"frequencyCurve", {{"xLabel", "RFA [ohm]"}, {"xData", {15000.0, 30000.0, 35000.0, 40000.0, 45000.0, 60000.0, 70000.0, 80000.0, 90000.0, 110000.0, 140000.0, 160000.0, 190000.0, 195000.0}}, {"yLabel", "fSW [Hz]"}, {"yData", {924500.0, 519100.0, 449900.0, 402800.0, 363100.0, 281400.0, 247800.0, 222000.0, 201100.0, 171200.0, 140500.0, 124300.0, 105900.0, 103300.0}}, {"conditions", {{"supplyVoltage", 12}, {"temperature", 25}}}}}};
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"] = json::array({{{"pin", "1"}, {"name", "ISEN"}, {"function", "currentSense"}}, {{"pin", "2"}, {"name", "COMP"}, {"function", "compensation"}}, {{"pin", "3"}, {"name", "FB"}, {"function", "feedback"}}, {{"pin", "4"}, {"name", "AGND"}, {"function", "agnd"}}, {{"pin", "5"}, {"name", "PGND"}, {"function", "pgnd"}}, {{"pin", "6"}, {"name", "DR"}, {"function", "gate"}}, {{"pin", "7"}, {"name", "FA/SD"}, {"function", "frequencySet"}}, {{"pin", "8"}, {"name", "VIN"}, {"function", "vin"}}});
+    d["controller"]["behavioral"] = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}}},
+                                     {"driveHigh", 10.0}, {"driveLow", 0.0}};
     return d;
 }
 // ctl: U1 errP on a 1/24 divider of VSUP (12 V -> 0.5 V), errM on GND, gate on GATE (Q1), FA/SD -> the given R_Ts -> GND.
@@ -886,25 +887,6 @@ json lm3478_ctl(const std::vector<double>& rts) {
     return brick_stage("ctl", "control", {"VS", "VSUP", "GND", "GATE"}, comps, conns);
 }
 }  // namespace
-
-TEST_CASE("Assembler [int]: the R_T on the oscillator programming pin becomes the CtasContext",
-          "[abt2705][int][oscillator]") {
-    // R_T 20 kohm: the curve gives sqrt(1e6 * 3e5) = 547.7 kHz, which the law states -> lowers.
-    const json ctl = lm3478_ctl({20e3});
-    const std::string deck = Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl), kReq);
-    INFO(deck);
-    CHECK(deck.find("RRT1 ") != std::string::npos);   // R_T stays in the circuit; only its value is read
-    // No pwm stimulus: the deck runs at the rendered controller's 547.7 kHz, and the voltage-mode law (0.5 V error
-    // against a 1 V ramp) switches Q1 at D = 0.5, so Vout averages 0.5 * 12 V * 25k / 26k.
-    const double vout = run_avg(deck, "v(vout)", 1e-4, 2e-4);
-    INFO("Vout = " << vout);
-    CHECK(vout == Approx(0.5 * 12.0 * 25e3 / 26e3).epsilon(0.03));
-    // R_T 40 kohm: the curve gives 300 kHz, not the law's 547.7 kHz -> CTAS InvalidDatasheetValue.
-    const json ctl40 = lm3478_ctl({40e3});
-    CHECK(expect_error<CTAS::CtasConversionError>(
-              [&] { Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl40), kReq); })
-              .reason() == CTAS::CtasConversionReason::InvalidDatasheetValue);
-}
 
 TEST_CASE("Assembler [int]: two resistors on the programming pin are AmbiguousTimingComponent, even at equal values",
           "[abt2705][int][oscillator]") {

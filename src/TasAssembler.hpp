@@ -19,6 +19,7 @@
 
 #include <nlohmann/json.hpp>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -32,7 +33,30 @@ enum class AssemblerErrorReason {
     CatalogueDirectoryRequired,  // a component's data is a catalogue URI, and no catalogue directory was given
     MissingField,                // a value the lowering needs is not stated; fields() names it
     UnsupportedFamily,           // a part family the assembler has no lowering for (e.g. a gas-discharge tube)
-    AmbiguousTimingComponent     // several resistors (or capacitors) sit on a controller's oscillator programming pin
+    AmbiguousTimingComponent,    // several resistors (or capacitors) sit on a controller's oscillator programming pin
+    // ABT #2730 (CTAS c633e52: a catalogue controller's f_SW and R_i come from the circuit)
+    ProgrammingComponentNotFound, // no resistor (or capacitor) the oscillator programming needs sits on the pin
+    CurrentSenseShuntNotFound,   // the current-sense pin's net reaches (through series filter resistors) no shunt
+                                 // that carries switch current to the controller's ground (low side) or from a rail
+                                 // wired to another controller pin (high side); fields() names the pin
+    CurrentSenseShuntAmbiguous,  // it reaches shunts on more than one pair of nets (parallel shunts on ONE pair are
+                                 // combined); fields() names the pin
+    ControllerGroundAmbiguous,   // the controller's ground pins sit on different nets; fields() names them
+    ConflictingPinWiring,        // a part-form controller is wired by both a datasheet pin and the leaf port that pin
+                                 // becomes (isenseP / isenseM / rampInP / rampInM); fields() names the leaf port
+    NoReferencePeriod,           // no pwm stimulus, no line frequency and not exactly one rendered controller
+                                 // frequency; fields() names the controllers left out of the deck ("stage.ref")
+    PinNotExposed,               // a brick wires a component pin its lowered leaf does not have (e.g. a catalogue
+                                 // controller's SS / drive pins, which no lowering models); fields() = {"stage.ref.pin"}
+    CurrentSenseShuntNotOnPowerInput, // a shunt on the current-sense path ends neither on the controller's ground (low
+                                 // side) nor on a power-stage input port (high side: the converter's input rail, a
+                                 // powerStage's inputPort as joined by interStageConnections); fields() = {"stage.ref.pin"
+                                 // of the sense pin, "stage.shunt"}  (Alf 2026-12-02)
+    ErrorAmplifierOutputUnclamped // the circuit closes a SWITCHING loop through a part's internal error amplifier (its
+                                 // gate output reaches a semiconductor), and the record prints no COMP output levels to
+                                 // clamp it to (the CTAS schema has no such field): the loop would run unclamped.
+                                 // fields() = {"stage.ref.<COMP pin>", "manufacturerInfo.datasheetInfo.electrical.
+                                 // errorAmplifier"}  (Alf 2026-12-02)
 };
 
 class AssemblerError : public std::runtime_error {
@@ -135,9 +159,69 @@ struct BomOnlyController {
     std::vector<std::string> missing;  // document paths that would make it lowerable, e.g. "controller.behavioral"
 };
 
+/**
+ * @brief The design values the assembler read from the circuit for a rendered controller (ABT #2730).
+ *
+ * A catalogue controller (CTAS part form, c633e52) does not carry its switching frequency or current-sense gain: the
+ * assembler finds the timing component on electrical.oscillator.programmingPin and the shunt that
+ * behavioral.currentSense.pin senses, and CTAS turns them into f_SW (the part's own curve) and
+ * R_i = internalGain x R_shunt. Every value used is reported here so a reader can check it against the design.
+ * A behavioural controller whose law is checked against its part's oscillator is reported the same way.
+ */
+struct CircuitComponentValue {
+    std::string stage;        // the TAS stage holding the component
+    std::string component;    // its ref in that stage's brick
+    double value = 0.0;       // ohm (resistor) or farad (capacitor), as its family converter resolves it
+};
+
+struct DerivedControllerValues {
+    std::string stage;                                  // the controller's stage
+    std::string component;                              // the controller's ref
+    std::optional<double> switchingFrequency;           // Hz, the clock the lowered leaf runs at (none: no clock)
+    std::string oscillatorProgramming;                  // electrical.oscillator.programming ("" when not read)
+    std::optional<CircuitComponentValue> timingResistor;
+    std::optional<CircuitComponentValue> timingCapacitor;
+    std::string currentSensePin;                        // behavioral.currentSense.pin ("" for a behavioural block)
+    std::optional<double> internalGain;                 // behavioral.currentSense.internalGain, V/V
+    // "lowSide": the shunt runs from the switch-current net to the controller's ground, sensed as V(CS, ground);
+    // "highSide": from a rail wired to another controller pin to the switch-current net, sensed as V(rail pin, CS).
+    std::string shuntPlacement;
+    std::string shuntReferencePin;                      // the controller pin on the shunt's far side (ground / rail)
+    std::vector<CircuitComponentValue> shunts;          // every resistor of the shunt (several = in parallel)
+    std::optional<double> shuntResistance;              // their equivalent resistance, ohm
+    std::vector<CircuitComponentValue> senseFilterResistors;  // series resistors from the CS pin to the shunt
+    std::optional<double> currentSenseGain;             // R_i = internalGain x R_shunt, V/A
+    // voltageModePWM part form (CTAS c9bf2fb): the ramp as printed.
+    std::string rampKind;                               // "fixed" / "inputFeedForward" ("" when not voltage mode)
+    std::optional<double> rampAmplitude;                // fixed: V
+    std::optional<double> rampFractionOfInput;          // inputFeedForward: ramp = fraction x V(inputPin, ground)
+    std::string rampInputPin;
+    // The part's internal error amplifier (CTAS, Alf 2026-12-02), modelled when the circuit wires its feedback pin.
+    std::string feedbackPin;                            // pins[] function "feedback" ("" when not modelled)
+    std::string compensationPin;                        // pins[] function "compensation"
+    std::string errorAmplifierType;                     // "voltage" / "transconductance" ("" when not modelled)
+    std::optional<double> errorAmplifierGain;           // voltage: V/V (the record's dB converted)
+    std::optional<double> errorAmplifierPole;           // voltage: Hz, gainBandwidth / gain
+    std::optional<double> errorAmplifierTransconductance;  // transconductance: S
+    std::optional<double> errorAmplifierSourceCurrent;  // A
+    std::optional<double> errorAmplifierSinkCurrent;    // A
+    std::optional<double> referenceVoltage;             // V, resolved
+    std::string amplifierReferencePin;                  // the ground pin the amplifier and reference return to (agnd first)
+    std::optional<double> errorAmplifierOutputHigh;     // V above its printed reference pin (outputLevels.high, resolved)
+    std::optional<double> errorAmplifierOutputLow;      // V above its printed reference pin (outputLevels.low, resolved)
+    // electrical.gateDrive.outputLevels (CTAS 404684e): "railToRail" / "belowSupply" / "regulated" ("" = the block's
+    // driveHigh / driveLow), and the part pins the gate levels follow.
+    std::string gateDriveLevels;
+    std::vector<std::string> gateDrivePins;
+};
+
 struct AssemblyReport {
     std::vector<BomOnlyController> bomOnlyControllers;
+    std::vector<DerivedControllerValues> derivedControllerValues;
 };
+
+// The derived values as JSON (null for an absent optional), for the api and the bindings.
+nlohmann::json to_json(const DerivedControllerValues& d);
 
 // The same assembly, also filling `report` (cleared first) with what was left out of the deck.
 std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,

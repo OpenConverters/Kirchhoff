@@ -582,6 +582,13 @@ json bom_only_controllers_json(const Kirchhoff::AssemblyReport& report) {
     return list;
 }
 
+// The design values read from the circuit for each rendered behavioural controller (ABT #2730).
+json derived_controller_values_json(const Kirchhoff::AssemblyReport& report) {
+    json list = json::array();
+    for (const auto& d : report.derivedControllerValues) list.push_back(Kirchhoff::to_json(d));
+    return list;
+}
+
 Kirchhoff::AssemblyOptions assembly_options(const std::string& catalogueDir, const LeakageProviderJson& provider) {
     Kirchhoff::AssemblyOptions o;
     o.catalogueDir = catalogueDir;
@@ -605,7 +612,8 @@ std::string assemble_ngspice_circuit(const std::string& tas, const std::string& 
         Kirchhoff::AssemblyReport report;
         std::string deck = Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
                                                      assembly_options(catalogueDir, leakageProvider), report);
-        return json{{"deck", std::move(deck)}, {"bomOnlyControllers", bom_only_controllers_json(report)}}.dump();
+        return json{{"deck", std::move(deck)}, {"bomOnlyControllers", bom_only_controllers_json(report)},
+                    {"derivedControllerValues", derived_controller_values_json(report)}}.dump();
     });
 }
 
@@ -646,6 +654,7 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         out["success"] = r.success;
         out["error"] = r.error;
         out["bomOnlyControllers"] = bom_only_controllers_json(report);
+        out["derivedControllerValues"] = derived_controller_values_json(report);
         if (r.success && !r.time.empty()) {
             out["tStart"] = r.time.front();
             out["tEnd"] = r.time.back();

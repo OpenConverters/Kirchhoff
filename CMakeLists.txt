@@ -281,6 +281,11 @@ target_link_libraries(test_abt2705 PRIVATE kirchhoff Catch2::Catch2WithMain)
 target_compile_definitions(test_abt2705 PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}"
                            KH_PSMA_ROOT="${PSMA_ROOT}")
 
+# ABT #2730: a catalogue controller's design values from the circuit (CTAS part form), its internal error amplifier.
+add_executable(test_abt2730 tests/test_abt2730.cpp src/KirchhoffApi.cpp)
+target_link_libraries(test_abt2730 PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_abt2730 PRIVATE KH_PSMA_ROOT="${PSMA_ROOT}")
+
 add_executable(pfc_demo examples/pfc_demo.cpp)
 target_link_libraries(pfc_demo PRIVATE kirchhoff)
 

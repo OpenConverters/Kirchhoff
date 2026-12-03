@@ -81,7 +81,12 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // The assembled deck together with what the assembly left out (ABT #2705 round 4):
 //   {"deck": "<ngspice deck>", "bomOnlyControllers": [{stage, component, reason, missing[]}]}
 // reason is a Kirchhoff::BomOnlyReason name (today only "MissingBehavioralModel"). simulate_ngspice reports the same
-// list under "bomOnlyControllers". A failure is reported as "Exception: ..." like generate_ngspice_circuit.
+// list under "bomOnlyControllers". Both also carry "derivedControllerValues" (ABT #2730): per rendered behavioural
+// controller, what the assembler read from the circuit — switchingFrequency, the timing R / C, the current-sense shunt
+// (placement lowSide/highSide, reference pin, each parallel resistor + equivalent), filter resistors, internalGain,
+// currentSenseGain (R_i), and a voltage-mode part's printed ramp — see Kirchhoff::to_json(DerivedControllerValues).
+// A failure is reported as "Exception: ..." like generate_ngspice_circuit; a family's typed refusal carries code
+// *_REFUSAL with data {reason, fields} (ApiError.hpp).
 KH_API std::string assemble_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,
                                             const std::string& catalogueDir, const LeakageProviderJson& leakageProvider);
 

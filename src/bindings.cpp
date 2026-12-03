@@ -20,6 +20,8 @@
 #include "ApiError.hpp"      // the api's coded error envelope + KirchhoffError
 
 #include <cstring>
+#include <optional>
+#include <type_traits>
 
 namespace py = pybind11;
 using json = nlohmann::json;
@@ -97,21 +99,38 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         py::dict ns;
         ns["__module__"] = "PyKirchhoff";
         ns["__doc__"] = "A Kirchhoff refusal. Switch on .code (KirchhoffErrorCode name; 'UNCLASSIFIED' for an\n"
-                        "uncoded one) or .codeNumber and read .data (the code's numeric fields); .message is for people.";
+                        "uncoded one) or .codeNumber and read .data (the code's numeric fields; for a *_REFUSAL code\n"
+                        "{'reason': the family's reason name, e.g. AssemblerErrorReason.NoReferencePeriod.name,\n"
+                        "'fields': [...]}); .message is for people.";
         kirchhoff_error_type = builtins.attr("type")("KirchhoffError",
             py::make_tuple(builtins.attr("RuntimeError"), builtins.attr("ValueError")), ns).release();
         m.attr("KirchhoffError") = py::reinterpret_borrow<py::object>(kirchhoff_error_type);
         // A typed binding (design_<topo>_tas, ...) that throws a C++ KirchhoffError raises the same class.
+        // A family's typed refusal (AssemblerError, CtasConversionError, SAS / RAS / MAS / CIAS conversion errors) raises
+        // it too, with code *_REFUSAL and data {'reason': enumerator name, 'fields': [...]} (ABT #2730). A typed
+        // binding's CatalogueUriException keeps raising PyKirchhoff.CatalogueUriError (its translator runs first).
         py::register_exception_translator([](std::exception_ptr p) {
             try {
                 if (p) std::rethrow_exception(p);
-            } catch (const Kirchhoff::KirchhoffError& e) {
-                set_kirchhoff_error(json{{"code", Kirchhoff::to_string(e.code())},
-                                         {"codeNumber", static_cast<int>(e.code())},
-                                         {"message", e.what()},
-                                         {"data", Kirchhoff::api::error_data(e)}});
+            } catch (...) {
+                std::optional<json> err = Kirchhoff::api::coded_error();
+                if (!err) throw;
+                set_kirchhoff_error(*err);
             }
         });
+        // The reason enums, so a script compares e.data['reason'] with a named constant (Enum.Value.name).
+        auto bind_reasons = [&](const char* pyName, auto* tag) {
+            using E = std::remove_pointer_t<decltype(tag)>;
+            py::enum_<E> en(m, pyName);
+            for (const auto& [name, value] : Kirchhoff::api::reason_values(tag)) en.value(name, value);
+        };
+        bind_reasons("AssemblerErrorReason", static_cast<Kirchhoff::AssemblerErrorReason*>(nullptr));
+        bind_reasons("CtasConversionReason", static_cast<CTAS::CtasConversionReason*>(nullptr));
+        bind_reasons("SasErrorReason", static_cast<SAS::SasErrorReason*>(nullptr));
+        bind_reasons("RasErrorReason", static_cast<RAS::RasErrorReason*>(nullptr));
+        bind_reasons("MasErrorReason", static_cast<MAS::MasErrorReason*>(nullptr));
+        bind_reasons("CiasConversionReason", static_cast<CIAS::CiasConversionReason*>(nullptr));
+        bind_reasons("CatalogueUriReason", static_cast<Kirchhoff::CatalogueUriError*>(nullptr));
     }
 
     // --- design_<topology>_tas: every topology with a design + build_tas pair ---
@@ -211,7 +230,10 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
               for (const auto& b : report.bomOnlyControllers)
                   list.push_back(json{{"stage", b.stage}, {"component", b.component},
                                       {"reason", Kirchhoff::to_string(b.reason)}, {"missing", b.missing}});
-              return json{{"deck", std::move(deck)}, {"bomOnlyControllers", std::move(list)}};
+              json derived = json::array();
+              for (const auto& d : report.derivedControllerValues) derived.push_back(Kirchhoff::to_json(d));
+              return json{{"deck", std::move(deck)}, {"bomOnlyControllers", std::move(list)},
+                          {"derivedControllerValues", std::move(derived)}};
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(),
@@ -219,7 +241,9 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "{'deck': str, 'bomOnlyControllers': [{'stage', 'component', 'reason', 'missing'}]}.\n"
           "A role:control stage whose controllers cannot be lowered (no controller.behavioral, not a shunt\n"
           "regulator / gate driver lowered from its record) is skipped and listed here; reason is the\n"
-          "Kirchhoff BomOnlyReason name ('MissingBehavioralModel'). simulate_ngspice returns the same list.");
+          "Kirchhoff BomOnlyReason name ('MissingBehavioralModel'). simulate_ngspice returns the same list.\n"
+          "'derivedControllerValues': per rendered behavioural controller, the values read from the circuit\n"
+          "(switchingFrequency, timing R/C, current-sense shunt(s) and R_i, a voltage-mode part's ramp).");
 
     py::enum_<Kirchhoff::NgspiceRunStatus>(m, "NgspiceRunStatus",
                                            "How an ngspice run ended (decide on this, never on the console text).")

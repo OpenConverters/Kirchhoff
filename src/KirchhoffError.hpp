@@ -28,6 +28,16 @@ enum class KirchhoffErrorCode : int {
     // passes the other tests at its crest). fields(): capacitorPower [W], inputPower [W], storedFraction,
     // storedLimit, windingStep, windingStepLimit, outputDrift, driftLimit, driftPeriods, simulatedTime [s].
     NOT_STEADY_STATE = 2,
+    // A component family's (or the assembler's) typed refusal, crossing the api as data (ApiError.hpp): data.reason
+    // is the family's reason enumerator name, data.fields the document paths it names. Api codes only: never thrown
+    // as a KirchhoffError (the C++ caller catches the family's own exception class).
+    ASSEMBLER_REFUSAL = 3,                  // Kirchhoff::AssemblerError (AssemblerErrorReason)
+    CONTROLLER_CONVERSION_REFUSAL = 4,      // CTAS::CtasConversionError (CtasConversionReason)
+    CATALOGUE_URI_REFUSAL = 5,              // Kirchhoff::CatalogueUriException (CatalogueUriError); + data.failures
+    SEMICONDUCTOR_CONVERSION_REFUSAL = 6,   // SAS::SasConversionError (SasErrorReason)
+    RESISTOR_CONVERSION_REFUSAL = 7,        // RAS::RasConversionError (RasErrorReason)
+    MAGNETIC_CONVERSION_REFUSAL = 8,        // MAS::MasConversionError (MasErrorReason)
+    CIRCUIT_CONVERSION_REFUSAL = 9,         // CIAS::CiasConversionError (CiasConversionReason)
 };
 
 inline const char* to_string(KirchhoffErrorCode code) {
@@ -35,6 +45,13 @@ inline const char* to_string(KirchhoffErrorCode code) {
         case KirchhoffErrorCode::UNCLASSIFIED: return "UNCLASSIFIED";
         case KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT: return "FORWARD_DUTY_ABOVE_RESET_LIMIT";
         case KirchhoffErrorCode::NOT_STEADY_STATE: return "NOT_STEADY_STATE";
+        case KirchhoffErrorCode::ASSEMBLER_REFUSAL: return "ASSEMBLER_REFUSAL";
+        case KirchhoffErrorCode::CONTROLLER_CONVERSION_REFUSAL: return "CONTROLLER_CONVERSION_REFUSAL";
+        case KirchhoffErrorCode::CATALOGUE_URI_REFUSAL: return "CATALOGUE_URI_REFUSAL";
+        case KirchhoffErrorCode::SEMICONDUCTOR_CONVERSION_REFUSAL: return "SEMICONDUCTOR_CONVERSION_REFUSAL";
+        case KirchhoffErrorCode::RESISTOR_CONVERSION_REFUSAL: return "RESISTOR_CONVERSION_REFUSAL";
+        case KirchhoffErrorCode::MAGNETIC_CONVERSION_REFUSAL: return "MAGNETIC_CONVERSION_REFUSAL";
+        case KirchhoffErrorCode::CIRCUIT_CONVERSION_REFUSAL: return "CIRCUIT_CONVERSION_REFUSAL";
     }
     throw std::logic_error("to_string(KirchhoffErrorCode): unknown code " + std::to_string(static_cast<int>(code)));
 }
@@ -45,16 +62,16 @@ public:
                    double maximumTurnsRatio)
         : std::invalid_argument(message), code_(code), required_(required), limit_(limit),
           maximumTurnsRatio_(maximumTurnsRatio) {
-        if (code == KirchhoffErrorCode::UNCLASSIFIED)
-            throw std::logic_error("KirchhoffError: UNCLASSIFIED is the api's code for an uncoded exception; "
+        if (code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
+            throw std::logic_error("KirchhoffError: UNCLASSIFIED and the *_REFUSAL codes are api codes, never thrown; "
                                    "a KirchhoffError must carry a real code");
     }
     // A refusal whose numeric fields are named per code (see the code's comment for the names).
     KirchhoffError(KirchhoffErrorCode code, const std::string& message, std::map<std::string, double> fields)
         : std::invalid_argument(message), code_(code), required_(0.0), limit_(0.0), maximumTurnsRatio_(0.0),
           fields_(std::move(fields)) {
-        if (code == KirchhoffErrorCode::UNCLASSIFIED)
-            throw std::logic_error("KirchhoffError: UNCLASSIFIED is the api's code for an uncoded exception; "
+        if (code != KirchhoffErrorCode::NOT_STEADY_STATE && code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
+            throw std::logic_error("KirchhoffError: UNCLASSIFIED and the *_REFUSAL codes are api codes, never thrown; "
                                    "a KirchhoffError must carry a real code");
         if (code == KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
             throw std::logic_error("KirchhoffError: FORWARD_DUTY_ABOVE_RESET_LIMIT carries required/limit/"

@@ -1,0 +1,623 @@
+// ABT #2730: a catalogue controller's design values come from the circuit around it (CTAS part form).
+//
+//   [lowside] / [highside] / [parallel]  the current-sense shunt found from behavioral.currentSense.pin
+//   [refusal]   typed AssemblerError / CtasConversionError reasons, and the api's coded envelope
+//   [erroramp]  the internal error amplifier modelled from the record (Alf 2026-12-02): FB -> fb, COMP -> comp;
+//               TPS40200's voltage amplifier and LM3478's transconductance amplifier (gm, source / sink clamps)
+//   [vmpart]    TPS40200's printed f_SW law at its R / C and its VDD/10 feed-forward ramp, simulated
+//   [drivelevels] the gate follows the part's pins through gateDrive.outputLevels (CTAS 404684e)
+//
+// Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
+// LM3478 R_T curve and part-form block; the pins[] tables, LM3478's errorAmplifier and referenceVoltage (copied from
+// the TAS rows of 475838b / 8c78d71); gateDrive.outputLevels in the array form as the TAS
+// rows of ca7dff9 state it (LM3478 regulatedCappedBySupply VIN / PGND 7.2 V, single DR 16 / 4.5 ohm; TPS40200
+// belowSupply VDD, swing 6 / 8 / 10 V, single GDRV).
+// Simulations run through Kirchhoff's in-process libngspice only. Run directly:  ./build/test_abt2730 "[abt2730]"
+
+#include "TasAssembler.hpp"
+#include "KirchhoffApi.hpp"
+#include "CtasConverter.hpp"
+#include "NgspiceRunner.hpp"
+#include "Fidelity.hpp"
+
+#include <nlohmann/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+
+#include <cmath>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using nlohmann::json;
+using Catch::Approx;
+
+#ifndef KH_PSMA_ROOT
+#define KH_PSMA_ROOT ""
+#endif
+
+namespace {
+
+json psma_file(const std::string& rel) {
+    const std::string path = std::string(KH_PSMA_ROOT) + "/" + rel;
+    INFO("fixture " << path);
+    std::ifstream f(path);
+    REQUIRE(f.good());
+    return json::parse(f);
+}
+json ctas_fixture(const std::string& file) { return psma_file("CTAS/tests/fixtures/" + file); }
+
+json comp(const std::string& name, const json& data) { return json{{"name", name}, {"data", data}}; }
+json net(const std::string& name, std::vector<std::pair<std::string, std::string>> pins, const std::string& port = "") {
+    json eps = json::array();
+    for (const auto& [c, p] : pins) eps.push_back(json{{"component", c}, {"pin", p}});
+    if (!port.empty()) eps.push_back(json{{"port", port}});
+    return json{{"name", name}, {"endpoints", eps}};
+}
+json resistor_seed(double r) {
+    json d;
+    d["resistor"] = json::object();
+    d["inputs"]["designRequirements"] = json{{"deviceType", "resistor"}, {"resistance", json{{"nominal", r}}}};
+    return d;
+}
+json capacitor_seed(double c) {
+    json d;
+    d["capacitor"] = json::object();
+    d["inputs"]["designRequirements"] = json{{"capacitance", json{{"nominal", c}}}};
+    return d;
+}
+json mosfet_seed() {
+    json d;
+    d["semiconductor"]["mosfet"] = json::object();
+    d["inputs"]["designRequirements"] = json{{"channel", "nChannel"}, {"deviceType", "mosfet"},
+                                             {"maximumOnResistance", 0.05}, {"ratedContinuousDrainCurrent", 2.0},
+                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"}};
+    return d;
+}
+json brick(const std::string& name, const std::vector<std::string>& ports, const json& comps, const json& conns) {
+    json p = json::array();
+    for (const auto& n : ports) p.push_back(json{{"name", n}});
+    return json{{"name", name + "-brick"}, {"ports", p}, {"components", comps}, {"connections", conns}};
+}
+json stage_net(const std::string& name, const std::string& kind, const std::string& dir,
+               const std::vector<std::pair<std::string, std::string>>& eps) {
+    json e = json::array();
+    for (const auto& [s, p] : eps) e.push_back(json{{"stage", s}, {"port", p}});
+    json c{{"name", name}, {"kind", kind}, {"endpoints", e}};
+    if (!dir.empty()) c["direction"] = dir;
+    return c;
+}
+
+// A DC deck at `vin`: power stage "pwr" (inputPort VIN) and control stage "ctl"; Vin = pwr.VIN + ctl.VSUP, GND both,
+// wire "gate" = pwr.GATE + ctl.GATE, plus any extra wires (pwr port, ctl port). Vout loads 1 mW at 5 V.
+json deck(double vin, const json& pwrComps, const json& pwrConns, const std::vector<std::string>& pwrPorts,
+          const json& ctlComps, const json& ctlConns, const std::vector<std::string>& ctlPorts,
+          const std::vector<std::pair<std::string, std::string>>& wires) {
+    json tas;
+    json& dr = tas["inputs"]["designRequirements"];
+    dr["efficiency"] = 0.9;
+    dr["inputType"] = "dc";
+    dr["inputVoltage"] = json{{"nominal", vin}};
+    dr["outputs"] = json::array({json{{"name", "out"}, {"voltage", json{{"nominal", 5.0}}}, {"regulation", "unregulated"}}});
+    tas["inputs"]["operatingPoints"] = json::array({json{{"name", "op"}, {"inputVoltage", vin}, {"ambientTemperature", 25.0},
+                                                         {"outputs", json::array({json{{"name", "out"}, {"power", 1e-3}}})}}});
+    json pwr{{"name", "pwr"}, {"role", "switchingCell"}, {"circuit", brick("pwr", pwrPorts, pwrComps, pwrConns)},
+             {"inputPort", {{"port", "VIN"}, {"type", "dcBus"}}}, {"outputPort", {{"port", "VOUT"}, {"type", "dcOutput"}}}};
+    json ctl{{"name", "ctl"}, {"role", "control"}, {"circuit", brick("ctl", ctlPorts, ctlComps, ctlConns)}};
+    tas["topology"]["stages"] = json::array({pwr, ctl});
+    json isc = json::array({stage_net("Vin", "externalPort", "input", {{"pwr", "VIN"}, {"ctl", "VSUP"}}),
+                            stage_net("Vout", "externalPort", "output", {{"pwr", "VOUT"}}),
+                            stage_net("GND", "externalPort", "bidirectional", {{"pwr", "GND"}, {"ctl", "GND"}}),
+                            stage_net("gate", "wire", "", {{"pwr", "GATE"}, {"ctl", "GATE"}})});
+    for (const auto& [pp, cp] : wires) isc.push_back(stage_net("w_" + pp, "wire", "", {{"pwr", pp}, {"ctl", cp}}));
+    tas["topology"]["interStageConnections"] = isc;
+    tas["simulation"]["analyses"] = json::array({json{{"type", "transient"}, {"stopTime", 2e-4}, {"maximumTimeStep", 5e-8}}});
+    return tas;
+}
+
+json& electrical(json& d) { return d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]; }
+
+// ── LM3478, part-form peakCurrentMode ───────────────────────────────────────────────────────────────
+// TEST INPUTS: R_T curve 10k/40k/100k -> 1 MHz/300 kHz/120 kHz on FA/SD; currentSense {ISEN, internalGain};
+// pins[] = the TAS row's table (AGND agnd, PGND pgnd, DR gate); errorAmplifier gm 0.8 mS, 110 uA source, 140 uA sink,
+// outputLevels 2.2 / 0.56 V from AGND and referenceVoltage 1.26 V (the TAS row 1afa4ea); gateDrive.outputLevels
+// = LM3478's TAS row (ca7dff9): regulatedCappedBySupply VIN / PGND, level 7.2 V, onLevel high, single output DR with
+// pull-up 16 ohm / pull-down 4.5 ohm (SNVS085Y: DR high = min(VIN, 7.2 V)).
+json lm3478_part(double internalGain = 1.0, bool withPins = true) {
+    json d = ctas_fixture("lm3478.json");
+    electrical(d)["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"},
+                                   {"frequencyCurve", {{"xData", {10e3, 40e3, 100e3}}, {"yData", {1e6, 300e3, 120e3}}}}};
+    electrical(d)["referenceVoltage"] = {{"minimum", 1.2416}, {"nominal", 1.26}, {"maximum", 1.2843}};
+    electrical(d)["errorAmplifier"] = {{"type", "transconductance"}, {"transconductance", 0.0008},
+                                       {"outputSourceCurrent", 0.00011}, {"outputSinkCurrent", 0.00014},
+                                       {"outputLevels", {{"high", {{"referencePin", "AGND"}, {"level", {{"minimum", 1.8}, {"nominal", 2.2}, {"maximum", 2.4}}}}},
+                                                         {"low", {{"referencePin", "AGND"}, {"level", {{"minimum", 0.2}, {"nominal", 0.56}, {"maximum", 1.0}}}}}}}};
+    electrical(d)["gateDrive"]["outputLevels"] = json::array({{{"kind", "regulatedCappedBySupply"}, {"supplyPin", "VIN"},
+        {"referencePin", "PGND"}, {"level", {{"nominal", 7.2}}}, {"onLevel", "high"},
+        {"output", {{"kind", "single"}, {"pin", "DR"}, {"pullUpResistance", {{"nominal", 16.0}}},
+                    {"pullDownResistance", {{"nominal", 4.5}}}}}}});
+    d["controller"]["behavioral"] = {{"controlScheme", "peakCurrentMode"},
+                                     {"currentSense", {{"pin", "ISEN"}, {"internalGain", internalGain}}}};
+    if (withPins)
+        d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"] = json::array({
+            {{"pin", "1"}, {"name", "ISEN"}, {"function", "currentSense"}}, {{"pin", "2"}, {"name", "COMP"}, {"function", "compensation"}},
+            {{"pin", "3"}, {"name", "FB"}, {"function", "feedback"}}, {{"pin", "4"}, {"name", "AGND"}, {"function", "agnd"}},
+            {{"pin", "5"}, {"name", "PGND"}, {"function", "pgnd"}}, {{"pin", "6"}, {"name", "DR"}, {"function", "gate"}},
+            {{"pin", "7"}, {"name", "FA/SD"}, {"function", "frequencySet"}}, {{"pin", "8"}, {"name", "VIN"}, {"function", "vin"}}});
+    return d;
+}
+
+// Control stage for LM3478: errP on Ra/Rb from VSUP (the design's error, FB not wired), errM + AGND + PGND on GND,
+// R_T 40k on FA/SD, VIN on VSUP, DR on GATE, ISEN through the filter Rf 1 kohm to port CS.
+json lm3478_ctl_comps(const json& u1, double ra, double rb) {
+    return json::array({comp("U1", u1), comp("Ra", resistor_seed(ra)), comp("Rb", resistor_seed(rb)),
+                        comp("RT", resistor_seed(40e3)), comp("Rf", resistor_seed(1e3))});
+}
+json lm3478_ctl_conns(const std::string& vinPin = "VSUP") {
+    return json::array({net("vsup", {{"Ra", "1"}, {"U1", "VIN"}}, vinPin), net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                        net("gnd", {{"Rb", "2"}, {"RT", "2"}, {"U1", "errM"}, {"U1", "AGND"}, {"U1", "PGND"}}, "GND"),
+                        net("fa", {{"U1", "FA/SD"}, {"RT", "1"}}), net("gate", {{"U1", "DR"}}, "GATE"),
+                        net("isen", {{"U1", "ISEN"}, {"Rf", "1"}}), net("csf", {{"Rf", "2"}}, "CS")});
+}
+// Low side: VIN -> R2 1 kohm -> Q1 drain (VOUT); Q1 source (port CS) -> shunt(s) -> GND.
+json lowside_pwr_comps(const std::vector<double>& shunts) {
+    json c = json::array({comp("Q1", mosfet_seed()), comp("R2", resistor_seed(1e3))});
+    for (size_t i = 0; i < shunts.size(); ++i) c.push_back(comp("Rs" + std::to_string(i + 1), resistor_seed(shunts[i])));
+    return c;
+}
+json lowside_pwr_conns(size_t nShunts) {
+    json src = net("src", {{"Q1", "source"}}, "CS"), gnd = net("gnd", {}, "GND");
+    for (size_t i = 0; i < nShunts; ++i) {
+        src["endpoints"].push_back(json{{"component", "Rs" + std::to_string(i + 1)}, {"pin", "1"}});
+        gnd["endpoints"].push_back(json{{"component", "Rs" + std::to_string(i + 1)}, {"pin", "2"}});
+    }
+    return json::array({net("vin", {{"R2", "1"}}, "VIN"), net("vout", {{"R2", "2"}, {"Q1", "drain"}}, "VOUT"), src, gnd,
+                        net("g", {{"Q1", "gate"}}, "GATE")});
+}
+json lowside_deck(const json& u1, const std::vector<double>& shunts, double ra = 61.0e3, double rb = 1e3) {
+    return deck(12.0, lowside_pwr_comps(shunts), lowside_pwr_conns(shunts.size()), {"VIN", "VOUT", "GND", "GATE", "CS"},
+                lm3478_ctl_comps(u1, ra, rb), lm3478_ctl_conns(), {"VSUP", "GND", "GATE", "CS"}, {{"CS", "CS"}});
+}
+// High side: VIN (or the rail on port AUX) -> shunt Rs -> Q1 drain (port CS); Q1 source (VOUT) -> R2 1 kohm -> GND.
+// With `auxRail`, the shunt's far side is a rail fed from VIN through Rx 10 ohm and wired to the controller's VIN pin,
+// which is NOT a power-stage input port.
+json highside_deck(bool auxRail) {
+    json pc = json::array({comp("Q1", mosfet_seed()), comp("R2", resistor_seed(1e3)), comp("Rs", resistor_seed(10.0))});
+    if (auxRail) pc.push_back(comp("Rx", resistor_seed(10.0)));
+    json pn = json::array({net("hs", {{"Rs", "2"}, {"Q1", "drain"}}, "CS"), net("vout", {{"Q1", "source"}, {"R2", "1"}}, "VOUT"),
+                           net("gnd", {{"R2", "2"}}, "GND"), net("g", {{"Q1", "gate"}}, "GATE")});
+    if (auxRail) {
+        pn.push_back(net("vin", {{"Rx", "1"}}, "VIN"));
+        pn.push_back(net("aux", {{"Rx", "2"}, {"Rs", "1"}}, "AUX"));
+    } else {
+        pn.push_back(net("vin", {{"Rs", "1"}}, "VIN"));
+    }
+    std::vector<std::pair<std::string, std::string>> wires{{"CS", "CS"}};
+    std::vector<std::string> ctlPorts{"VSUP", "GND", "GATE", "CS"};
+    json cc = lm3478_ctl_comps(lm3478_part(), 61e3, 1e3), cn = lm3478_ctl_conns();
+    if (auxRail) {   // U1.VIN on the aux rail (ctl port VAUX), Ra still on VSUP
+        cn = json::array({net("vsup", {{"Ra", "1"}}, "VSUP"), net("vaux", {{"U1", "VIN"}}, "VAUX"),
+                          net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                          net("gnd", {{"Rb", "2"}, {"RT", "2"}, {"U1", "errM"}, {"U1", "AGND"}, {"U1", "PGND"}}, "GND"),
+                          net("fa", {{"U1", "FA/SD"}, {"RT", "1"}}), net("gate", {{"U1", "DR"}}, "GATE"),
+                          net("isen", {{"U1", "ISEN"}, {"Rf", "1"}}), net("csf", {{"Rf", "2"}}, "CS")});
+        ctlPorts.push_back("VAUX");
+        wires.push_back({"AUX", "VAUX"});
+    }
+    std::vector<std::string> pwrPorts{"VIN", "VOUT", "GND", "GATE", "CS"};
+    if (auxRail) pwrPorts.push_back("AUX");
+    return deck(12.0, pc, pn, pwrPorts, cc, cn, ctlPorts, wires);
+}
+
+const PEAS::Fidelity kReq(PEAS::Fidelity::Origin::REQUIREMENTS);
+
+Kirchhoff::AssemblyReport assemble(const json& tas, std::string* deckOut = nullptr) {
+    Kirchhoff::AssemblyReport report;
+    const std::string d = Kirchhoff::tas_to_ngspice(tas, kReq, Kirchhoff::AssemblyOptions{}, report);
+    if (deckOut) *deckOut = d;
+    return report;
+}
+// By value: callers pass a temporary report.
+Kirchhoff::DerivedControllerValues only_derived(const Kirchhoff::AssemblyReport& r) {
+    REQUIRE(r.derivedControllerValues.size() == 1);
+    return r.derivedControllerValues.front();
+}
+double run_avg(const std::string& d, const std::string& vec, double t0, double t1) {
+    const auto r = Kirchhoff::run_ngspice_in_process(d);
+    INFO(d << "\nngspice: " << r.error);
+    REQUIRE(r.success);
+    const auto v = r.average(vec, t0, t1);
+    REQUIRE(v.has_value());
+    return *v;
+}
+template <class E, class F>
+E expect_error(F&& f) {
+    try { f(); } catch (const E& e) { return e; }
+    FAIL("expected the typed exception");
+    throw std::logic_error("unreachable");
+}
+Kirchhoff::AssemblerError assembler_error(const json& tas) {
+    return expect_error<Kirchhoff::AssemblerError>([&] { assemble(tas); });
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------- shunt
+
+TEST_CASE("LM3478 part form, low-side shunt: f_SW from R_T, R_i = internalGain x R_shunt, simulated threshold",
+          "[abt2730][lowside][drivelevels]") {
+    std::string d1;
+    const auto& v = only_derived(assemble(lowside_deck(lm3478_part(1.0), {10.0}), &d1));
+    CHECK(v.stage == "ctl");
+    CHECK(v.component == "U1");
+    REQUIRE(v.switchingFrequency);
+    CHECK(*v.switchingFrequency == Approx(300e3).epsilon(1e-12));   // the test curve at 40 kohm
+    REQUIRE(v.timingResistor);
+    CHECK(v.timingResistor->component == "RT");
+    CHECK(v.shuntPlacement == "lowSide");
+    CHECK(v.shuntReferencePin == "PGND");
+    CHECK(v.gateDriveLevels == "regulatedCappedBySupply");
+    CHECK(v.gateDrivePins == std::vector<std::string>{"VIN", "PGND"});
+    CHECK(v.errorAmplifierType.empty());   // FB is not wired: the design drives errP / errM
+    REQUIRE(v.shunts.size() == 1);
+    CHECK(v.shunts[0].stage == "pwr");
+    CHECK(v.shunts[0].component == "Rs1");
+    CHECK(*v.shuntResistance == Approx(10.0));
+    REQUIRE(v.senseFilterResistors.size() == 1);
+    CHECK(v.senseFilterResistors[0].component == "Rf");
+    CHECK(*v.currentSenseGain == Approx(10.0));
+    // The on-state sense voltage is 12 V x 10 / 1010 = 0.119 V at the ISEN pin (through Rf). An error of
+    // 12 x 1k / 62k = 0.194 V is never reached at internalGain 1: Q1 stays on, the gate sits at its high level
+    // min(V(VIN, PGND), 7.2 V) = min(12, 7.2) = 7.2 V (regulatedCappedBySupply; expectation was V(VIN) = 12 V under the
+    // former railToRail test input). At internalGain 2 (TEST INPUT) the comparator sees 0.238 V and resets each cycle:
+    // the gate averages far below its high level (duty < 0.2).
+    const double g1 = run_avg(d1, "v(gate)", 5e-5, 2e-4);
+    std::string d2;
+    assemble(lowside_deck(lm3478_part(2.0), {10.0}), &d2);
+    const double g2 = run_avg(d2, "v(gate)", 5e-5, 2e-4);
+    INFO("gate avg: internalGain 1 -> " << g1 << " V, internalGain 2 -> " << g2 << " V");
+    CHECK(g1 == Approx(7.2).epsilon(0.01));
+    CHECK(g2 / 7.2 < 0.2);
+}
+
+TEST_CASE("LM3478 part form: two parallel shunts combine, both reported", "[abt2730][parallel]") {
+    const auto& v = only_derived(assemble(lowside_deck(lm3478_part(), {20.0, 20.0})));
+    REQUIRE(v.shunts.size() == 2);
+    CHECK(v.shunts[0].value == Approx(20.0));
+    CHECK(v.shunts[1].value == Approx(20.0));
+    CHECK(*v.shuntResistance == Approx(10.0));
+    CHECK(*v.currentSenseGain == Approx(10.0));
+}
+
+TEST_CASE("High-side shunt: accepted onto the power stage's input port, refused onto any other rail",
+          "[abt2730][highside]") {
+    const auto& v = only_derived(assemble(highside_deck(false)));
+    CHECK(v.shuntPlacement == "highSide");
+    CHECK(v.shuntReferencePin == "VIN");
+    CHECK(*v.shuntResistance == Approx(10.0));
+    const auto e = assembler_error(highside_deck(true));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::CurrentSenseShuntNotOnPowerInput);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.ISEN", "pwr.Rs"});
+}
+
+// ---------------------------------------------------------------------------------------------- refusals
+
+TEST_CASE("Part-form refusals are typed and name their fields", "[abt2730][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    // No shunt: the sense path ends on a resistor to VIN that carries no switch current.
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        t["topology"]["interStageConnections"].erase(4);   // the CS wire: ISEN's filter now ends on a dangling port
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::CurrentSenseShuntNotFound);
+        CHECK(e.fields() == std::vector<std::string>{"U1.ISEN"});
+    }
+    // Shunts on two different net pairs: a second filter resistor Rf2 from ISEN reaches a second switch Q3 with its own
+    // shunt Rs9 (port CS2).
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        json& pc = t["topology"]["stages"][0]["circuit"];
+        json& cc = t["topology"]["stages"][1]["circuit"];
+        pc["ports"].push_back({{"name", "CS2"}});
+        cc["ports"].push_back({{"name", "CS2"}});
+        pc["components"].push_back(comp("Q3", mosfet_seed()));
+        pc["components"].push_back(comp("Rs9", resistor_seed(5.0)));
+        pc["connections"].push_back(net("src3", {{"Q3", "source"}, {"Rs9", "1"}}, "CS2"));
+        for (auto& c : pc["connections"]) {
+            if (c["name"] == "gnd") c["endpoints"].push_back(json{{"component", "Rs9"}, {"pin", "2"}});
+            if (c["name"] == "vout") c["endpoints"].push_back(json{{"component", "Q3"}, {"pin", "drain"}});
+            if (c["name"] == "g") c["endpoints"].push_back(json{{"component", "Q3"}, {"pin", "gate"}});
+        }
+        cc["components"].push_back(comp("Rf2", resistor_seed(1e3)));
+        cc["connections"].push_back(net("csf2", {{"Rf2", "2"}}, "CS2"));
+        for (auto& c : cc["connections"])
+            if (c["name"] == "isen") c["endpoints"].push_back(json{{"component", "Rf2"}, {"pin", "1"}});
+        t["topology"]["interStageConnections"].push_back(stage_net("w_CS2", "wire", "", {{"pwr", "CS2"}, {"ctl", "CS2"}}));
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::CurrentSenseShuntAmbiguous);
+        CHECK(e.fields() == std::vector<std::string>{"U1.ISEN"});
+    }
+    // No pins[]: the shunt ends on the net of pin GND, and nothing says GND is the ground.
+    {
+        const auto e = assembler_error(lowside_deck(lm3478_part(1.0, false), {10.0}));
+        CHECK(e.reason() == R::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.pins"});
+    }
+    // Two power-ground pins on different nets (TEST INPUT: a second pgnd pin PGND2, on the gate net).
+    {
+        json u1 = lm3478_part();
+        u1["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back(
+            {{"pin", "9"}, {"name", "PGND2"}, {"function", "pgnd"}});
+        json t = lowside_deck(u1, {10.0});
+        for (auto& c : t["topology"]["stages"][1]["circuit"]["connections"])
+            if (c["name"] == "gate") c["endpoints"].push_back(json{{"component", "U1"}, {"pin", "PGND2"}});
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::ControllerGroundAmbiguous);
+        CHECK(e.fields() == std::vector<std::string>{"U1.PGND", "U1.PGND2"});
+    }
+    // The brick wires the leaf port isenseP as well as the datasheet pin.
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        for (auto& c : t["topology"]["stages"][1]["circuit"]["connections"])
+            if (c["name"] == "isen") c["endpoints"].push_back(json{{"component", "U1"}, {"pin", "isenseP"}});
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::ConflictingPinWiring);
+        CHECK(e.fields() == std::vector<std::string>{"U1.isenseP"});
+    }
+    // No resistor on the programming pin.
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        for (auto& c : t["topology"]["stages"][1]["circuit"]["connections"])
+            if (c["name"] == "fa") c["endpoints"] = json::array({{{"component", "U1"}, {"pin", "FA/SD"}}, {{"port", "GATE"}}});
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::ProgrammingComponentNotFound);
+        CHECK(e.fields() == std::vector<std::string>{"U1.FA/SD"});
+    }
+    // The gate pin DR becomes the leaf's gate: wiring the leaf port as well is a conflict.
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        for (auto& c : t["topology"]["stages"][1]["circuit"]["connections"])
+            if (c["name"] == "gate") c["endpoints"].push_back(json{{"component", "U1"}, {"pin", "gate"}});
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::ConflictingPinWiring);
+        CHECK(e.fields() == std::vector<std::string>{"U1.gate"});
+    }
+    // A ground pin no modelled function uses (AGND: FB is not wired), on a net other than node 0, is not exposed.
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        for (auto& c : t["topology"]["stages"][1]["circuit"]["connections"])
+            if (c["name"] == "gnd") {
+                json eps = json::array();
+                for (const auto& ep : c["endpoints"]) if (ep.value("pin", "") != "AGND") eps.push_back(ep);
+                c["endpoints"] = eps;
+            }
+        t["topology"]["stages"][1]["circuit"]["connections"].push_back(net("ag", {{"U1", "AGND"}}));
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::PinNotExposed);
+        CHECK(e.fields() == std::vector<std::string>{"ctl.U1.AGND"});
+    }
+    // The drive's supply pin VIN (outputLevels[0].supplyPin) is not wired.
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        for (auto& c : t["topology"]["stages"][1]["circuit"]["connections"])
+            if (c["name"] == "vsup") c["endpoints"] = json::array({{{"component", "Ra"}, {"pin", "1"}}, {{"port", "VSUP"}}});
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"U1.VIN"});
+    }
+    // R_T outside the curve (and no equation): CTAS OutOfCurveRange.
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        t["topology"]["stages"][1]["circuit"]["components"][3]["data"] = resistor_seed(5e3);
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(t); });
+        CHECK(e.reason() == CTAS::CtasConversionReason::OutOfCurveRange);
+    }
+}
+
+TEST_CASE("The api reports a refusal as a coded envelope with the family's reason", "[abt2730][refusal][api]") {
+    auto envelope = [](const json& t) {
+        const std::string s = Kirchhoff::api::assemble_ngspice_circuit(t.dump(), R"({"origin":"REQUIREMENTS"})", "", {});
+        const std::string prefix = "Exception: ";
+        REQUIRE(s.rfind(prefix, 0) == 0);
+        return json::parse(s.substr(prefix.size())).at("error");
+    };
+    const json a = envelope(highside_deck(true));
+    CHECK(a.at("code") == "ASSEMBLER_REFUSAL");
+    CHECK(a.at("data").at("reason") == "CurrentSenseShuntNotOnPowerInput");
+    json t = lowside_deck(lm3478_part(), {10.0});
+    t["topology"]["stages"][1]["circuit"]["components"][3]["data"] = resistor_seed(5e3);
+    const json c = envelope(t);
+    CHECK(c.at("code") == "CONTROLLER_CONVERSION_REFUSAL");
+    CHECK(c.at("data").at("reason") == "OutOfCurveRange");
+}
+
+// ---------------------------------------------------------------------------------------------- TPS40200
+
+namespace {
+// TPS40200 record + the TAS rows' pins[] table (475838b) and gateDrive.outputLevels belowSupply on VDD, swing 6 / 8 /
+// 10 V, onLevel low, single output GDRV (TAS ca7dff9, SLUS659G VGDRV; the fixture copy predates both). No drive rails in the behavioral block.
+json tps40200_part() {
+    json d = ctas_fixture("tps40200.json");
+    electrical(d)["gateDrive"]["outputLevels"] = json::array({{{"kind", "belowSupply"}, {"supplyPin", "VDD"},
+        {"swing", {{"minimum", 6.0}, {"nominal", 8.0}, {"maximum", 10.0}}}, {"onLevel", "low"},
+        {"output", {{"kind", "single"}, {"pin", "GDRV"}}}}});
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"] = json::array({
+        {{"pin", "1"}, {"name", "RC"}, {"function", "rtct"}}, {{"pin", "2"}, {"name", "SS"}, {"function", "softStart"}},
+        {{"pin", "3"}, {"name", "COMP"}, {"function", "compensation"}}, {{"pin", "4"}, {"name", "FB"}, {"function", "feedback"}},
+        {{"pin", "5"}, {"name", "GND"}, {"function", "ground"}}, {{"pin", "6"}, {"name", "GDRV"}, {"function", "gate"}},
+        {{"pin", "7"}, {"name", "ISNS"}, {"function", "currentSense"}}, {{"pin", "8"}, {"name", "VDD"}, {"function", "vin"}}});
+    return d;
+}
+// ctl: PMP7207's R_T 68.1 kohm (RC to VDD) and C_T 470 pF (RC to GND); VDD on VSUP, GND on GND, GDRV on GATE.
+// FB: Ra 200 kohm from VSUP, Rb 10 kohm to GND, Rfb 10 kohm from COMP (a linear inverting stage around the reference).
+json tps_ctl_comps(const json& u1) {
+    return json::array({comp("U1", u1), comp("R2", resistor_seed(68.1e3)), comp("C3", capacitor_seed(470e-12)),
+                        comp("Ra", resistor_seed(200e3)), comp("Rb", resistor_seed(10e3)), comp("Rfb", resistor_seed(10e3))});
+}
+json tps_ctl_conns() {
+    return json::array({net("vsup", {{"U1", "VDD"}, {"R2", "1"}, {"Ra", "1"}}, "VSUP"),
+                        net("gnd", {{"U1", "GND"}, {"C3", "2"}, {"Rb", "2"}}, "GND"), net("comp", {{"U1", "COMP"}, {"Rfb", "2"}}),
+                        net("rc", {{"U1", "RC"}, {"R2", "2"}, {"C3", "1"}}),
+                        net("fb", {{"U1", "FB"}, {"Ra", "2"}, {"Rb", "1"}, {"Rfb", "1"}}), net("gate", {{"U1", "GDRV"}}, "GATE")});
+}
+// Power stage. linear: a resistive load Rg 10 kohm on GATE (no switch: the loop is not closed through power
+// switching), VIN -> R2 1 kohm -> VOUT -> R3 1 kohm -> GND. switching: GATE drives Q1 (drain VOUT, source GND).
+json tps_deck(double vin, const json& ctlComps, const json& ctlConns, bool switching = false) {
+    json pc, pn;
+    if (switching) {
+        pc = json::array({comp("Q1", mosfet_seed()), comp("R2", resistor_seed(1e3))});
+        pn = json::array({net("vin", {{"R2", "1"}}, "VIN"), net("vout", {{"R2", "2"}, {"Q1", "drain"}}, "VOUT"),
+                          net("gnd", {{"Q1", "source"}}, "GND"), net("g", {{"Q1", "gate"}}, "GATE")});
+    } else {
+        pc = json::array({comp("Rg", resistor_seed(10e3)), comp("R2", resistor_seed(1e3)), comp("R3", resistor_seed(1e3))});
+        pn = json::array({net("vin", {{"R2", "1"}}, "VIN"), net("vout", {{"R2", "2"}, {"R3", "1"}}, "VOUT"),
+                          net("gnd", {{"R3", "2"}, {"Rg", "2"}}, "GND"), net("g", {{"Rg", "1"}}, "GATE")});
+    }
+    return deck(vin, pc, pn, {"VIN", "VOUT", "GND", "GATE"}, ctlComps, ctlConns, {"VSUP", "GND", "GATE"}, {});
+}
+// The ideal inverting stage: FB held at V_ref, COMP = V_ref + Rfb (V_ref / Rb - (Vin - V_ref) / Ra).
+double ideal_comp(double vin) { return 0.696 + 10e3 * (0.696 / 10e3 - (vin - 0.696) / 200e3); }
+}  // namespace
+
+TEST_CASE("TPS40200: the internal error amplifier holds FB at 0.696 V, and the duty is V(COMP) / (0.1 V(VDD, GND))",
+          "[abt2730][erroramp][vmpart][drivelevels]") {
+    for (const double vin : {12.0, 24.0}) {
+        std::string d;
+        const auto& v = only_derived(assemble(tps_deck(vin, tps_ctl_comps(tps40200_part()), tps_ctl_conns()), &d));
+        CHECK(*v.switchingFrequency == Approx(1.0 / (0.105 * 68.1e3 * 470e-12)).epsilon(1e-12));   // 297.6 kHz
+        CHECK(v.rampKind == "inputFeedForward");
+        CHECK(v.feedbackPin == "FB");
+        CHECK(v.compensationPin == "COMP");
+        CHECK(v.errorAmplifierType == "voltage");
+        CHECK(v.amplifierReferencePin == "GND");
+        CHECK(*v.errorAmplifierGain == Approx(1e4));
+        CHECK(*v.errorAmplifierPole == Approx(300.0));
+        CHECK(*v.referenceVoltage == Approx(0.696));
+        CHECK(v.gateDriveLevels == "belowSupply");
+        CHECK(v.gateDrivePins == std::vector<std::string>{"VDD"});
+        const auto r = Kirchhoff::run_ngspice_in_process(d);
+        INFO(d << "\nngspice: " << r.error);
+        REQUIRE(r.success);
+        const double fb = *r.average("v(ctl.fb)", 5e-5, 2e-4), cmp = *r.average("v(ctl.comp)", 5e-5, 2e-4);
+        // belowSupply, onLevel low (P-channel): the gate is V(VDD) - 8 V while the scheme is on and V(VDD) when off.
+        const double duty = (vin - *r.average("v(gate)", 5e-5, 2e-4)) / 8.0;
+        INFO("Vin " << vin << ": FB " << fb << " V, COMP " << cmp << " V (ideal " << ideal_comp(vin) << "), duty " << duty);
+        CHECK(fb == Approx(0.696).epsilon(2e-3));
+        CHECK(cmp == Approx(ideal_comp(vin)).epsilon(5e-3));
+        CHECK(duty == Approx(cmp / (0.1 * vin)).epsilon(0.02));
+    }
+}
+
+TEST_CASE("TPS40200: a switching loop through the amplifier is refused while the record prints no COMP levels",
+          "[abt2730][erroramp][refusal]") {
+    const auto e = assembler_error(tps_deck(12.0, tps_ctl_comps(tps40200_part()), tps_ctl_conns(), true));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::ErrorAmplifierOutputUnclamped);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.COMP", "manufacturerInfo.datasheetInfo.electrical.errorAmplifier.outputLevels"});
+}
+
+TEST_CASE("TPS40200: FB wired with no compensation pin listed, errP wired next to FB, and an unlowered pin are refused",
+          "[abt2730][erroramp][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    json u1 = tps40200_part();
+    json& pins = u1["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"];
+    pins.erase(2);   // COMP
+    auto e = assembler_error(tps_deck(12.0, tps_ctl_comps(u1), tps_ctl_conns()));
+    CHECK(e.reason() == R::MissingField);
+    CHECK(e.fields() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.pins"});
+    json conns = tps_ctl_conns();
+    for (auto& c : conns) if (c["name"] == "fb") c["endpoints"].push_back(json{{"component", "U1"}, {"pin", "errP"}});
+    e = assembler_error(tps_deck(12.0, tps_ctl_comps(tps40200_part()), conns));
+    CHECK(e.reason() == R::ConflictingPinWiring);
+    CHECK(e.fields() == std::vector<std::string>{"U1.errP"});
+    conns = tps_ctl_conns();
+    json comps = tps_ctl_comps(tps40200_part());
+    comps.push_back(comp("Css", capacitor_seed(10e-9)));
+    conns.push_back(net("ss", {{"U1", "SS"}, {"Css", "1"}}));
+    for (auto& c : conns) if (c["name"] == "gnd") c["endpoints"].push_back(json{{"component", "Css"}, {"pin", "2"}});
+    e = assembler_error(tps_deck(12.0, comps, conns));
+    CHECK(e.reason() == R::PinNotExposed);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.SS"});
+}
+
+// ---------------------------------------------------------------------------------------------- LM3478 gm amplifier
+
+namespace {
+// LM3478 with FB wired: FB on Ra / Rb 10 kohm from VSUP (a plain divider, no loop), COMP -> Rc -> node x, x the
+// divider Rx1 7.5 kohm (from VSUP) / Rx2 1 kohm (to GND): open-circuit V_x0 = 12 x 1k / 8.5k = 1.412 V, Thevenin
+// R_x = 7.5k || 1k = 882 ohm, so V(COMP) = V_x0 + I (Rc + R_x) for an amplifier current I into COMP. DR on a load
+// resistor Rd 10 kohm (no switch on the gate: a linear test stage), Q1's gate tied to VIN (the sense path still ends
+// on its source).
+json lm3478_gm_deck(double ra, double rc) {
+    const json pc = json::array({comp("Q1", mosfet_seed()), comp("R2", resistor_seed(1e3)), comp("Rs1", resistor_seed(10.0)),
+                                 comp("Rd", resistor_seed(10e3))});
+    const json pn = json::array({net("vin", {{"R2", "1"}, {"Q1", "gate"}}, "VIN"), net("vout", {{"R2", "2"}, {"Q1", "drain"}}, "VOUT"),
+                                 net("src", {{"Q1", "source"}, {"Rs1", "1"}}, "CS"), net("gnd", {{"Rs1", "2"}, {"Rd", "2"}}, "GND"),
+                                 net("g", {{"Rd", "1"}}, "GATE")});
+    const json cc = json::array({comp("U1", lm3478_part()), comp("Ra", resistor_seed(ra)), comp("Rb", resistor_seed(10e3)),
+                                 comp("RT", resistor_seed(40e3)), comp("Rf", resistor_seed(1e3)),
+                                 comp("Rc", resistor_seed(rc)), comp("Rx1", resistor_seed(7.5e3)),
+                                 comp("Rx2", resistor_seed(1e3))});
+    const json cn = json::array({net("vsup", {{"Ra", "1"}, {"U1", "VIN"}, {"Rx1", "1"}}, "VSUP"),
+                                 net("fb", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "FB"}}),
+                                 net("gnd", {{"Rb", "2"}, {"RT", "2"}, {"Rx2", "2"}, {"U1", "AGND"}, {"U1", "PGND"}}, "GND"),
+                                 net("x", {{"Rx1", "2"}, {"Rx2", "1"}, {"Rc", "2"}}),
+                                 net("comp", {{"U1", "COMP"}, {"Rc", "1"}}), net("fa", {{"U1", "FA/SD"}, {"RT", "1"}}),
+                                 net("gate", {{"U1", "DR"}}, "GATE"), net("isen", {{"U1", "ISEN"}, {"Rf", "1"}}),
+                                 net("csf", {{"Rf", "2"}}, "CS")});
+    return deck(12.0, pc, pn, {"VIN", "VOUT", "GND", "GATE", "CS"}, cc, cn, {"VSUP", "GND", "GATE", "CS"}, {{"CS", "CS"}});
+}
+}  // namespace
+
+TEST_CASE("LM3478: the transconductance amplifier drives gm (V_ref - V_FB) into COMP, clamped at 110 uA source / "
+          "140 uA sink and at the printed 2.2 / 0.56 V COMP levels", "[abt2730][erroramp][gm]") {
+    // V_FB = 12 x 10k / (Ra + 10k); I = gm (1.26 - V_FB) limited to +110 / -140 uA; V(COMP) = 1.412 + I (Rc + 882).
+    //  linear: Ra 88.2 kohm -> V_FB 1.222 V, I = +30.4 uA (inside both limits), Rc 2 kohm: COMP 1.499 V.
+    //  source: Ra 200 kohm -> V_FB 0.571 V, gm asks +551 uA -> +110 uA, Rc 2 kohm: COMP 1.729 V < 2.2 V (limit first).
+    //  sink:   Ra 40 kohm  -> V_FB 2.4 V,   gm asks -912 uA -> -140 uA, Rc 2 kohm: COMP 1.008 V > 0.56 V (limit first).
+    //  high:   Ra 200 kohm, Rc 50 kohm: +110 uA would need COMP 7.1 V -> COMP stops at 2.2 V, I = (2.2 - V_x) / Rc < 110 uA.
+    //  low:    Ra 40 kohm,  Rc 50 kohm: -140 uA would need COMP -5.7 V -> COMP stops at 0.56 V, |I| < 140 uA.
+    struct Point { double ra, rc; const char* what; };
+    for (const Point& pt : {Point{88.2e3, 2e3, "linear"}, Point{200e3, 2e3, "source"}, Point{40e3, 2e3, "sink"},
+                            Point{200e3, 50e3, "high"}, Point{40e3, 50e3, "low"}}) {
+        const std::string what = pt.what;
+        std::string d;
+        const auto v = only_derived(assemble(lm3478_gm_deck(pt.ra, pt.rc), &d));
+        CHECK(v.errorAmplifierType == "transconductance");
+        CHECK(*v.errorAmplifierTransconductance == Approx(0.8e-3));
+        CHECK(*v.errorAmplifierSourceCurrent == Approx(110e-6));
+        CHECK(*v.errorAmplifierSinkCurrent == Approx(140e-6));
+        CHECK(*v.errorAmplifierOutputHigh == Approx(2.2));
+        CHECK(*v.errorAmplifierOutputLow == Approx(0.56));
+        CHECK(*v.referenceVoltage == Approx(1.26));
+        CHECK(v.feedbackPin == "FB");
+        CHECK(v.compensationPin == "COMP");
+        CHECK(v.amplifierReferencePin == "AGND");
+        const auto r = Kirchhoff::run_ngspice_in_process(d);
+        INFO(d << "\nngspice: " << r.error);
+        REQUIRE(r.success);
+        const double fb = *r.average("v(ctl.fb)", 5e-5, 2e-4), cmp = *r.average("v(ctl.comp)", 5e-5, 2e-4);
+        const double vx = *r.average("v(ctl.x)", 5e-5, 2e-4);
+        const double i = (cmp - vx) / pt.rc;   // the COMP current, through Rc
+        INFO(what << ": FB " << fb << " V, COMP " << cmp << " V, x " << vx << " V, I(COMP) " << i << " A");
+        if (what == "linear") {
+            CHECK(i == Approx(0.8e-3 * (1.26 - fb)).epsilon(1e-3));
+            CHECK(std::abs(i) < 110e-6);
+            CHECK(cmp < 2.2);
+            CHECK(cmp > 0.56);
+        } else if (what == "source") {
+            CHECK(i == Approx(110e-6).epsilon(1e-3));
+            CHECK(cmp < 2.2);   // the current limit is reached before the level
+        } else if (what == "sink") {
+            CHECK(i == Approx(-140e-6).epsilon(1e-3));
+            CHECK(cmp > 0.56);
+        } else if (what == "high") {
+            CHECK(cmp == Approx(2.2).epsilon(2e-3));
+            CHECK(i > 0.0);
+            CHECK(i < 110e-6 * 0.999);   // held by the level, not by the current limit
+        } else {
+            CHECK(cmp == Approx(0.56).epsilon(2e-3));
+            CHECK(i < 0.0);
+            CHECK(-i < 140e-6 * 0.999);
+        }
+    }
+}
