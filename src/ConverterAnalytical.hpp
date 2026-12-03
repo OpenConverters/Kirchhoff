@@ -405,7 +405,13 @@ MAS::OperatingPoint analytical_active_clamp_forward(double inputVoltage,
 struct AcfSwitchNode {
     double nodeCapacitance;                 // C on the switching node (Csn + Csn2 through Cc), F
     std::optional<double> statedDeadTime;   // the design's dead time, s, on both edges; nullopt = derive both
+    // With no stated dead time: the dead time both edges take when the derived ones do not fit the off-time (the
+    // swing is too slow for the switching period). nullopt = such a design is refused.
+    std::optional<double> designDeadTime;
 };
+// Where an ACF's dead times came from: stated by the design, derived from the node swing, or the design dead time
+// because the derived edges did not fit the off-time.
+enum class AcfDeadTimeSource { STATED, DERIVED, DESIGN };
 struct AcfTransitions {
     double mainOffToClampOn;    // Q1 off -> Sc on (the Sc gate's delay after Q1's), s
     double clampOffToMainOn;    // Sc off -> Q1 on, s
@@ -420,6 +426,8 @@ struct AcfTransitions {
     double offEdgeNegativeVs;   // Q1-off edge: the volt-seconds below 0 before the clamp holds -Vr, V·s (>= 0)
     double onEdgeNegativeVs;    // Sc-off edge: the volt-seconds below 0 after Sc turns off, V·s (>= 0)
     double onEdgePositiveVs;    // Sc-off edge: the volt-seconds above 0 before Q1 turns on, V·s
+    double offEdgeHardStep;     // Q1-off edge: the voltage Sc switches hard when it turns on, V (0 = full ZVS)
+    AcfDeadTimeSource deadTimeSource;
 };
 AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, double switchingFrequency,
                                          double magnetizingInductance, double reflectedLoadPeak,

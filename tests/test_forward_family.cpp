@@ -630,13 +630,19 @@ TEST_CASE("Active-clamp forward: both dead times let the node swing; the clamp v
         CHECK_THAT(vcDeck, WithinRel(vcModel, 0.02));
         CHECK_THAT(ipDeck, WithinRel(ipModel, 0.10));
     }
-    // A node the magnetizing current cannot swing is refused: Lm = 10 mH leaves Im/2 ~ 4 mA, whose energy carries the
-    // 4.4 nF node only Z·Im/2 ~ 6 V, short of the ~29 V reset voltage at 36 V.
+    // A node the magnetizing current cannot swing: Lm = 10 mH leaves Im/2 ~ 4 mA, whose energy carries the 4.4 nF
+    // node only Z·Im/2 ~ 6 V, short of the ~29 V reset voltage at 36 V. It was refused; the derived edges do not fit
+    // the off-time, so both take the design dead time (the stated-dead-time model, hard steps counted in Vc), and
+    // the deck's Vc matches the model (Alf, 2026-12-03: "Assert it runs").
     {
-        const std::string out = Kirchhoff::api::process_converter("acf", web_spec(kVinMin, 0.0, 10e-3).dump(),
-                                                                   "analytical");
-        INFO(out.substr(0, 400));
-        CHECK(out.rfind("Exception: ", 0) == 0);
+        const json r = process("acf", web_spec(kVinMin, 0.0, 10e-3));
+        const double stop = 4e-3;
+        const auto rr = run_deck(r.at("tas"), stop);
+        const double from = stop - 0.1e-3;
+        const double vcDeck = average(rr, "xacfcell.clamp_node", from, stop) - average(rr, "xacfcell.sw_node", from, stop);
+        const double vcModel = acf_model_vc(r, kVinMin);
+        INFO("Lm = 10 mH: Vc deck " << vcDeck << " V, model " << vcModel << " V");
+        CHECK_THAT(vcDeck, WithinRel(vcModel, 0.02));
     }
 }
 
@@ -673,3 +679,44 @@ TEST_CASE("Active-clamp forward: a stated dead time keeps its edges; the clamp v
     }
 }
 
+
+// ── ACF: a node the magnetizing current cannot swing to -Vr: Sc turns on at the valley ──────────────────────────
+// Kirchhoff 8eb4f22 derived the Q1-off -> Sc-on dead time from the node swing and refused a design whose Im/2
+// cannot carry the node to the reset voltage: a plain 48 V -> 3.3 V, 30 W, 250 kHz ACF (MKF's bridge smoke case)
+// refused at 43.2 V (Im/2 = 0.36 A, 67.8 V reset). The node's arc turns back at -Z·(Im/2), a quarter resonant
+// period after the fall (TI SLUA303 eq. 77); the derived dead time now turns Sc on there (valley switching) and
+// the rest of the swing is a hard step, the model a short stated dead time already had.
+TEST_CASE("Active-clamp forward: a swing short of the reset voltage turns Sc on at its valley",
+          "[forward-family][acf][acf-dead-time-valley]") {
+    json s;
+    s["designRequirements"]["efficiency"] = 1.0;
+    s["designRequirements"]["inputVoltage"] = {{"minimum", 43.2}, {"nominal", 48.0}, {"maximum", 52.8}};
+    s["designRequirements"]["switchingFrequency"]["nominal"] = 250e3;
+    s["designRequirements"]["outputs"] = json::array({{{"name", "out"}, {"voltage", {{"nominal", 3.3}}}}});
+    s["operatingPoints"] = json::array({{{"inputVoltage", 48.0}, {"outputs", json::array({{{"power", 30.0}}})}}});
+
+    const std::string designed = Kirchhoff::api::design_tas("acf", s.dump());
+    INFO(designed.substr(0, 400));
+    REQUIRE(designed.rfind("Exception", 0) != 0);
+
+    // The transitions at the corner that refused: the swing falls short, Sc turns on at the valley, hard.
+    const double vin = 43.2, fsw = 250e3, T = 1.0 / fsw;
+    const json r = process("acf", s);
+    const json& tas = r.at("tas");
+    const double D = stimulus_duty(tas, "Q1");
+    REQUIRE(D > 0.0);
+    double phSc = -1.0;
+    for (const auto& st : tas.at("simulation").at("stimulus"))
+        if (st.at("component") == "Sc") phSc = st.at("waveform").at("phase").get<double>() / 360.0;
+    REQUIRE(phSc > D);
+    INFO("Q1-off -> Sc-on dead time " << (phSc - D) * T << " s");
+
+    const double stop = 4e-3;
+    const auto rr = run_deck(tas, stop);
+    const double from = stop - 0.1e-3;
+    const double vcDeck = average(rr, "xacfcell.clamp_node", from, stop) - average(rr, "xacfcell.sw_node", from, stop);
+    const double vcModel = acf_model_vc(r, 48.0);
+    INFO("Vc deck " << vcDeck << " V, model " << vcModel << " V");
+    CHECK_THAT(vcDeck, WithinRel(vcModel, 0.05));
+    (void)vin;
+}

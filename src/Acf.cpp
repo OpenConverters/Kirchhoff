@@ -207,7 +207,8 @@ json build_acf_tas(const AcfDesign& d) {
     // stimulus timing and the initial conditions all come from AN::acf_switching_transitions via the solver.
     const double cSn = cfg::node_snubber_cap(d.config);
     const AN::AcfSwitchNode node{cSn + cSn * d.clampCapacitance / (cSn + d.clampCapacitance),
-                                 d.deadTimeStated ? std::optional<double>(d.deadFraction * T) : std::nullopt};
+                                 d.deadTimeStated ? std::optional<double>(d.deadFraction * T) : std::nullopt,
+                                 d.deadFraction * T};
     const AN::AcfSolution solWorst = AN::solve_active_clamp_forward(d.inputVoltageMin, worstVouts, worstIouts,
                                             turnsRatios, fsw, Lm, d.outputs[0].outputInductance, rippleWorst,
                                             d.outputs[0].diodeDrop, node);

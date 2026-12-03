@@ -2061,6 +2061,8 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
     const double tFall = C * Vin / (reflectedLoadPeak + imHalf);   // +Vin -> 0, load current + Im/2
     std::ostringstream where;
     where << "Active clamp forward: at " << Vin << " V input";
+    // Derived edges that do not fit the off-time hand over to the design dead time (when the design has one).
+    bool derivedDoNotFit = false;
     if (node.statedDeadTime) {
         const double dead = *node.statedDeadTime;
         if (!(dead >= 0.0))
@@ -2081,14 +2083,13 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
         // i = (Im/2)·cos(w·s), until it reaches -Vr (Sc's body diode clamps it there) or Sc turns on hard.
         const bool reachable = z * imHalf > vr;
         const double arcFull = reachable ? std::asin(vr / (z * imHalf)) / w : 0.0;
-        if (!node.statedDeadTime && !reachable) {
-            std::ostringstream m;
-            m << where.str() << " the magnetizing current (" << imHalf << " A) holds too little energy to swing the "
-              << "switching node to the " << vr << " V reset voltage; lower the Magnetizing Inductance or the turns "
-                 "ratio.";
-            throw std::invalid_argument(m.str());
-        }
-        t.mainOffToClampOn = node.statedDeadTime ? *node.statedDeadTime : tFall + arcFull;
+        // When the magnetizing current holds too little energy to reach -Vr, the node's arc turns back at its
+        // extreme, -Z·(Im/2), a quarter resonant period after the fall (TI SLUA303 eq. 77). A derived dead time then
+        // turns Sc on there, at the closest approach (valley switching, as adaptive dead-time controllers do when
+        // the swing cannot complete): the rest of the swing is a hard step, the same model as a short stated dead
+        // time. Kirchhoff 8eb4f22 refused such designs instead (a 48 V -> 3.3 V, 30 W, 250 kHz ACF at 43.2 V).
+        const double valley = tFall + pi / (2.0 * w);
+        t.mainOffToClampOn = node.statedDeadTime ? *node.statedDeadTime : (reachable ? tFall + arcFull : valley);
         const double tOff = t.mainOffToClampOn;
         double clampCurrent;   // the magnetizing current when the primary reaches -Vr
         if (tOff <= tFall) {   // Sc turns on hard during the fall: the node steps to -Vr
@@ -2096,6 +2097,7 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
             t.offEdgeNegativeVs = 0.0;
             t.clampStart = tOff;
             clampCurrent = imHalf;
+            t.offEdgeHardStep = Vin * (1.0 - tOff / tFall) + vr;
         } else {
             t.offEdgePositiveVs = Vin * tFall / 2.0;
             const double s = tOff - tFall;
@@ -2103,17 +2105,20 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
                 t.offEdgeNegativeVs = Lm * imHalf * (1.0 - std::cos(w * arcFull));
                 t.clampStart = tFall + arcFull;
                 clampCurrent = imHalf * std::cos(w * arcFull);
-            } else {                                           // Sc turns on hard during the arc
-                if (!(w * s < pi / 2.0)) {
+                t.offEdgeHardStep = 0.0;
+            } else {                                           // Sc turns on hard during the arc (or at its valley)
+                if (!(w * s <= (pi / 2.0) * (1.0 + 1e-12))) {
                     std::ostringstream m;
                     m << where.str() << " the stated dead time " << tOff << " s lets the switching node ring past its "
                       << "peak (" << z * imHalf << " V, short of the " << vr << " V reset voltage); that ring is not "
                          "modelled. Lower the Dead Time or the Magnetizing Inductance.";
                     throw std::invalid_argument(m.str());
                 }
-                t.offEdgeNegativeVs = Lm * imHalf * (1.0 - std::cos(w * s));
+                const double arc = std::min(w * s, pi / 2.0);
+                t.offEdgeNegativeVs = Lm * imHalf * (1.0 - std::cos(arc));
                 t.clampStart = tOff;
-                clampCurrent = imHalf * std::cos(w * s);
+                clampCurrent = imHalf * std::cos(arc);
+                t.offEdgeHardStep = vr - z * imHalf * std::sin(arc);
             }
         }
         // Sc off -> Q1 on: the clamp ramp is symmetric (Cc carries no DC), so the magnetizing current at Sc turn-off
@@ -2149,6 +2154,11 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
         }
         t.clampGateInterval = offTime - tOff - tOn;
         t.clampInterval = offTime - tOn - t.clampStart;
+        t.deadTimeSource = node.statedDeadTime ? AcfDeadTimeSource::STATED : AcfDeadTimeSource::DERIVED;
+        if ((!(t.clampGateInterval > 0.0) || !(t.clampInterval > 0.0)) && !node.statedDeadTime && node.designDeadTime) {
+            derivedDoNotFit = true;
+            return t;
+        }
         if (!(t.clampGateInterval > 0.0) || !(t.clampInterval > 0.0)) {
             std::ostringstream m;
             m << where.str() << " the switching node needs " << tOff << " s after the main switch turns off and "
@@ -2171,6 +2181,16 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
     double vr = forwardVs / offTime;   // the ideal-switch reset voltage, D·Vin/(1-D)
     for (int it = 0; it < 200; ++it) {
         const AcfTransitions next = step(vr);
+        if (derivedDoNotFit) {
+            // The swing is too slow for this period (a large Lm on a large node capacitance): both edges take the
+            // design dead time instead, the stated-dead-time model (hard steps where the swing has not finished,
+            // counted in Vc), as before Kirchhoff 8eb4f22 derived them. Alf, 2026-12-03.
+            AcfTransitions designed = acf_switching_transitions(inputVoltage, dutyCycle, switchingFrequency,
+                                          magnetizingInductance, reflectedLoadPeak,
+                                          AcfSwitchNode{node.nodeCapacitance, node.designDeadTime, std::nullopt});
+            designed.deadTimeSource = AcfDeadTimeSource::DESIGN;
+            return designed;
+        }
         if (std::fabs(next.resetVoltage - vr) <= 1e-12 * vr) return next;
         vr = next.resetVoltage;
     }
