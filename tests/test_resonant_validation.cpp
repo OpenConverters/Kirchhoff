@@ -476,3 +476,60 @@ TEST_CASE("SRC: the web's I-know full-bridge-rectifier design, driven at resonan
               << " %)\n";
     CHECK(std::abs(std::abs(*vout) / voutModel - 1.0) <= 0.01);
 }
+
+// ── CLLC / CLLLC synchronous rectifier: one commutation per tank-current zero crossing (Alf 2026-12-03) ──────────────
+// The SR controller (srControl, the CTAS synchronousRectifier law the builders state) used to commutate at threshold 0
+// with 5 mV hysteresis: a diagonal turned off only after its current had reversed, the other diagonal turned on in the
+// same instant, and the bridge chattered 3-9 times around every current zero at a phase that moved every period, so
+// the tank current never became periodic. Modelled on UCC24612 (turn-off before the current reverses, both diagonals
+// off in between), each SR gate must rise exactly once and fall exactly once per switching period, and the two
+// diagonals must never be on together. Measured on the resonant grid's own decks (run_two_sided: the grid's method,
+// load scaling and stop time) at the two points that chattered: CLLC f/fr 0.95 load 0.5 and CLLLC f/fr 0.95 load 1.
+namespace {
+struct SrEdges { int risingA = 0, fallingA = 0, risingB = 0, fallingB = 0; bool overlap = false; };
+SrEdges sr_edges_last_periods(const Kirchhoff::NgspiceRunResult& r, double T, int periods) {
+    const auto& t = r.time; const auto& a = r.vectors.at("srgatea"); const auto& b = r.vectors.at("srgateb");
+    const double t0 = t.back() - periods * T, mid = 2.5;   // half the 0 V / 5 V SR drive
+    SrEdges e;
+    for (std::size_t i = 1; i < t.size(); ++i) {
+        if (t[i - 1] < t0) continue;
+        if (a[i - 1] < mid && a[i] >= mid) ++e.risingA;
+        if (a[i - 1] >= mid && a[i] < mid) ++e.fallingA;
+        if (b[i - 1] < mid && b[i] >= mid) ++e.risingB;
+        if (b[i - 1] >= mid && b[i] < mid) ++e.fallingB;
+        if (a[i] >= mid && b[i] >= mid) e.overlap = true;
+    }
+    return e;
+}
+template <class DesignT, class BuildT>
+void check_sr_single_commutation(const char* name, DesignT d, BuildT buildTas, bool trap, double fratio, double loadfac) {
+    PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+    const double baseRload = d.outputVoltage / (d.outputPower / d.outputVoltage), fdrive = fratio * d.resonantFrequency;
+    auto dd = d; dd.switchingFrequency = fdrive; dd.operatingFrequency = fdrive;
+    std::string deck = Kirchhoff::tas_to_ngspice(buildTas(dd), ideal);
+    if (trap) deck = std::regex_replace(deck, std::regex("method=gear"), "method=trap");
+    deck = std::regex_replace(deck, std::regex(R"(Rload Vout 0 \S+)"), "Rload Vout 0 " + std::to_string(baseRload / loadfac));
+    const auto r = Kirchhoff::run_ngspice_in_process(deck);
+    INFO(name << " f/fr " << fratio << " load " << loadfac << ": " << r.error);
+    REQUIRE(r.success);
+    REQUIRE(r.vectors.count("srgatea") == 1);
+    REQUIRE(r.vectors.count("srgateb") == 1);
+    constexpr int kPeriods = 10;
+    const SrEdges e = sr_edges_last_periods(r, 1.0 / fdrive, kPeriods);
+    INFO("last " << kPeriods << " periods: srGateA rises " << e.risingA << " / falls " << e.fallingA
+         << ", srGateB rises " << e.risingB << " / falls " << e.fallingB);
+    CHECK(e.risingA == kPeriods);
+    CHECK(e.fallingA == kPeriods);
+    CHECK(e.risingB == kPeriods);
+    CHECK(e.fallingB == kPeriods);
+    CHECK_FALSE(e.overlap);
+}
+}  // namespace
+
+TEST_CASE("CLLC / CLLLC synchronous rectifier commutates once per tank-current zero crossing", "[resval][sr-commutation]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice"); return; }
+    check_sr_single_commutation("CLLC", Kirchhoff::design_cllc(spec_for(400, 48, 480, 100000)),
+        [](const Kirchhoff::CllcDesign& x){ return Kirchhoff::build_cllc_tas(x); }, false, 0.95, 0.5);
+    check_sr_single_commutation("CLLLC", Kirchhoff::design_clllc(spec_for(400, 48, 480, 100000)),
+        [](const Kirchhoff::ClllcDesign& x){ return Kirchhoff::build_clllc_tas(x); }, true, 0.95, 1.0);
+}
