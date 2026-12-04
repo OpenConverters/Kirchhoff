@@ -459,6 +459,16 @@ json build_clllc_tas(const ClllcDesign& d) {
         const double vSwing = d.outputVoltage * 2.0;   // the bridge input swings +-Vout
         dr["powerRating"] = cfg::rectifier_snubber_cap(d.config) * vSwing * vSwing * d.operatingFrequency;
         dr["role"] = "snubber"; cfg::mark_numerical_aid(c); return c; };
+    // Secondary-bridge leg capacitances (numerical aid, Alf 2026-12-05): one from each leg node (node_c, node_d) to
+    // the secondary return, cfg::kClllcRectifierLegCap. The snubber above is leg to leg, so it fixes the bridge's
+    // differential dV/dt but leaves each leg's own voltage without capacitance; while the rectifier sits at its
+    // conduction edge (light load below resonance) the trap transient then aborted at the 0.85 / 0.95 / 1.0 x fr
+    // grid points (see the constant). Lossless; stripped at real fidelity like the snubber (the SR switches' own
+    // Coss and body-diode junctions do the job there).
+    auto legCap = [&]() { json c; c["capacitor"] = json::object();
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::clllc_rectifier_leg_cap(d.config);
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;   // a leg swings 0..Vout
+        cfg::mark_numerical_aid(c); return c; };
 
     json pcell; pcell["name"] = "clllc-power";
     pcell["ports"] = json::array({port("vin"), port("gnd"), port("sgnd"), port("vout"), port("g1"), port("g2"),
@@ -481,7 +491,8 @@ json build_clllc_tas(const ClllcDesign& d) {
         comp("DSE", diode(req::body_diode(ratedVdsSec, IsecPk))), comp("DSF", diode(req::body_diode(ratedVdsSec, IsecPk))),
         comp("DSG", diode(req::body_diode(ratedVdsSec, IsecPk))), comp("DSH", diode(req::body_diode(ratedVdsSec, IsecPk))),
         comp("Cout", capBrick(d.outputCapacitance, d.outputVoltage * 2)),
-        comp("Rsns", secSnubR()), comp("Csns", secSnubC())});
+        comp("Rsns", secSnubR()), comp("Csns", secSnubC()),
+        comp("Clegc", legCap()), comp("Clegd", legCap())});
     pcell["connections"] = json::array({
         // Primary full bridge. (Q1,Q4) and (Q2,Q3) switch together -> ±Vin.
         conn("vin_net",  {pin("Q1","drain"), pin("Q3","drain"), pin("DS1","cathode"), pin("DS3","cathode"), prt("vin")}),
@@ -494,9 +505,10 @@ json build_clllc_tas(const ClllcDesign& d) {
         conn("l2_mid",   {pin("Lr2","primary_end"), pin("Cr2","1")}),
         conn("senseP",   {pin("Cr2","2"), pin("Rsense","1"), prt("senseP")}),
         conn("node_c",   {pin("Rsense","2"), pin("QE","source"), pin("QF","drain"),
-                          pin("DSE","anode"), pin("DSF","cathode"), pin("Rsns","1"), prt("senseM")}),
+                          pin("DSE","anode"), pin("DSF","cathode"), pin("Rsns","1"), pin("Clegc","1"),
+                          prt("senseM")}),
         conn("node_d",   {pin("T1","secondary1_end"), pin("QG","source"), pin("QH","drain"),
-                          pin("DSG","anode"), pin("DSH","cathode"), pin("Csns","2")}),
+                          pin("DSG","anode"), pin("DSH","cathode"), pin("Csns","2"), pin("Clegd","1")}),
         conn("rc_sec_mid", {pin("Rsns","2"), pin("Csns","1")}),
         // SR full bridge (diode-emulating SR via the control stage). Body diodes carry the dead time around each
         // current zero, inside the comparators' hysteresis.
@@ -507,7 +519,7 @@ json build_clllc_tas(const ClllcDesign& d) {
         conn("gnd_net",  {pin("Q2","source"), pin("Q4","source"), pin("DS2","anode"), pin("DS4","anode"),
                           prt("gnd")}),
         conn("sgnd_net", {pin("QF","source"), pin("QH","source"), pin("DSF","anode"), pin("DSH","anode"),
-                          pin("Cout","2"), prt("sgnd")}),
+                          pin("Cout","2"), pin("Clegc","2"), pin("Clegd","2"), prt("sgnd")}),
         // Gates: each bridge has its OWN gate nets (ABT #1525). Primary diagonals (Q1,Q4) / (Q2,Q3), secondary
         // diagonals (QE,QH) / (QF,QG). The SOURCE-side bridge is driven by the stimulus; forward, the secondary is
         // the current-sensed SR (srControl below drives g3/g4); reverse, the primary's gates are held off and

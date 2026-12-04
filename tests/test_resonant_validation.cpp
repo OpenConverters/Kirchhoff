@@ -23,6 +23,7 @@
 #include "Kirchhoff.hpp"
 #include "ConverterAnalytical.hpp"
 #include "KirchhoffApi.hpp"
+#include "KirchhoffConfig.hpp"
 #include "waveform_gate.hpp"
 
 #include <algorithm>
@@ -30,6 +31,9 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <optional>
+#include <stdexcept>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -532,4 +536,64 @@ TEST_CASE("CLLC / CLLLC synchronous rectifier commutates once per tank-current z
         [](const Kirchhoff::CllcDesign& x){ return Kirchhoff::build_cllc_tas(x); }, false, 0.95, 0.5);
     check_sr_single_commutation("CLLLC", Kirchhoff::design_clllc(spec_for(400, 48, 480, 100000)),
         [](const Kirchhoff::ClllcDesign& x){ return Kirchhoff::build_clllc_tas(x); }, true, 0.95, 1.0);
+}
+
+// ── CLLLC: each secondary-bridge leg has its numerical-aid capacitance to sgnd, so the light-load grid runs under trap ─
+// Alf 2026-12-05 (option (a) of the Session 10 diagnosis, refdesigns_work/stimulus_migration/clllc_diag). The deck's
+// SR switches have no Coss and their body diodes no junction capacitance, and the RC snubber sits leg to leg, so the
+// two leg nodes (node_c = senseM, node_d) had no capacitance of their own. At load 0.5 and f/fr 0.85 / 0.95 / 1.0 the
+// start-up overshoot parks the rectifier at its conduction edge, and the trap transient aborted there
+// (TIMESTEP_TOO_SMALL, "trouble with node xclllcpower.pri_top"). Guards: the builder emits one capacitor
+// (cfg::kClllcRectifierLegCap, tagged as a numerical aid) from each leg to the secondary return, and the three grid
+// points that used to abort complete on the resonant grid's own decks (run_two_sided: trap, load scaling, stop time).
+namespace {
+bool endpoint_in(const json& net, const char* component, const char* pinName) {
+    for (const auto& e : net.at("endpoints"))
+        if (e.contains("component") && e.at("component") == component && e.at("pin") == pinName) return true;
+    return false;
+}
+}  // namespace
+
+TEST_CASE("CLLLC: the secondary-bridge legs carry a capacitance to sgnd and the light-load grid points run under trap",
+          "[resval][clllc][leg-cap]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice"); return; }
+    const Kirchhoff::ClllcDesign d = Kirchhoff::design_clllc(spec_for(400, 48, 480, 100000));
+
+    // The leg capacitors in the power cell.
+    const json tas = Kirchhoff::build_clllc_tas(d);
+    const json* cell = nullptr;
+    for (const auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").is_object() && st.at("circuit").at("name") == "clllc-power")
+            cell = &st.at("circuit");
+    REQUIRE(cell != nullptr);
+    for (const char* leg : {"Clegc", "Clegd"}) {
+        CAPTURE(leg);
+        const json* c = nullptr;
+        for (const auto& comp : cell->at("components")) if (comp.at("name") == leg) c = &comp.at("data");
+        REQUIRE(c != nullptr);
+        CHECK(Kirchhoff::cfg::is_numerical_aid(*c));
+        CHECK(c->at("inputs").at("designRequirements").at("capacitance").at("nominal").get<double>()
+              == Kirchhoff::cfg::kClllcRectifierLegCap);
+    }
+    std::map<std::string, const json*> nets;
+    for (const auto& net : cell->at("connections")) nets[net.at("name").get<std::string>()] = &net;
+    REQUIRE(nets.count("node_c") == 1); REQUIRE(nets.count("node_d") == 1); REQUIRE(nets.count("sgnd_net") == 1);
+    CHECK(endpoint_in(*nets.at("node_c"), "Clegc", "1"));
+    CHECK(endpoint_in(*nets.at("node_d"), "Clegd", "1"));
+    CHECK(endpoint_in(*nets.at("sgnd_net"), "Clegc", "2"));
+    CHECK(endpoint_in(*nets.at("sgnd_net"), "Clegd", "2"));
+
+    // The three grid points that aborted without them.
+    PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+    const double baseRload = d.outputVoltage / (d.outputPower / d.outputVoltage), loadfac = 0.5;
+    for (const double fratio : {0.85, 0.95, 1.0}) {
+        auto dd = d; dd.switchingFrequency = fratio * d.resonantFrequency; dd.operatingFrequency = dd.switchingFrequency;
+        std::string deck = Kirchhoff::tas_to_ngspice(Kirchhoff::build_clllc_tas(dd), ideal);
+        deck = std::regex_replace(deck, std::regex("method=gear"), "method=trap");
+        deck = std::regex_replace(deck, std::regex(R"(Rload Vout 0 \S+)"), "Rload Vout 0 " + std::to_string(baseRload / loadfac));
+        const auto r = Kirchhoff::run_ngspice_in_process(deck);
+        INFO("CLLLC f/fr " << fratio << " load " << loadfac << ": run status " << Kirchhoff::to_string(r.status) << " "
+             << r.error);
+        CHECK(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    }
 }

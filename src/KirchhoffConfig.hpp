@@ -127,6 +127,18 @@ constexpr double kSrcJunctionGmin   = 1e-9;
 // the deck runs at the default gmin too (1 pF already does). A numerical aid like the bridge's Csw (same value): it
 // is lossless and stores 2 x 0.5 x 100 pF x Vout^2 per edge (0.1 % of the rail's period energy at 48 V / 500 W).
 constexpr double kSrcRectifierNodeCap = 100e-12;
+// CLLLC secondary-bridge legs: the capacitance of each leg node (node_c, node_d: the winding/tank ends of the SR bridge)
+// to the secondary return (Alf 2026-12-05). The deck's SR switches have no Coss and their body diodes no junction
+// capacitance, and the bridge's RC snubber sits leg to leg, so neither leg's own voltage had a C/dt stamp. On the
+// resonant-validation grid (400 V -> 48 V / 480 W, Cout 100 uF, start-up from rest) the light-load points below
+// resonance overshoot Vout and park the rectifier at its conduction edge for many periods; with nothing but the
+// exponential diode KCL at those nodes, trap Newton swung them +-0.15 V per iterate and aborted (TIMESTEP_TOO_SMALL,
+// "trouble with node xclllcpower.pri_top", f/fr 0.85 / 0.95 / 1.0 at load 0.5; diagnosis:
+// refdesigns_work/stimulus_migration/clllc_diag, HANDOFF.md Session 10). 1 pF and 10 pF from each leg to sgnd both
+// complete all three points (~0.35 M Newton iterations, ~1.2 s, against aborts after 15-174 s); 10 pF keeps a decade of
+// margin. A numerical aid like the bridge snubber: lossless, it stores 0.5 x 10 pF x Vout^2 per leg edge, and is
+// stripped at real fidelity, where the devices' own Coss and junction capacitance do the job.
+constexpr double kClllcRectifierLegCap = 10e-12;
 // CLLLC turns ratio over the input range (ABT #2160): the gain the tank keeps in hand at the binding corner. When the
 // unity-at-nominal ratio cannot regulate every input of designRequirements.inputVoltage inside the switching band, the
 // ratio moves to the end of the window of working ratios nearest it and steps inside by this fraction, so the corner
@@ -189,6 +201,7 @@ inline double qr_resonant_cap(const json& in)       { return get(in, "resonantCa
 inline double rectifier_snubber_cap(const json& in) { return get(in, "rectifierSnubberCap", kRectifierSnubberCap); }
 inline double diode_snubber_cap(const json& in)     { return get(in, "diodeSnubberCap",     kDiodeSnubberCap); }
 inline double src_rectifier_node_cap(const json& in) { return get(in, "rectifierNodeCap", kSrcRectifierNodeCap); }
+inline double clllc_rectifier_leg_cap(const json& in) { return get(in, "rectifierLegCap", kClllcRectifierLegCap); }
 
 // Series-RC / R∥C snubber damping resistance — the documented numerical constant above, overridable.
 inline double snubber_res(const json& in) {
