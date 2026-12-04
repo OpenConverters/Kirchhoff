@@ -196,8 +196,11 @@ inline const std::vector<KnownDifference>& known_differences() {
         {"fcml buck N=4", "inductor current", GateCheck::EDGE_SETTLED, 2.79, kCause_fcmlbuck},   // measured 2.534
         {"fcml boost N=4", "inductor current", GateCheck::EDGE_SETTLED, 1.19, kCause_fcmlboost},   // measured 1.074
         {"nrmse_gate SRC", "tank current", GateCheck::PERIODIC_RMS, 0.0132, kCause_src},   // measured 0.01191
-        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.013, kCause_fha},   // measured 0.01176
-        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0119, kCause_fha},   // measured 0.0108
+        // nrmse_gate CLLC re-pinned 2026-12-05 (Alf approval 2026-12-05) on the UCC24612 SR turn-off law (1844a38),
+        // measured x1.1, rounded up to 3 s.f.; the RMS record is new (the check now exceeds the policy).
+        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_RMS, 0.0117, kCause_fha},   // measured 0.01056
+        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0192, kCause_fha},   // measured 0.01743
+        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0192, kCause_fha},   // measured 0.01741
         {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0242, kCause_fha},   // measured 0.02193
         {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0238, kCause_fha},   // measured 0.02156
         {"resval LLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0149, kCause_fha},   // measured 0.01349
