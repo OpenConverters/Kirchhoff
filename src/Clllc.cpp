@@ -26,6 +26,17 @@ constexpr double kSenseResistance = 0.01;  // in-line current-sense resistor in 
 // re-arm (SyncRectifierLaw.hpp; Alf 2026-12-05, fix C). Before: 1844a38 mapped only its turn-off level (one threshold,
 // no timer), which made the light-load CLLLC bistable (a body-diode dead zone below 0.9 A, Session 12).
 
+// The forward output the design predicts with the SR conducting (formula at the precharge in build_clllc_tas).
+double sr_conducting_output_voltage(const ClllcDesign& d, double onResistance, double senseResistance) {
+    const double N = d.turnsRatio, R = d.loadResistance, f = d.operatingFrequency;
+    if (!(N > 0) || !(R > 0) || !(f > 0) || !(onResistance > 0) || !(senseResistance > 0))
+        throw std::invalid_argument("build_clllc_tas: the SR-conducting output needs N, R, f, R_DS(on) and Rsense > 0");
+    const double rLoadAc = 8.0 * R / (M_PI * M_PI), rPath = 2.0 * onResistance + senseResistance;
+    const double M = analytical::cllc_fha_tank(f, d.magnetizingInductance, d.primaryResonantInductance,
+                                               d.primaryResonantCapacitance, d.secondaryResonantInductance * N * N,
+                                               d.secondaryResonantCapacitance / (N * N), N * N * (rLoadAc + rPath)).gain();
+    return (M * d.inputVoltage / N) * rLoadAc / (rLoadAc + rPath);
+}
 } // namespace
 
 ClllcDesign design_clllc(const json& tasInputs) {
@@ -647,7 +658,20 @@ json build_clllc_tas(const ClllcDesign& d) {
         : json::array({stim("Q1", 0.0, d.switchDuty), stim("Q2", 180.0, d.switchDuty),
                        stim("Q4", 0.0, d.switchDuty), stim("Q3", 180.0, d.switchDuty)});
     // Precharge the DELIVERED bus so the SR has a rail to rectify into from the first cycle; forward precharges Vout, reverse Vin (ABT #85).
-    { json ic; ic["node"] = d.reverse ? "Vin" : "Vout"; ic["voltage"] = deliverV;
+    // Forward, Vout starts at the output the design predicts WITH THE SR CONDUCTING (Alf 2026-12-05, fix A), not at the
+    // target: started at the 48 V target the light-load tank overshoots into the state where the SR stays off for tens of
+    // periods (Session 12, a second attractor). FHA, at the operating point the deck runs (d.operatingFrequency into
+    // d.loadResistance R):
+    //   r    = 2 * R_DS(on) + Rsense        the SR path in series with the secondary tank current (two SRs per diagonal)
+    //   Rac' = N^2 * (8 R / pi^2 + r)       rectifier + load + SR path, referred to the primary
+    //   M    = cllc_fha_tank(f, Lm, Lr1, Cr1, N^2 Lr2, Cr2 / N^2, Rac').gain()
+    //   Vout = (M * Vin / N) * (8 R / pi^2) / (8 R / pi^2 + r)
+    // (the fundamental the tank delivers, minus the share the SR path's resistance takes). Reverse, the receiving bridge
+    // is the primary's body diodes (no SR): the delivered rail keeps its target.
+    { json ic; ic["node"] = d.reverse ? "Vin" : "Vout";
+      ic["voltage"] = d.reverse ? deliverV
+                                : sr_conducting_output_voltage(d, reqSec.at("onResistance").get<double>(),
+                                                               cfg::get(d.config, "senseResistance", kSenseResistance));
       tas["simulation"]["initialConditions"] = json::array({ic}); }
     req::finalize_control_seeds(tas, Topology::CLLLC_RESONANT_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);

@@ -123,6 +123,9 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
                        wc::PeriodicComparison& periodic) {
         // The deck drives at operatingFrequency (ABT #1503); switchingFrequency is only the request.
         auto dd = d; dd.switchingFrequency = fdrive; dd.operatingFrequency = fdrive;
+        // The load the deck runs (the Rload line is replaced below): the CLLLC builder precharges Vout to the output it
+        // predicts at this operating point (Alf 2026-12-05, fix A). The circuit is unchanged.
+        dd.loadResistance = baseRload / lf;
         std::string deck = Kirchhoff::tas_to_ngspice(Kirchhoff::build_llc_tas(dd), ideal);
         deck = std::regex_replace(deck, std::regex("method=gear"), "method=trap");
         deck = std::regex_replace(deck, std::regex(R"(Rload Vout 0 \S+)"), "Rload Vout 0 " + std::to_string(baseRload / lf));
@@ -183,6 +186,9 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
                        wc::PeriodicComparison& periodic) {
         // The deck drives at operatingFrequency (ABT #1503); switchingFrequency is only the request.
         auto dd = d; dd.switchingFrequency = fdrive; dd.operatingFrequency = fdrive;
+        // The load the deck runs (the Rload line is replaced below): the CLLLC builder precharges Vout to the output it
+        // predicts at this operating point (Alf 2026-12-05, fix A). The circuit is unchanged.
+        dd.loadResistance = baseRload / lf;
         std::string deck = Kirchhoff::tas_to_ngspice(buildTas(dd), ideal);
         if (trap) deck = std::regex_replace(deck, std::regex("method=gear"), "method=trap");
         deck = std::regex_replace(deck, std::regex(R"(Rload Vout 0 \S+)"), "Rload Vout 0 " + std::to_string(baseRload / lf));
