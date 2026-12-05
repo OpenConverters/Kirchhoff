@@ -309,3 +309,25 @@ def test_fcml_balancing_trims_survive_the_duty_search():
         assert abs(after[q]["dutyCycle"] - d) < 1e-12
         comp = "QH" + q[2:]
         assert abs(after[comp]["dutyCycle"] - ((1 - d) - 2 * dt)) < 1e-12
+
+
+def test_bind_datasheet_semis_refuses_a_seed_mosfet_that_states_no_channel():
+    # The stand-in DATASHEET MOSFET takes its channel from the seed it replaces; a seed MOSFET that states none
+    # (neither part.subType nor inputs.designRequirements.channel) is refused, never given a default channel.
+    tas = PyKirchhoff.design_buck_tas(_spec(12, 5, 50, 400000))
+    stripped = 0
+    for st in tas["topology"]["stages"]:
+        circ = st.get("circuit")
+        if not isinstance(circ, dict):
+            continue
+        for c in circ["components"]:
+            d = c.get("data")
+            if isinstance(d, dict) and "mosfet" in d.get("semiconductor", {}):
+                d.get("inputs", {}).get("designRequirements", {}).pop("channel", None)
+                d["semiconductor"]["mosfet"].get("manufacturerInfo", {}).get("datasheetInfo", {}) \
+                    .get("part", {}).pop("subType", None)
+                stripped += 1
+    assert stripped > 0, "the buck seed has no MOSFET to strip: the test would guard nothing"
+    with pytest.raises(R.BindDatasheetSemisError) as ei:
+        R.bind_datasheet_semis(tas)
+    assert ei.value.reason == R.BindRefusalReason.SEED_STATES_NO_CHANNEL
