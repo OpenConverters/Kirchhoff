@@ -29,6 +29,8 @@ be an off-target point. Known limits (both report regulated=False / a caveat, ne
     r = simulate_regulated(tas, target_vout=24.0, topology="boost", fidelity={"origin": "DATASHEET"})
     # -> {"converged": True, "vout": 24.0, "control": "duty", "value": 0.521, "efficiency": 0.83, "pin":..,"pout":..}
 """
+import copy
+import enum
 import os
 import re
 import sys
@@ -118,8 +120,49 @@ _REAL_DIODE = {"semiconductor": {"diode": {"manufacturerInfo": {"name": "T", "da
                    "junctionCapacitance": 1e-9}}}}}}
 
 
+class BindRefusalReason(enum.Enum):
+    """Why :func:`bind_datasheet_semis` refuses a seed MOSFET."""
+    SEED_STATES_NO_CHANNEL = "seedStatesNoChannel"            # neither part.subType nor designRequirements.channel
+    SEED_CHANNELS_DISAGREE = "seedChannelsDisagree"           # part.subType and designRequirements.channel differ
+
+
+class BindDatasheetSemisError(ValueError):
+    """A seed semiconductor cannot be replaced by the stand-in DATASHEET part. ``reason`` is a
+    :class:`BindRefusalReason`; ``component`` names the seed."""
+
+    def __init__(self, reason, component, message):
+        super().__init__(message)
+        self.reason = reason
+        self.component = component
+
+
+_CHANNELS = ("nChannel", "pChannel")
+
+
+def _seed_mosfet_channel(name, data):
+    """The channel the seed MOSFET states: its part.subType or its inputs.designRequirements.channel. Throws
+    :class:`BindDatasheetSemisError` when it states none, or two that disagree; never a default."""
+    part = (((data.get("semiconductor", {}).get("mosfet", {}) or {}).get("manufacturerInfo", {}) or {})
+            .get("datasheetInfo", {}) or {}).get("part", {}) or {}
+    dr = (data.get("inputs", {}) or {}).get("designRequirements", {}) or {}
+    stated = {v for v in (part.get("subType"), dr.get("channel")) if v in _CHANNELS}
+    if not stated:
+        raise BindDatasheetSemisError(
+            BindRefusalReason.SEED_STATES_NO_CHANNEL, name,
+            f"seed MOSFET '{name}' states no channel (part.subType or inputs.designRequirements.channel); "
+            "the stand-in DATASHEET part cannot take one")
+    if len(stated) > 1:
+        raise BindDatasheetSemisError(
+            BindRefusalReason.SEED_CHANNELS_DISAGREE, name,
+            f"seed MOSFET '{name}' states part.subType '{part.get('subType')}' but designRequirements.channel "
+            f"'{dr.get('channel')}'")
+    return stated.pop()
+
+
 def bind_datasheet_semis(tas):
-    """Replace every seed semiconductor in the TAS with a DATASHEET part (in place). Returns (nfet, ndio)."""
+    """Replace every seed semiconductor in the TAS with a DATASHEET part (in place). Returns (nfet, ndio).
+    The stand-in MOSFET takes the channel of the seed it replaces (as its part.subType); a seed that states
+    none is refused with :class:`BindDatasheetSemisError`."""
     nfet = ndio = 0
     for st in tas.get("topology", {}).get("stages", []):
         circ = st.get("circuit")
@@ -129,7 +172,10 @@ def bind_datasheet_semis(tas):
             d = c.get("data")
             if isinstance(d, dict) and "semiconductor" in d:
                 if "mosfet" in d["semiconductor"]:
-                    c["data"] = dict(_REAL_MOSFET); nfet += 1
+                    channel = _seed_mosfet_channel(c.get("name"), d)
+                    fet = copy.deepcopy(_REAL_MOSFET)
+                    fet["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"]["part"]["subType"] = channel
+                    c["data"] = fet; nfet += 1
                 elif "diode" in d["semiconductor"]:
                     c["data"] = dict(_REAL_DIODE); ndio += 1
     return nfet, ndio
