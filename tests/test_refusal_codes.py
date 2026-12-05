@@ -51,7 +51,8 @@ def mosfet():
     return {"semiconductor": {"mosfet": {}},
             "inputs": {"designRequirements": {"channel": "nChannel", "deviceType": "mosfet", "maximumOnResistance": 0.05,
                                               "ratedContinuousDrainCurrent": 2.0, "ratedDrainSourceVoltage": 60.0,
-                                              "role": "mainSwitch"}}}
+                                              "role": "mainSwitch", "onResistance": 0.01,
+                                              "gateThresholdVoltage": 3.0}}}
 
 
 def brick(name, ports, comps, conns):

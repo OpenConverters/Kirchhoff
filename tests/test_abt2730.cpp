@@ -71,7 +71,8 @@ json mosfet_seed() {
     d["semiconductor"]["mosfet"] = json::object();
     d["inputs"]["designRequirements"] = json{{"channel", "nChannel"}, {"deviceType", "mosfet"},
                                              {"maximumOnResistance", 0.05}, {"ratedContinuousDrainCurrent", 2.0},
-                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"}};
+                                             {"ratedDrainSourceVoltage", 60.0}, {"role", "mainSwitch"},
+                                             {"onResistance", 0.01}, {"gateThresholdVoltage", 3.0}};
     return d;
 }
 json brick(const std::string& name, const std::vector<std::string>& ports, const json& comps, const json& conns) {
