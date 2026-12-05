@@ -10,6 +10,7 @@
 #include "LoweringRequests.hpp"
 #include "KirchhoffConfig.hpp"
 #include "CatalogueResolver.hpp"
+#include "NgspiceRunner.hpp"   // kNgspiceMatrixSolverOption
 #include "DimensionJson.hpp"   // PEAS::resolve_dimensional_values — canonical {nominal,min,max} resolver
 
 #include <sstream>
@@ -1945,6 +1946,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // (@s.<inst>.<sw>[i], @d...[id], @c...[i], @r...[i], @l...[i]) — the data the per-component
     // waveform extraction reads. ngspice-only (LTspice has no such option and would reject it).
     if (!lt) os << " savecurrents";
+    // The KLU matrix solver (kNgspiceMatrixSolverOption): ngspice-only, LTspice rejects it.
+    if (!lt) os << " " << kNgspiceMatrixSolverOption;
     // SRC: the full-bridge rectifier's secondary floats on its junctions while the diodes are off (cfg::
     // kSrcJunctionGmin). Keyed on the topology the components declare, like PSHB's shunt below; gmin is a
     // per-circuit option and goes away with the circuit.

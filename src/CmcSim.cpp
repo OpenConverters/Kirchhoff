@@ -27,7 +27,7 @@ using WP = OpenMagnetics::WaveformProcessor;
 
 namespace {
 
-const char* kCmcOptions = ".options reltol=1e-3 abstol=1e-9 vntol=1e-6\n";
+const std::string kCmcOptions = std::string(".options reltol=1e-3 abstol=1e-9 vntol=1e-6 ") + kNgspiceMatrixSolverOption + "\n";
 
 // Canonicalize an ngspice vector name for matching (lower-case; strip v()/i() wrapper, plot prefix, and
 // #branch suffix) — same rule NgspiceRunner uses internally, replicated here for the by-name lookup.

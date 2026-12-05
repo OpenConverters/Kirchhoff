@@ -11,6 +11,7 @@
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_flyback + excitations_processed/winding_current
 #include "KirchhoffConfig.hpp"
 #include "DutyPin.hpp"
+#include "NgspiceRunner.hpp"   // kNgspiceMatrixSolverOption
 
 #include <sstream>
 #include <vector>
@@ -339,7 +340,7 @@ std::string emit_flyback_ngspice(const FlybackDesign& d, const PEAS::Fidelity& f
     os << cards;
     os << "Vin VIN 0 DC " << d.inputVoltage << "\n";
     os << "Vgate GATE 0 PULSE(0 5 0 1n 1n " << ton << " " << period << ")\n";
-    os << ".options reltol=1e-3 abstol=1e-9 vntol=1e-6 method=gear\n";
+    os << ".options reltol=1e-3 abstol=1e-9 vntol=1e-6 method=gear " << kNgspiceMatrixSolverOption << "\n";
     os << ".tran " << tstep << " " << tstop << " 0 " << tstep << "\n";
     os << ".control\n";
     os << "run\n";

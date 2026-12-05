@@ -21,6 +21,17 @@
 
 namespace Kirchhoff {
 
+// The matrix solver every Kirchhoff ngspice deck selects on its `.options` card (Alf 2026-12-05, "KLU"). ngspice's
+// default, Sparse 1.3, picks its pivot order once at t = 0 (Markowitz on values, no row scaling) and only notices an
+// exactly-zero pivot when it refactors after a switch changes state, so whether a stiff switching deck gets through a
+// hard commutation or collapses to "Timestep too small" depended on the row/column numbering -- any unrelated card
+// (a disconnected 0 V source, a dummy resistor, an extra driver element) flipped pass/fail. KLU (block-triangular
+// pre-ordering, AMD on the structure, row-scaled partial pivoting) made pass/fail independent of such cards on every
+// deck measured, natively (libngspice 42) and in the WASM build (45.2, KLU compiled in), with Vout within 0.1 % of
+// Sparse. ngspice-only: LTspice rejects the option. A circuit-level option: it goes away with the circuit.
+// KLU refuses an `.ic` on a node with no diagonal matrix entry; the assembler's .ic rule (TasAssembler) keeps to that.
+inline constexpr const char* kNgspiceMatrixSolverOption = "klu";
+
 // How a run ended, as a fixed code (ABT #2729). Callers decide on this, never on the message or the console
 // text. The runner classifies ngspice's own output in ONE place (ngspice offers nothing but text for a mid-run
 // abort); everything downstream switches on the code.

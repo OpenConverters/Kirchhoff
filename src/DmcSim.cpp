@@ -22,7 +22,7 @@ using nlohmann::json;
 
 namespace {
 
-const char* kDmcOptions = ".options reltol=1e-3 abstol=1e-9 vntol=1e-6\n";
+const std::string kDmcOptions = std::string(".options reltol=1e-3 abstol=1e-9 vntol=1e-6 ") + kNgspiceMatrixSolverOption + "\n";
 
 std::string canon(std::string name) {
     std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c){ return std::tolower(c); });
