@@ -43,17 +43,6 @@ json spec(double vin, double vout, double power, double fsw, json config = json:
 
 std::string num(double v) { std::ostringstream o; o.precision(10); o << v; return o.str(); }
 
-const std::vector<double>* find_vector(const Kirchhoff::NgspiceRunResult& r, std::vector<std::string> needles) {
-    for (const auto& kv : r.vectors) {
-        std::string k = kv.first;
-        std::transform(k.begin(), k.end(), k.begin(), ::tolower);
-        bool all = true;
-        for (const auto& n : needles) if (k.find(n) == std::string::npos) all = false;
-        if (all) return &kv.second;
-    }
-    return nullptr;
-}
-
 const json* stage_brick(const json& tas, const char* name) {
     for (const auto& st : tas.at("topology").at("stages")) if (st.at("name") == name) return &st.at("circuit");
     return nullptr;
@@ -191,7 +180,10 @@ TEST_CASE("FCML in ngspice: Vout, inductor current as solved, flying capacitors 
             const double avgWin = 40.0 * T;
             const auto vo = res.average("v(Vout)", tstop - avgWin, tstop);
             REQUIRE(vo.has_value());
-            const auto* il = find_vector(res, {"l1", "#branch"});
+            // The inductor's own branch-current vector, by its exact ngspice name (winding LL1_pri of stage
+            // switchingCell): a substring match picked whichever vector sorted first among those containing "l1".
+            const auto ilIt = res.vectors.find("l.xswitchingcell.ll1_pri#branch");
+            const auto* il = ilIt == res.vectors.end() ? nullptr : &ilIt->second;
             REQUIRE(il != nullptr);
             const MAS::OperatingPoint op = AN::analytical_fcml(c.boost, n, c.vin, c.vout, c.power / c.vout, c.fsw, L);
             const auto an = AN::winding_current_samples(op, 0, T);
