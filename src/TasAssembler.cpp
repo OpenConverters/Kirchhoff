@@ -24,12 +24,131 @@
 #include <optional>
 #include <tuple>
 #include <regex>
+#include <functional>
 
 namespace Kirchhoff {
 
 using nlohmann::json;
 
 namespace {
+
+// The nodes of an assembled ngspice netlist, flattened the way ngspice names them ("x<inst>.<net>" for a net inside an
+// instance, nested as "x<a>.x<b>.<net>"; a subcircuit port is its parent's node), all lower-case. `all` holds every
+// node an element touches; `withCapacitor` the nodes a capacitor (C element) touches. Ground ("0") is left out.
+// Reads only what the assembler emits: .subckt/.ends blocks, element lines, "+" continuations; dot-cards other than
+// .subckt/.ends are skipped. An X line whose subcircuit is not defined in the text is a logic error (throws).
+struct NetlistNodes { std::set<std::string> all, withCapacitor; };
+
+NetlistNodes netlist_nodes(const std::string& deck) {
+    auto lower = [](std::string t) { for (char& ch : t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return t; };
+    // Join "+" continuation lines, drop comments and blank lines.
+    std::vector<std::vector<std::string>> lines;
+    {
+        std::istringstream in(deck);
+        std::string raw;
+        while (std::getline(in, raw)) {
+            if (!raw.empty() && raw.back() == '\r') raw.pop_back();
+            const auto first = raw.find_first_not_of(" \t");
+            if (first == std::string::npos || raw[first] == '*') continue;
+            std::istringstream ts(raw.substr(first));
+            std::vector<std::string> tok;
+            for (std::string t; ts >> t;) tok.push_back(lower(t));
+            if (tok.empty()) continue;
+            if (tok.front() == "+" || tok.front().front() == '+') {
+                if (lines.empty()) continue;
+                if (tok.front() == "+") tok.erase(tok.begin()); else tok.front().erase(0, 1);
+                lines.back().insert(lines.back().end(), tok.begin(), tok.end());
+                continue;
+            }
+            lines.push_back(tok);
+        }
+    }
+    struct Subckt { std::vector<std::string> ports; std::vector<std::vector<std::string>> body; };
+    std::map<std::string, Subckt> subckts;
+    std::vector<std::vector<std::string>> top;
+    {
+        Subckt* open = nullptr;
+        for (auto& tok : lines) {
+            if (tok.front() == ".subckt") {
+                if (open || tok.size() < 2) throw std::logic_error("TasAssembler: malformed or nested .subckt in the deck");
+                Subckt& sc = subckts[tok.at(1)];
+                for (size_t i = 2; i < tok.size(); ++i) {
+                    if (tok[i] == "params:" || tok[i].find('=') != std::string::npos) break;
+                    sc.ports.push_back(tok[i]);
+                }
+                open = &sc;
+            } else if (tok.front() == ".ends") {
+                open = nullptr;
+            } else if (tok.front().front() == '.') {
+                continue;
+            } else {
+                (open ? open->body : top).push_back(tok);
+            }
+        }
+    }
+    NetlistNodes out;
+    std::function<void(const std::vector<std::vector<std::string>>&, const std::string&,
+                       const std::map<std::string, std::string>&)> walk;
+    walk = [&](const std::vector<std::vector<std::string>>& body, const std::string& prefix,
+               const std::map<std::string, std::string>& portMap) {
+        auto node = [&](const std::string& n) {
+            if (n == "0") return std::string("0");
+            auto it = portMap.find(n);
+            return it != portMap.end() ? it->second : prefix + n;
+        };
+        auto touch = [&](const std::string& n, bool cap) {
+            if (n == "0") return;
+            out.all.insert(n);
+            if (cap) out.withCapacitor.insert(n);
+        };
+        for (const auto& tok : body) {
+            const char kind = tok.front().front();
+            if (kind == 'x') {
+                std::vector<std::string> args;
+                for (size_t i = 1; i < tok.size(); ++i) {
+                    if (tok[i] == "params:" || tok[i].find('=') != std::string::npos) break;
+                    args.push_back(tok[i]);
+                }
+                if (args.empty()) throw std::logic_error("TasAssembler: instance '" + tok.front() + "' names no subcircuit");
+                const std::string name = args.back();
+                args.pop_back();
+                auto sc = subckts.find(name);
+                if (sc == subckts.end())
+                    throw std::logic_error("TasAssembler: instance '" + tok.front() + "' uses subcircuit '" + name +
+                                           "', which the deck does not define");
+                if (sc->second.ports.size() != args.size())
+                    throw std::logic_error("TasAssembler: instance '" + tok.front() + "' wires " +
+                                           std::to_string(args.size()) + " nodes to subcircuit '" + name + "' of " +
+                                           std::to_string(sc->second.ports.size()) + " ports");
+                std::map<std::string, std::string> inner;
+                for (size_t i = 0; i < args.size(); ++i) {
+                    inner[sc->second.ports[i]] = node(args[i]);
+                    touch(node(args[i]), false);
+                }
+                walk(sc->second.body, prefix + tok.front() + ".", inner);
+            } else if (kind == 'c' && tok.size() >= 3) {
+                touch(node(tok[1]), true);
+                touch(node(tok[2]), true);
+            } else {
+                // Every other element: its node tokens (SPICE's fixed node count per element letter). A token with
+                // '=', '(' or '{' ends the node list (value / POLY / expression forms); K (coupling) has no nodes;
+                // an element letter outside the table is left out (its nodes are still found through any other
+                // element on them).
+                static const std::map<char, size_t> kNodes = {
+                    {'r', 2}, {'l', 2}, {'d', 2}, {'v', 2}, {'i', 2}, {'b', 2}, {'f', 2}, {'h', 2}, {'w', 2},
+                    {'s', 4}, {'e', 4}, {'g', 4}, {'m', 4}, {'t', 4}, {'q', 3}, {'j', 3}, {'k', 0}};
+                auto n = kNodes.find(kind);
+                if (n == kNodes.end()) continue;
+                for (size_t i = 1; i < tok.size() && i <= n->second; ++i) {
+                    if (tok[i].find_first_of("=({") != std::string::npos || tok[i] == "poly" || tok[i] == "value") break;
+                    touch(node(tok[i]), false);
+                }
+            }
+        }
+    };
+    walk(top, "", {});
+    return out;
+}
 
 // Rise = fall time of every PWM gate PULSE the assembler emits ("1n" in the deck).
 constexpr double kPulseEdgeTime = 1e-9;
@@ -1916,7 +2035,31 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // A node is either an inter-stage group / external-port name, or "<stage>.<net>" for a net INSIDE a
     // stage's subcircuit (e.g. an isolated rail that has no external port): the stage is instantiated as
     // X<stage>, and ngspice addresses its internal node as X<stage>.<net>.
-    for (const auto& ic : initialConditions) {
+    // The .ic rule (Alf 2026-12-05, with the KLU solver): a node voltage is stated in .ic only on a node a capacitor
+    // touches. Under uic the transient computes no operating point and a node's .ic is read only by the devices'
+    // initial states -- a capacitor's initial voltage is the difference of its nodes' .ic values -- so an .ic on a
+    // node no capacitor touches (an inductor-only node such as the CLLC's pri_top / sec_p) sets nothing the run keeps.
+    // KLU (kNgspiceMatrixSolverOption) cannot even load it: ngspice creates the node's diagonal matrix entry for the
+    // .ic, which KLU refuses on a node that has none ("KLU mode cannot create a new element"), and the run aborts at
+    // load. Decided from the assembled netlist (netlist_nodes), counting the capacitor ngspice's cshunt option puts on
+    // EVERY node of a real deck. A current through an inductor is stated as the inductor's IC= (initial currents,
+    // above), never as node voltages. A node named by the TAS that the netlist does not have is refused
+    // (InitialConditionNodeNotFound); a dropped node is named in a deck comment.
+    const NetlistNodes deckNodes = useIc ? netlist_nodes(os.str()) : NetlistNodes{};
+    const bool everyNodeHasCapacitor = deckHasRealComponent;   // cshunt (options card below) on every node
+    auto emit_ic = [&](const std::string& deckNode, double voltage, const std::string& field) {
+        const std::string key = to_lower(deckNode);
+        if (deckNodes.all.count(key) == 0)
+            throw AssemblerError(AssemblerErrorReason::InitialConditionNodeNotFound, {field},
+                                 "TasAssembler: " + field + " names node '" + deckNode + "', which the assembled "
+                                 "netlist does not have");
+        if (everyNodeHasCapacitor || deckNodes.withCapacitor.count(key))
+            os << ".ic v(" << deckNode << ")=" << voltage << "\n";
+        else
+            os << "* .ic v(" << deckNode << ") not stated: no capacitor on the node (TasAssembler .ic rule)\n";
+    };
+    for (size_t icIndex = 0; icIndex < initialConditions.size(); ++icIndex) {
+        const json& ic = initialConditions.at(icIndex);
         if (ic.contains("current")) {
             if (!ic.contains("stage") || !ic.contains("component"))
                 throw std::runtime_error("TasAssembler: an initial current needs stage and component: " + ic.dump());
@@ -1928,14 +2071,15 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         const auto dot = node.find('.');
         const std::string deckNode = (dot == std::string::npos) ? group_node(node)
                                                                 : "X" + sanitize(node.substr(0, dot)) + "." + node.substr(dot + 1);
-        os << ".ic v(" << deckNode << ")=" << ic.at("voltage").get<double>() << "\n";
+        emit_ic(deckNode, ic.at("voltage").get<double>(),
+                "simulation.initialConditions[" + std::to_string(icIndex) + "].node");
     }
     // Under uic ngspice computes no operating point: every capacitor starts at the difference of the .ic
     // values of its two nodes, and a node without one counts as 0 V — a DC SOURCE node included. A cap from
     // the input rail (the AHB's blocking cap Cb, Vin to cb_mid) then started at −V(cb_mid) instead of
     // Vin − V(cb_mid). State every DC source's level, as the ngspice manual prescribes for uic.
     if (useIc)
-        for (const auto& n : dcSourceNodes) os << ".ic v(" << n << ")=" << vin << "\n";
+        for (const auto& n : dcSourceNodes) emit_ic(n, vin, "inputs.designRequirements.inputVoltage (source node " + n + ")");
 
     // Gear integration + tight tolerances tame the stiff ideal diodes; both ngspice and LTspice accept these
     // option names + the Gear method. For a REAL deck only, append cshunt (cfg::node_shunt_cap, overridable):

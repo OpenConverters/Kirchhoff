@@ -65,8 +65,10 @@ enum class AssemblerErrorReason {
     StimulusReferenceNotFound,   // reference names a component pin, "<stage>.<net>" or node that does not exist;
                                  // fields() = {"simulation.stimulus[i].waveform.reference"}
     InvalidStimulus,             // onLevel == offLevel: not a drive; fields() names both
-    UnsupportedStimulus          // a stimulus form the emitter does not lower (an unknown reference kind, a
+    UnsupportedStimulus,         // a stimulus form the emitter does not lower (an unknown reference kind, a
                                  // "<stage>.<net>" reference in another stage than the stimulus's own)
+    InitialConditionNodeNotFound // simulation.initialConditions names a node the assembled netlist does not have;
+                                 // fields() = {"simulation.initialConditions[i].node"}
 };
 
 class AssemblerError : public std::runtime_error {

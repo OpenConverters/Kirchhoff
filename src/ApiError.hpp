@@ -67,7 +67,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(AmbiguousTimingComponent) X(ProgrammingComponentNotFound) X(CurrentSenseShuntNotFound) \
     X(CurrentSenseShuntAmbiguous) X(ControllerGroundAmbiguous) X(ConflictingPinWiring) X(NoReferencePeriod) \
     X(PinNotExposed) X(CurrentSenseShuntNotOnPowerInput) X(ErrorAmplifierOutputUnclamped) \
-    X(StimulusReferenceNotFound) X(InvalidStimulus) X(UnsupportedStimulus)
+    X(StimulusReferenceNotFound) X(InvalidStimulus) X(UnsupportedStimulus) X(InitialConditionNodeNotFound)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting)
