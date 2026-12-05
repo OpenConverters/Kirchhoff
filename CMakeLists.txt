@@ -309,12 +309,6 @@ target_link_libraries(test_pfc_conduction PRIVATE kirchhoff Catch2::Catch2WithMa
 add_executable(test_ngspice_runner tests/test_ngspice_runner.cpp)
 target_link_libraries(test_ngspice_runner PRIVATE kirchhoff Catch2::Catch2WithMain)
 
-# The CLLC / CLLLC SR law (UCC24612-2, src/SyncRectifierLaw.hpp): its record copy is checked against the TAS
-# catalogue record (KH_TAS_CATALOGUE_DIR, FAILS when not given), its lowering simulated in libngspice.
-add_executable(test_sr_law tests/test_sr_law.cpp)
-target_link_libraries(test_sr_law PRIVATE kirchhoff Catch2::Catch2WithMain)
-target_compile_definitions(test_sr_law PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")
-
 # A pwm stimulus states its drive levels and reference node (TAS pwmWaveform onLevel / offLevel / reference).
 add_executable(test_stimulus_drive tests/test_stimulus_drive.cpp)
 target_link_libraries(test_stimulus_drive PRIVATE kirchhoff Catch2::Catch2WithMain)

@@ -4,7 +4,6 @@
 #include "JsonUtil.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
-#include "SyncRectifierLaw.hpp"
 #include <cmath>
 #include <limits>
 #include <algorithm>
@@ -26,9 +25,18 @@ constexpr double kQualityFactor   = 0.3;   // MKF Cllc default (Infineon AN: 0.2
 constexpr double kInductanceRatio = 4.45;  // k = Lm/Lr1 (MKF defaultInductanceRatio)
 constexpr double kSwitchDuty      = 0.47;  // ~50% minus dead time
 constexpr double kSenseResistance = 0.01;  // in-line current-sense resistor in the secondary tank [Ω]
-// The SR controller is TI UCC24612-2 (SLUSCM5A), its full two-level law with minimum on-time, off-blanking and
-// re-arm (SyncRectifierLaw.hpp; Alf 2026-12-05, fix C). Before: 1844a38 mapped only its turn-off level (one threshold,
-// no timer), which made the light-load CLLLC bistable (a body-diode dead zone below 0.9 A, Session 12).
+// The SR controller's law is modelled on TI UCC24612 (datasheet SLUSCM5A, Rev. A, Feb 2018, p. 6, 6.5 Electrical
+// Characteristics, MOSFET VOLTAGE SENSING): the SR turns off when its drain-source voltage rises through
+// VTHVGOFF = -9 mV (typ, VD rising, TJ = 25 C), i.e. BEFORE its current reverses. A conducting SR has
+// VDS = -i * R_DS(on), so on the in-line sense signal (i * Rsense) that level is |VTHVGOFF| * Rsense / R_DS(on).
+// The turn-on side does not map: the part turns on when the BODY DIODE pulls VDS below VTHVGON = -240 mV, a
+// near-zero current, and its minimum on-time (tON(min) 375 ns typ, p. 7) holds it on until the current exceeds the
+// turn-off level. The CTAS synchronousRectifier law (one threshold and a hysteresis per comparator) has no
+// minimum on-time, so each diagonal commutates at the turn-off level, with no hysteresis: on above it, off below
+// it, both diagonals off (body diodes) in between. Before 2026-12-04 the law was threshold 0, hysteresis 5 mV: a
+// diagonal turned off only after its current had reversed, the other turned on at the same instant, and around
+// every current zero the bridge chattered 3-9 times at a different phase each period.
+constexpr double kSrTurnOffDrainSourceVoltage = -9e-3;  // UCC24612 VTHVGOFF typ [V]
 constexpr double kGainHeadroom    = 1.08;  // size n for M=1 at fr -> 1.08·Vo, so the nominal operating
                                            // point sits just ABOVE fr (efficient) not at the M=1 peak
 } // namespace
@@ -619,15 +627,13 @@ json build_cllc_tas(const CllcDesign& d) {
     // one CLLLC uses. The assembler lowers its agnostic behavioural law (CTAS controller.behavioral) into two
     // comparators that read the tank-current sign across Rsense (senseP/senseM) and gate the two rectifying
     // diagonals (gA/gB), so the SR follows the tank current at any operating frequency (ABT #1525).
-    // The law is UCC24612-2's (TAS catalogue record, SyncRectifierLaw.hpp), its V_DS levels mapped onto the sense
-    // signal through the SR switches' own R_DS(on) (Qa..Qd are simulated with reqSec's onResistance) and SAS's ideal
-    // body diode. The two-level CTAS law lowers to two comparators, a latch and two one-shots per diagonal.
-    const CurrentSensedSrLaw srLaw = current_sensed_sr_law(ucc24612_2_sync_rectifier(),
-                                                           reqSec.at("onResistance").get<double>());
-    auto syncRect = [&]() { json j;
-        j["controller"]["behavioral"] = current_sensed_sr_behavioral(
-            srLaw, cfg::get(d.config, "senseResistance", kSenseResistance), 5.0, 0.0);
-        return j; };
+    // Commutation level on the sense signal: UCC24612's turn-off VDS through the SR switches' own R_DS(on) (Qa..Qd
+    // are simulated with reqSec's onResistance) onto the sense resistor; no hysteresis (see kSrTurnOffDrainSourceVoltage).
+    const double srThreshold = -kSrTurnOffDrainSourceVoltage * cfg::get(d.config, "senseResistance", kSenseResistance)
+                             / reqSec.at("onResistance").get<double>();
+    auto syncRect = [&]() { json j; json& b = j["controller"]["behavioral"];
+        b["controlScheme"] = "synchronousRectifier"; b["topology"] = "fullBridge"; b["sensing"] = "current";
+        b["hysteresis"] = 0.0; b["driveHigh"] = 5.0; b["driveLow"] = 0.0; b["threshold"] = srThreshold; return j; };
     json ccell; ccell["name"] = "cllc-sr-control";
     ccell["ports"] = json::array({port("senseP"), port("senseM"), port("gA"), port("gB")});
     ccell["components"] = json::array({comp("SR", syncRect())});
