@@ -196,13 +196,14 @@ inline const std::vector<KnownDifference>& known_differences() {
         {"fcml buck N=4", "inductor current", GateCheck::EDGE_SETTLED, 2.79, kCause_fcmlbuck},   // measured 2.534
         {"fcml boost N=4", "inductor current", GateCheck::EDGE_SETTLED, 1.19, kCause_fcmlboost},   // measured 1.074
         {"nrmse_gate SRC", "tank current", GateCheck::PERIODIC_RMS, 0.0132, kCause_src},   // measured 0.01191
-        // nrmse_gate CLLC re-pinned 2026-12-05 (Alf approval 2026-12-05) on the UCC24612 SR turn-off law (1844a38),
-        // measured x1.1, rounded up to 3 s.f.; the RMS record is new (the check now exceeds the policy).
+        // nrmse_gate CLLC / CLLLC re-measured 2026-12-05 (Alf approval 2026-12-05) on the UCC24612 SR turn-off law
+        // (1844a38) with the CLLLC forward Vout precharged to the SR-conducting output the design predicts (aa1ecaf),
+        // measured x1.1, rounded up to 3 s.f.; CLLC is unchanged (its deck is unchanged).
         {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_RMS, 0.0117, kCause_fha},   // measured 0.01056
         {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0192, kCause_fha},   // measured 0.01743
         {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0192, kCause_fha},   // measured 0.01741
-        {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0242, kCause_fha},   // measured 0.02193
-        {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0238, kCause_fha},   // measured 0.02156
+        {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0199, kCause_fha},   // measured 0.01806
+        {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0199, kCause_fha},   // measured 0.01807
         {"resval LLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0149, kCause_fha},   // measured 0.01349
         {"resval LLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0413, kCause_fha},   // measured 0.0375
         {"resval LLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0413, kCause_fha},   // measured 0.03753
@@ -221,12 +222,12 @@ inline const std::vector<KnownDifference>& known_differences() {
         {"resval LLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0207, kCause_fha},   // measured 0.01874
         {"resval LLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0382, kCause_fha},   // measured 0.03464
         {"resval LLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0415, kCause_fha},   // measured 0.0377
-        // resval CLLC/CLLLC re-pinned 2026-12-04 (Alf approval 2026-12-04) on the UCC24612 SR turn-off law (1844a38):
-        // measured on the 4 ms grid deck x1.1, rounded up to 3 s.f. CLLLC re-pinned the same way 2026-12-05 (Alf approval
-        // 2026-12-05) on the secondary-bridge leg capacitances (cfg::kClllcRectifierLegCap), which let the load=0.5
-        // points at f/fr 0.85 / 0.95 / 1.0 complete under trap. Not re-pinned: f/fr 0.95 and 1.0 at load=0.5, where the
-        // deck sits in a low-frequency limit cycle (tank RMS 0.68-1.84 A over ~2.25 ms) instead of a periodic state, so
-        // the 4 ms deck's last 10 periods are a sample of that envelope; the 0.95 record keeps its ABT #2721 bound.
+        // resval CLLC/CLLLC re-measured 2026-12-05 (Alf approval 2026-12-05) on the UCC24612 SR turn-off law (1844a38),
+        // the secondary-bridge leg capacitances (cfg::kClllcRectifierLegCap) and, for CLLLC, the forward Vout precharged
+        // to the SR-conducting output the design predicts (aa1ecaf): measured on the 4 ms grid deck x1.1, rounded up to
+        // 3 s.f. Every CLLC/CLLLC grid point is now periodic with the SR conducting (2 gate edges per period); the
+        // f/fr 0.95 and 1.0 load=0.5 points no longer sit in the light-load limit cycle, so they are pinned like the rest.
+        // CLLLC f/fr=1 load=1 needs no record (every check inside the policy).
         {"resval CLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0343, kCause_fha},   // measured 0.03114
         {"resval CLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0377, kCause_fha},   // measured 0.03422
         {"resval CLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0377, kCause_fha},   // measured 0.03419
@@ -244,13 +245,14 @@ inline const std::vector<KnownDifference>& known_differences() {
         {"resval CLLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.061, kCause_fha},   // measured 0.05543
         {"resval CLLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.061, kCause_fha},   // measured 0.0554
         {"resval CLLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0462, kCause_fha},   // measured 0.04197
-        {"resval CLLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0873, kCause_fha},   // measured 0.07935
+        {"resval CLLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0873, kCause_fha},   // measured 0.07934
         {"resval CLLLC f/fr=0.85 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0873, kCause_fha},   // measured 0.07935
-        {"resval CLLLC f/fr=0.85 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0186, kCause_fha},   // measured 0.01688
-        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0142, kCause_fha},   // measured 0.01288
-        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.021, kCause_fha},   // measured 0.01901
-        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.021, kCause_fha},   // measured 0.01902
-        {"resval CLLLC f/fr=0.95 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0119, kCause_fha},   // measured 0.01074
+        {"resval CLLLC f/fr=0.85 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0185, kCause_fha},   // measured 0.01678
+        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_RMS, 0.0142, kCause_fha},   // measured 0.0129
+        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.021, kCause_fha},   // measured 0.01905
+        {"resval CLLLC f/fr=0.95 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.021, kCause_fha},   // measured 0.01906
+        {"resval CLLLC f/fr=0.95 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.014, kCause_fha},   // measured 0.01267
+        {"resval CLLLC f/fr=1 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0115, kCause_fha},   // measured 0.01037
         {"resval CLLLC f/fr=1.1 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0255, kCause_fha},   // measured 0.02314
         {"resval CLLLC f/fr=1.1 load=1", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0252, kCause_fha},   // measured 0.02291
         {"resval CLLLC f/fr=1.1 load=0.5", "tank current", GateCheck::PERIODIC_RMS, 0.0139, kCause_fha},   // measured 0.01256
