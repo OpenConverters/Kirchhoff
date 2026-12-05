@@ -66,9 +66,7 @@ enum class AssemblerErrorReason {
                                  // fields() = {"simulation.stimulus[i].waveform.reference"}
     InvalidStimulus,             // onLevel == offLevel: not a drive; fields() names both
     UnsupportedStimulus          // a stimulus form the emitter does not lower (an unknown reference kind, a
-                                 // "<stage>.<net>" reference in another stage than the stimulus's own, or an
-                                 // in-stage reference whose gate-driver net name "stimdrv_<component>" the stage
-                                 // already uses); fields() names the reference or "stage.component.signal"
+                                 // "<stage>.<net>" reference in another stage than the stimulus's own)
 };
 
 class AssemblerError : public std::runtime_error {

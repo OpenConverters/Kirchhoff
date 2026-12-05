@@ -193,8 +193,7 @@ TEST_CASE("Stimulus drive: a componentPin reference is emitted inside the stage,
     const std::string deck = deck_of(doc);
     INFO(deck);
     // Neither the gate net nor Q1's source net is a stage port: the source lives in the subcircuit.
-    CHECK(pwr_subckt(deck).find("\nEstim_pwr_Q1 g N_Q1_1 stimdrv_Q1 0 1\n"
-                                  "Vstim_pwr_Q1 stimdrv_Q1 0 PULSE(0 -8 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
+    CHECK(pwr_subckt(deck).find("\nVstim_pwr_Q1 g N_Q1_1 PULSE(0 -8 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
     CHECK(deck.find("\nVstim_pwr_Q1", deck.find("\n.ends pwr")) == std::string::npos);   // and only there
     const auto r = run(deck);
     // V_GS of the P-FET: 0 V off, -8 V on, D = 0.5 -> -4 V average, with the source riding at ~12 V.
@@ -205,12 +204,11 @@ TEST_CASE("Stimulus drive: a '<stage>.<net>' node reference is emitted inside th
     const std::string deck = deck_of(deck_doc(pfet_comps(), pfet_conns(), false,
                                               pwm(-8.0, 0.0, json{{"kind", "node"}, {"node", "pwr.N_Q1_1"}})));
     INFO(deck);
-    CHECK(pwr_subckt(deck).find("\nEstim_pwr_Q1 g N_Q1_1 stimdrv_Q1 0 1\n"
-                                  "Vstim_pwr_Q1 stimdrv_Q1 0 PULSE(0 -8 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
+    CHECK(pwr_subckt(deck).find("\nVstim_pwr_Q1 g N_Q1_1 PULSE(0 -8 0 1n 1n 5e-06 1e-05)\n") != std::string::npos);
     // A net exposed on a port is named by the port inside the subcircuit.
     const std::string onPort = deck_of(deck_doc(pfet_comps(), pfet_conns(), false,
                                                 pwm(-8.0, 0.0, json{{"kind", "node"}, {"node", "pwr.vin"}})));
-    CHECK(pwr_subckt(onPort).find("\nEstim_pwr_Q1 g VIN stimdrv_Q1 0 1\nVstim_pwr_Q1 stimdrv_Q1 0 PULSE(0 -8 ") != std::string::npos);
+    CHECK(pwr_subckt(onPort).find("\nVstim_pwr_Q1 g VIN PULSE(0 -8 ") != std::string::npos);
 }
 
 TEST_CASE("Stimulus drive: a P-channel FET driven -8 V from its source switches", "[stimulus][drive][pchannel][switching]") {

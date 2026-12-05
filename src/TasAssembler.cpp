@@ -902,13 +902,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // --- pwm stimuli: each states its drive (onLevel / offLevel, volts from `reference`) ---
     // The source runs from offLevel to onLevel between the gate's node and the reference node. A ground or
     // top-level node reference is emitted at deck level (the gate must then sit on a stage port); a
-    // componentPin or "<stage>.<net>" reference is emitted INSIDE the stimulus's stage subcircuit, so neither
-    // net needs a port (a P-FET's source behind a current-sense shunt). There the drive is an ideal isolated gate
-    // driver (the idea of IdealGateDrive.hpp's ideal_isolated_gate_driver, emitted as the native E that CIAS
-    // gives that element): the PULSE runs from ground on a net of its own, and a unity-gain VCVS repeats it
-    // between the gate and the reference. V_GS is the same pulse; an independent source floating on a switching
-    // node is not: with the real decks' cshunt node capacitors, ngspice collapses the timestep at the body-diode
-    // commutation of the other switch (the DATASHEET half-bridge centerTapped deck aborted at 9 of 10 duties).
+    // componentPin or "<stage>.<net>" reference is emitted INSIDE the stimulus's stage subcircuit, between the
+    // two nets there, so neither needs a port (a P-FET's source behind a current-sense shunt).
     struct PwmDrive { double on, off; std::string kind, refA, refB; };   // refA/refB: node | component, pin
     std::vector<PwmDrive> pwmDrive;                                       // index = position in stimulus[]
     std::set<size_t> emittedInStage;                                     // stimulus indices emitted in a subckt
@@ -952,20 +947,14 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // The source card of one pwm stimulus. A statically-held switch (dutyCycle 1.0 / 0.0, e.g. an FSBB leg kept
     // ON in the buck/boost region, or a gate held OFF) is a constant DC drive: a PULSE with ton == period
     // glitches at every period boundary (fall coincident with the next rise), briefly opening the switch.
-    // driveNode empty: the source sits between gateNode and refNode. Otherwise (an in-stage reference) the source
-    // runs from ground on driveNode and the ideal isolated driver E repeats it between gateNode and refNode.
     auto pwm_card = [&](const std::string& stage, const std::string& comp, const std::string& gateNode,
-                        const std::string& refNode, const json& wf, const PwmDrive& d,
-                        const std::string& driveNode) {
+                        const std::string& refNode, const json& wf, const PwmDrive& d) {
         std::ostringstream c;
         c.precision(10);
         const double fs = wf.at("frequency").get<double>();      // schema-required on a pwmWaveform
         const double duty = wf.at("dutyCycle").get<double>();    // schema-required on a pwmWaveform
         const double period = 1.0 / fs, ton = duty * period;
-        if (!driveNode.empty())
-            c << "Estim_" << stage << "_" << comp << " " << gateNode << " " << refNode << " " << driveNode << " 0 1\n";
-        c << "Vstim_" << stage << "_" << comp << " " << (driveNode.empty() ? gateNode : driveNode) << " "
-          << (driveNode.empty() ? refNode : std::string("0")) << " ";
+        c << "Vstim_" << stage << "_" << comp << " " << gateNode << " " << refNode << " ";
         if (duty >= 1.0) {
             c << "DC " << d.on << "\n";
         } else if (duty <= 0.0) {
@@ -1738,24 +1727,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     throw AssemblerError(AssemblerErrorReason::PinNotExposed, {sname + "." + comp + "." + sig},
                                          "TasAssembler: stimulus target " + sname + "." + comp + "." + sig +
                                          " is wired by no connection of its stage");
-                // The driver's input net: its own name, which no net of the subckt may already carry (ngspice
-                // node names are case-insensitive).
-                const std::string driveNode = "stimdrv_" + sanitize(comp);
-                {
-                    std::string text = to_lower(subcktText + "\n" + cards);
-                    for (char& ch : text)
-                        if (ch == '(' || ch == ')' || ch == ',' || ch == '=') ch = ' ';
-                    std::istringstream toks(text);
-                    std::string tok;
-                    while (toks >> tok)
-                        if (tok == to_lower(driveNode))
-                            throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus,
-                                                 {sname + "." + comp + "." + sig},
-                                                 "TasAssembler: the gate driver of stimulus target " + sname + "." +
-                                                 comp + "." + sig + " needs the net name '" + driveNode +
-                                                 "', which stage '" + sname + "' already uses");
-                }
-                cards += pwm_card(sname, comp, g->second, refNode, st.at("waveform"), d, driveNode);
+                cards += pwm_card(sname, comp, g->second, refNode, st.at("waveform"), d);
                 emittedInStage.insert(i);
             }
             if (!cards.empty()) {
@@ -1881,7 +1853,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                          "inter-stage connection or external port");
                 refNode = group_node(d.refA);
             }
-            os << pwm_card(stage, comp, node_for_stage_port(stage, it->second), refNode, wf, d, std::string());
+            os << pwm_card(stage, comp, node_for_stage_port(stage, it->second), refNode, wf, d);
         }
     }
 
