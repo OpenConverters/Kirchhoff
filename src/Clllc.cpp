@@ -6,6 +6,7 @@
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
 #include <cmath>
+#include <complex>
 #include <limits>
 #include <algorithm>
 #include <vector>
@@ -34,16 +35,50 @@ constexpr double kSenseResistance = 0.01;  // in-line current-sense resistor in 
 // every current zero the bridge chattered 3-9 times at a different phase each period.
 constexpr double kSrTurnOffDrainSourceVoltage = -9e-3;  // UCC24612 VTHVGOFF typ [V]
 
-// The forward output the design predicts with the SR conducting (formula at the precharge in build_clllc_tas).
-double sr_conducting_output_voltage(const ClllcDesign& d, double onResistance, double senseResistance) {
-    const double N = d.turnsRatio, R = d.loadResistance, f = d.operatingFrequency;
+// The forward state the design predicts with the SR conducting, at t = 0 (the leading diagonal Q1/Q4's turn-on edge):
+// the output rail and every state of the resonant tank. FHA, the same tank model as the operating-frequency solve
+// (formulas at the precharge in build_clllc_tas).
+struct SrConductingState {
+    double outputVoltage;            // Vout
+    double primaryCurrent;           // Lr1 = T1 winding 0, positive c1_mid -> pri_top -> node_b
+    double secondaryCurrent;         // Lr2, positive sec_p -> l2_mid -> Cr2 -> senseP -> Rsense -> senseM
+    double primaryCapacitorVoltage;  // Cr1: v(node_a) - v(c1_mid)
+    double secondaryCapacitorVoltage;// Cr2: v(l2_mid) - v(senseP)
+};
+SrConductingState sr_conducting_state(const ClllcDesign& d, double onResistance, double senseResistance) {
+    const double N = d.turnsRatio, R = d.loadResistance, f = d.operatingFrequency, D = d.switchDuty;
     if (!(N > 0) || !(R > 0) || !(f > 0) || !(onResistance > 0) || !(senseResistance > 0))
         throw std::invalid_argument("build_clllc_tas: the SR-conducting output needs N, R, f, R_DS(on) and Rsense > 0");
+    if (!(D > 0) || !(D <= 0.5))
+        throw std::invalid_argument("build_clllc_tas: the SR-conducting tank state needs a switch duty in (0, 0.5], got "
+                                    + std::to_string(D));
     const double rLoadAc = 8.0 * R / (M_PI * M_PI), rPath = 2.0 * onResistance + senseResistance;
-    const double M = analytical::cllc_fha_tank(f, d.magnetizingInductance, d.primaryResonantInductance,
-                                               d.primaryResonantCapacitance, d.secondaryResonantInductance * N * N,
-                                               d.secondaryResonantCapacitance / (N * N), N * N * (rLoadAc + rPath)).gain();
-    return (M * d.inputVoltage / N) * rLoadAc / (rLoadAc + rPath);
+    const auto tank = analytical::cllc_fha_tank(f, d.magnetizingInductance, d.primaryResonantInductance,
+                                                d.primaryResonantCapacitance, d.secondaryResonantInductance * N * N,
+                                                d.secondaryResonantCapacitance / (N * N), N * N * (rLoadAc + rPath));
+    const double M = tank.gain();
+    // The bridge square is commutated by the tank current only on the inductive branch (the one the frequency solve
+    // picks): there the current at each turn-OFF edge drives the body diodes across, so the square's half-waves end at
+    // the turn-off edges, not at the delayed turn-on edges.
+    if (!(tank.zinIm > 0))
+        throw std::invalid_argument("build_clllc_tas: the tank input is not inductive at " + std::to_string(f)
+                                    + " Hz; the bridge square (and the SR-conducting tank state) is not defined by the drive");
+    using C = std::complex<double>;
+    const double w = 2.0 * M_PI * f;
+    // x(t) = Im{X e^{jwt}}. Q1/Q4 turn on at t = 0 and off at D/f, so the positive half-wave of v(node_a, node_b) is
+    // [(D - 1/2)/f, D/f]: its fundamental is (4 Vin / pi) sin(w t + pi (1 - 2D)).
+    const C V = std::polar(4.0 * d.inputVoltage / M_PI, M_PI * (1.0 - 2.0 * D));
+    const C zin(tank.zinRe, tank.zinIm), zp(tank.zpRe, tank.zpIm), zsec(tank.zsecRe, tank.zsecIm);
+    const C i1 = V / zin;                // primary (Lr1, T1 winding 0)
+    const C i2 = N * (i1 * zp / zsec);   // secondary: the referred branch current x N
+    const C j(0.0, 1.0);
+    SrConductingState st{};
+    st.outputVoltage = (M * d.inputVoltage / N) * rLoadAc / (rLoadAc + rPath);
+    st.primaryCurrent = i1.imag();
+    st.secondaryCurrent = i2.imag();
+    st.primaryCapacitorVoltage = (i1 / (j * w * d.primaryResonantCapacitance)).imag();
+    st.secondaryCapacitorVoltage = (i2 / (j * w * d.secondaryResonantCapacitance)).imag();
+    return st;
 }
 } // namespace
 
@@ -664,21 +699,76 @@ json build_clllc_tas(const ClllcDesign& d) {
         : json::array({stim("Q1", 0.0, d.switchDuty), stim("Q2", 180.0, d.switchDuty),
                        stim("Q4", 0.0, d.switchDuty), stim("Q3", 180.0, d.switchDuty)});
     // Precharge the DELIVERED bus so the SR has a rail to rectify into from the first cycle; forward precharges Vout, reverse Vin (ABT #85).
-    // Forward, Vout starts at the output the design predicts WITH THE SR CONDUCTING (Alf 2026-12-05, fix A), not at the
-    // target: started at the 48 V target the light-load tank overshoots into the state where the SR stays off for tens of
-    // periods (Session 12, a second attractor). FHA, at the operating point the deck runs (d.operatingFrequency into
-    // d.loadResistance R):
+    // Forward, the deck starts in the state the design predicts WITH THE SR CONDUCTING (Alf 2026-12-05, fix A, "tank
+    // ICs too"), not at the target with an empty tank: started at the 48 V target the light-load tank overshoots into
+    // the state where the SR stays off for tens of periods (Session 12, a second attractor), and from the predicted
+    // Vout alone the web wizard's deck still fell into it (Session 15). FHA, at the operating point the deck runs
+    // (d.operatingFrequency into d.loadResistance R), the same tank model as the frequency solve:
     //   r    = 2 * R_DS(on) + Rsense        the SR path in series with the secondary tank current (two SRs per diagonal)
     //   Rac' = N^2 * (8 R / pi^2 + r)       rectifier + load + SR path, referred to the primary
     //   M    = cllc_fha_tank(f, Lm, Lr1, Cr1, N^2 Lr2, Cr2 / N^2, Rac').gain()
     //   Vout = (M * Vin / N) * (8 R / pi^2) / (8 R / pi^2 + r)
-    // (the fundamental the tank delivers, minus the share the SR path's resistance takes). Reverse, the receiving bridge
-    // is the primary's body diodes (no SR): the delivered rail keeps its target.
-    { json ic; ic["node"] = d.reverse ? "Vin" : "Vout";
-      ic["voltage"] = d.reverse ? deliverV
-                                : sr_conducting_output_voltage(d, reqSec.at("onResistance").get<double>(),
-                                                               cfg::get(d.config, "senseResistance", kSenseResistance));
-      tas["simulation"]["initialConditions"] = json::array({ic}); }
+    //   bridge fundamental V = (4 Vin / pi) at phase pi (1 - 2D) (the square commutated at the turn-off edges)
+    //   I1 = V / Zin, I2 = N * I1 * Zp / Zsec, V_Cr1 = I1 / (j w Cr1), V_Cr2 = I2 / (j w Cr2); each at t = 0.
+    // Every state the deck integrates starts there: Vout (Cout); Cr1 and Cr2 (their node pairs); Lr1 and Lr2 (when they
+    // are discrete) and both T1 windings (winding 0 carries I1, winding 1 carries -I2 into its dot, so the magnetizing
+    // current is I1 - I2/N); the rectifier's leg capacitances and snubber at the conducting diagonal's levels (the
+    // diagonal of the sign of I2(0) rectifies onto Vout). Reverse, the receiving bridge is the primary's body diodes
+    // (no SR): the delivered rail keeps its target and the tank starts empty.
+    if (d.reverse) {
+        json ic; ic["node"] = "Vin"; ic["voltage"] = deliverV;
+        tas["simulation"]["initialConditions"] = json::array({ic});
+    } else {
+        const double rSense = cfg::get(d.config, "senseResistance", kSenseResistance);
+        const SrConductingState st = sr_conducting_state(d, reqSec.at("onResistance").get<double>(), rSense);
+        // The IC node of a cell net: the inter-stage connection of its port, or "clllcPower.<net>" for an internal net.
+        auto net_of = [&](const char* component, const char* pinName) -> std::string {
+            for (const auto& c : pcell.at("connections"))
+                for (const auto& ep : c.at("endpoints"))
+                    if (ep.value("component", std::string()) == component && ep.value("pin", std::string()) == pinName)
+                        return c.at("name").get<std::string>();
+            throw std::logic_error(std::string("build_clllc_tas: no net on ") + component + "." + pinName);
+        };
+        auto ic_node = [&](const std::string& net) -> std::string {
+            for (const auto& c : pcell.at("connections")) {
+                if (c.at("name").get<std::string>() != net) continue;
+                for (const auto& ep : c.at("endpoints")) {
+                    if (!ep.contains("port")) continue;
+                    for (const auto& w : tas.at("topology").at("interStageConnections"))
+                        for (const auto& e : w.at("endpoints"))
+                            if (e.value("stage", std::string()) == "clllcPower" && e.value("port", std::string()) == ep.at("port"))
+                                return w.at("name").get<std::string>();
+                    throw std::logic_error("build_clllc_tas: port of net " + net + " is on no inter-stage connection");
+                }
+                return "clllcPower." + net;
+            }
+            throw std::logic_error("build_clllc_tas: no net " + net);
+        };
+        json ics = json::array();
+        auto v = [&](const std::string& net, double volts) { ics.push_back({{"node", ic_node(net)}, {"voltage", volts}}); };
+        auto i = [&](const char* component, int winding, double amps) {
+            ics.push_back({{"stage", "clllcPower"}, {"component", component}, {"winding", winding}, {"current", amps}}); };
+        auto has = [&](const char* component) {
+            for (const auto& c : pcell.at("components")) if (c.at("name") == component) return true;
+            return false; };
+        const bool positive = st.secondaryCurrent >= 0.0;   // QE/QH rectify (senseM at Vout) or QF/QG (node_d at Vout)
+        const double vSenseM = positive ? st.outputVoltage : 0.0, vNodeD = positive ? 0.0 : st.outputVoltage;
+        const double vSenseP = vSenseM + st.secondaryCurrent * rSense;
+        v(net_of("Cout", "1"), st.outputVoltage);
+        v(net_of("Cr1", "1"), d.inputVoltage);                                   // node_a: Q1 conducting
+        v(net_of("Cr1", "2"), d.inputVoltage - st.primaryCapacitorVoltage);
+        v(net_of("T1", "primary_end"), 0.0);                                     // node_b: Q4 conducting
+        v(net_of("Cr2", "2"), vSenseP);
+        v(net_of("Cr2", "1"), vSenseP + st.secondaryCapacitorVoltage);
+        v(net_of("Clegc", "1"), vSenseM);
+        v(net_of("Clegd", "1"), vNodeD);
+        v(net_of("Csns", "1"), vSenseM);                                         // the snubber across the bridge input
+        i("T1", 0, st.primaryCurrent);
+        i("T1", 1, -st.secondaryCurrent);
+        if (has("Lr1")) i("Lr1", 0, st.primaryCurrent);
+        if (has("Lr2")) i("Lr2", 0, st.secondaryCurrent);
+        tas["simulation"]["initialConditions"] = ics;
+    }
     req::finalize_control_seeds(tas, Topology::CLLLC_RESONANT_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
     return tas;
