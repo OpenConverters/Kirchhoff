@@ -15,6 +15,7 @@
 
 #include "Kirchhoff.hpp"
 #include "KirchhoffApi.hpp"
+#include "KirchhoffError.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -507,7 +508,14 @@ TEST_CASE("extract(NGSPICE): a deck that never settles is an error, not an opera
     const std::string out = Kirchhoff::api::extract_operating_point(tas.dump(), "ngspice", "");
     INFO(out.substr(0, 300));
     REQUIRE(out.rfind("Exception:", 0) == 0);
-    CHECK(out.find("did not reach steady state") != std::string::npos);
+    // Decided on the code and its fields, never on the message (STEADY_STATE_NOT_REACHED).
+    const json err = json::parse(out.substr(std::string("Exception: ").size())).at("error");
+    CHECK(err.at("code") == "STEADY_STATE_NOT_REACHED");
+    CHECK(err.at("codeNumber") == static_cast<int>(Kirchhoff::KirchhoffErrorCode::STEADY_STATE_NOT_REACHED));
+    const json& data = err.at("data");
+    CHECK(data.at("windingChange").get<double>() > data.at("windingChangeLimit").get<double>());
+    CHECK(data.at("simulatedTime").get<double>() > 0.0);
+    CHECK(data.contains("winding"));
 }
 
 TEST_CASE("extract(NGSPICE): the isolated buck reaches its own periodic steady state", "[extract][steady-state]") {

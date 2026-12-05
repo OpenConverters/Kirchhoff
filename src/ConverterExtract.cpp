@@ -1,6 +1,7 @@
 #include "ConverterExtract.hpp"
 
 #include "TasAssembler.hpp"          // tas_to_ngspice
+#include "KirchhoffError.hpp"        // STEADY_STATE_NOT_REACHED
 #include "NgspiceRunner.hpp"         // run_ngspice_in_process, ngspice_in_process_available
 #include "NgspiceNodes.hpp"          // shared TAS->ngspice node reconstruction (node_of_pin/node_voltage)
 #include "DimensionJson.hpp"         // PEAS::resolve_dimensional_values (nlohmann::json overload)
@@ -453,7 +454,7 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
     json tasRun = tas;
     NgspiceRunResult r;
     double lastMismatch = 0.0;
-    std::string lastMismatchWinding;
+    size_t lastMismatchWinding = 0;
     bool steady = false;
     bool shot = false;
     for (int attempt = 0; attempt <= kMaxDoublings + 1; ++attempt) {
@@ -483,14 +484,15 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
             throw std::runtime_error("extract_operating_point(NGSPICE): every winding current of magnetic '"
                                      + mags[idx].name + "' is zero at the end of the run");
         lastMismatch = ss.mismatch;
-        lastMismatchWinding = std::to_string(ss.winding);
+        lastMismatchWinding = ss.winding;
         if (lastMismatch <= kSteadyTolerance) { steady = true; break; }
         const double bytesThisRun = 8.0 * static_cast<double>(r.time.size()) * static_cast<double>(r.vectors.size() + 1);
         // Shooting needs the deck's STATE: a declared winding or inductor current alongside the rails (the
-        // DAB, AHB and isolated-buck decks declare theirs for exactly this). A deck that declares only a
-        // rail precharge (CLLLC, CLLC: a start-up aid for the synchronous rectifier) leaves its resonant
-        // tank undeclared, so Newton cannot converge -- and perturbing that lone rail stranded the SR at
-        // t = 0, a run the browser's ngspice never returns from. Such a deck takes the doubling path.
+        // DAB, AHB and isolated-buck decks declare theirs for exactly this; so does the forward CLLLC since it
+        // starts its whole tank in the SR-conducting state, 2026-12-05). A deck that declares only a rail
+        // precharge (CLLC, a reverse CLLLC: a start-up aid for the rectifier) leaves its resonant tank
+        // undeclared, so Newton cannot converge -- and perturbing that lone rail stranded the SR at t = 0, a run
+        // the browser's ngspice never returns from. Such a deck takes the doubling path.
         bool declaresIc = false;
         if (tasRun.contains("simulation") && tasRun.at("simulation").contains("initialConditions")) {
             for (const auto& ic : tasRun.at("simulation").at("initialConditions"))
@@ -517,11 +519,15 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         if (2.0 * bytesThisRun > kMaxRunBytes || 2.0 * span > kMaxComparisonPeriods * cmpPeriod) break;
         set_stop_time(tasRun, 2.0 * stop_time_of(tasRun));
     }
+    // Typed (STEADY_STATE_NOT_REACHED): a caller decides on the code and its fields, never on this sentence.
     if (!steady)
-        throw std::runtime_error("extract_operating_point(NGSPICE): magnetic '" + mags[idx].name
+        throw KirchhoffError(KirchhoffErrorCode::STEADY_STATE_NOT_REACHED,
+                             "extract_operating_point(NGSPICE): magnetic '" + mags[idx].name
                                  + "' did not reach steady state within " + std::to_string(r.time.back())
-                                 + " s (winding " + lastMismatchWinding + " still changes by "
-                                 + std::to_string(100.0 * lastMismatch) + " % between mid-run and the end)");
+                                 + " s (winding " + std::to_string(lastMismatchWinding) + " still changes by "
+                                 + std::to_string(100.0 * lastMismatch) + " % between mid-run and the end)",
+                             {{"windingChange", lastMismatch}, {"windingChangeLimit", kSteadyTolerance},
+                              {"winding", static_cast<double>(lastMismatchWinding)}, {"simulatedTime", r.time.back()}});
 
     const double tEnd = r.time.back();
     // The extraction resamples ONE switching period. DC converters: the LAST period of the run. AC-input

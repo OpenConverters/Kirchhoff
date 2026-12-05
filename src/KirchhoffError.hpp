@@ -39,6 +39,12 @@ enum class KirchhoffErrorCode : int {
     MAGNETIC_CONVERSION_REFUSAL = 8,        // MAS::MasConversionError (MasErrorReason)
     CIRCUIT_CONVERSION_REFUSAL = 9,         // CIAS::CiasConversionError (CiasConversionReason)
     CAPACITOR_CONVERSION_REFUSAL = 10,      // CAS::CasConversionError (CasErrorReason)
+    // extract_operating_point(NGSPICE) could not settle a DC-input deck within its budgets (doubled runs, at most
+    // 20000 switching periods and ~512 MB of captured vectors; a declared-state deck is shot first): a winding
+    // current of the magnetic still differs between mid-run and the end of the last run by more than the tolerance.
+    // fields(): windingChange (the fraction it still changes by), windingChangeLimit, winding (its index),
+    // simulatedTime [s] (the last run's end).
+    STEADY_STATE_NOT_REACHED = 11,
 };
 
 // The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
@@ -64,6 +70,7 @@ inline const char* to_string(KirchhoffErrorCode code) noexcept {
         case KirchhoffErrorCode::MAGNETIC_CONVERSION_REFUSAL: return "MAGNETIC_CONVERSION_REFUSAL";
         case KirchhoffErrorCode::CIRCUIT_CONVERSION_REFUSAL: return "CIRCUIT_CONVERSION_REFUSAL";
         case KirchhoffErrorCode::CAPACITOR_CONVERSION_REFUSAL: return "CAPACITOR_CONVERSION_REFUSAL";
+        case KirchhoffErrorCode::STEADY_STATE_NOT_REACHED: return "STEADY_STATE_NOT_REACHED";
     }
     return nullptr;
 }
@@ -87,7 +94,8 @@ public:
     KirchhoffError(KirchhoffErrorCode code, const std::string& message, std::map<std::string, double> fields)
         : std::invalid_argument(message), code_(code), required_(0.0), limit_(0.0), maximumTurnsRatio_(0.0),
           fields_(std::move(fields)) {
-        if (code != KirchhoffErrorCode::NOT_STEADY_STATE && code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
+        if (code != KirchhoffErrorCode::NOT_STEADY_STATE && code != KirchhoffErrorCode::STEADY_STATE_NOT_REACHED &&
+            code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
             throw std::logic_error("KirchhoffError: UNCLASSIFIED and the *_REFUSAL codes are api codes, never thrown; "
                                    "a KirchhoffError must carry a real code");
         if (code == KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)

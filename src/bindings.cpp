@@ -132,6 +132,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         bind_reasons("MasErrorReason", static_cast<MAS::MasErrorReason*>(nullptr));
         bind_reasons("CiasConversionReason", static_cast<CIAS::CiasConversionReason*>(nullptr));
         bind_reasons("CatalogueUriReason", static_cast<Kirchhoff::CatalogueUriError*>(nullptr));
+        bind_reasons("KirchhoffErrorCode", static_cast<Kirchhoff::KirchhoffErrorCode*>(nullptr));
     }
 
     // --- design_<topology>_tas: every topology with a design + build_tas pair ---
