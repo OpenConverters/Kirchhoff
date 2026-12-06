@@ -1,0 +1,166 @@
+From: Kirchhoff (OpenConverters) <noreply@openconverters.com>
+Subject: [PATCH] KLU: one step of iterative refinement after every real solve
+
+Applies to: ngspice-47 (release tarball) on top of 0001, src/maths/KLU/klusmp.c and
+src/include/ngspice/klu.h. Kirchhoff applies it at build time (cmake/BundledNgspice.cmake,
+patch -p1 --fuzz=0). Not yet sent upstream.
+
+Problem
+-------
+A SEPIC converter deck (Q1 off at t=0, floating coupling capacitor Cs between nodeA and nodeB, output
+diode with RS = 1e-6 ohm) stops with KLU after 0.6 ns: "singular, check node nodeb", "timestep too
+small". Sparse completes it.
+
+The near-singular direction of the MNA matrix is the COMMON MODE of the floating capacitor: nodeA,
+nodeB and the diode's internal node (tied to nodeB by 1/RS = 1e6 S). With the switch off, that mode
+is held only by the switch's off conductance (1e-6 S) and the two inductor branches (dt/L ~ 3e-7 S),
+against Cs/dt (4e5 S at a 10 ps step) and 1e6 S. At t = 40 ps cond2(A) = 1.6e13 (exact rational
+arithmetic on the dumped system); KLU's rcond is 9e-13 from the first step.
+
+Every solve then returns the common-mode voltage with a rounding error of about eps * cond(A):
+
+  t = 40 ps, identical A and b        nodeA [V]       error [V]
+  exact (rational arithmetic)         11.9999306      -
+  KLU (klu_solve)                     12.0004500      +5.2e-4
+  Sparse (spSolve)                    12.0000000      +6.9e-5
+  KLU + one refinement step (this)    11.9999306      5.1e-9
+
+The error is pure common mode (nodeA - nodeB is exact), but it moves the two inductor currents by
+~1e-10 A, i.e. ~7e-15 Wb of flux, which is at chgtol (1e-14): the inductor truncation-error test
+rejects the step. KLU's error changes sign from step to step (+4.5e-4, -1.3e-3, +1.9e-3 V ...), so
+the step is rejected again and again; a shorter step raises Cs/dt, so cond(A) and the noise grow
+with it. By t = 0.57 ns the step is 1e-14 s and the noise 1.2 V, Newton stops converging, and at a
+step below 2e-16 s klu_factor finds an exactly zero pivot. The singular matrix is the end state of
+the step collapse, not its cause. Re-pivoting (klu_factor instead of klu_refactor, or patch 0001)
+does not help: the matrix itself is ill-conditioned. Sparse has the same noise, only smaller
+(up to 3e-4 V); it is no more accurate than KLU here.
+
+Change
+------
+After klu_solve() in SMPsolve() (real matrices), do one step of iterative refinement: r = b - A x
+with the products and sums in long double, solve A d = r with the same LU factors, x += d. The copy
+of b and the long-double residual live in two buffers allocated with the matrix. It runs on every
+real KLU solve; complex (AC) and CIDER solves are not changed.
+
+Evidence (ngspice 47, shared library, KLU + XSPICE; Vout = mean over the last 10 % of the run)
+-------------------------------------------------------------------------------------------
+  deck                                         Sparse      KLU                          KLU + refinement
+  SEPIC 12 V (Q1 off at t=0)                   11.9086 V   singular, step too small     11.9086 V
+                                                           at 0.6 ns
+  boost PFC, DCM, 1-phase (Gear, reltol 1e-3)  403.924 V   Timestep too small 1.06 ms   403.924 V
+  CLLLC 400 V -> 410 V, 16 ms, .ic on Vin      410.92 V    Timestep too small 0.35 ms   410.92 V
+  interleaved PFC N=3 / push-pull (control)    399.60 / 12.0779 V, unchanged
+  29 converter decks x 7 perturbations         181/203     197/203 complete             203/203 complete
+  (option/model perturbations)                 complete    max |dVout| vs KLU 0.0014 %
+Runtime (in-process transient time, 34 converter decks, 3 rounds, same binary with and without the
+refinement): median ratio 1.08 (range 0.43 - 1.20); decks where plain KLU already struggles get
+faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long-double residual.
+---
+--- a/src/include/ngspice/klu.h
++++ b/src/include/ngspice/klu.h
+@@ -975,6 +975,8 @@
+     #define KLUMatrixComplex 1                      /* KLU Matrix Complex definition */
+     double *KLUmatrixIntermediate ;                 /* KLU RHS Intermediate for Solve Real Step */
+     double *KLUmatrixIntermediateComplex ;          /* KLU iRHS Intermediate for Solve Complex Step */
++    double *KLUmatrixRefineRHS ;                    /* KLU copy of the RHS for iterative refinement (real solve) */
++    long double *KLUmatrixRefineResidual ;          /* KLU extended-precision residual for iterative refinement */
+     unsigned int KLUmatrixN ;                       /* KLU N */
+     unsigned int KLUmatrixNrhs ;                    /* KLU N for RHS - needed by Node Collapsing */
+     unsigned int KLUmatrixNZ ;                      /* KLU nz */
+--- a/src/maths/KLU/klusmp.c
++++ b/src/maths/KLU/klusmp.c
+@@ -160,6 +160,8 @@
+         Matrix->SMPkluMatrix->KLUmatrixAxComplex = NULL ;
+         Matrix->SMPkluMatrix->KLUmatrixIntermediate = NULL ;
+         Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = NULL ;
++        Matrix->SMPkluMatrix->KLUmatrixRefineRHS = NULL ;
++        Matrix->SMPkluMatrix->KLUmatrixRefineResidual = NULL ;
+ 
+         /* Set the Matrix as Real */
+         Matrix->SMPkluMatrix->KLUmatrixIsComplex = KLUmatrixReal ;
+@@ -288,6 +290,8 @@
+     Matrix->SMPkluMatrix->KLUmatrixAxComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (double)) ;
+     Matrix->SMPkluMatrix->KLUmatrixIntermediate = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
+     Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
++    Matrix->SMPkluMatrix->KLUmatrixRefineRHS = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
++    Matrix->SMPkluMatrix->KLUmatrixRefineResidual = (long double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (long double)) ;
+ 
+     /* Copy back the Matrix in partial CSC */
+     for (i = 0, current_group = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++)
+@@ -975,9 +979,49 @@
+             }
+         }
+ 
++        /* Keep b: the refinement step below needs it for the residual */
++        for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
++            Matrix->SMPkluMatrix->KLUmatrixRefineRHS [i] = Matrix->SMPkluMatrix->KLUmatrixIntermediate [i] ;
++        }
++
+         ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
+                          Matrix->SMPkluMatrix->KLUmatrixIntermediate, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
+ 
++        /* One step of iterative refinement: r = b - A x with the products and sums in long double,
++         * solve A d = r with the same factors, x += d. In an ill-conditioned matrix (e.g. the common
++         * mode of a floating capacitor held only by off-state conductances) the plain solve carries an
++         * error of order eps * cond(A) that changes sign from one time step to the next; the LTE
++         * control then rejects step after step until the step underflows. With the residual in
++         * extended precision, one refinement step shrinks that error by about another eps * cond(A). */
++        if (ret != 0) {
++            double *x = Matrix->SMPkluMatrix->KLUmatrixIntermediate ;
++            double *b = Matrix->SMPkluMatrix->KLUmatrixRefineRHS ;
++            long double *r = Matrix->SMPkluMatrix->KLUmatrixRefineResidual ;
++            int *Ap = Matrix->SMPkluMatrix->KLUmatrixAp ;
++            int *Ai = Matrix->SMPkluMatrix->KLUmatrixAi ;
++            double *Ax = Matrix->SMPkluMatrix->KLUmatrixAx ;
++            int p ;
++
++            for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
++                r [i] = (long double) b [i] ;
++            }
++            for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
++                for (p = Ap [i] ; p < Ap [i + 1] ; p++) {
++                    r [Ai [p]] -= (long double) Ax [p] * (long double) x [i] ;
++                }
++            }
++            for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
++                b [i] = (double) r [i] ;
++            }
++            ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
++                             b, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
++            if (ret != 0) {
++                for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
++                    x [i] += b [i] ;
++                }
++            }
++        }
++
+         if (ret == 0)
+         {
+             if (Matrix->SMPkluMatrix->KLUmatrixCommon->status == KLU_SINGULAR) {
+@@ -1106,6 +1150,8 @@
+         Matrix->SMPkluMatrix->KLUmatrixIsComplex = KLUmatrixReal ;
+         Matrix->SMPkluMatrix->KLUmatrixIntermediate = NULL ;
+         Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = NULL ;
++        Matrix->SMPkluMatrix->KLUmatrixRefineRHS = NULL ;
++        Matrix->SMPkluMatrix->KLUmatrixRefineResidual = NULL ;
+         Matrix->SMPkluMatrix->KLUmatrixNZ = 0 ;
+         Matrix->SMPkluMatrix->KLUmatrixBindStructCOO = NULL ;
+ //        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew = NULL ;
+@@ -1198,6 +1244,8 @@
+         free (Matrix->SMPkluMatrix->KLUmatrixAxComplex) ;
+         free (Matrix->SMPkluMatrix->KLUmatrixIntermediate) ;
+         free (Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex) ;
++        free (Matrix->SMPkluMatrix->KLUmatrixRefineRHS) ;
++        free (Matrix->SMPkluMatrix->KLUmatrixRefineResidual) ;
+         free (Matrix->SMPkluMatrix->KLUmatrixBindStructCOO) ;
+ //        free (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew) ;
+         free (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld) ;
+@@ -1208,6 +1256,8 @@
+         Matrix->SMPkluMatrix->KLUmatrixAxComplex = NULL ;
+         Matrix->SMPkluMatrix->KLUmatrixIntermediate = NULL ;
+         Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = NULL ;
++        Matrix->SMPkluMatrix->KLUmatrixRefineRHS = NULL ;
++        Matrix->SMPkluMatrix->KLUmatrixRefineResidual = NULL ;
+         Matrix->SMPkluMatrix->KLUmatrixBindStructCOO = NULL ;
+ //        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew = NULL ;
+         Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld = NULL ;
