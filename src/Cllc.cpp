@@ -32,8 +32,10 @@ constexpr double kSenseResistance = 0.01;  // in-line current-sense resistor in 
 // The turn-on side does not map: the part turns on when the BODY DIODE pulls VDS below VTHVGON = -240 mV, a
 // near-zero current, and its minimum on-time (tON(min) 375 ns typ, p. 7) holds it on until the current exceeds the
 // turn-off level. The CTAS synchronousRectifier law (one threshold and a hysteresis per comparator) has no
-// minimum on-time, so each diagonal commutates at the turn-off level, with no hysteresis: on above it, off below
-// it, both diagonals off (body diodes) in between. Before 2026-12-04 the law was threshold 0, hysteresis 5 mV: a
+// minimum on-time, so each diagonal commutates at the turn-off level: on above it, off below it, both diagonals off
+// (body diodes) in between. The comparator carries cfg::kSrTurnOffHysteresis (1 mV of VDS; not a UCC24612 value, see
+// there): without it the SR's own switching could move the sensed level across the threshold with no consistent
+// state (deck_019, 2026-12-06). Before 2026-12-04 the law was threshold 0, hysteresis 5 mV: a
 // diagonal turned off only after its current had reversed, the other turned on at the same instant, and around
 // every current zero the bridge chattered 3-9 times at a different phase each period.
 constexpr double kSrTurnOffDrainSourceVoltage = -9e-3;  // UCC24612 VTHVGOFF typ [V]
@@ -628,12 +630,14 @@ json build_cllc_tas(const CllcDesign& d) {
     // comparators that read the tank-current sign across Rsense (senseP/senseM) and gate the two rectifying
     // diagonals (gA/gB), so the SR follows the tank current at any operating frequency (ABT #1525).
     // Commutation level on the sense signal: UCC24612's turn-off VDS through the SR switches' own R_DS(on) (Qa..Qd
-    // are simulated with reqSec's onResistance) onto the sense resistor; no hysteresis (see kSrTurnOffDrainSourceVoltage).
-    const double srThreshold = -kSrTurnOffDrainSourceVoltage * cfg::get(d.config, "senseResistance", kSenseResistance)
-                             / reqSec.at("onResistance").get<double>();
+    // are simulated with reqSec's onResistance) onto the sense resistor; the hysteresis (cfg::kSrTurnOffHysteresis, VDS) is scaled the same way.
+    const double srSenseScale = cfg::get(d.config, "senseResistance", kSenseResistance)
+                              / reqSec.at("onResistance").get<double>();
+    const double srThreshold = -kSrTurnOffDrainSourceVoltage * srSenseScale;
+    const double srHysteresis = cfg::kSrTurnOffHysteresis * srSenseScale;
     auto syncRect = [&]() { json j; json& b = j["controller"]["behavioral"];
         b["controlScheme"] = "synchronousRectifier"; b["topology"] = "fullBridge"; b["sensing"] = "current";
-        b["hysteresis"] = 0.0; b["driveHigh"] = 5.0; b["driveLow"] = 0.0; b["threshold"] = srThreshold; return j; };
+        b["hysteresis"] = srHysteresis; b["driveHigh"] = 5.0; b["driveLow"] = 0.0; b["threshold"] = srThreshold; return j; };
     json ccell; ccell["name"] = "cllc-sr-control";
     ccell["ports"] = json::array({port("senseP"), port("senseM"), port("gA"), port("gB")});
     ccell["components"] = json::array({comp("SR", syncRect())});

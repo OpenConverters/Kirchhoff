@@ -118,6 +118,16 @@ constexpr double kTranIterLimit     = 100;    // ngspice itl4: transient Newton 
 // setting, not a part: 1 nS across a 48 V diode is 48 nA (2 uW), below any real rectifier's reverse leakage, and
 // it does not persist into the next in-process deck (each circuit carries its own gmin).
 constexpr double kSrcJunctionGmin   = 1e-9;
+// Hysteresis of the synchronous-rectifier controller's turn-off comparator (CLLC and CLLLC, the CTAS
+// synchronousRectifier law modelled on TI UCC24612), on the drain-source voltage the part senses; the builders scale
+// it onto the in-line sense signal exactly as they scale the turn-off level (x Rsense / R_DS(on)). UCC24612 prints no
+// hysteresis on its turn-off level (SLUSCM5A p. 6 lists VTHVGOFF, VTHVGON and the re-arm level, and the CTAS record
+// TAS/data/controllers.ndjson UCC24612 carries turnOn/turnOff/rearm thresholds and turnOffDelay, no hysteresis), so
+// this is NOT a datasheet value: it is the 1 mV probed on deck_019 and approved by Alf (2026-12-06, ABT #3013). Why it
+// is needed: with none, switching the SR moves the sensed voltage across the threshold by more than its distance to
+// it (deck_019 at t = 2.1239 ms: SR on -> 8.998 mV, SR off -> 9.005 mV, threshold 9 mV), the loop has no consistent
+// state, and ngspice grinds at 1e-17 s steps for millions of points. Any band above that 6.5 uV jump clears it.
+constexpr double kSrTurnOffHysteresis = 1e-3;   // [V] of drain-source voltage
 // SRC full-bridge rectifier: the capacitance of each secondary winding terminal to the secondary return (ABT #2189) —
 // what the bridge's return-diode junction gives a real rectifier. The deck's diodes have none, so while all four block
 // (every tank-current zero crossing) the secondary's common mode had no capacitance at all and its inductance hung on

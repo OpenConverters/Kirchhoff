@@ -13,6 +13,7 @@
 #include "Pshb.hpp"
 #include "PushPull.hpp" // design_push_pull — pinned turns-ratio feasibility    // design_pshb / build_pshb_tas — CURRENT_DOUBLER output-inductor split
 #include "DimensionJson.hpp"   // PEAS::resolve_dimensional_values on raw json (ABT #1586 api test)
+#include "KirchhoffConfig.hpp"  // cfg::kSrTurnOffHysteresis (ABT #3013)
 #include "KirchhoffApi.hpp"  // design_tas_full — ABT #102 AHB RMS repro
 
 #include <nlohmann/json.hpp>
@@ -2975,6 +2976,49 @@ TEST_CASE("CLLLC I-know default (Lm 350 uH, n 8, Lr 50 uH, Cr 33 nF) runs at 380
         INFO(sim.substr(0, 400));
         CHECK(sim.rfind("Exception:", 0) != 0);
     }
+}
+
+// ── ABT #3013: the SR comparators carry a turn-off hysteresis ───────────────────────────────────────────────────
+// With none (Vh = 0), the 420 V I-know deck (converter_analytical deck_019) reached a point, t = 2.1239 ms, where
+// switching the SR moved the sensed voltage 6.5 uV across the comparator's 9 mV threshold (SR on -> 8.998 mV, off ->
+// 9.005 mV): the loop had no consistent state, and ngspice 47 + KLU ground on at 1e-17 s steps for ~4 M accepted
+// points before the state drifted out of that window (Sparse and 42 + KLU happened not to land in it: rounding luck).
+// cfg::kSrTurnOffHysteresis (1 mV of VDS, approved by Alf 2026-12-06; UCC24612 prints none) clears the 6.5 uV jump.
+// The deck runs 2.5 ms (past that instant): ~0.1 M points with the hysteresis; without it the run grinds there
+// (more than kMaxRows) or, with the runner's step-collapse guard, is halted (not COMPLETED).
+TEST_CASE("CLLLC SR comparators carry the turn-off hysteresis; the 420 V I-know deck runs through the instant where "
+          "a zero-hysteresis comparator had no consistent state (ABT #3013)", "[ngspice][clllc][sr-hysteresis]") {
+    const nlohmann::json spec = clllc_iknow_default_spec(420.0);
+    const std::string raw = Kirchhoff::api::process_converter("clllc", spec.dump(), "analytical");
+    INFO(raw.substr(0, 400));
+    REQUIRE(raw.rfind("Exception:", 0) != 0);
+    nlohmann::json tas = nlohmann::json::parse(raw).at("tas");
+    for (auto& an : tas.at("simulation").at("analyses"))
+        if (an.value("type", "") == "transient") an["stopTime"] = 2.5e-3;
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
+    // Both comparators: the UCC24612 turn-off level (9 mV of VDS) and the hysteresis, scaled alike onto the sense
+    // signal (x Rsense / R_DS(on)).
+    int comparators = 0;
+    std::istringstream lines(deck);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind(".model CMP_SR_Cmp", 0) != 0) continue;
+        ++comparators;
+        INFO(line);
+        auto value_of = [&](const std::string& key) {
+            const auto at = line.find(key + "=");
+            REQUIRE(at != std::string::npos);
+            return std::stod(line.substr(at + key.size() + 1));
+        };
+        const double vt = value_of("Vt"), vh = value_of("Vh");
+        CHECK(vh == Catch::Approx(Kirchhoff::cfg::kSrTurnOffHysteresis * vt / 9e-3).epsilon(1e-9));
+        CHECK(vh > 0.0);
+    }
+    CHECK(comparators == 2);
+    constexpr std::size_t kMaxRows = 1000000;   // ~9x the ~0.11 M points the 2.5 ms take with the hysteresis
+    const Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck, 600.0);
+    INFO("status " << Kirchhoff::to_string(r.status) << ", " << r.time.size() << " points, " << r.error);
+    CHECK(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    CHECK(r.time.size() < kMaxRows);
 }
 
 // ── ABT #1539: "I know the design I want" forces the drive frequency; the output voltage is a result ────────────
