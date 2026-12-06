@@ -227,6 +227,45 @@ TEST_CASE("component_waveforms map matches the deck's savecurrents devices", "[c
     }
 }
 
+// ABT #3013: DeviceCurrents::NOT_SAVED (AssemblyOptions) leaves `savecurrents` out of the deck: the run keeps node
+// voltages and source / inductor branch currents only, with the same time points and values, and none of the @dev
+// terminal-current vectors (a fraction of the memory on long runs). SAVED, the default, keeps them for the overlays.
+TEST_CASE("DeviceCurrents::NOT_SAVED drops only the device-current saves; the run is otherwise identical",
+          "[components][lean-saves]") {
+    REQUIRE(Kirchhoff::ngspice_in_process_available());
+    const json tas = Kirchhoff::build_buck_tas(Kirchhoff::design_buck(spec_for(48, 12, 60, 100000)));
+    const PEAS::Fidelity fidelity(PEAS::Fidelity::Origin::REQUIREMENTS);
+    Kirchhoff::AssemblyOptions lean;
+    lean.deviceCurrents = Kirchhoff::DeviceCurrents::NOT_SAVED;
+    const std::string saved = Kirchhoff::tas_to_ngspice(tas, fidelity);
+    const std::string notSaved = Kirchhoff::tas_to_ngspice(tas, fidelity, lean);
+    CHECK(Kirchhoff::tas_to_ngspice(tas, fidelity, Kirchhoff::AssemblyOptions{}) == saved);   // SAVED is the default
+    CHECK(saved.find("savecurrents") != std::string::npos);
+    CHECK(notSaved.find("savecurrents") == std::string::npos);
+    std::string savedWithout = saved;
+    savedWithout.erase(savedWithout.find(" savecurrents"), std::string(" savecurrents").size());
+    CHECK(savedWithout == notSaved);   // nothing else in the deck changes
+
+    const Kirchhoff::NgspiceRunResult rs = Kirchhoff::run_ngspice_in_process(saved);
+    const Kirchhoff::NgspiceRunResult rn = Kirchhoff::run_ngspice_in_process(notSaved);
+    REQUIRE(rs.success);
+    REQUIRE(rn.success);
+    std::size_t devSaved = 0, devNotSaved = 0;
+    for (const auto& [name, v] : rs.vectors) devSaved += name.rfind("@", 0) == 0;
+    for (const auto& [name, v] : rn.vectors) devNotSaved += name.rfind("@", 0) == 0;
+    INFO(devSaved << " @dev vectors saved, " << devNotSaved << " not saved");
+    CHECK(devSaved > 0);
+    CHECK(devNotSaved == 0);
+    // Same run: identical time base and every vector the lean run keeps (Vout among them) equal to the last bit.
+    REQUIRE(rn.time == rs.time);
+    REQUIRE(rn.vectors.count("vout") == 1);
+    for (const auto& [name, v] : rn.vectors) {
+        INFO(name);
+        REQUIRE(rs.vectors.count(name) == 1);
+        CHECK(rs.vectors.at(name) == v);
+    }
+}
+
 TEST_CASE("component_waveforms exposes the converter's own rails, not just its parts",
           "[components][rails]") {
     // ABT #905 follow-up. Without these the wizard's converter view can only show the output rail

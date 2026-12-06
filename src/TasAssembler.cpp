@@ -838,6 +838,7 @@ const char* to_string(BomOnlyReason reason) {
 // refuses every DATASHEET semiconductor then (no default).
 static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fidelity,
                                 CIAS::SpiceDialect dialect, std::optional<double> junctionTemperature,
+                                DeviceCurrents deviceCurrents,
                                 const LeakageProvider& leakageProvider = {}, AssemblyReport* report = nullptr) {
     // Every controller left out of the deck is recorded (ABT #2705 round 4: skip, but report it).
     // "stage.ref" of every controller left out of the deck (named by NoReferencePeriod when nothing else clocks it).
@@ -2185,7 +2186,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // savecurrents makes ngspice record every device's terminal current as an @dev[key] vector
     // (@s.<inst>.<sw>[i], @d...[id], @c...[i], @r...[i], @l...[i]) — the data the per-component
     // waveform extraction reads. ngspice-only (LTspice has no such option and would reject it).
-    if (!lt) os << " savecurrents";
+    if (!lt && deviceCurrents == DeviceCurrents::SAVED) os << " savecurrents";
     // The KLU matrix solver (kNgspiceMatrixSolverOption): ngspice-only, LTspice rejects it.
     if (!lt) os << " " << kNgspiceMatrixSolverOption;
     // SRC: the full-bridge rectifier's secondary floats on its junctions while the diodes are off (cfg::
@@ -2238,7 +2239,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
-    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ngspice, std::nullopt);
+    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ngspice, std::nullopt, DeviceCurrents::SAVED);
 }
 
 // The catalogue URIs are resolved in memory, for this call only (ABT #2705): the resolved document is a
@@ -2246,30 +2247,30 @@ std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
     if (catalogueDir.empty()) return tas_to_ngspice(tasDoc, fidelity);
     return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ngspice,
-                        std::nullopt);
+                        std::nullopt, DeviceCurrents::SAVED);
 }
 
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
     if (catalogueDir.empty()) return tas_to_ltspice(tasDoc, fidelity);
     return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ltspice,
-                        std::nullopt);
+                        std::nullopt, DeviceCurrents::SAVED);
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.junctionTemperature, options.leakageProvider);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.junctionTemperature, options.deviceCurrents, options.leakageProvider);
 }
 
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.junctionTemperature, options.leakageProvider);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.junctionTemperature, options.deviceCurrents, options.leakageProvider);
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,
                            AssemblyReport& report) {
     report = AssemblyReport{};
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.junctionTemperature, options.leakageProvider,
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.junctionTemperature, options.deviceCurrents, options.leakageProvider,
                         &report);
 }
 
@@ -2277,14 +2278,14 @@ std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, c
                            AssemblyReport& report) {
     report = AssemblyReport{};
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.junctionTemperature, options.leakageProvider,
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.junctionTemperature, options.deviceCurrents, options.leakageProvider,
                         &report);
 }
 
 // Second backend: the SAME assembled circuit rendered in the LTspice dialect. Proves the CIAS→backend
 // boundary is simulator-agnostic, not ngspice-shaped (see tests/test_ltspice_backend.cpp).
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
-    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ltspice, std::nullopt);
+    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ltspice, std::nullopt, DeviceCurrents::SAVED);
 }
 
 } // namespace Kirchhoff

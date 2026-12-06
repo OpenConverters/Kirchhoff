@@ -276,14 +276,13 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
     constexpr double kVerifyPeriods = 1024.0; // an unconverged shot is verified over this many periods: long
                                               // enough for a slow output-filter ring to show if it is there
     auto run_deck = [&](const json& t) {
+        // The extraction reads only inductor branch currents and node voltages, which ngspice saves by
+        // default. Device currents (every terminal current, for the per-component overlays) are ~10x
+        // the vectors and were what made long settle runs expensive in memory: not saved for these runs.
         AssemblyOptions options;
         options.junctionTemperature = junctionTemperature;   // caller-stated; none -> SAS refuses DATASHEET semis
-        std::string deck = tas_to_ngspice(t, fidelity, options);
-        // The extraction reads only inductor branch currents and node voltages, which ngspice saves by
-        // default. `savecurrents` (every device terminal current, for the per-component overlays) is ~10x
-        // the vectors and was what made long settle runs expensive in memory; drop it for these runs.
-        for (std::string::size_type at; (at = deck.find(" savecurrents")) != std::string::npos; )
-            deck.erase(at, std::string(" savecurrents").size());
+        options.deviceCurrents = DeviceCurrents::NOT_SAVED;
+        const std::string deck = tas_to_ngspice(t, fidelity, options);
         NgspiceRunResult rr = run_ngspice_in_process(deck);
         if (!rr.success)
             throw std::runtime_error("extract_operating_point(NGSPICE): sim failed: " + rr.error);

@@ -143,6 +143,17 @@ std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& f
  */
 using LeakageProvider = std::function<std::vector<double>(const nlohmann::json& magneticRecord, double frequencyHz)>;
 
+/**
+ * @brief Whether an ngspice deck records every device's terminal current (ABT #3013).
+ *
+ * SAVED emits `.options savecurrents`: ngspice then keeps an @dev[i] vector per device terminal (the per-component
+ * waveforms and the api's simulate_ngspice summary read them). NOT_SAVED leaves it out, for a caller that reads only
+ * node voltages and voltage-source / inductor branch currents, which ngspice saves either way: the run is the same
+ * (same time points, same values), with fewer vectors (deck_019: 35 instead of 68, peak RSS 764 MB instead of 1452). The LTspice
+ * dialect has no such option and ignores this.
+ */
+enum class DeviceCurrents { SAVED, NOT_SAVED };
+
 struct AssemblyOptions {
     std::string catalogueDir;          // empty: no catalogue URI resolution
     LeakageProvider leakageProvider;   // empty: a CMC without stated leakage throws MAS LeakageUnavailable
@@ -151,6 +162,7 @@ struct AssemblyOptions {
     // DATASHEET semiconductor with SasErrorReason::JunctionTemperatureNotStated. Ideal (REQUIREMENTS) semiconductors
     // never read it. The forms without AssemblyOptions state none.
     std::optional<double> junctionTemperature;
+    DeviceCurrents deviceCurrents = DeviceCurrents::SAVED;   // what the overloads without options emit
 };
 
 std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
