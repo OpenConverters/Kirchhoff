@@ -54,8 +54,14 @@ generator under `tests/reference/` additionally links `libMKF.so` from an
 external OpenMagnetics/MKF checkout (`MKF_ROOT`); it is a one-off, not part of
 the normal build.
 
-Requirements: cmake≥3.15, ninja, a C++17 compiler, `quicktype` (Node) on PATH, `ngspice`, and (for
+Requirements: cmake≥3.15, ninja, a C++17 compiler, `quicktype` (Node) on PATH, `patch`, and (for
 WASM) emsdk at `/home/alf/emsdk`. All builds use Ninja with `-j4`.
+
+The native build compiles its own libngspice (`cmake/BundledNgspice.cmake`): the ngspice 47 release
+tarball (SHA-256 checked; override the source with `-DKH_NGSPICE_URL=file:///path/ngspice-47.tar.gz`),
+configured as a shared library with KLU and XSPICE, with the patches in `patches/ngspice/` applied.
+Every native binary and PyKirchhoff link that library with an RPATH; a system libngspice is never
+used, and `NGSPICE_LIB` is rejected on native builds.
 
 ## MKF equivalence test (`tests/test_mkf_equivalence.cpp`)
 

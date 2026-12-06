@@ -82,6 +82,25 @@ TEST_CASE("in-process libngspice runner reads back a simple RC deck", "[ngspice]
     CHECK(*vout == Catch::Approx(10.0).margin(0.05));   // RC charged to the 10 V rail
 }
 
+#if defined(ENABLE_NGSPICE) && !defined(__EMSCRIPTEN__)
+#ifndef KH_BUNDLED_NGSPICE_LIBRARY
+#error "a native ENABLE_NGSPICE build must define KH_BUNDLED_NGSPICE_LIBRARY (CMakeLists.txt, test_ngspice_runner)"
+#endif
+#include <dlfcn.h>
+#include <filesystem>
+#include <ngspice/sharedspice.h>
+
+// ABT #3011: the native build links Kirchhoff's own ngspice (cmake/BundledNgspice.cmake), never the system
+// libngspice. The library that actually provides ngSpice_Init at run time must be that file.
+TEST_CASE("the in-process runner resolves Kirchhoff's bundled libngspice", "[ngspice][runner][bundled]") {
+    Dl_info info{};
+    REQUIRE(dladdr(reinterpret_cast<void*>(&ngSpice_Init), &info) != 0);
+    REQUIRE(info.dli_fname != nullptr);
+    CHECK(std::filesystem::canonical(info.dli_fname).string() ==
+          std::filesystem::canonical(KH_BUNDLED_NGSPICE_LIBRARY).string());
+}
+#endif
+
 TEST_CASE("in-process runner matches the ngspice CLI on a converter deck", "[ngspice][runner]") {
     if (!Kirchhoff::ngspice_in_process_available())
         SKIP("Kirchhoff built without libngspice — in-process vs CLI equivalence not exercised");

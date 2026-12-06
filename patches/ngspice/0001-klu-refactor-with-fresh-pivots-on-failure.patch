@@ -1,0 +1,54 @@
+From: Kirchhoff (OpenConverters) <noreply@openconverters.com>
+Subject: [PATCH] KLU: factor with fresh pivots after a Newton failure
+
+Applies to: ngspice-47 (release tarball), src/maths/ni/niiter.c. Kirchhoff applies it at build
+time (cmake/BundledNgspice.cmake, patch -p1 --fuzz=0). Not yet sent upstream.
+
+Problem
+-------
+With `.options klu`, NIiter() factors the matrix with pivoting (SMPreorder -> klu_factor) only at
+MODEINITJCT, at iteration 1 of MODEINITTRAN, and when a refactor reports an exactly singular matrix.
+Every other solve is SMPluFac -> klu_refactor, which reuses the pivot sequence chosen at that first
+factorization. In a switching converter the matrix entries change by many orders of magnitude when a
+switch or diode changes state (Ron 0.01 ohm vs Roff 1 Mohm, diode RS 1e-6 ohm vs off conductance), so
+pivots chosen for one switch state can be useless for another without any pivot being exactly zero.
+The refactor then returns a factorization that is not singular but numerically meaningless, Newton
+does not converge, dctran cuts the step by 8 and retries -- with the same stale pivots -- until the
+step underflows ("Timestep too small").
+
+The same decks complete with the Sparse solver (table below).
+
+Change
+------
+When Newton exhausts its iterations (E_ITERLIM) in KLU mode, set NISHOULDREORDER, so the next NIiter
+call (the retried, shorter time step; or the next gmin/source step of an operating point) starts with
+a full klu_factor on the current matrix. Solves that converge are untouched: KLU keeps refactoring
+with the stored pivots, so runtime and results only change where a step had already failed.
+
+Evidence (ngspice 47, shared library, KLU + XSPICE; Vout = mean over the last 10 % of the run)
+-------------------------------------------------------------------------------------------
+  deck                                         Sparse      KLU (unpatched)            KLU (this patch)
+  boost PFC, DCM, 1-phase (Gear, reltol 1e-3)  403.924 V   Timestep too small 1.06 ms  403.924 V
+  CLLLC 400 V -> 410 V, 16 ms, .ic on Vin      410.920 V   Timestep too small 0.35 ms  410.919 V
+  interleaved PFC N=3 / push-pull (control)    399.625 / 12.0779 V, unchanged by the patch
+A diagnostic build that calls klu_factor on EVERY factorization (instead of klu_refactor) also
+completes both failing decks with the same Vout, which is what identified stale pivots as the cause;
+this patch re-pivots only after a failure.
+---
+--- a/src/maths/ni/niiter.c
++++ b/src/maths/ni/niiter.c
+@@ -281,6 +281,14 @@
+                     FREE(errMsg);
+                 }
+                 FREE(OldCKTstate0);
++#ifdef KLU
++                /* KLU refactor (klu_refactor) reuses the pivot sequence of the
++                 * last full factorization and never re-pivots. If Newton fails
++                 * with it, the next solve (the retried, shorter time step, or
++                 * the next gmin/source step) factors afresh with pivoting. */
++                if (ckt->CKTkluMODE)
++                    ckt->CKTniState |= NISHOULDREORDER;
++#endif
+                 return(E_ITERLIM);
+             }
+ 
