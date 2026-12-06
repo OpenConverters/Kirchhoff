@@ -34,10 +34,26 @@ namespace {
 
 // The nodes of an assembled ngspice netlist, flattened the way ngspice names them ("x<inst>.<net>" for a net inside an
 // instance, nested as "x<a>.x<b>.<net>"; a subcircuit port is its parent's node), all lower-case. `all` holds every
-// node an element touches; `withCapacitor` the nodes a capacitor (C element) touches. Ground ("0") is left out.
-// Reads only what the assembler emits: .subckt/.ends blocks, element lines, "+" continuations; dot-cards other than
-// .subckt/.ends are skipped. An X line whose subcircuit is not defined in the text is a logic error (throws).
-struct NetlistNodes { std::set<std::string> all, withCapacitor; };
+// node an element touches; `withDiagonal` the nodes on which some element stamps a DIAGONAL entry of the MNA matrix.
+// Ground ("0", and "gnd", which ngspice reads as 0) is left out. Reads only what the assembler emits: .subckt/.ends
+// blocks, .model names, element lines, "+" continuations; other dot-cards are skipped. An X line whose subcircuit is
+// not defined in the text is a logic error (throws).
+//
+// The diagonal table is ngspice's own: each device's setup (src/spicelib/devices/<dev>/<dev>set*.c, 45.2 / 47)
+// allocates its matrix entries with TSTALLOC(row, column), and an entry (n, n) exists only when one of them names node
+// n twice. With the KLU solver ngspice cannot add an entry later: CKTic (src/spicelib/analysis/cktic.c) looks up (n, n)
+// for an .ic node with SMPfindElt and, when it is missing, prints "KLU mode cannot create a new element" and the run
+// aborts at load (E_NOMEM). Per element letter:
+//   R, C, D, W, J, Z, M, Q, O (LTRA): every terminal has (n, n)        (RES/CAP/DIO/CSW/JFET/MES/MOS/BJT/LTRA set*.c)
+//   S: its two switched terminals; the two control nodes get no entry (SW reads them as state only)    (swsetup.c)
+//   T (lossless line): its two positive terminals (TRApos1Pos1 / TRApos2Pos2); the negatives only branch entries
+//   L, V, I, E, F, H, K: none -- branch rows/columns only, or no matrix entry at all (I)
+//   G (linear): (out, ctrl) entries, so (n, n) when an output node is also a control node
+//   B: the voltage form none (branch); the current form (I=) stamps (out, v) for every node v(.) in its expression, so
+//      (n, n) when the expression reads its own output node
+// An element letter outside the table (an XSPICE A device, POLY sources) is refused (logic_error): the rule cannot
+// tell whether it stamps a diagonal.
+struct NetlistNodes { std::set<std::string> all, withDiagonal; };
 
 NetlistNodes netlist_nodes(const std::string& deck) {
     auto lower = [](std::string t) { for (char& ch : t) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return t; };
@@ -65,6 +81,7 @@ NetlistNodes netlist_nodes(const std::string& deck) {
     }
     struct Subckt { std::vector<std::string> ports; std::vector<std::vector<std::string>> body; };
     std::map<std::string, Subckt> subckts;
+    std::set<std::string> models;   // every .model name (the node list of a semiconductor line ends at its model)
     std::vector<std::vector<std::string>> top;
     {
         Subckt* open = nullptr;
@@ -79,6 +96,8 @@ NetlistNodes netlist_nodes(const std::string& deck) {
                 open = &sc;
             } else if (tok.front() == ".ends") {
                 open = nullptr;
+            } else if (tok.front() == ".model") {
+                if (tok.size() >= 2) models.insert(tok[1]);
             } else if (tok.front().front() == '.') {
                 continue;
             } else {
@@ -86,20 +105,32 @@ NetlistNodes netlist_nodes(const std::string& deck) {
             }
         }
     }
+    static const std::regex kNodeRef(R"(\bv\(\s*([^,()\s]+)\s*(?:,\s*([^,()\s]+)\s*)?\))");
     NetlistNodes out;
     std::function<void(const std::vector<std::vector<std::string>>&, const std::string&,
                        const std::map<std::string, std::string>&)> walk;
     walk = [&](const std::vector<std::vector<std::string>>& body, const std::string& prefix,
                const std::map<std::string, std::string>& portMap) {
         auto node = [&](const std::string& n) {
-            if (n == "0") return std::string("0");
+            if (n == "0" || n == "gnd") return std::string("0");
             auto it = portMap.find(n);
             return it != portMap.end() ? it->second : prefix + n;
         };
-        auto touch = [&](const std::string& n, bool cap) {
+        auto touch = [&](const std::string& n, bool diagonal) {
             if (n == "0") return;
             out.all.insert(n);
-            if (cap) out.withCapacitor.insert(n);
+            if (diagonal) out.withDiagonal.insert(n);
+        };
+        // The leading node tokens of an element line: at most `maxNodes`, ending at a value / expression token or a
+        // model name.
+        auto node_tokens = [&](const std::vector<std::string>& tok, size_t maxNodes) {
+            std::vector<std::string> nodes;
+            for (size_t i = 1; i < tok.size() && nodes.size() < maxNodes; ++i) {
+                const std::string& t = tok[i];
+                if (t.find_first_of("=({") != std::string::npos || t == "poly" || t == "value" || models.count(t)) break;
+                nodes.push_back(node(t));
+            }
+            return nodes;
         };
         for (const auto& tok : body) {
             const char kind = tok.front().front();
@@ -126,23 +157,71 @@ NetlistNodes netlist_nodes(const std::string& deck) {
                     touch(node(args[i]), false);
                 }
                 walk(sc->second.body, prefix + tok.front() + ".", inner);
-            } else if (kind == 'c' && tok.size() >= 3) {
-                touch(node(tok[1]), true);
-                touch(node(tok[2]), true);
-            } else {
-                // Every other element: its node tokens (SPICE's fixed node count per element letter). A token with
-                // '=', '(' or '{' ends the node list (value / POLY / expression forms); K (coupling) has no nodes;
-                // an element letter outside the table is left out (its nodes are still found through any other
-                // element on them).
-                static const std::map<char, size_t> kNodes = {
-                    {'r', 2}, {'l', 2}, {'d', 2}, {'v', 2}, {'i', 2}, {'b', 2}, {'f', 2}, {'h', 2}, {'w', 2},
-                    {'s', 4}, {'e', 4}, {'g', 4}, {'m', 4}, {'t', 4}, {'q', 3}, {'j', 3}, {'k', 0}};
-                auto n = kNodes.find(kind);
-                if (n == kNodes.end()) continue;
-                for (size_t i = 1; i < tok.size() && i <= n->second; ++i) {
-                    if (tok[i].find_first_of("=({") != std::string::npos || tok[i] == "poly" || tok[i] == "value") break;
-                    touch(node(tok[i]), false);
+                continue;
+            }
+            std::string rest;   // the line after the element name, for the expression / POLY forms
+            for (size_t i = 1; i < tok.size(); ++i) rest += tok[i] + " ";
+            if ((kind == 'e' || kind == 'g' || kind == 'f' || kind == 'h') && rest.find("poly") != std::string::npos)
+                throw std::logic_error("TasAssembler: the .ic rule has no matrix-stamp table for the POLY source '" +
+                                       tok.front() + "'");
+            switch (kind) {
+                case 'r': case 'c': case 'd': case 'w': case 'j': case 'z':
+                case 'm': case 'q': case 'o': {
+                    static const std::map<char, size_t> kCount = {{'r', 2}, {'c', 2}, {'d', 2}, {'w', 2}, {'j', 3},
+                                                                  {'z', 3}, {'m', 4}, {'q', 4}, {'o', 4}};
+                    for (const auto& n : node_tokens(tok, kCount.at(kind))) touch(n, true);
+                    break;
                 }
+                case 's': {
+                    const auto n = node_tokens(tok, 4);
+                    for (size_t i = 0; i < n.size(); ++i) touch(n[i], i < 2);
+                    break;
+                }
+                case 't': {
+                    const auto n = node_tokens(tok, 4);
+                    for (size_t i = 0; i < n.size(); ++i) touch(n[i], i == 0 || i == 2);
+                    break;
+                }
+                case 'l': case 'v': case 'i': case 'f': case 'h':
+                    for (const auto& n : node_tokens(tok, 2)) touch(n, false);
+                    break;
+                case 'k':
+                    break;
+                case 'e': {
+                    for (const auto& n : node_tokens(tok, 4)) touch(n, false);
+                    break;
+                }
+                case 'g': case 'b': {
+                    auto has_key = [&](const std::string& key) {   // a "key=..." token, or "key" followed by "="
+                        for (size_t i = 1; i < tok.size(); ++i)
+                            if (tok[i].rfind(key + "=", 0) == 0 || (tok[i] == key && i + 1 < tok.size() &&
+                                                                    tok[i + 1].front() == '='))
+                                return true;
+                        return false;
+                    };
+                    const bool expression = kind == 'b' || has_key("value") || has_key("cur");
+                    if (!expression) {   // linear G: out+ out- ctrl+ ctrl-
+                        const auto n = node_tokens(tok, 4);
+                        if (n.size() < 4) throw std::logic_error("TasAssembler: malformed G element '" + tok.front() + "'");
+                        for (size_t i = 0; i < 2; ++i) touch(n[i], n[i] == n[2] || n[i] == n[3]);
+                        touch(n[2], false);
+                        touch(n[3], false);
+                        break;
+                    }
+                    const auto n = node_tokens(tok, 2);
+                    // B voltage form (V=) and E-like forms: branch entries only. Current form (B I=, G VALUE=): (out, v)
+                    // for every node the expression reads.
+                    const bool currentForm = kind == 'g' || has_key("i");
+                    std::set<std::string> reads;
+                    for (std::sregex_iterator it(rest.begin(), rest.end(), kNodeRef), end; it != end; ++it)
+                        for (size_t g = 1; g <= 2; ++g)
+                            if ((*it)[g].matched) reads.insert(node((*it)[g].str()));
+                    for (const auto& o : n) touch(o, currentForm && reads.count(o) > 0);
+                    break;
+                }
+                default:
+                    throw std::logic_error("TasAssembler: the .ic rule has no matrix-stamp table for element '" +
+                                           tok.front() + "'");
             }
         }
     };
@@ -739,6 +818,13 @@ json to_json(const DerivedControllerValues& d) {
                 {"referenceVoltage", opt(d.referenceVoltage)},
                 {"amplifierReferencePin", str(d.amplifierReferencePin)},
                 {"gateDriveLevels", str(d.gateDriveLevels)}, {"gateDrivePins", d.gateDrivePins}};
+}
+
+const char* to_string(InitialConditionDropReason reason) {
+    switch (reason) {
+        case InitialConditionDropReason::NoMatrixDiagonal: return "NoMatrixDiagonal";
+    }
+    throw std::logic_error("to_string(InitialConditionDropReason): unknown enumerator");
 }
 
 const char* to_string(BomOnlyReason reason) {
@@ -2035,28 +2121,38 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // A node is either an inter-stage group / external-port name, or "<stage>.<net>" for a net INSIDE a
     // stage's subcircuit (e.g. an isolated rail that has no external port): the stage is instantiated as
     // X<stage>, and ngspice addresses its internal node as X<stage>.<net>.
-    // The .ic rule (Alf 2026-12-05, with the KLU solver): a node voltage is stated in .ic only on a node a capacitor
-    // touches. Under uic the transient computes no operating point and a node's .ic is read only by the devices'
-    // initial states -- a capacitor's initial voltage is the difference of its nodes' .ic values -- so an .ic on a
-    // node no capacitor touches (an inductor-only node such as the CLLC's pri_top / sec_p) sets nothing the run keeps.
-    // KLU (kNgspiceMatrixSolverOption) cannot even load it: ngspice creates the node's diagonal matrix entry for the
-    // .ic, which KLU refuses on a node that has none ("KLU mode cannot create a new element"), and the run aborts at
-    // load. Decided from the assembled netlist (netlist_nodes), counting the capacitor ngspice's cshunt option puts on
-    // EVERY node of a real deck. A current through an inductor is stated as the inductor's IC= (initial currents,
-    // above), never as node voltages. A node named by the TAS that the netlist does not have is refused
-    // (InitialConditionNodeNotFound); a dropped node is named in a deck comment.
+    // The .ic rule (Alf 2026-12-05 / 2026-12-06, with the KLU solver): an ngspice deck states a node's .ic only when
+    // the node owns a DIAGONAL entry of the MNA matrix. For every .ic node ngspice needs that entry (CKTic); Sparse
+    // creates it when missing, KLU (kNgspiceMatrixSolverOption) cannot ("KLU mode cannot create a new element ... for
+    // .ic") and the run aborts at load. Which nodes have one is decided from the assembled netlist with ngspice's own
+    // device stamps (netlist_nodes): a node any R / C / diode / switch / semiconductor terminal touches has it (the
+    // input rail, a switch node, a diode-only node); a node reached only through inductors, voltage sources and
+    // controlled-source branches does not (the CLLC's pri_top / sec_p, between two inductors). A real deck's rshunt
+    // and cshunt options (options card below) put a resistor and a capacitor on EVERY node, so there every node has
+    // one. What a dropped .ic loses: under uic ngspice computes no operating point and reads a node's .ic only as the
+    // devices' initial state (capacitor, diode, semiconductor junction voltages -- all diagonal-owning devices) and as
+    // the first Newton guess; a node without a diagonal entry feeds no such initial state. A dropped node is named in
+    // a deck comment AND listed in AssemblyReport::droppedInitialConditions with the typed reason (NoMatrixDiagonal).
+    // The LTspice dialect has no KLU and keeps every .ic. A current through an inductor is stated as the inductor's IC=
+    // (initial currents, above), never as node voltages. A node named by the TAS (or an input-source node) that the
+    // netlist does not have is refused (InitialConditionNodeNotFound): ngspice would create a dangling node for it.
     const NetlistNodes deckNodes = useIc ? netlist_nodes(os.str()) : NetlistNodes{};
-    const bool everyNodeHasCapacitor = deckHasRealComponent;   // cshunt (options card below) on every node
+    const bool everyNodeHasDiagonal = lt || deckHasRealComponent;   // LTspice: no KLU; real: rshunt/cshunt on every node
     auto emit_ic = [&](const std::string& deckNode, double voltage, const std::string& field) {
         const std::string key = to_lower(deckNode);
         if (deckNodes.all.count(key) == 0)
             throw AssemblerError(AssemblerErrorReason::InitialConditionNodeNotFound, {field},
                                  "TasAssembler: " + field + " names node '" + deckNode + "', which the assembled "
                                  "netlist does not have");
-        if (everyNodeHasCapacitor || deckNodes.withCapacitor.count(key))
+        if (everyNodeHasDiagonal || deckNodes.withDiagonal.count(key)) {
             os << ".ic v(" << deckNode << ")=" << voltage << "\n";
-        else
-            os << "* .ic v(" << deckNode << ") not stated: no capacitor on the node (TasAssembler .ic rule)\n";
+            return;
+        }
+        os << "* .ic v(" << deckNode << ")=" << voltage
+           << " not stated: the node has no diagonal matrix entry (TasAssembler .ic rule)\n";
+        if (report)
+            report->droppedInitialConditions.push_back(
+                DroppedInitialCondition{deckNode, field, voltage, InitialConditionDropReason::NoMatrixDiagonal});
     };
     for (size_t icIndex = 0; icIndex < initialConditions.size(); ++icIndex) {
         const json& ic = initialConditions.at(icIndex);

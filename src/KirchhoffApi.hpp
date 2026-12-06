@@ -86,6 +86,9 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // controller, what the assembler read from the circuit — switchingFrequency, the timing R / C, the current-sense shunt
 // (placement lowSide/highSide, reference pin, each parallel resistor + equivalent), filter resistors, internalGain,
 // currentSenseGain (R_i), and a voltage-mode part's printed ramp — see Kirchhoff::to_json(DerivedControllerValues).
+// And "droppedInitialConditions": [{node, field, voltage, reason}] -- each node voltage the assembler's .ic rule did
+// not state (reason is a Kirchhoff::InitialConditionDropReason name, today only "NoMatrixDiagonal": the node owns no
+// diagonal matrix entry, which the KLU solver needs for an .ic).
 // A failure is reported as "Exception: ..." like generate_ngspice_circuit; a family's typed refusal carries code
 // *_REFUSAL with data {reason, fields} (ApiError.hpp).
 KH_API std::string assemble_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,

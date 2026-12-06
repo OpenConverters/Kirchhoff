@@ -582,6 +582,15 @@ json bom_only_controllers_json(const Kirchhoff::AssemblyReport& report) {
     return list;
 }
 
+// The node voltages the .ic rule left out of the deck, with the typed reason as its enum name (Alf 2026-12-06).
+json dropped_initial_conditions_json(const Kirchhoff::AssemblyReport& report) {
+    json list = json::array();
+    for (const auto& d : report.droppedInitialConditions)
+        list.push_back(json{{"node", d.node}, {"field", d.field}, {"voltage", d.voltage},
+                            {"reason", Kirchhoff::to_string(d.reason)}});
+    return list;
+}
+
 // The design values read from the circuit for each rendered behavioural controller (ABT #2730).
 json derived_controller_values_json(const Kirchhoff::AssemblyReport& report) {
     json list = json::array();
@@ -628,7 +637,8 @@ std::string assemble_ngspice_circuit(const std::string& tas, const std::string& 
                                                      assembly_options(catalogueDir, leakageProvider,
                                                                       junctionTemperature), report);
         return json{{"deck", std::move(deck)}, {"bomOnlyControllers", bom_only_controllers_json(report)},
-                    {"derivedControllerValues", derived_controller_values_json(report)}}.dump();
+                    {"derivedControllerValues", derived_controller_values_json(report)},
+                    {"droppedInitialConditions", dropped_initial_conditions_json(report)}}.dump();
     });
 }
 
@@ -676,6 +686,7 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         out["error"] = r.error;
         out["bomOnlyControllers"] = bom_only_controllers_json(report);
         out["derivedControllerValues"] = derived_controller_values_json(report);
+        out["droppedInitialConditions"] = dropped_initial_conditions_json(report);
         if (r.success && !r.time.empty()) {
             out["tStart"] = r.time.front();
             out["tEnd"] = r.time.back();

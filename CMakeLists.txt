@@ -313,6 +313,10 @@ target_link_libraries(test_ngspice_runner PRIVATE kirchhoff Catch2::Catch2WithMa
 add_executable(test_stimulus_drive tests/test_stimulus_drive.cpp)
 target_link_libraries(test_stimulus_drive PRIVATE kirchhoff Catch2::Catch2WithMain)
 
+# The assembler's .ic rule: .ic only on a node that owns a diagonal matrix entry (KLU), dropped nodes reported.
+add_executable(test_ic_rule tests/test_ic_rule.cpp)
+target_link_libraries(test_ic_rule PRIVATE kirchhoff Catch2::Catch2WithMain)
+
 add_executable(test_analytical tests/test_analytical.cpp)
 target_link_libraries(test_analytical PRIVATE kirchhoff Catch2::Catch2WithMain)
 
@@ -436,7 +440,7 @@ endif()
 if (NOT MSVC)
     foreach(_kh_warn_target
             test_advanced test_analytical test_control_stage test_converter_analytical test_diagnostics
-            test_extract test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_nrmse_gate
+            test_extract test_ic_rule test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_nrmse_gate
             test_pfc test_pfc_conduction test_ptp test_real_fidelity test_real_magnetic test_requirements
             test_resonant_validation test_settings test_vienna test_waveform_compare
             flyback_demo tas_flyback_demo boost_demo psfb_demo ahb_demo acf_demo fsbb_demo pshb_demo

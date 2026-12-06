@@ -246,8 +246,13 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                                       {"reason", Kirchhoff::to_string(b.reason)}, {"missing", b.missing}});
               json derived = json::array();
               for (const auto& d : report.derivedControllerValues) derived.push_back(Kirchhoff::to_json(d));
+              json dropped = json::array();
+              for (const auto& d : report.droppedInitialConditions)
+                  dropped.push_back(json{{"node", d.node}, {"field", d.field}, {"voltage", d.voltage},
+                                         {"reason", Kirchhoff::to_string(d.reason)}});
               return json{{"deck", std::move(deck)}, {"bomOnlyControllers", std::move(list)},
-                          {"derivedControllerValues", std::move(derived)}};
+                          {"derivedControllerValues", std::move(derived)},
+                          {"droppedInitialConditions", std::move(dropped)}};
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
@@ -257,7 +262,9 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "regulator / gate driver lowered from its record) is skipped and listed here; reason is the\n"
           "Kirchhoff BomOnlyReason name ('MissingBehavioralModel'). simulate_ngspice returns the same list.\n"
           "'derivedControllerValues': per rendered behavioural controller, the values read from the circuit\n"
-          "(switchingFrequency, timing R/C, current-sense shunt(s) and R_i, a voltage-mode part's ramp).");
+          "(switchingFrequency, timing R/C, current-sense shunt(s) and R_i, a voltage-mode part's ramp).\n"
+          "'droppedInitialConditions': [{'node', 'field', 'voltage', 'reason'}], each node voltage the .ic rule\n"
+          "did not state; reason is the Kirchhoff InitialConditionDropReason name ('NoMatrixDiagonal').");
 
     py::enum_<Kirchhoff::NgspiceRunStatus>(m, "NgspiceRunStatus",
                                            "How an ngspice run ended (decide on this, never on the console text).")

@@ -232,9 +232,31 @@ struct DerivedControllerValues {
     std::vector<std::string> gateDrivePins;
 };
 
+/**
+ * @brief Why a node voltage of simulation.initialConditions (or an input-source node's level) was not stated as `.ic`
+ *        in an ngspice deck (Alf 2026-12-06, with the KLU solver).
+ *
+ * ngspice needs a diagonal matrix entry for every `.ic` node, and under KLU it cannot create one; a node that owns
+ * none (reached only through inductors, voltage sources or controlled-source branches) would abort the run at load.
+ * Such an `.ic` is left out (a deck comment names it) and reported here. Callers switch on the enum.
+ */
+enum class InitialConditionDropReason {
+    NoMatrixDiagonal   // no element stamps a diagonal MNA entry on the node (TasAssembler .ic rule)
+};
+const char* to_string(InitialConditionDropReason reason);
+
+struct DroppedInitialCondition {
+    std::string node;     // the deck node, as the .ic would have named it (e.g. "XcllcCell.pri_top")
+    std::string field;    // the document path that stated it ("simulation.initialConditions[i].node", or the input
+                          // voltage for a source node)
+    double voltage = 0.0; // the value that was not stated, V
+    InitialConditionDropReason reason;
+};
+
 struct AssemblyReport {
     std::vector<BomOnlyController> bomOnlyControllers;
     std::vector<DerivedControllerValues> derivedControllerValues;
+    std::vector<DroppedInitialCondition> droppedInitialConditions;   // ngspice decks only (the LTspice dialect keeps all)
 };
 
 // The derived values as JSON (null for an absent optional), for the api and the bindings.
