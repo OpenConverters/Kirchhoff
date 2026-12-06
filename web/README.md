@@ -96,14 +96,16 @@ ngspice linked in, ~14 MB) copied from `../build-wasm-ng/` by the
 `sync-wasm` script. To rebuild it:
 
 ```bash
-# 1. libngspice for WASM (once):
-source ~/emsdk/emsdk_env.sh && ../deps/ngspice-wasm/build-wasm.sh
-# 2. the Kirchhoff module:
-cmake -S .. -B ../build-wasm-ng -DENABLE_NGSPICE=ON \
-  -DNGSPICE_LIB=$PWD/../deps/ngspice-wasm/ngspice-42/release-wasm/src/.libs/libngspice.a \
-  -DNGSPICE_INCLUDE_DIR=$PWD/../deps/ngspice-wasm/ngspice-42/src/include
-cmake --build ../build-wasm-ng --target libKirchhoff -j
+source ~/emsdk/emsdk_env.sh
+emcmake cmake -S .. -B ../build-wasm-ng -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DKIRCHHOFF_BUILD_PYBIND=OFF -DENABLE_NGSPICE=ON
+cmake --build ../build-wasm-ng --target libKirchhoff -j3
 ```
+
+The WASM ngspice is Kirchhoff's bundled one (`cmake/BundledNgspice.cmake`): the same ngspice 47 tarball
+and `patches/ngspice/` as the native build (KLU + XSPICE), compiled with emconfigure, plus
+`patches/ngspice-wasm/` (no XSPICE code-model plug-ins: WASM cannot dlopen). `NGSPICE_LIB` is a configure
+error; a build dir configured with it before (ngspice 45.2) must be configured afresh.
 
 ## As a Vue 3 package
 

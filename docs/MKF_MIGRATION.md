@@ -105,6 +105,10 @@ Ranked by value × time-sensitivity:
    The real-magnetic co-sim (`simulate_magnetic_circuit`, `extract_operating_point(Magnetic)`) is NOT
    ported — it stays in MKF (Decision 1). **WASM half (P5) pending** — see below.
 
+   **Since 2026-12-06 (ABT #3014) the WASM ngspice is the bundled ngspice 47** (cmake/BundledNgspice.cmake,
+   KLU + XSPICE core, patches/ngspice/ + patches/ngspice-wasm/, `-DENABLE_NGSPICE=ON` under emcmake);
+   `scripts/build_ngspice_wasm.sh` and the 45.2 recipe below are history.
+
    **WASM (in-browser) ngspice — ✅ VALIDATED end-to-end (2026-06-30).** ngspice 45.2 compiles to
    WebAssembly and `Kirchhoff::run_ngspice_in_process` runs a deck through it under node. Reproducible:
    `scripts/build_ngspice_wasm.sh` (emscripten 3.1.51, `emconfigure --with-ngshared` + the four ngspice

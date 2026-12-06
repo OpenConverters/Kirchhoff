@@ -1,0 +1,42 @@
+WASM build only: build the XSPICE simulator core, not the XSPICE code-model plug-ins
+
+Kirchhoff (ABT #3014) compiles ngspice 47 to WebAssembly with --enable-xspice, because XSPICE carries the
+`rshunt` option that Kirchhoff's real-fidelity decks set (without XSPICE ngspice prints "Option Rshunt
+available only with XSPICE enabled" and ignores it), and because ngspice 47 no longer compiles with
+--disable-xspice (src/spicelib/analysis/cktsopt.c references OPT_ENH_RSHUNT outside #ifdef XSPICE).
+
+src/xspice's SUBDIRS also build
+  cmpp     - a host code generator that the icm step must EXECUTE; emscripten compiles it to JavaScript, so
+             the build stops with "cmpp: Permission denied";
+  icm      - the code-model libraries (*.cm), loaded at run time with dlopen() through spinit's `codemodel`;
+  verilog, vhdl - the Icarus/GHDL co-simulation shims, also dlopen()ed.
+A statically linked WebAssembly module cannot dlopen, and Kirchhoff decks contain no XSPICE A-devices
+(TasAssembler refuses them), so the WASM build keeps mif cm enh evt idn (the XSPICE core that libngspice
+links) and drops the four plug-in directories. Native builds do not apply this patch.
+
+Both Makefile.am and Makefile.in carry the change: the build regenerates the autotools files when the
+extracted timestamps make configure.ac look newer than aclocal.m4 (seen with CMake's ExternalProject), and a
+regenerated Makefile.in must say the same as the shipped one.
+
+--- a/src/xspice/Makefile.am	2026-12-06 22:42:35.128727058 +0100
++++ b/src/xspice/Makefile.am	2026-12-06 22:42:35.228642169 +0100
+@@ -9,7 +9,7 @@
+              tlines/msline_common.c tlines/msline_common.h \
+              tlines/tline_common.c tlines/tline_common.h
+ 
+-SUBDIRS = mif cm enh evt idn cmpp icm verilog vhdl
++SUBDIRS = mif cm enh evt idn
+ 
+ dist-hook:
+ 	rm -f "$(distdir)/icm/makedefs"
+--- a/src/xspice/Makefile.in	2026-12-06 22:30:27.018745059 +0100
++++ b/src/xspice/Makefile.in	2026-12-06 22:30:27.021679795 +0100
+@@ -356,7 +356,7 @@
+              tlines/msline_common.c tlines/msline_common.h \
+              tlines/tline_common.c tlines/tline_common.h
+ 
+-SUBDIRS = mif cm enh evt idn cmpp icm verilog vhdl
++SUBDIRS = mif cm enh evt idn
+ MAINTAINERCLEANFILES = Makefile.in
+ all: all-recursive
+ 

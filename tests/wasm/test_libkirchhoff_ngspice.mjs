@@ -1,9 +1,8 @@
 // Node smoke test for the NGSPICE-ENABLED webKirchhoff wasm module — proves KH designs AND simulates a
 // converter with ngspice in-browser (the same libngspice the frontend loads). Requires the ngspice build:
-//   emcmake cmake -S . -B build-wasm-ng -G Ninja -DKIRCHHOFF_BUILD_PYBIND=OFF -DENABLE_NGSPICE=ON \
-//     -DNGSPICE_LIB=<...>/ngspice/install/lib/libngspice.so.0.0.14 \
-//     -DNGSPICE_INCLUDE_DIR=<...>/ngspice/install/include
+//   emcmake cmake -S . -B build-wasm-ng -G Ninja -DKIRCHHOFF_BUILD_PYBIND=OFF -DENABLE_NGSPICE=ON
 //   cmake --build build-wasm-ng --target libKirchhoff
+// (the bundled ngspice 47 + patches/ngspice/ + patches/ngspice-wasm/, built by cmake/BundledNgspice.cmake)
 // Needs the ngspice stack/memory sizing in the link flags (STACK_SIZE=64MB, INITIAL_MEMORY=128MB) or the
 // sim overflows the default 64 KB stack -> "memory access out of bounds".
 import createKirchhoffModule from '../../build-wasm-ng/kirchhoff.js';

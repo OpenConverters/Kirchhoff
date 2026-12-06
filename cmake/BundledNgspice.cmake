@@ -1,12 +1,14 @@
-# Kirchhoff's own libngspice for the NATIVE build (ABT #3011).
+# Kirchhoff's own libngspice, for the NATIVE build (ABT #3011) AND the WASM (emscripten) build (ABT #3014).
 #
 # Kirchhoff does not use whatever libngspice the system has (Debian ships 42, which accepts
 # non-converged device states: ngspice's niconv.c ignored the device convergence tests before 47).
-# It builds the ngspice release below from its tarball, as a shared library with KLU and XSPICE
-# (XSPICE carries the `rshunt` option the real-fidelity decks set), applies the patches in
-# patches/ngspice/ in name order, and every native target links THIS library with an RPATH to it.
-# There is no fallback: if the download, a patch, the build or the post-install check fails, the
-# Kirchhoff build fails.
+# It builds the ngspice release below from its tarball with KLU and XSPICE (XSPICE carries the `rshunt`
+# option the real-fidelity decks set), applies the patches in patches/ngspice/ in name order, and every
+# target links THIS library (native: a shared library with an RPATH to it).
+# The WASM build compiles the SAME tarball with the SAME patches through emconfigure/emmake, plus the
+# patches in patches/ngspice-wasm/ (WASM-only build changes), into a WebAssembly object that libKirchhoff
+# (kirchhoff.js) links statically. There is no fallback in either build: if the download, a patch, the build
+# or the post-install check fails, the Kirchhoff build fails.
 #
 # Inputs (cache): KH_NGSPICE_URL (default: the SourceForge release; a file:// URL to a local copy of
 # the SAME tarball is fine, the SHA-256 below is checked either way).
@@ -27,9 +29,24 @@ set(KH_NGSPICE_URL
 
 file(GLOB KH_NGSPICE_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/patches/ngspice/*.patch")
 list(SORT KH_NGSPICE_PATCHES)
+if (EMSCRIPTEN)
+    # WASM only: build the XSPICE simulator core but not the code-model libraries (icm, built by running the
+    # host tool cmpp, which emscripten compiles to JavaScript) nor the Verilog/VHDL co-simulation shims. Both
+    # are dlopen()ed plug-ins, which a statically linked WebAssembly module cannot load; Kirchhoff decks use no
+    # XSPICE A-devices (TasAssembler refuses them).
+    file(GLOB KH_NGSPICE_WASM_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/patches/ngspice-wasm/*.patch")
+    list(SORT KH_NGSPICE_WASM_PATCHES)
+    if (NOT KH_NGSPICE_WASM_PATCHES)
+        message(FATAL_ERROR "patches/ngspice-wasm/ holds no *.patch: the WASM ngspice cannot be built without them")
+    endif()
+    list(APPEND KH_NGSPICE_PATCHES ${KH_NGSPICE_WASM_PATCHES})
+endif()
 # A changed patch must rebuild ngspice: the patches' content keys the build directory, and editing one
 # re-runs CMake configure.
 set(_kh_ng_key "${KH_NGSPICE_VERSION}")
+if (EMSCRIPTEN)
+    string(APPEND _kh_ng_key "wasm")
+endif()
 foreach(_p IN LISTS KH_NGSPICE_PATCHES)
     file(SHA256 "${_p}" _h)
     string(APPEND _kh_ng_key "${_h}")
@@ -40,7 +57,13 @@ string(SUBSTRING "${_kh_ng_key}" 0 12 _kh_ng_key)
 
 set(KH_NGSPICE_PREFIX "${CMAKE_BINARY_DIR}/_deps/ngspice-${KH_NGSPICE_VERSION}-${_kh_ng_key}")
 set(KH_NGSPICE_INSTALL_DIR "${KH_NGSPICE_PREFIX}/install")
-set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_INSTALL_DIR}/lib/libngspice.so")
+if (EMSCRIPTEN)
+    # libtool under emconfigure installs the --with-ngshared library as a relocatable WebAssembly object
+    # under the shared-library name; it is linked statically into kirchhoff.js.
+    set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_INSTALL_DIR}/lib/libngspice.so.0.0.16")
+else()
+    set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_INSTALL_DIR}/lib/libngspice.so")
+endif()
 
 set(_kh_ng_patch_cmd "")
 foreach(_p IN LISTS KH_NGSPICE_PATCHES)
@@ -60,13 +83,25 @@ else()
     set(_kh_ng_make make -j${KH_NGSPICE_JOBS})
 endif()
 
+set(_kh_ng_configure_args --with-ngshared --disable-debug --enable-klu --enable-xspice
+                           --disable-cider --disable-openmp --with-readline=no --prefix=${KH_NGSPICE_INSTALL_DIR})
+if (EMSCRIPTEN)
+    # The flags match the Kirchhoff WASM targets (CMakeLists.txt: -fwasm-exceptions, wasm longjmp).
+    set(_kh_ng_wasm_flags "-O2 -fwasm-exceptions -sSUPPORT_LONGJMP=wasm")
+    set(_kh_ng_configure ${EMSCRIPTEN_ROOT_PATH}/emconfigure <SOURCE_DIR>/configure ${_kh_ng_configure_args}
+                         "CFLAGS=${_kh_ng_wasm_flags}" "CXXFLAGS=${_kh_ng_wasm_flags}"
+                         "LDFLAGS=-fwasm-exceptions -sSUPPORT_LONGJMP=wasm")
+    set(_kh_ng_make ${EMSCRIPTEN_ROOT_PATH}/emmake ${_kh_ng_make})
+else()
+    set(_kh_ng_configure <SOURCE_DIR>/configure ${_kh_ng_configure_args})
+endif()
+
 ExternalProject_Add(ngspice_bundled
     URL "${KH_NGSPICE_URL}"
     URL_HASH SHA256=${KH_NGSPICE_SHA256}
     PREFIX "${KH_NGSPICE_PREFIX}"
     PATCH_COMMAND ${_kh_ng_patch_cmd}
-    CONFIGURE_COMMAND <SOURCE_DIR>/configure --with-ngshared --disable-debug --enable-klu --enable-xspice
-                      --disable-cider --disable-openmp --with-readline=no --prefix=${KH_NGSPICE_INSTALL_DIR}
+    CONFIGURE_COMMAND ${_kh_ng_configure}
     BUILD_COMMAND ${_kh_ng_make}
     INSTALL_COMMAND ${_kh_ng_make} install
     BUILD_BYPRODUCTS "${KH_NGSPICE_LIBRARY}")
@@ -79,10 +114,21 @@ ExternalProject_Add_Step(ngspice_bundled verify
             -DLIBRARY=${KH_NGSPICE_LIBRARY} -P "${CMAKE_CURRENT_LIST_DIR}/VerifyBundledNgspice.cmake")
 
 file(MAKE_DIRECTORY "${KH_NGSPICE_INSTALL_DIR}/include")
-add_library(kh_ngspice SHARED IMPORTED GLOBAL)
-set_target_properties(kh_ngspice PROPERTIES
-    IMPORTED_LOCATION "${KH_NGSPICE_LIBRARY}"
-    IMPORTED_SONAME "libngspice.so.0"
-    INTERFACE_INCLUDE_DIRECTORIES "${KH_NGSPICE_INSTALL_DIR}/include")
+if (EMSCRIPTEN)
+    add_library(kh_ngspice STATIC IMPORTED GLOBAL)
+    set_target_properties(kh_ngspice PROPERTIES
+        IMPORTED_LOCATION "${KH_NGSPICE_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${KH_NGSPICE_INSTALL_DIR}/include")
+else()
+    add_library(kh_ngspice SHARED IMPORTED GLOBAL)
+    set_target_properties(kh_ngspice PROPERTIES
+        IMPORTED_LOCATION "${KH_NGSPICE_LIBRARY}"
+        IMPORTED_SONAME "libngspice.so.0"
+        INTERFACE_INCLUDE_DIRECTORIES "${KH_NGSPICE_INSTALL_DIR}/include")
+endif()
 add_dependencies(kh_ngspice ngspice_bundled)
-message(STATUS "Kirchhoff: bundled ngspice ${KH_NGSPICE_VERSION} (KLU + XSPICE) -> ${KH_NGSPICE_LIBRARY}")
+if (EMSCRIPTEN)
+    message(STATUS "Kirchhoff: bundled ngspice ${KH_NGSPICE_VERSION} (WASM, KLU + XSPICE core) -> ${KH_NGSPICE_LIBRARY}")
+else()
+    message(STATUS "Kirchhoff: bundled ngspice ${KH_NGSPICE_VERSION} (KLU + XSPICE) -> ${KH_NGSPICE_LIBRARY}")
+endif()

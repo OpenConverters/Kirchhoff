@@ -52,36 +52,23 @@ set(KELVIN_PEAS_DIR "${PSMA_ROOT}/PEAS/src" CACHE PATH "" FORCE)
 add_subdirectory("${KELVIN_DIR}" "${CMAKE_BINARY_DIR}/Kelvin")
 
 # In-process ngspice runner (libngspice shared-library API, src/NgspiceRunner.cpp with ENABLE_NGSPICE).
-# NATIVE: ON by default and always Kirchhoff's own bundled ngspice (cmake/BundledNgspice.cmake: ngspice 47,
-# KLU + XSPICE, patches/ngspice/), linked with an RPATH. The system libngspice is never searched for or
-# used. -DENABLE_NGSPICE=OFF builds without a simulator (the runner then throws).
-# WASM (emscripten): the libngspice built by scripts/build_ngspice_wasm.sh, passed in as NGSPICE_LIB /
-# NGSPICE_INCLUDE_DIR (auto-enabled when found, unless ENABLE_NGSPICE was given explicitly).
+# Always Kirchhoff's own bundled ngspice (cmake/BundledNgspice.cmake: ngspice 47, KLU + XSPICE, patches/ngspice/),
+# never a system or prebuilt libngspice: NGSPICE_LIB / NGSPICE_INCLUDE_DIR are a configure error.
+# NATIVE: ON by default, linked as a shared library with an RPATH. WASM (emscripten): OFF by default (the plain
+# kirchhoff.js has no simulator); -DENABLE_NGSPICE=ON builds the same ngspice with emconfigure and links it
+# statically into kirchhoff.js (the web engine, build-wasm-ng). -DENABLE_NGSPICE=OFF: the runner throws.
 if (EMSCRIPTEN)
-    if (DEFINED ENABLE_NGSPICE)
-        set(_ngspice_user_set TRUE)
-    else()
-        set(_ngspice_user_set FALSE)
-    endif()
-    option(ENABLE_NGSPICE "Build the in-process libngspice runner (src/NgspiceRunner.cpp)" OFF)
-    find_library(NGSPICE_LIB ngspice)
-    find_path(NGSPICE_INCLUDE_DIR ngspice/sharedspice.h)
-    if (NGSPICE_LIB AND NGSPICE_INCLUDE_DIR AND NOT _ngspice_user_set)
-        set(ENABLE_NGSPICE ON CACHE BOOL "" FORCE)   # auto-enable only when unspecified and libngspice is present
-    endif()
-    if (ENABLE_NGSPICE AND NOT (NGSPICE_LIB AND NGSPICE_INCLUDE_DIR))
-        message(FATAL_ERROR "ENABLE_NGSPICE=ON (wasm) but NGSPICE_LIB / NGSPICE_INCLUDE_DIR were not found")
-    endif()
+    option(ENABLE_NGSPICE "Build the in-process libngspice runner (bundled ngspice, compiled to WASM)" OFF)
 else()
     option(ENABLE_NGSPICE "Build the in-process libngspice runner (bundled ngspice)" ON)
-    if (DEFINED NGSPICE_LIB OR DEFINED NGSPICE_INCLUDE_DIR)
-        message(FATAL_ERROR "NGSPICE_LIB / NGSPICE_INCLUDE_DIR are not used by the native build: Kirchhoff "
-                            "builds and links its own ngspice (cmake/BundledNgspice.cmake). Drop them "
-                            "(and remove a stale CMakeCache.txt that carries them).")
-    endif()
-    if (ENABLE_NGSPICE)
-        include(cmake/BundledNgspice.cmake)
-    endif()
+endif()
+if (DEFINED NGSPICE_LIB OR DEFINED NGSPICE_INCLUDE_DIR)
+    message(FATAL_ERROR "NGSPICE_LIB / NGSPICE_INCLUDE_DIR are not used: Kirchhoff builds and links its own "
+                        "ngspice (cmake/BundledNgspice.cmake), native and WASM. Drop them (and remove a stale "
+                        "CMakeCache.txt that carries them).")
+endif()
+if (ENABLE_NGSPICE)
+    include(cmake/BundledNgspice.cmake)
 endif()
 
 # The converter-waveform DSP (FFT, create_waveform, sampled/processed/harmonics, complete_excitation)
@@ -134,12 +121,7 @@ if (NOT MSVC)
     target_compile_options(kirchhoff PRIVATE -Wall -Wextra)
     set_source_files_properties("${MKF_WAVEFORM_PROCESSOR}" PROPERTIES COMPILE_OPTIONS "-w")
 endif()
-if (ENABLE_NGSPICE AND EMSCRIPTEN)
-    target_compile_definitions(kirchhoff PUBLIC ENABLE_NGSPICE)
-    target_include_directories(kirchhoff PUBLIC "${NGSPICE_INCLUDE_DIR}")
-    target_link_libraries(kirchhoff PUBLIC "${NGSPICE_LIB}")
-    message(STATUS "Kirchhoff: in-process libngspice runner ENABLED (${NGSPICE_LIB})")
-elseif (ENABLE_NGSPICE)
+if (ENABLE_NGSPICE)
     target_compile_definitions(kirchhoff PUBLIC ENABLE_NGSPICE)
     target_link_libraries(kirchhoff PUBLIC kh_ngspice)
     message(STATUS "Kirchhoff: in-process libngspice runner ENABLED (bundled ${KH_NGSPICE_LIBRARY})")

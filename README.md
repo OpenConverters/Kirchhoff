@@ -61,7 +61,9 @@ The native build compiles its own libngspice (`cmake/BundledNgspice.cmake`): the
 tarball (SHA-256 checked; override the source with `-DKH_NGSPICE_URL=file:///path/ngspice-47.tar.gz`),
 configured as a shared library with KLU and XSPICE, with the patches in `patches/ngspice/` applied.
 Every native binary and PyKirchhoff link that library with an RPATH; a system libngspice is never
-used, and `NGSPICE_LIB` is rejected on native builds.
+used, and `NGSPICE_LIB` is rejected. The WASM build (`emcmake cmake ... -DENABLE_NGSPICE=ON`, the web
+engine) compiles the same tarball with the same patches (KLU + the XSPICE core) through emconfigure, plus
+`patches/ngspice-wasm/` (drops the dlopen()ed XSPICE code-model plug-ins, which WASM cannot load).
 
 ## MKF equivalence test (`tests/test_mkf_equivalence.cpp`)
 

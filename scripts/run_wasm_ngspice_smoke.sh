@@ -1,18 +1,22 @@
 #!/bin/bash
 # End-to-end proof that the in-process ngspice runner works in WebAssembly: compile
-# tests/wasm_ngspice_smoke.cpp + src/NgspiceRunner.cpp with emcc, link the WASM libngspice built by
-# scripts/build_ngspice_wasm.sh, and run it under node. Expected output: "RC v(out) = 10.0 V".
-# Validated 2026-06-30 (emscripten 3.1.51, node v24, ngspice 45.2): v(out)=10.000000 V, exit 0.
+# tests/wasm_ngspice_smoke.cpp + src/NgspiceRunner.cpp with emcc, link the bundled WASM libngspice (ngspice 47
+# + patches, built by cmake/BundledNgspice.cmake in an `emcmake cmake ... -DENABLE_NGSPICE=ON` build dir), and run
+# it under node. Expected output: "RC v(out) = 10.0 V".
 #
-# Usage:  scripts/run_wasm_ngspice_smoke.sh [ngspice_wasm_install_dir]
+# Usage:  scripts/run_wasm_ngspice_smoke.sh [wasm_build_dir]   (default: build-wasm-ng)
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-NG="${1:-$ROOT/build-wasm/ngspice/install}"
+WB="${1:-$ROOT/build-wasm-ng}"
+# The ngspice the build dir links (an older _deps/ngspice-* dir from before a patch change may still exist).
+mapfile -t LIBS < <(grep -o '_deps/ngspice-[^ /]*/install/lib/libngspice\.so\.0\.0\.16' "$WB/build.ninja" 2>/dev/null | sort -u)
+[ "${#LIBS[@]}" -eq 1 ] || { echo "expected one bundled ngspice linked in $WB/build.ninja, found ${#LIBS[@]}" >&2; exit 1; }
+NG="$WB/${LIBS[0]%/lib/libngspice.so.0.0.16}"
 EMSDK_ENV="${EMSDK_ENV:-/home/alf/emsdk/emsdk_env.sh}"
 OUT="$ROOT/build-wasm/smoke"
 
-LIB="$(find "$NG" -name 'libngspice.so.0' | head -1)"
-[ -n "$LIB" ] || { echo "WASM libngspice not found under $NG — run scripts/build_ngspice_wasm.sh first" >&2; exit 1; }
+LIB="$NG/lib/libngspice.so.0.0.16"
+[ -f "$LIB" ] || { echo "WASM libngspice not found: $LIB (build the WASM build dir with -DENABLE_NGSPICE=ON)" >&2; exit 1; }
 # shellcheck disable=SC1090
 source "$EMSDK_ENV" >/dev/null 2>&1
 mkdir -p "$OUT"; cd "$OUT"

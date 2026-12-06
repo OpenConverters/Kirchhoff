@@ -111,9 +111,7 @@ separate `MAS` = no clash, and each is internally EH-consistent. **This is built
 
 ```
 emcmake cmake -S . -B build-wasm-ng -G Ninja -DKIRCHHOFF_BUILD_PYBIND=OFF \
-  -DENABLE_NGSPICE=ON \
-  -DNGSPICE_LIB=<...>/ngspice/install/lib/libngspice.so.0.0.14 \
-  -DNGSPICE_INCLUDE_DIR=<...>/ngspice/install/include
+  -DENABLE_NGSPICE=ON      # builds the bundled ngspice 47 (KLU + XSPICE + patches/) to WASM itself
 cmake --build build-wasm-ng --target libKirchhoff
 ```
 
