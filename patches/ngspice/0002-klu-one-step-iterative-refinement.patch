@@ -23,7 +23,8 @@ Every solve then returns the common-mode voltage with a rounding error of about 
   exact (rational arithmetic)         11.9999306      -
   KLU (klu_solve)                     12.0004500      +5.2e-4
   Sparse (spSolve)                    12.0000000      +6.9e-5
-  KLU + one refinement step (this)    11.9999306      5.1e-9
+  KLU + one refinement step (this)    11.9999307      +7.7e-8
+  (a residual in plain double instead: +1.2e-5; in long double: +7.7e-8, the same)
 
 The error is pure common mode (nodeA - nodeB is exact), but it moves the two inductor currents by
 ~1e-10 A, i.e. ~7e-15 Wb of flux, which is at chgtol (1e-14): the inductor truncation-error test
@@ -38,9 +39,18 @@ does not help: the matrix itself is ill-conditioned. Sparse has the same noise, 
 Change
 ------
 After klu_solve() in SMPsolve() (real matrices), do one step of iterative refinement: r = b - A x
-with the products and sums in long double, solve A d = r with the same LU factors, x += d. The copy
-of b and the long-double residual live in two buffers allocated with the matrix. It runs on every
-real KLU solve; complex (AC) and CIDER solves are not changed.
+in double-double arithmetic, solve A d = r with the same LU factors, x += d. The residual is the
+Dot2 scheme of Ogita, Rump and Oishi: every product Ax*x split exactly into two doubles (Dekker's
+TwoProduct, Veltkamp split), every sum exactly into two doubles (TwoSum), the rounding errors summed
+per row and added once at the end; the result is as accurate as a residual computed in twice the
+double precision and rounded to double. It uses double operations only, so it gives the same bits on
+x86-64, WebAssembly and ARM: no long double (80-bit x87 on x86-64; 128-bit soft-float on wasm32,
+where a long-double residual cost +52 % run time against +8 % natively) and no fma() (software-
+emulated on wasm32, ~4x slower there than the split). fp-contract is switched off around the
+residual (GCC optimize pragma, clang fp pragma) and -ffast-math is a compile error, since a fused or
+reassociated operation would break the exact splits. The copy of b and the low parts of the
+residual live in two double buffers allocated with the matrix. It runs on every real KLU solve;
+complex (AC) and CIDER solves are not changed.
 
 Evidence (ngspice 47, shared library, KLU + XSPICE; Vout = mean over the last 10 % of the run)
 -------------------------------------------------------------------------------------------
@@ -53,8 +63,15 @@ Evidence (ngspice 47, shared library, KLU + XSPICE; Vout = mean over the last 10
   29 converter decks x 7 perturbations         181/203     197/203 complete             203/203 complete
   (option/model perturbations)                 complete    max |dVout| vs KLU 0.0014 %
 Runtime (in-process transient time, 34 converter decks, 3 rounds, same binary with and without the
-refinement): median ratio 1.08 (range 0.43 - 1.20); decks where plain KLU already struggles get
-faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long-double residual.
+refinement, residual then in long double): median ratio 1.08 (range 0.43 - 1.20); decks where plain
+KLU already struggles get faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve.
+Double-double against that long-double residual (only the residual changed; 34 decks, 3 rounds,
+paired, side order rotated): x86-64 native median 1.006 (0.90 - 1.11), sum 1.004, i.e. no change;
+WebAssembly (node) median 0.703 (0.56 - 0.86), sum 0.700. Results: the 203 runs above complete with
+both residuals, 202/203 Vout identical (to 6 digits) and max |dVout| 0.0001 %; at t = 40 ps the
+double-double and long-double refined solutions differ by 8e-12 V; over all 3000 dumped Newton
+systems of the failing SEPIC run (cond up to ~1e15) the refined error is the same (median ratio
+0.98).
 ---
 --- a/src/include/ngspice/klu.h
 +++ b/src/include/ngspice/klu.h
@@ -63,13 +80,80 @@ faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long
      double *KLUmatrixIntermediate ;                 /* KLU RHS Intermediate for Solve Real Step */
      double *KLUmatrixIntermediateComplex ;          /* KLU iRHS Intermediate for Solve Complex Step */
 +    double *KLUmatrixRefineRHS ;                    /* KLU copy of the RHS for iterative refinement (real solve) */
-+    long double *KLUmatrixRefineResidual ;          /* KLU extended-precision residual for iterative refinement */
++    double *KLUmatrixRefineResidual ;               /* KLU low parts of the double-double residual (iterative refinement) */
      unsigned int KLUmatrixN ;                       /* KLU N */
      unsigned int KLUmatrixNrhs ;                    /* KLU N for RHS - needed by Node Collapsing */
      unsigned int KLUmatrixNZ ;                      /* KLU nz */
 --- a/src/maths/KLU/klusmp.c
 +++ b/src/maths/KLU/klusmp.c
-@@ -160,6 +160,8 @@
+@@ -38,6 +38,66 @@
+ static void LoadGmin_CSC (double **diag, unsigned int n, double Gmin) ;
+ static void LoadGmin (SMPmatrix *eMatrix, double Gmin) ;
+ 
++/* Residual of the iterative-refinement step: r = b - A x in double-double arithmetic.
++ *
++ * Every product Ax[p] * x[i] is split exactly into ph + pl (Dekker's TwoProduct with Veltkamp's split), every
++ * sum exactly into s + e (Knuth's TwoSum); per row the leading part accumulates in rh[] and all the rounding
++ * errors in rl[] (the Dot2 scheme of Ogita, Rump and Oishi, 2005). The row residual is then as accurate as if
++ * it had been computed with twice the double precision and rounded once: r = rh + rl. On entry rh[] holds b;
++ * on return rh[] holds r and rl[] is scratch.
++ * Only double operations are used, so the result is the same on every IEEE-754 platform (x86-64, WebAssembly,
++ * ARM): no long double (80-bit x87 on x86-64, 128-bit soft-float on wasm32) and no fma() (a libm routine,
++ * software-emulated on wasm32; the split costs the same as a hardware fma call on x86-64 and 4x less than the
++ * emulation on wasm32). Exact only if the compiler neither contracts a*b+c into an fma nor reassociates:
++ * fp-contract is switched off for this function below, and -ffast-math is refused at compile time. The split
++ * overflows only for |values| above ~1e300, which no circuit matrix reaches. */
++#if defined(__FAST_MATH__)
++#error "klusmp.c: the KLU refinement residual needs exact IEEE double arithmetic; do not compile it with -ffast-math"
++#endif
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC push_options
++#pragma GCC optimize ("fp-contract=off")
++#endif
++static void
++KLUresidualDD (unsigned int n, const int *Ap, const int *Ai, const double *Ax, const double *x, double *rh, double *rl)
++{
++#if defined(__clang__)
++#pragma clang fp contract(off)
++#endif
++    const double split = 134217729.0 ;              /* 2^27 + 1 */
++    unsigned int i ;
++    int p ;
++
++    for (i = 0 ; i < n ; i++)
++        rl [i] = 0.0 ;
++    for (i = 0 ; i < n ; i++) {
++        const double xi = -x [i] ;
++        const double cx = split * xi ;
++        const double xh = cx - (cx - xi) ;
++        const double xl = xi - xh ;
++        for (p = Ap [i] ; p < Ap [i + 1] ; p++) {
++            const int k = Ai [p] ;
++            const double a = Ax [p] ;
++            const double ca = split * a ;
++            const double ah = ca - (ca - a) ;
++            const double al = a - ah ;
++            const double ph = a * xi ;                                            /* TwoProduct: a * (-x_i) = ph + pl */
++            const double pl = ((ah * xh - ph) + ah * xl + al * xh) + al * xl ;
++            const double s = rh [k] + ph ;                                        /* TwoSum: rh + ph = s + e */
++            const double bb = s - rh [k] ;
++            const double e = (rh [k] - (s - bb)) + (ph - bb) ;
++            rh [k] = s ;
++            rl [k] += e + pl ;
++        }
++    }
++    for (i = 0 ; i < n ; i++)
++        rh [i] = rh [i] + rl [i] ;
++}
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC pop_options
++#endif
++
++
+ typedef struct sElement {
+     unsigned int row ;
+     unsigned int col ;
+@@ -160,6 +220,8 @@
          Matrix->SMPkluMatrix->KLUmatrixAxComplex = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixIntermediate = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = NULL ;
@@ -78,16 +162,16 @@ faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long
  
          /* Set the Matrix as Real */
          Matrix->SMPkluMatrix->KLUmatrixIsComplex = KLUmatrixReal ;
-@@ -288,6 +290,8 @@
+@@ -288,6 +350,8 @@
      Matrix->SMPkluMatrix->KLUmatrixAxComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixNZ * sizeof (double)) ;
      Matrix->SMPkluMatrix->KLUmatrixIntermediate = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
      Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = (double *) malloc (2 * Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
 +    Matrix->SMPkluMatrix->KLUmatrixRefineRHS = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
-+    Matrix->SMPkluMatrix->KLUmatrixRefineResidual = (long double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (long double)) ;
++    Matrix->SMPkluMatrix->KLUmatrixRefineResidual = (double *) malloc (Matrix->SMPkluMatrix->KLUmatrixN * sizeof (double)) ;
  
      /* Copy back the Matrix in partial CSC */
      for (i = 0, current_group = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixLinkedListNZ ; i++)
-@@ -975,9 +979,49 @@
+@@ -975,9 +1039,35 @@
              }
          }
  
@@ -99,7 +183,7 @@ faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long
          ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
                           Matrix->SMPkluMatrix->KLUmatrixIntermediate, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
  
-+        /* One step of iterative refinement: r = b - A x with the products and sums in long double,
++        /* One step of iterative refinement: r = b - A x in double-double arithmetic (KLUresidualDD),
 +         * solve A d = r with the same factors, x += d. In an ill-conditioned matrix (e.g. the common
 +         * mode of a floating capacitor held only by off-state conductances) the plain solve carries an
 +         * error of order eps * cond(A) that changes sign from one time step to the next; the LTE
@@ -108,23 +192,9 @@ faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long
 +        if (ret != 0) {
 +            double *x = Matrix->SMPkluMatrix->KLUmatrixIntermediate ;
 +            double *b = Matrix->SMPkluMatrix->KLUmatrixRefineRHS ;
-+            long double *r = Matrix->SMPkluMatrix->KLUmatrixRefineResidual ;
-+            int *Ap = Matrix->SMPkluMatrix->KLUmatrixAp ;
-+            int *Ai = Matrix->SMPkluMatrix->KLUmatrixAi ;
-+            double *Ax = Matrix->SMPkluMatrix->KLUmatrixAx ;
-+            int p ;
 +
-+            for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
-+                r [i] = (long double) b [i] ;
-+            }
-+            for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
-+                for (p = Ap [i] ; p < Ap [i + 1] ; p++) {
-+                    r [Ai [p]] -= (long double) Ax [p] * (long double) x [i] ;
-+                }
-+            }
-+            for (i = 0 ; i < Matrix->SMPkluMatrix->KLUmatrixN ; i++) {
-+                b [i] = (double) r [i] ;
-+            }
++            KLUresidualDD (Matrix->SMPkluMatrix->KLUmatrixN, Matrix->SMPkluMatrix->KLUmatrixAp, Matrix->SMPkluMatrix->KLUmatrixAi,
++                           Matrix->SMPkluMatrix->KLUmatrixAx, x, b, Matrix->SMPkluMatrix->KLUmatrixRefineResidual) ;
 +            ret = klu_solve (Matrix->SMPkluMatrix->KLUmatrixSymbolic, Matrix->SMPkluMatrix->KLUmatrixNumeric, (int)Matrix->SMPkluMatrix->KLUmatrixN, 1,
 +                             b, Matrix->SMPkluMatrix->KLUmatrixCommon) ;
 +            if (ret != 0) {
@@ -137,7 +207,7 @@ faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long
          if (ret == 0)
          {
              if (Matrix->SMPkluMatrix->KLUmatrixCommon->status == KLU_SINGULAR) {
-@@ -1106,6 +1150,8 @@
+@@ -1106,6 +1196,8 @@
          Matrix->SMPkluMatrix->KLUmatrixIsComplex = KLUmatrixReal ;
          Matrix->SMPkluMatrix->KLUmatrixIntermediate = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = NULL ;
@@ -146,7 +216,7 @@ faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long
          Matrix->SMPkluMatrix->KLUmatrixNZ = 0 ;
          Matrix->SMPkluMatrix->KLUmatrixBindStructCOO = NULL ;
  //        Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew = NULL ;
-@@ -1198,6 +1244,8 @@
+@@ -1198,6 +1290,8 @@
          free (Matrix->SMPkluMatrix->KLUmatrixAxComplex) ;
          free (Matrix->SMPkluMatrix->KLUmatrixIntermediate) ;
          free (Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex) ;
@@ -155,7 +225,7 @@ faster (2.0 - 2.3x), typical decks pay 3 - 20 % for the extra solve and the long
          free (Matrix->SMPkluMatrix->KLUmatrixBindStructCOO) ;
  //        free (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingOldToNew) ;
          free (Matrix->SMPkluMatrix->KLUmatrixNodeCollapsingNewToOld) ;
-@@ -1208,6 +1256,8 @@
+@@ -1208,6 +1302,8 @@
          Matrix->SMPkluMatrix->KLUmatrixAxComplex = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixIntermediate = NULL ;
          Matrix->SMPkluMatrix->KLUmatrixIntermediateComplex = NULL ;
