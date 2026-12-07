@@ -62,6 +62,13 @@ if (EMSCRIPTEN)
 else()
     option(ENABLE_NGSPICE "Build the in-process libngspice runner (bundled ngspice)" ON)
 endif()
+# The bundled ngspice is built with its autotools configure and linked as libngspice.so (cmake/BundledNgspice.cmake):
+# a Linux (or emscripten) build only. Elsewhere stop at configure instead of failing half-way through the build.
+if (ENABLE_NGSPICE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "ENABLE_NGSPICE=ON builds Kirchhoff's bundled ngspice, which is supported on Linux (and "
+                        "emscripten) only; this target is ${CMAKE_SYSTEM_NAME}. Configure with -DENABLE_NGSPICE=OFF "
+                        "(the in-process runner then throws \"built without libngspice\").")
+endif()
 if (DEFINED NGSPICE_LIB OR DEFINED NGSPICE_INCLUDE_DIR)
     message(FATAL_ERROR "NGSPICE_LIB / NGSPICE_INCLUDE_DIR are not used: Kirchhoff builds and links its own "
                         "ngspice (cmake/BundledNgspice.cmake), native and WASM. Drop them (and remove a stale "
