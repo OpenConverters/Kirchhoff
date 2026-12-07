@@ -267,6 +267,40 @@ if (KIRCHHOFF_BUILD_SHARED_API AND NOT EMSCRIPTEN)
     endif()
 endif()
 
+# --- Install: a relocatable runtime tree (ABT #3015) ---
+# In the build tree PyKirchhoff / libKirchhoffApi RUNPATH the bundled ngspice's _deps/.../install/lib, so a
+# copied module would load whatever libngspice.so.0 the target machine has (Debian ships 42 under the same
+# SONAME) or nothing at all. `cmake --install <build> --component Kirchhoff_Runtime --prefix <p>` instead puts
+# PyKirchhoff, libKirchhoffApi (when built) and the bundled libngspice (under its SONAME libngspice.so.0) in ONE
+# private directory, <p>/${CMAKE_INSTALL_LIBDIR}/kirchhoff, and gives the Kirchhoff modules the RUNPATH $ORIGIN:
+# the tree can be moved anywhere and still loads its own ngspice, never a system or build-tree copy. The
+# directory is Kirchhoff's own (never the system lib dir, so installing to /usr cannot replace the system
+# libngspice). Python: PYTHONPATH=<p>/${CMAKE_INSTALL_LIBDIR}/kirchhoff. Check: tests/test_install_relocatable.py.
+# Build-tree RUNPATHs are unchanged (INSTALL_RPATH applies to the installed copies only).
+if (NOT EMSCRIPTEN)
+    include(GNUInstallDirs)
+    set(KIRCHHOFF_INSTALL_RUNTIME_DIR "${CMAKE_INSTALL_LIBDIR}/kirchhoff" CACHE STRING
+        "Install directory (relative to the prefix) of PyKirchhoff, libKirchhoffApi and the bundled libngspice")
+    set(_kh_runtime_targets "")
+    if (TARGET PyKirchhoff)
+        list(APPEND _kh_runtime_targets PyKirchhoff)
+    endif()
+    if (TARGET KirchhoffApi)
+        list(APPEND _kh_runtime_targets KirchhoffApi)
+    endif()
+    if (_kh_runtime_targets)
+        set_target_properties(${_kh_runtime_targets} PROPERTIES INSTALL_RPATH "$ORIGIN")
+        install(TARGETS ${_kh_runtime_targets}
+                LIBRARY DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}" COMPONENT Kirchhoff_Runtime)
+    endif()
+    if (ENABLE_NGSPICE)
+        install(FILES "${KH_NGSPICE_LIBRARY_FILE}" DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}"
+                RENAME "libngspice.so.0" COMPONENT Kirchhoff_Runtime
+                PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+                            WORLD_READ WORLD_EXECUTE)
+    endif()
+endif()
+
 add_executable(clllc_demo examples/clllc_demo.cpp)
 target_link_libraries(clllc_demo PRIVATE kirchhoff)
 

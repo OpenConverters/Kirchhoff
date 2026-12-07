@@ -12,7 +12,8 @@
 #
 # Inputs (cache): KH_NGSPICE_URL (default: the SourceForge release; a file:// URL to a local copy of
 # the SAME tarball is fine, the SHA-256 below is checked either way).
-# Output: the imported target `kh_ngspice` and the variable KH_NGSPICE_LIBRARY (its file).
+# Output: the imported target `kh_ngspice`, the variable KH_NGSPICE_LIBRARY (its file) and
+# KH_NGSPICE_LIBRARY_FILE (the real file behind the libngspice.so.0 SONAME link).
 
 include(ExternalProject)
 if (CMAKE_VERSION VERSION_LESS 3.24)
@@ -58,10 +59,13 @@ string(SUBSTRING "${_kh_ng_key}" 0 12 _kh_ng_key)
 
 set(KH_NGSPICE_PREFIX "${CMAKE_BINARY_DIR}/_deps/ngspice-${KH_NGSPICE_VERSION}-${_kh_ng_key}")
 set(KH_NGSPICE_INSTALL_DIR "${KH_NGSPICE_PREFIX}/install")
+# The file libtool installs for ngspice 47 (libngspice.so -> libngspice.so.0 -> this file). The native install
+# rule (CMakeLists.txt, ABT #3015) ships it under its SONAME libngspice.so.0.
+set(KH_NGSPICE_LIBRARY_FILE "${KH_NGSPICE_INSTALL_DIR}/lib/libngspice.so.0.0.16")
 if (EMSCRIPTEN)
     # libtool under emconfigure installs the --with-ngshared library as a relocatable WebAssembly object
     # under the shared-library name; it is linked statically into kirchhoff.js.
-    set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_INSTALL_DIR}/lib/libngspice.so.0.0.16")
+    set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_LIBRARY_FILE}")
 else()
     set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_INSTALL_DIR}/lib/libngspice.so")
 endif()
