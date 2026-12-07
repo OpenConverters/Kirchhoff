@@ -347,6 +347,12 @@ endif()
 # The bundled ngspice's KLU refinement patch (patches/ngspice/0002) on the SEPIC deck that needs it (ABT #3012).
 add_executable(test_klu_refinement tests/test_klu_refinement.cpp)
 target_link_libraries(test_klu_refinement PRIVATE kirchhoff Catch2::Catch2WithMain)
+# The runner reads neither spinit nor a user's .spiceinit (ABT #3015). Its own binary: ngSpice_Init runs once per
+# process, so the hostile .spiceinit must be in place before the process's first simulation.
+if (ENABLE_NGSPICE)
+    add_executable(test_no_init_files tests/test_no_init_files.cpp)
+    target_link_libraries(test_no_init_files PRIVATE kirchhoff Catch2::Catch2WithMain)
+endif()
 
 # A pwm stimulus states its drive levels and reference node (TAS pwmWaveform onLevel / offLevel / reference).
 add_executable(test_stimulus_drive tests/test_stimulus_drive.cpp)
@@ -479,7 +485,7 @@ endif()
 if (NOT MSVC)
     foreach(_kh_warn_target
             test_advanced test_analytical test_control_stage test_converter_analytical test_diagnostics
-            test_extract test_ic_rule test_klu_refinement test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_nrmse_gate
+            test_extract test_ic_rule test_klu_refinement test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_no_init_files test_nrmse_gate
             test_pfc test_pfc_conduction test_ptp test_real_fidelity test_real_magnetic test_requirements
             test_resonant_validation test_settings test_vienna test_waveform_compare
             flyback_demo tas_flyback_demo boost_demo psfb_demo ahb_demo acf_demo fsbb_demo pshb_demo

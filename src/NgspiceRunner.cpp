@@ -322,6 +322,21 @@ void begin_run(const std::shared_ptr<Capture>& cap) {
     g_activeCapture = cap;
     g_runCapture = cap.get();
     if (g_needsInit.exchange(false)) {
+        // No start-up scripts, on every platform (ABT #3015). `spinit` lives in the data directory compiled into
+        // the library (the BUILD tree's share/ngspice, absent from an installed or WASM runtime) and loads the
+        // XSPICE code-model plug-ins from there; a `.spiceinit` in the working or home directory is a user's
+        // script of interpreter commands that would apply to every deck. Without both, a deck runs the same
+        // natively (build tree or relocated install, any user, any cwd) as in WASM, which never had either.
+        // Both calls set interpreter variables that ngSpice_Init reads, so they must come first. ngspice 47
+        // ignores `no_spiceinit` on hosts with <pwd.h>; patches/ngspice/0003 makes it honour it there.
+        if (ngSpice_nospinit() != 0) {
+            g_needsInit = true;
+            throw std::runtime_error("libngspice: ngSpice_nospinit failed");
+        }
+        if (ngSpice_nospiceinit() != 0) {
+            g_needsInit = true;
+            throw std::runtime_error("libngspice: ngSpice_nospiceinit failed");
+        }
         if (ngSpice_Init(kh_send_char, kh_send_stat, kh_controlled_exit,
                          kh_send_data, kh_send_initdata, kh_bg_running, nullptr) != 0) {
             g_needsInit = true;
