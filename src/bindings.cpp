@@ -106,7 +106,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
             py::make_tuple(builtins.attr("RuntimeError"), builtins.attr("ValueError")), ns).release();
         m.attr("KirchhoffError") = py::reinterpret_borrow<py::object>(kirchhoff_error_type);
         // A typed binding (design_<topo>_tas, ...) that throws a C++ KirchhoffError raises the same class.
-        // A family's typed refusal (AssemblerError, CtasConversionError, SAS / RAS / MAS / CIAS conversion errors) raises
+        // A family's typed refusal (AssemblerError, CtasConversionError, CAS / SAS / RAS / MAS / CIAS conversion errors) raises
         // it too, with code *_REFUSAL and data {'reason': enumerator name, 'fields': [...]} (ABT #2730). A typed
         // binding's CatalogueUriException keeps raising PyKirchhoff.CatalogueUriError (its translator runs first).
         py::register_exception_translator([](std::exception_ptr p) {
@@ -126,6 +126,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         };
         bind_reasons("AssemblerErrorReason", static_cast<Kirchhoff::AssemblerErrorReason*>(nullptr));
         bind_reasons("CtasConversionReason", static_cast<CTAS::CtasConversionReason*>(nullptr));
+        bind_reasons("CasErrorReason", static_cast<CAS::CasErrorReason*>(nullptr));
         bind_reasons("SasErrorReason", static_cast<SAS::SasErrorReason*>(nullptr));
         bind_reasons("RasErrorReason", static_cast<RAS::RasErrorReason*>(nullptr));
         bind_reasons("MasErrorReason", static_cast<MAS::MasErrorReason*>(nullptr));

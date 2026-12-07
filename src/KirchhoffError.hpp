@@ -38,9 +38,20 @@ enum class KirchhoffErrorCode : int {
     RESISTOR_CONVERSION_REFUSAL = 7,        // RAS::RasConversionError (RasErrorReason)
     MAGNETIC_CONVERSION_REFUSAL = 8,        // MAS::MasConversionError (MasErrorReason)
     CIRCUIT_CONVERSION_REFUSAL = 9,         // CIAS::CiasConversionError (CiasConversionReason)
+    CAPACITOR_CONVERSION_REFUSAL = 10,      // CAS::CasConversionError (CasErrorReason)
 };
 
-inline const char* to_string(KirchhoffErrorCode code) {
+// The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
+// throws: the api's error handler (ApiError.hpp) calls it while reporting an exception. The switch is compiled with
+// -Wswitch as an error, so a new code without a name here fails the build.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(error : 4062)
+#endif
+inline const char* to_string(KirchhoffErrorCode code) noexcept {
     switch (code) {
         case KirchhoffErrorCode::UNCLASSIFIED: return "UNCLASSIFIED";
         case KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT: return "FORWARD_DUTY_ABOVE_RESET_LIMIT";
@@ -52,9 +63,15 @@ inline const char* to_string(KirchhoffErrorCode code) {
         case KirchhoffErrorCode::RESISTOR_CONVERSION_REFUSAL: return "RESISTOR_CONVERSION_REFUSAL";
         case KirchhoffErrorCode::MAGNETIC_CONVERSION_REFUSAL: return "MAGNETIC_CONVERSION_REFUSAL";
         case KirchhoffErrorCode::CIRCUIT_CONVERSION_REFUSAL: return "CIRCUIT_CONVERSION_REFUSAL";
+        case KirchhoffErrorCode::CAPACITOR_CONVERSION_REFUSAL: return "CAPACITOR_CONVERSION_REFUSAL";
     }
-    throw std::logic_error("to_string(KirchhoffErrorCode): unknown code " + std::to_string(static_cast<int>(code)));
+    return nullptr;
 }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 class KirchhoffError : public std::invalid_argument {
 public:

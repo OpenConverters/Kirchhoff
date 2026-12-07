@@ -286,6 +286,10 @@ add_executable(test_abt2730 tests/test_abt2730.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_abt2730 PRIVATE kirchhoff Catch2::Catch2WithMain)
 target_compile_definitions(test_abt2730 PRIVATE KH_PSMA_ROOT="${PSMA_ROOT}")
 
+# The api's coded error envelope: every family reason enumerator crosses by name; the report never throws.
+add_executable(test_api_error tests/test_api_error.cpp)
+target_link_libraries(test_api_error PRIVATE kirchhoff Catch2::Catch2WithMain)
+
 add_executable(pfc_demo examples/pfc_demo.cpp)
 target_link_libraries(pfc_demo PRIVATE kirchhoff)
 

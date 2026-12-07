@@ -19,17 +19,25 @@
 //                         A family's typed refusal (*_REFUSAL codes, ABT #2730) carries {"reason": the family's
 //                         reason enumerator name, "fields": [document paths]}; CATALOGUE_URI_REFUSAL adds
 //                         "failures": [{component, uri, reason, matches}]. Switch on code + data.reason.
+//
+// Building the report never throws. Every name table below is a switch over the whole enum, compiled with -Wswitch as
+// an ERROR (pragma below): a family that adds a reason enumerator this file does not list breaks the Kirchhoff build,
+// it does not reach a caller unnamed. The only value a switch can miss is one that is not an enumerator at all (an
+// integer cast into the enum); that crosses as "reason": null plus "reasonNumber": <the integer> (and a code with no
+// name as "code": null), with the family's *_REFUSAL code and the message intact.
 
 #include "KirchhoffError.hpp"
 #include "TasAssembler.hpp"
 #include "CatalogueResolver.hpp"
 #include "CtasConverter.hpp"
+#include "CasConverter.hpp"
 #include "SasConverter.hpp"
 #include "RasConverter.hpp"
 #include "MasConverter.hpp"
 #include "CiasCircuitConverter.hpp"
 
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -39,13 +47,21 @@
 #include <stdexcept>
 #include <string>
 
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+#elif defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(error : 4062)   // enumerator not handled in a switch without default
+#endif
+
 namespace Kirchhoff {
 namespace api {
 
 inline constexpr const char* kErrorPrefix = "Exception: ";
 
 // The api's names of the family reason enums (fixed: they are what a caller switches on). Each list is the complete
-// enumerator set; the switch in reason_name warns (-Wswitch) when a family adds an enumerator this table lacks.
+// enumerator set of the pinned family; a missing one is a compile error in reason_name (see the top of the file).
 #define KH_ASSEMBLER_REASONS(X) X(CatalogueDirectoryRequired) X(MissingField) X(UnsupportedFamily) \
     X(AmbiguousTimingComponent) X(ProgrammingComponentNotFound) X(CurrentSenseShuntNotFound) \
     X(CurrentSenseShuntAmbiguous) X(ControllerGroundAmbiguous) X(ConflictingPinWiring) X(NoReferencePeriod) \
@@ -53,78 +69,54 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting)
+#define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
-    X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin)
+    X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported)
 #define KH_RAS_REASONS(X) X(MissingField) X(SeedNotRealizable) X(NotRisingCharacteristic) X(AmbientRequired) \
-    X(UnsupportedTechnology)
+    X(UnsupportedTechnology) X(PerElementElectricalNotLowerable) X(OriginNotSupported)
 #define KH_MAS_REASONS(X) X(MissingField) X(WindingMismatch) X(AmbiguousConfiguration) X(LeakageUnavailable) \
     X(LeakageInvalid) X(MultiLineLeakageUnmapped) X(DcResistanceCountMismatch)
-#define KH_CIAS_REASONS(X) X(MissingField) X(InvalidValue)
+#define KH_CIAS_REASONS(X) X(MissingField) X(InvalidValue) X(UnknownPin) X(UnknownDiscriminator) X(UnknownNature) \
+    X(UnsupportedDevice) X(UnresolvedReference) X(NetAtTwoPorts) X(UnsupportedSimulator) X(BreakpointsNotMonotonic)
 #define KH_CATALOGUE_REASONS(X) X(Malformed) X(UnknownCatalogue) X(NotFound) X(Ambiguous)
 
-#define KH_CASE_AssemblerErrorReason(n) case Kirchhoff::AssemblerErrorReason::n: return #n;
-#define KH_PAIR_AssemblerErrorReason(n) {#n, Kirchhoff::AssemblerErrorReason::n},
-inline const char* reason_name(Kirchhoff::AssemblerErrorReason r) {
-    switch (r) { KH_ASSEMBLER_REASONS(KH_CASE_AssemblerErrorReason) }
-    throw std::logic_error("reason_name(AssemblerErrorReason): unknown enumerator " + std::to_string(static_cast<int>(r)));
+// reason_name(r): the enumerator's name; nullptr only for a value that is not an enumerator. Never throws.
+// reason_values(tag): every (name, value) pair, in declaration order (PyKirchhoff binds these as Python enums).
+#define KH_REASON_CASE(n) case E::n: return #n;
+#define KH_REASON_PAIR(n) {#n, E::n},
+#define KH_DEFINE_REASON_TABLE(Enum, LIST)                                                                \
+    inline const char* reason_name(Enum r) noexcept {                                                     \
+        using E = Enum;                                                                                   \
+        switch (r) { LIST(KH_REASON_CASE) }                                                               \
+        return nullptr;                                                                                   \
+    }                                                                                                     \
+    inline std::vector<std::pair<const char*, Enum>> reason_values(Enum*) {                               \
+        using E = Enum;                                                                                   \
+        return { LIST(KH_REASON_PAIR) };                                                                  \
+    }
+KH_DEFINE_REASON_TABLE(Kirchhoff::AssemblerErrorReason, KH_ASSEMBLER_REASONS)
+KH_DEFINE_REASON_TABLE(CTAS::CtasConversionReason, KH_CTAS_REASONS)
+KH_DEFINE_REASON_TABLE(CAS::CasErrorReason, KH_CAS_REASONS)
+KH_DEFINE_REASON_TABLE(SAS::SasErrorReason, KH_SAS_REASONS)
+KH_DEFINE_REASON_TABLE(RAS::RasErrorReason, KH_RAS_REASONS)
+KH_DEFINE_REASON_TABLE(MAS::MasErrorReason, KH_MAS_REASONS)
+KH_DEFINE_REASON_TABLE(CIAS::CiasConversionReason, KH_CIAS_REASONS)
+KH_DEFINE_REASON_TABLE(Kirchhoff::CatalogueUriError, KH_CATALOGUE_REASONS)
+#undef KH_DEFINE_REASON_TABLE
+#undef KH_REASON_PAIR
+#undef KH_REASON_CASE
+
+// Put r into data as "reason" (its name), or, for a value that is not an enumerator, "reason": null and
+// "reasonNumber": the integer.
+template <class E>
+void put_reason(nlohmann::json& data, E r) {
+    if (const char* name = reason_name(r)) {
+        data["reason"] = name;
+    } else {
+        data["reason"] = nullptr;
+        data["reasonNumber"] = static_cast<long long>(static_cast<std::underlying_type_t<E>>(r));
+    }
 }
-inline std::vector<std::pair<const char*, Kirchhoff::AssemblerErrorReason>> reason_values(Kirchhoff::AssemblerErrorReason*) { return { KH_ASSEMBLER_REASONS(KH_PAIR_AssemblerErrorReason) }; }
-#undef KH_CASE_AssemblerErrorReason
-#undef KH_PAIR_AssemblerErrorReason
-#define KH_CASE_CtasConversionReason(n) case CTAS::CtasConversionReason::n: return #n;
-#define KH_PAIR_CtasConversionReason(n) {#n, CTAS::CtasConversionReason::n},
-inline const char* reason_name(CTAS::CtasConversionReason r) {
-    switch (r) { KH_CTAS_REASONS(KH_CASE_CtasConversionReason) }
-    throw std::logic_error("reason_name(CtasConversionReason): unknown enumerator " + std::to_string(static_cast<int>(r)));
-}
-inline std::vector<std::pair<const char*, CTAS::CtasConversionReason>> reason_values(CTAS::CtasConversionReason*) { return { KH_CTAS_REASONS(KH_PAIR_CtasConversionReason) }; }
-#undef KH_CASE_CtasConversionReason
-#undef KH_PAIR_CtasConversionReason
-#define KH_CASE_SasErrorReason(n) case SAS::SasErrorReason::n: return #n;
-#define KH_PAIR_SasErrorReason(n) {#n, SAS::SasErrorReason::n},
-inline const char* reason_name(SAS::SasErrorReason r) {
-    switch (r) { KH_SAS_REASONS(KH_CASE_SasErrorReason) }
-    throw std::logic_error("reason_name(SasErrorReason): unknown enumerator " + std::to_string(static_cast<int>(r)));
-}
-inline std::vector<std::pair<const char*, SAS::SasErrorReason>> reason_values(SAS::SasErrorReason*) { return { KH_SAS_REASONS(KH_PAIR_SasErrorReason) }; }
-#undef KH_CASE_SasErrorReason
-#undef KH_PAIR_SasErrorReason
-#define KH_CASE_RasErrorReason(n) case RAS::RasErrorReason::n: return #n;
-#define KH_PAIR_RasErrorReason(n) {#n, RAS::RasErrorReason::n},
-inline const char* reason_name(RAS::RasErrorReason r) {
-    switch (r) { KH_RAS_REASONS(KH_CASE_RasErrorReason) }
-    throw std::logic_error("reason_name(RasErrorReason): unknown enumerator " + std::to_string(static_cast<int>(r)));
-}
-inline std::vector<std::pair<const char*, RAS::RasErrorReason>> reason_values(RAS::RasErrorReason*) { return { KH_RAS_REASONS(KH_PAIR_RasErrorReason) }; }
-#undef KH_CASE_RasErrorReason
-#undef KH_PAIR_RasErrorReason
-#define KH_CASE_MasErrorReason(n) case MAS::MasErrorReason::n: return #n;
-#define KH_PAIR_MasErrorReason(n) {#n, MAS::MasErrorReason::n},
-inline const char* reason_name(MAS::MasErrorReason r) {
-    switch (r) { KH_MAS_REASONS(KH_CASE_MasErrorReason) }
-    throw std::logic_error("reason_name(MasErrorReason): unknown enumerator " + std::to_string(static_cast<int>(r)));
-}
-inline std::vector<std::pair<const char*, MAS::MasErrorReason>> reason_values(MAS::MasErrorReason*) { return { KH_MAS_REASONS(KH_PAIR_MasErrorReason) }; }
-#undef KH_CASE_MasErrorReason
-#undef KH_PAIR_MasErrorReason
-#define KH_CASE_CiasConversionReason(n) case CIAS::CiasConversionReason::n: return #n;
-#define KH_PAIR_CiasConversionReason(n) {#n, CIAS::CiasConversionReason::n},
-inline const char* reason_name(CIAS::CiasConversionReason r) {
-    switch (r) { KH_CIAS_REASONS(KH_CASE_CiasConversionReason) }
-    throw std::logic_error("reason_name(CiasConversionReason): unknown enumerator " + std::to_string(static_cast<int>(r)));
-}
-inline std::vector<std::pair<const char*, CIAS::CiasConversionReason>> reason_values(CIAS::CiasConversionReason*) { return { KH_CIAS_REASONS(KH_PAIR_CiasConversionReason) }; }
-#undef KH_CASE_CiasConversionReason
-#undef KH_PAIR_CiasConversionReason
-#define KH_CASE_CatalogueUriError(n) case Kirchhoff::CatalogueUriError::n: return #n;
-#define KH_PAIR_CatalogueUriError(n) {#n, Kirchhoff::CatalogueUriError::n},
-inline const char* reason_name(Kirchhoff::CatalogueUriError r) {
-    switch (r) { KH_CATALOGUE_REASONS(KH_CASE_CatalogueUriError) }
-    throw std::logic_error("reason_name(CatalogueUriError): unknown enumerator " + std::to_string(static_cast<int>(r)));
-}
-inline std::vector<std::pair<const char*, Kirchhoff::CatalogueUriError>> reason_values(Kirchhoff::CatalogueUriError*) { return { KH_CATALOGUE_REASONS(KH_PAIR_CatalogueUriError) }; }
-#undef KH_CASE_CatalogueUriError
-#undef KH_PAIR_CatalogueUriError
 
 // The numeric fields a coded error carries, per code.
 inline nlohmann::json error_data(const KirchhoffError& e) {
@@ -141,29 +133,32 @@ inline nlohmann::json error_data(const KirchhoffError& e) {
         case KirchhoffErrorCode::RESISTOR_CONVERSION_REFUSAL:
         case KirchhoffErrorCode::MAGNETIC_CONVERSION_REFUSAL:
         case KirchhoffErrorCode::CIRCUIT_CONVERSION_REFUSAL:
+        case KirchhoffErrorCode::CAPACITOR_CONVERSION_REFUSAL:
             return nlohmann::json::object();
     }
-    throw std::logic_error("error_data: KirchhoffError carries code " + std::to_string(static_cast<int>(e.code())) +
-                           ", which has no field list");
-}
-
-inline std::string error_string(KirchhoffErrorCode code, const std::string& message, nlohmann::json data) {
-    nlohmann::json err{{"code", to_string(code)},
-                       {"codeNumber", static_cast<int>(code)},
-                       {"message", message},
-                       {"data", std::move(data)}};
-    // replace: a what() that is not valid UTF-8 must not turn the error report itself into a throw.
-    return std::string(kErrorPrefix) +
-           nlohmann::json{{"error", std::move(err)}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    return nlohmann::json::object();   // not a KirchhoffErrorCode enumerator (the constructor cannot make one)
 }
 
 inline nlohmann::json error_object(KirchhoffErrorCode code, const std::string& message, nlohmann::json data) {
-    return nlohmann::json{{"code", to_string(code)}, {"codeNumber", static_cast<int>(code)},
+    const char* name = to_string(code);
+    return nlohmann::json{{"code", name ? nlohmann::json(name) : nlohmann::json(nullptr)},
+                          {"codeNumber", static_cast<int>(code)},
                           {"message", message}, {"data", std::move(data)}};
 }
+
+inline std::string error_string(KirchhoffErrorCode code, const std::string& message, nlohmann::json data) {
+    // replace: a what() that is not valid UTF-8 must not turn the error report itself into a throw.
+    return std::string(kErrorPrefix) +
+           nlohmann::json{{"error", error_object(code, message, std::move(data))}}
+               .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 template <class E>
 nlohmann::json refusal_data(const E& e, std::vector<std::string> fields) {
-    return nlohmann::json{{"reason", reason_name(e.reason())}, {"fields", std::move(fields)}};
+    nlohmann::json data = nlohmann::json::object();
+    put_reason(data, e.reason());
+    data["fields"] = std::move(fields);
+    return data;
 }
 
 // The coded error object {code, codeNumber, message, data} for the exception being handled, or nullopt when it is
@@ -182,10 +177,13 @@ inline std::optional<nlohmann::json> coded_error() {
         data["failures"] = nlohmann::json::array();
         for (const auto& f : e.failures()) {
             data["fields"].push_back(f.component);
-            data["failures"].push_back({{"component", f.component}, {"uri", f.uri},
-                                        {"reason", reason_name(f.reason)}, {"matches", f.matches}});
+            nlohmann::json failure{{"component", f.component}, {"uri", f.uri}, {"matches", f.matches}};
+            put_reason(failure, f.reason);
+            data["failures"].push_back(std::move(failure));
         }
         return error_object(KirchhoffErrorCode::CATALOGUE_URI_REFUSAL, e.what(), std::move(data));
+    } catch (const CAS::CasConversionError& e) {
+        return error_object(KirchhoffErrorCode::CAPACITOR_CONVERSION_REFUSAL, e.what(), refusal_data(e, e.fields()));
     } catch (const SAS::SasConversionError& e) {
         return error_object(KirchhoffErrorCode::SEMICONDUCTOR_CONVERSION_REFUSAL, e.what(), refusal_data(e, e.fields()));
     } catch (const RAS::RasConversionError& e) {
@@ -199,17 +197,23 @@ inline std::optional<nlohmann::json> coded_error() {
     }
 }
 
-// The error string for the exception being handled. Call it ONLY inside a catch block.
+// The error string for the exception being handled. Call it ONLY inside a catch block. It does not throw: should
+// building the report itself fail (out of memory), the fixed UNCLASSIFIED envelope below is returned instead.
 inline std::string current_exception_error() {
-    if (std::optional<nlohmann::json> err = coded_error())
-        return std::string(kErrorPrefix) +
-               nlohmann::json{{"error", std::move(*err)}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     try {
-        throw;
-    } catch (const std::exception& e) {
-        return error_string(KirchhoffErrorCode::UNCLASSIFIED, e.what(), nlohmann::json::object());
+        if (std::optional<nlohmann::json> err = coded_error())
+            return std::string(kErrorPrefix) +
+                   nlohmann::json{{"error", std::move(*err)}}.dump(-1, ' ', false,
+                                                                   nlohmann::json::error_handler_t::replace);
+        try {
+            throw;
+        } catch (const std::exception& e) {
+            return error_string(KirchhoffErrorCode::UNCLASSIFIED, e.what(), nlohmann::json::object());
+        } catch (...) {
+            return error_string(KirchhoffErrorCode::UNCLASSIFIED, "unknown error", nlohmann::json::object());
+        }
     } catch (...) {
-        return error_string(KirchhoffErrorCode::UNCLASSIFIED, "unknown error", nlohmann::json::object());
+        return R"(Exception: {"error":{"code":"UNCLASSIFIED","codeNumber":0,"message":"the error report could not be built","data":{}}})";
     }
 }
 
@@ -225,3 +229,9 @@ std::string guarded(F&& body) {
 
 }  // namespace api
 }  // namespace Kirchhoff
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
