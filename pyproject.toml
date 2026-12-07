@@ -1,0 +1,50 @@
+# The PyKirchhoff wheel (ABT #3015): PyKirchhoff + libKirchhoffApi + the environment's ONLY libngspice (bundled
+# ngspice 47 + patches/ngspice), all in site-packages/PyKirchhoff/ with RUNPATH $ORIGIN. Linux only: the bundled
+# ngspice build is Linux/emscripten-only and CMake refuses ENABLE_NGSPICE elsewhere. Other wheels that need
+# Kirchhoff or ngspice (PyOpenMagnetics) depend on this package and load its libKirchhoffApi; they bundle neither.
+# Build:  pip wheel . --no-deps -w dist     (submodules checked out; network for FetchContent + the ngspice tarball)
+# Repair: auditwheel repair dist/pykirchhoff-*.whl   (must graft nothing: libngspice.so.0 is already inside)
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "PyKirchhoff"
+dynamic = ["version"]
+description = "Kirchhoff power-converter engine (PyKirchhoff) with its bundled in-process ngspice"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { file = "LICENSE" }
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: C++",
+  "Operating System :: POSIX :: Linux",
+  "License :: OSI Approved :: MIT License",
+]
+
+[project.urls]
+Repository = "https://github.com/OpenConverters/Kirchhoff"
+
+[tool.scikit-build]
+minimum-version = "0.10"
+build-dir = "build-wheel/{wheel_tag}"
+cmake.build-type = "Release"
+# Only the two runtime libraries; Kirchhoff's test and demo executables are not part of the wheel.
+build.targets = ["PyKirchhoff", "KirchhoffApi"]
+install.components = ["Kirchhoff_Runtime"]
+wheel.packages = ["python/PyKirchhoff"]
+sdist.exclude = ["build", "build-*", "web", "tests/reference"]
+
+[tool.scikit-build.metadata.version]
+provider = "scikit_build_core.metadata.regex"
+input = "CMakeLists.txt"
+regex = 'project\(Kirchhoff VERSION (?P<value>[0-9]+\.[0-9]+\.[0-9]+)'
+
+[tool.scikit-build.cmake.define]
+ENABLE_NGSPICE = "ON"
+KIRCHHOFF_BUILD_PYBIND = "ON"
+KIRCHHOFF_BUILD_SHARED_API = "ON"
+PYBIND11_FINDPYTHON = "ON"
+CMAKE_INSTALL_LIBDIR = "lib"
+KIRCHHOFF_INSTALL_RUNTIME_DIR = "PyKirchhoff"
+KIRCHHOFF_INSTALL_INCLUDE_DIR = "PyKirchhoff/include"

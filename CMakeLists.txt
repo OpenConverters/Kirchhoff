@@ -274,6 +274,18 @@ if (KIRCHHOFF_BUILD_SHARED_API AND NOT EMSCRIPTEN)
     endif()
 endif()
 
+# --- The PyKirchhoff wheel (pyproject.toml, scikit-build-core; ABT #3015) ---
+# ONE Python package per environment holds PyKirchhoff, libKirchhoffApi and the ONLY libngspice: other wheels
+# (PyOpenMagnetics) depend on it and load its libKirchhoffApi instead of bundling their own Kirchhoff/ngspice.
+# A wheel missing any of the three would break that contract, so the build refuses it instead of shipping it.
+if (SKBUILD)
+    if (NOT ENABLE_NGSPICE OR NOT KIRCHHOFF_BUILD_PYBIND OR NOT KIRCHHOFF_BUILD_SHARED_API)
+        message(FATAL_ERROR "The PyKirchhoff wheel needs ENABLE_NGSPICE, KIRCHHOFF_BUILD_PYBIND and "
+                            "KIRCHHOFF_BUILD_SHARED_API all ON (got ${ENABLE_NGSPICE}/${KIRCHHOFF_BUILD_PYBIND}/"
+                            "${KIRCHHOFF_BUILD_SHARED_API}); it is the environment's only ngspice + Kirchhoff runtime.")
+    endif()
+endif()
+
 # --- Install: a relocatable runtime tree (ABT #3015) ---
 # In the build tree PyKirchhoff / libKirchhoffApi RUNPATH the bundled ngspice's _deps/.../install/lib, so a
 # copied module would load whatever libngspice.so.0 the target machine has (Debian ships 42 under the same
@@ -301,6 +313,13 @@ if (NOT EMSCRIPTEN)
         install(TARGETS ${_kh_runtime_targets}
                 LIBRARY DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}" COMPONENT Kirchhoff_Runtime)
     endif()
+    set(KIRCHHOFF_INSTALL_INCLUDE_DIR "${CMAKE_INSTALL_INCLUDEDIR}/kirchhoff" CACHE STRING
+        "Install directory (relative to the prefix) of KirchhoffApi.hpp and the bundled ngspice's headers (ngspice/)")
+    if (TARGET KirchhoffApi)
+        # The string facade's only header (std-library includes only), so a consumer (PyOpenMagnetics) can compile
+        # and link against an INSTALLED libKirchhoffApi (e.g. the PyKirchhoff wheel's) without the source tree.
+        install(FILES src/KirchhoffApi.hpp DESTINATION "${KIRCHHOFF_INSTALL_INCLUDE_DIR}" COMPONENT Kirchhoff_Runtime)
+    endif()
     if (ENABLE_NGSPICE)
         install(FILES "${KH_NGSPICE_LIBRARY_FILE}" DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}"
                 RENAME "libngspice.so.0" COMPONENT Kirchhoff_Runtime
@@ -309,8 +328,6 @@ if (NOT EMSCRIPTEN)
         # The bundled ngspice's API headers (ngspice/sharedspice.h), so a consumer (MKF_tests, Faraday) compiles
         # against the SAME ngspice it links from the runtime directory: -I<p>/${CMAKE_INSTALL_INCLUDEDIR}/kirchhoff,
         # #include <ngspice/sharedspice.h>, link <p>/${CMAKE_INSTALL_LIBDIR}/kirchhoff/libngspice.so.0.
-        set(KIRCHHOFF_INSTALL_INCLUDE_DIR "${CMAKE_INSTALL_INCLUDEDIR}/kirchhoff" CACHE STRING
-            "Install directory (relative to the prefix) under which the bundled ngspice's headers go (ngspice/)")
         install(DIRECTORY "${KH_NGSPICE_INSTALL_DIR}/include/ngspice" DESTINATION "${KIRCHHOFF_INSTALL_INCLUDE_DIR}"
                 COMPONENT Kirchhoff_Runtime)
     endif()
