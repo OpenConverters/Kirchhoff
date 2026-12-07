@@ -15,8 +15,9 @@
 # Output: the imported target `kh_ngspice` and the variable KH_NGSPICE_LIBRARY (its file).
 
 include(ExternalProject)
-if (POLICY CMP0135)
-    cmake_policy(SET CMP0135 NEW)   # extracted files get the extraction time (rebuilds stay correct)
+if (CMAKE_VERSION VERSION_LESS 3.24)
+    message(FATAL_ERROR "the bundled ngspice needs CMake >= 3.24 (ExternalProject DOWNLOAD_EXTRACT_TIMESTAMP); "
+                        "this is CMake ${CMAKE_VERSION}")
 endif()
 
 set(KH_NGSPICE_VERSION "47")
@@ -99,6 +100,12 @@ endif()
 ExternalProject_Add(ngspice_bundled
     URL "${KH_NGSPICE_URL}"
     URL_HASH SHA256=${KH_NGSPICE_SHA256}
+    # Keep the tarball's file times. With extraction-time stamps configure.ac can come out newer than
+    # aclocal.m4/configure/Makefile.in, and make then re-runs aclocal/autoconf/automake with whatever autotools
+    # the host has. With the release's own times the shipped, generated configure and Makefile.in are used
+    # as they are and the build needs no autotools. A changed patch still gets a new build directory
+    # (_kh_ng_key below), so the old stamps cannot hide a rebuild.
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     PREFIX "${KH_NGSPICE_PREFIX}"
     PATCH_COMMAND ${_kh_ng_patch_cmd}
     CONFIGURE_COMMAND ${_kh_ng_configure}

@@ -14,9 +14,9 @@ A statically linked WebAssembly module cannot dlopen, and Kirchhoff decks contai
 (TasAssembler refuses them), so the WASM build keeps mif cm enh evt idn (the XSPICE core that libngspice
 links) and drops the four plug-in directories. Native builds do not apply this patch.
 
-Both Makefile.am and Makefile.in carry the change: the build regenerates the autotools files when the
-extracted timestamps make configure.ac look newer than aclocal.m4 (seen with CMake's ExternalProject), and a
-regenerated Makefile.in must say the same as the shipped one.
+Both Makefile.am and Makefile.in carry the change. The build uses the shipped Makefile.in (BundledNgspice.cmake
+keeps the tarball's timestamps, and patch writes Makefile.in after Makefile.am, so automake is not re-run);
+Makefile.am carries the same edit so that a regenerated Makefile.in would say the same.
 
 --- a/src/xspice/Makefile.am	2026-12-06 22:42:35.128727058 +0100
 +++ b/src/xspice/Makefile.am	2026-12-06 22:42:35.228642169 +0100
