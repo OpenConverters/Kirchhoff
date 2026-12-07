@@ -1,5 +1,6 @@
 #include "CatalogueResolver.hpp"
 
+#include <cctype>
 #include <fstream>
 #include <map>
 #include <set>
@@ -33,8 +34,25 @@ std::string describe(const std::vector<CatalogueUriFailure>& failures) {
 
 struct ParsedUri { std::string catalogue, partNumber; };
 
-// TAS/data/<catalogue>.ndjson?partNumber=<part number>. The part number is everything after '=' and is
-// compared verbatim (part numbers carry spaces and slashes: "CMPT3904 LEAD FREE", "GBU4K-E3/45").
+// %XX -> the byte XX (two hex digits). The URI grammar forbids '%&=?' raw in a part number, so a part number holding
+// one is written percent-encoded ("DFE201612E-1R0M=P2" -> "DFE201612E-1R0M%3DP2"). '+' is NOT a space here. A '%'
+// not followed by two hex digits makes the URI Malformed (false).
+bool percent_decode(const std::string& in, std::string& out) {
+    out.clear();
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] != '%') { out += in[i]; continue; }
+        if (i + 2 >= in.size()) return false;
+        const unsigned char h = static_cast<unsigned char>(in[i + 1]), l = static_cast<unsigned char>(in[i + 2]);
+        if (!std::isxdigit(h) || !std::isxdigit(l)) return false;
+        out += static_cast<char>(std::stoi(in.substr(i + 1, 2), nullptr, 16));
+        i += 2;
+    }
+    return true;
+}
+
+// TAS/data/<catalogue>.ndjson?partNumber=<part number>. The part number is everything after '=', percent-decoded,
+// and is compared verbatim (part numbers carry spaces and slashes: "CMPT3904 LEAD FREE", "GBU4K-E3/45").
 bool parse_uri(const std::string& uri, ParsedUri& out) {
     static const std::string prefix = "TAS/data/";
     static const std::string mid = ".ndjson?partNumber=";
@@ -45,7 +63,8 @@ bool parse_uri(const std::string& uri, ParsedUri& out) {
     if (cat.empty()) return false;
     for (char c : cat)
         if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) return false;
-    const std::string pn = uri.substr(m + mid.size());
+    std::string pn;
+    if (!percent_decode(uri.substr(m + mid.size()), pn)) return false;
     if (pn.empty()) return false;
     out = {cat, pn};
     return true;

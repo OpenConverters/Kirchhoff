@@ -162,6 +162,19 @@ TEST_CASE("Resolver: manufacturerInfo.reference alone is a match (no datasheetIn
     REQUIRE_FALSE((di.contains("part") && di.at("part").contains("partNumber")));
 }
 
+TEST_CASE("Resolver: a percent-encoded part number is decoded ('=' is written %3D in a URI)", "[abt2705][resolver]") {
+    // DFE201612E-1R0M=P2 is one Murata record; the CIAS URI grammar forbids a raw '=' in the value.
+    const json r = record("magnetics", "DFE201612E-1R0M%3DP2");
+    CHECK(r.at("magnetic").at("manufacturerInfo").at("reference") == "DFE201612E-1R0M=P2");
+}
+
+TEST_CASE("Resolver: a '%' not followed by two hex digits is Malformed", "[abt2705][resolver]") {
+    const auto e = resolve_failure(doc_with({{"A", uri("magnetics", "DFE201612E-1R0M%3")},
+                                             {"B", uri("magnetics", "DFE201612E-1R0M%ZZP2")}}));
+    REQUIRE(e.failures().size() == 2);
+    for (const auto& f : e.failures()) CHECK(f.reason == Kirchhoff::CatalogueUriError::Malformed);
+}
+
 TEST_CASE("Resolver: two records for one part number are Ambiguous, never picked", "[abt2705][resolver]") {
     const auto e = resolve_failure(doc_with({{"D1", uri("diodes", "UF4007")}}));
     CHECK(e.reason() == Kirchhoff::CatalogueUriError::Ambiguous);
