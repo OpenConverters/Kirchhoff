@@ -12,12 +12,14 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 #include "ApiError.hpp"
 #include "Fidelity.hpp"
+#include "LoweringRequests.hpp"
 
 using json = nlohmann::json;
 using Kirchhoff::KirchhoffErrorCode;
@@ -100,6 +102,59 @@ TEST_CASE("The reasons the PSMA lowerings added (CAS, SAS, RAS, CIAS typed refus
     CHECK(S(kapi::reason_name(C::BreakpointsNotMonotonic)) == "BreakpointsNotMonotonic");
 }
 
+TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and request, MAS DATASHEET) are named",
+          "[api-error][refusal]") {
+    // SAS 115c826 + dadb580 (JunctionTemperatureNotStated), CAS 28017bd, MAS bb8391e (Alf 2026-12-08).
+    using S = std::string;
+    using SR = SAS::SasErrorReason;
+    for (const auto& [r, n] : std::vector<std::pair<SR, S>>{
+             {SR::CossCurveMissing, "CossCurveMissing"}, {SR::CossCurveStartsAbove1V, "CossCurveStartsAbove1V"},
+             {SR::CossCurveInvalid, "CossCurveInvalid"}, {SR::BodyDiodeCurveMissing, "BodyDiodeCurveMissing"},
+             {SR::BodyDiodeCurveInvalid, "BodyDiodeCurveInvalid"}, {SR::DiodeCurveMissing, "DiodeCurveMissing"},
+             {SR::DiodeCurveInvalid, "DiodeCurveInvalid"}, {SR::DiodeFitNotPhysical, "DiodeFitNotPhysical"},
+             {SR::CurveFamilyTemperatureNotStated, "CurveFamilyTemperatureNotStated"},
+             {SR::CurveFamilyMembersAmbiguous, "CurveFamilyMembersAmbiguous"},
+             {SR::CurveFamilyTemperatureOutsideRange, "CurveFamilyTemperatureOutsideRange"},
+             {SR::CurveFamilyMembersDoNotOverlap, "CurveFamilyMembersDoNotOverlap"},
+             {SR::FitRangeNotCovered, "FitRangeNotCovered"},
+             {SR::PiecewiseLinearDiodeNotAvailable, "PiecewiseLinearDiodeNotAvailable"},
+             {SR::InvalidRequest, "InvalidRequest"},
+             {SR::JunctionTemperatureNotStated, "JunctionTemperatureNotStated"}}) {
+        INFO(n);
+        CHECK(S(kapi::reason_name(r)) == n);
+    }
+    using CR = CAS::CasErrorReason;
+    CHECK(S(kapi::reason_name(CR::EsrMissing)) == "EsrMissing");
+    CHECK(S(kapi::reason_name(CR::InvalidValue)) == "InvalidValue");
+    CHECK(S(kapi::reason_name(CR::EsrFrequencyOutsideCurve)) == "EsrFrequencyOutsideCurve");
+    CHECK(S(kapi::reason_name(CR::InvalidRequest)) == "InvalidRequest");
+    using MR = MAS::MasErrorReason;
+    CHECK(S(kapi::reason_name(MR::DcResistanceMissing)) == "DcResistanceMissing");
+    CHECK(S(kapi::reason_name(MR::LeakageMissing)) == "LeakageMissing");
+    CHECK(S(kapi::reason_name(MR::DmImpedanceCurveInvalid)) == "DmImpedanceCurveInvalid");
+    CHECK(S(kapi::reason_name(MR::DmImpedanceNotInductive)) == "DmImpedanceNotInductive");
+}
+
+TEST_CASE("Request refusals reach the api as their family code: SAS / CAS InvalidRequest, SAS "
+          "JunctionTemperatureNotStated", "[api-error][refusal]") {
+    const json s = envelope_thrown([] { SAS::SasLoweringRequest::spice_diode_card(std::nan("")); });
+    CHECK(s.at("code") == "SEMICONDUCTOR_CONVERSION_REFUSAL");
+    CHECK(s.at("data").at("reason") == "InvalidRequest");
+    const json c = envelope_thrown([] { CAS::CasLoweringRequest::at_switching_frequency(-1.0); });
+    CHECK(c.at("code") == "CAPACITOR_CONVERSION_REFUSAL");
+    CHECK(c.at("data").at("reason") == "InvalidRequest");
+    // A DATASHEET semiconductor lowered with the request Kirchhoff states when the caller gives no temperature.
+    json bound;
+    bound["semiconductor"]["diode"]["manufacturerInfo"]["datasheetInfo"] = json::object();
+    const json a = envelope_thrown([&] {
+        SAS::sas_to_cias(bound, PEAS::Fidelity(PEAS::Fidelity::Origin::DATASHEET),
+                         Kirchhoff::sas_request(Kirchhoff::LoweringConditions{}));
+    });
+    CHECK(a.at("code") == "SEMICONDUCTOR_CONVERSION_REFUSAL");
+    CHECK(a.at("data").at("reason") == "JunctionTemperatureNotStated");
+    CHECK(a.at("data").at("fields") == json::array({"junctionTemperature"}));
+}
+
 TEST_CASE("A lowering refused for its origin reaches the api as the family's code, OriginNotSupported",
           "[api-error][refusal]") {
     // MKF_MODEL is a MAS-only origin: CAS, SAS and RAS refuse it, typed. A capacitor refusal used to have no catch
@@ -107,14 +162,14 @@ TEST_CASE("A lowering refused for its origin reaches the api as the family's cod
     const PEAS::Fidelity mkf(PEAS::Fidelity::Origin::MKF_MODEL);
     json cap;
     cap["inputs"]["designRequirements"]["capacitance"]["nominal"] = 1e-6;
-    const json c = envelope_thrown([&] { CAS::cas_to_cias(cap, mkf); });
+    const json c = envelope_thrown([&] { CAS::cas_to_cias(cap, mkf, CAS::CasLoweringRequest::at_switching_frequency(100e3)); });
     CHECK(c.at("code") == "CAPACITOR_CONVERSION_REFUSAL");
     CHECK(c.at("codeNumber") == static_cast<int>(KirchhoffErrorCode::CAPACITOR_CONVERSION_REFUSAL));
     CHECK(c.at("data").at("reason") == "OriginNotSupported");
 
     json mosfet;
     mosfet["semiconductor"]["mosfet"] = json::object();
-    const json s = envelope_thrown([&] { SAS::sas_to_cias(mosfet, mkf); });
+    const json s = envelope_thrown([&] { SAS::sas_to_cias(mosfet, mkf, SAS::SasLoweringRequest::spice_diode_card(25.0)); });
     CHECK(s.at("code") == "SEMICONDUCTOR_CONVERSION_REFUSAL");
     CHECK(s.at("data").at("reason") == "OriginNotSupported");
 

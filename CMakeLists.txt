@@ -290,6 +290,12 @@ target_compile_definitions(test_abt2730 PRIVATE KH_PSMA_ROOT="${PSMA_ROOT}")
 add_executable(test_api_error tests/test_api_error.cpp)
 target_link_libraries(test_api_error PRIVATE kirchhoff Catch2::Catch2WithMain)
 
+# PSMA wp0a2 lowering requests at Kirchhoff's call sites (src/LoweringRequests.hpp): real TAS catalogue parts, like
+# test_abt2705 (FAILS without KH_TAS_CATALOGUE_DIR, never skips).
+add_executable(test_lowering_requests tests/test_lowering_requests.cpp)
+target_link_libraries(test_lowering_requests PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_lowering_requests PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")
+
 add_executable(pfc_demo examples/pfc_demo.cpp)
 target_link_libraries(pfc_demo PRIVATE kirchhoff)
 

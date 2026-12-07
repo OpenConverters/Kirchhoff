@@ -17,6 +17,7 @@
 // per topology.
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -89,6 +90,21 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // *_REFUSAL with data {reason, fields} (ApiError.hpp).
 KH_API std::string assemble_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,
                                             const std::string& catalogueDir, const LeakageProviderJson& leakageProvider);
+
+// The same three with the analysis junction temperature [degC] every DATASHEET semiconductor is lowered at
+// (Kirchhoff::AssemblyOptions::junctionTemperature). The caller states it; there is no default: std::nullopt, and
+// every form above without this argument, state none, and a DATASHEET semiconductor is then refused with code
+// SEMICONDUCTOR_CONVERSION_REFUSAL, data.reason "JunctionTemperatureNotStated" (simulate_ngspice: the same error
+// string). Ideal (REQUIREMENTS) semiconductors never read it.
+KH_API std::string generate_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,
+                                            const std::string& catalogueDir, const LeakageProviderJson& leakageProvider,
+                                            std::optional<double> junctionTemperature);
+KH_API std::string simulate_ngspice(const std::string& tasJson, const std::string& fidelityJson,
+                                    const std::string& catalogueDir, const LeakageProviderJson& leakageProvider,
+                                    std::optional<double> junctionTemperature);
+KH_API std::string assemble_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,
+                                            const std::string& catalogueDir, const LeakageProviderJson& leakageProvider,
+                                            std::optional<double> junctionTemperature);
 
 // Run a RAW .ac deck string in-process and return the complex sweep:
 //   {success, error, frequenciesHz:[...], vectors:{"<name>":{re:[...], im:[...]}}}

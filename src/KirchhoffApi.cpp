@@ -589,9 +589,11 @@ json derived_controller_values_json(const Kirchhoff::AssemblyReport& report) {
     return list;
 }
 
-Kirchhoff::AssemblyOptions assembly_options(const std::string& catalogueDir, const LeakageProviderJson& provider) {
+Kirchhoff::AssemblyOptions assembly_options(const std::string& catalogueDir, const LeakageProviderJson& provider,
+                                            std::optional<double> junctionTemperature) {
     Kirchhoff::AssemblyOptions o;
     o.catalogueDir = catalogueDir;
+    o.junctionTemperature = junctionTemperature;
     if (provider)
         o.leakageProvider = [provider](const json& record, double f) { return provider(record.dump(), f); };
     return o;
@@ -600,18 +602,31 @@ Kirchhoff::AssemblyOptions assembly_options(const std::string& catalogueDir, con
 
 std::string generate_ngspice_circuit(const std::string& tas, const std::string& fidelity,
                                      const std::string& catalogueDir, const LeakageProviderJson& leakageProvider) {
+    return generate_ngspice_circuit(tas, fidelity, catalogueDir, leakageProvider, std::nullopt);
+}
+
+std::string generate_ngspice_circuit(const std::string& tas, const std::string& fidelity,
+                                     const std::string& catalogueDir, const LeakageProviderJson& leakageProvider,
+                                     std::optional<double> junctionTemperature) {
     return guarded([&] {
         return Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
-                                         assembly_options(catalogueDir, leakageProvider));
+                                         assembly_options(catalogueDir, leakageProvider, junctionTemperature));
     });
 }
 
 std::string assemble_ngspice_circuit(const std::string& tas, const std::string& fidelity,
                                      const std::string& catalogueDir, const LeakageProviderJson& leakageProvider) {
+    return assemble_ngspice_circuit(tas, fidelity, catalogueDir, leakageProvider, std::nullopt);
+}
+
+std::string assemble_ngspice_circuit(const std::string& tas, const std::string& fidelity,
+                                     const std::string& catalogueDir, const LeakageProviderJson& leakageProvider,
+                                     std::optional<double> junctionTemperature) {
     return guarded([&] {
         Kirchhoff::AssemblyReport report;
         std::string deck = Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
-                                                     assembly_options(catalogueDir, leakageProvider), report);
+                                                     assembly_options(catalogueDir, leakageProvider,
+                                                                      junctionTemperature), report);
         return json{{"deck", std::move(deck)}, {"bomOnlyControllers", bom_only_controllers_json(report)},
                     {"derivedControllerValues", derived_controller_values_json(report)}}.dump();
     });
@@ -633,6 +648,11 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
 
 std::string simulate_ngspice(const std::string& tas, const std::string& fidelity, const std::string& catalogueDir,
                              const LeakageProviderJson& leakageProvider) {
+    return simulate_ngspice(tas, fidelity, catalogueDir, leakageProvider, std::nullopt);
+}
+
+std::string simulate_ngspice(const std::string& tas, const std::string& fidelity, const std::string& catalogueDir,
+                             const LeakageProviderJson& leakageProvider, std::optional<double> junctionTemperature) {
     return guarded([&] {
         if (!Kirchhoff::ngspice_in_process_available())
             return json{{"success", false}, {"error", "Kirchhoff built without libngspice"}}.dump();
@@ -640,7 +660,8 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         Kirchhoff::AssemblyReport report;
         try {
             deck = Kirchhoff::tas_to_ngspice(json::parse(tas), PEAS::fidelity_from_json(json::parse(fidelity)),
-                                             assembly_options(catalogueDir, leakageProvider), report);
+                                             assembly_options(catalogueDir, leakageProvider, junctionTemperature),
+                                             report);
         } catch (const Kirchhoff::CatalogueUriException& e) {
             // Reported as data with the typed reason per URI (callers switch on `reason`, not the text).
             json fails = json::array();

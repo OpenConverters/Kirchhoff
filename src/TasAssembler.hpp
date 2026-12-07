@@ -134,6 +134,11 @@ using LeakageProvider = std::function<std::vector<double>(const nlohmann::json& 
 struct AssemblyOptions {
     std::string catalogueDir;          // empty: no catalogue URI resolution
     LeakageProvider leakageProvider;   // empty: a CMC without stated leakage throws MAS LeakageUnavailable
+    // The analysis junction temperature [degC] every DATASHEET semiconductor is lowered at (SAS curve families, body
+    // diode and forward-curve fits). Stated by the CALLER; NO default (Alf 2026-12-08): unset, SAS refuses every
+    // DATASHEET semiconductor with SasErrorReason::JunctionTemperatureNotStated. Ideal (REQUIREMENTS) semiconductors
+    // never read it. The forms without AssemblyOptions state none.
+    std::optional<double> junctionTemperature;
 };
 
 std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);

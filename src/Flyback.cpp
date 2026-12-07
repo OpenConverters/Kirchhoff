@@ -6,6 +6,7 @@
 #include "MasConverter.hpp"
 #include "CiasConverter.hpp"
 #include "CiasCircuitConverter.hpp"
+#include "LoweringRequests.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_flyback + excitations_processed/winding_current
 #include "KirchhoffConfig.hpp"
@@ -244,11 +245,17 @@ json net(const std::string& name, std::vector<json> eps) {
 
 json build_flyback_brick(const FlybackDesign& d, const PEAS::Fidelity& f) {
     // --- ideal/real atoms via the per-family to_cias generators ---
+    // The lowering requests (LoweringRequests.hpp): the design's switching frequency for the capacitors. No analysis
+    // junction temperature is stated: the brick's semiconductors are ideal seeds, which SAS lowers without one, and
+    // SAS refuses a DATASHEET fidelity here (JunctionTemperatureNotStated).
+    LoweringConditions lowering;
+    lowering.switchingFrequency = d.switchingFrequency;
+    lowering.switchingFrequencySource = "FlybackDesign.switchingFrequency";
     json mosfetDoc; mosfetDoc["semiconductor"]["mosfet"] = json::object();
-    json Q1 = atom(SAS::sas_to_cias(mosfetDoc, f), "Q1");
+    json Q1 = atom(SAS::sas_to_cias(mosfetDoc, f, sas_request(lowering)), "Q1");
 
     json diodeDoc; diodeDoc["semiconductor"]["diode"] = json::object();
-    json D1 = atom(SAS::sas_to_cias(diodeDoc, f), "D1");
+    json D1 = atom(SAS::sas_to_cias(diodeDoc, f, sas_request(lowering)), "D1");
 
     json magDoc; magDoc["magnetic"] = json::object();
     magDoc["inputs"]["designRequirements"]["magnetizingInductance"]["nominal"] = d.magnetizingInductance;
@@ -260,8 +267,10 @@ json build_flyback_brick(const FlybackDesign& d, const PEAS::Fidelity& f) {
         json j; j["inputs"]["designRequirements"]["capacitance"]["nominal"] = c;
         j["inputs"]["designRequirements"]["ratedVoltage"] = v; return j;
     };
-    json Cin  = atom(CAS::cas_to_cias(capDoc(d.inputCapacitance,  d.inputVoltage * 2), f), "Cin");
-    json Cout = atom(CAS::cas_to_cias(capDoc(d.outputCapacitance, d.outputVoltage * 2), f), "Cout");
+    json Cin  = atom(CAS::cas_to_cias(capDoc(d.inputCapacitance,  d.inputVoltage * 2), f,
+                                      cas_request(lowering, "Cin")), "Cin");
+    json Cout = atom(CAS::cas_to_cias(capDoc(d.outputCapacitance, d.outputVoltage * 2), f,
+                                      cas_request(lowering, "Cout")), "Cout");
 
     json rDoc;
     rDoc["inputs"]["designRequirements"]["deviceType"] = "resistor";
@@ -287,7 +296,8 @@ json build_flyback_brick(const FlybackDesign& d, const PEAS::Fidelity& f) {
     if (d.resonantCapacitance > 0.0) {
         const double vdsStress = d.inputVoltageMax + d.turnsRatio * d.outputVoltage;
         components.push_back(atom(CAS::cas_to_cias(capDoc(d.resonantCapacitance,
-                                                          vdsStress / cfg::v_derate_capacitor(d.config)), f),
+                                                          vdsStress / cfg::v_derate_capacitor(d.config)), f,
+                                                  cas_request(lowering, "Cres")),
                                   "Cres"));
         connections.at(1)["endpoints"].push_back(pe("Cres", "1"));   // DRAIN
         connections.at(3)["endpoints"].push_back(pe("Cres", "2"));   // 0

@@ -199,6 +199,13 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         for (const py::handle& x : py::iter(r)) v.push_back(x.cast<double>());
         return v;
     };
+    // The analysis junction temperature [degC] a DATASHEET semiconductor is lowered at (AssemblyOptions). The caller
+    // states it; None = not stated (no default temperature): SAS then refuses every DATASHEET semiconductor
+    // (SasErrorReason JunctionTemperatureNotStated). Ideal semiconductors never read it.
+    static auto py_junction_temperature = [](const py::object& t) -> std::optional<double> {
+        if (t.is_none()) return std::nullopt;
+        return t.cast<double>();
+    };
     auto py_leakage_provider = [](const py::object& f) -> Kirchhoff::LeakageProvider {
         if (f.is_none()) return {};
         return [f](const json& record, double hz) { return py_values(f(record, hz)); };
@@ -206,12 +213,13 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
 
     m.def("tas_to_ngspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
-                                const py::object& leakageProvider) {
-              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider)};
+                                const py::object& leakageProvider, const py::object& junctionTemperature) {
+              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
+                                           py_junction_temperature(junctionTemperature)};
               return Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o);
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
-          py::arg("leakage_provider") = py::none(),
+          py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
           "Assemble any TAS topology document into a runnable ngspice deck (string).\n"
           "fidelity selects the component models, e.g. {\"origin\": \"REQUIREMENTS\"} for an\n"
           "ideal-component deck (other origins: \"DATASHEET\", \"MKF_MODEL\").\n"
@@ -219,12 +227,16 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "'TAS/data/<catalogue>.ndjson?partNumber=<pn>' are resolved against it in memory (exact match on\n"
           "partNumber or reference). Raises CatalogueUriError when a URI cannot be resolved.\n"
           "leakage_provider: callable(record, frequency) -> [leakage per secondary, H, primary-referred\n"
-          "short-circuit value], used for a common-mode choke that states no leakage (scripts/pyom_leakage.py).");
+          "short-circuit value], used for a common-mode choke that states no leakage (scripts/pyom_leakage.py).\n"
+          "junction_temperature: the analysis junction temperature (degC) DATASHEET semiconductors are lowered\n"
+          "at. No default: None states none, and a DATASHEET semiconductor is then refused (SAS\n"
+          "JunctionTemperatureNotStated). Ideal semiconductors never read it.");
 
     m.def("assemble_ngspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
-                                const py::object& leakageProvider) {
-              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider)};
+                                const py::object& leakageProvider, const py::object& junctionTemperature) {
+              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
+                                           py_junction_temperature(junctionTemperature)};
               Kirchhoff::AssemblyReport report;
               std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o, report);
               json list = json::array();
@@ -237,7 +249,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                           {"derivedControllerValues", std::move(derived)}};
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
-          py::arg("leakage_provider") = py::none(),
+          py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
           "tas_to_ngspice that also reports what the assembly left out of the deck:\n"
           "{'deck': str, 'bomOnlyControllers': [{'stage', 'component', 'reason', 'missing'}]}.\n"
           "A role:control stage whose controllers cannot be lowered (no controller.behavioral, not a shunt\n"
@@ -428,12 +440,13 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
 
     m.def("tas_to_ltspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
-                                const py::object& leakageProvider) {
-              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider)};
+                                const py::object& leakageProvider, const py::object& junctionTemperature) {
+              Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
+                                           py_junction_temperature(junctionTemperature)};
               return Kirchhoff::tas_to_ltspice(tas, PEAS::fidelity_from_json(fidelity), o);
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
-          py::arg("leakage_provider") = py::none(),
+          py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
           "Same assembly rendered in the LTspice dialect (a second SPICE backend).");
 
     // --- Kelvin component sourcing (real parts from the TAS DB, via the shared selector) ---
@@ -469,16 +482,18 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
 
     m.def("simulate_ngspice",
           [unwrap](const json& tas, const json& fidelity, const std::string& catalogueDir,
-                   const py::object& leakageProvider) {
+                   const py::object& leakageProvider, const py::object& junctionTemperature) {
               Kirchhoff::api::LeakageProviderJson lp;
               if (!leakageProvider.is_none())
                   lp = [leakageProvider](const std::string& record, double hz) {
                       return py_values(leakageProvider(json::parse(record), hz));
                   };
-              return unwrap(Kirchhoff::api::simulate_ngspice(tas.dump(), fidelity.dump(), catalogueDir, lp));
+              return unwrap(Kirchhoff::api::simulate_ngspice(tas.dump(), fidelity.dump(), catalogueDir, lp,
+                                                             py_junction_temperature(junctionTemperature)));
           },
           py::arg("tas"), py::arg("fidelity") = json{{"origin", "REQUIREMENTS"}},
           py::arg("catalogue_dir") = std::string(), py::arg("leakage_provider") = py::none(),
+          py::arg("junction_temperature") = py::none(),
           "Assemble and run a TAS through the IN-PROCESS libngspice, returning the parsed\n"
           "transient result rather than raw console text. catalogue_dir resolves catalogue URIs in\n"
           "memory (see tas_to_ngspice); an unresolved URI returns success False with\n"

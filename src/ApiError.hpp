@@ -69,13 +69,19 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting)
-#define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported)
+#define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported) X(EsrMissing) X(InvalidValue) \
+    X(EsrFrequencyOutsideCurve) X(InvalidRequest)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
-    X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported)
+    X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \
+    X(CossCurveStartsAbove1V) X(CossCurveInvalid) X(BodyDiodeCurveMissing) X(BodyDiodeCurveInvalid) X(DiodeCurveMissing) \
+    X(DiodeCurveInvalid) X(DiodeFitNotPhysical) X(CurveFamilyTemperatureNotStated) X(CurveFamilyMembersAmbiguous) \
+    X(CurveFamilyTemperatureOutsideRange) X(CurveFamilyMembersDoNotOverlap) X(FitRangeNotCovered) \
+    X(PiecewiseLinearDiodeNotAvailable) X(InvalidRequest) X(JunctionTemperatureNotStated)
 #define KH_RAS_REASONS(X) X(MissingField) X(SeedNotRealizable) X(NotRisingCharacteristic) X(AmbientRequired) \
     X(UnsupportedTechnology) X(PerElementElectricalNotLowerable) X(OriginNotSupported)
 #define KH_MAS_REASONS(X) X(MissingField) X(WindingMismatch) X(AmbiguousConfiguration) X(LeakageUnavailable) \
-    X(LeakageInvalid) X(MultiLineLeakageUnmapped) X(DcResistanceCountMismatch)
+    X(LeakageInvalid) X(MultiLineLeakageUnmapped) X(DcResistanceCountMismatch) X(DcResistanceMissing) X(LeakageMissing) \
+    X(DmImpedanceCurveInvalid) X(DmImpedanceNotInductive)
 #define KH_CIAS_REASONS(X) X(MissingField) X(InvalidValue) X(UnknownPin) X(UnknownDiscriminator) X(UnknownNature) \
     X(UnsupportedDevice) X(UnresolvedReference) X(NetAtTwoPorts) X(UnsupportedSimulator) X(BreakpointsNotMonotonic)
 #define KH_CATALOGUE_REASONS(X) X(Malformed) X(UnknownCatalogue) X(NotFound) X(Ambiguous)

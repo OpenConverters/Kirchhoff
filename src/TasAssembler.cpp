@@ -7,6 +7,7 @@
 #include "MasConverter.hpp"
 #include "CiasConverter.hpp"
 #include "CiasCircuitConverter.hpp"
+#include "LoweringRequests.hpp"
 #include "KirchhoffConfig.hpp"
 #include "CatalogueResolver.hpp"
 #include "DimensionJson.hpp"   // PEAS::resolve_dimensional_values — canonical {nominal,min,max} resolver
@@ -183,6 +184,7 @@ struct LeafContext {
     std::optional<size_t> wiredSecondaries;     // magnetics: highest secondary{i} with a wired pin (0: none)
     std::optional<double> ambientTemperature;   // operatingPoints[0].ambientTemperature, degC (thermistors)
     MAS::LeakageOf leakageOf;                   // CMC leakage from the caller's provider (empty: none given)
+    LoweringConditions lowering;                // what SAS / CAS requests state (LoweringRequests.hpp)
     CTAS::CtasContext ctas;                     // controllers: R_T / C_T found on the oscillator programming pin
 };
 
@@ -198,8 +200,8 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
     if (data.contains("varistor"))      return RAS::ras_to_cias(data, f, "varistor");
     if (data.contains("thermistor"))    return RAS::ras_to_cias(data, f, "thermistor", ctx.ambientTemperature);
     if (data.contains("protection"))    return protection_to_leaf(data, f, ctx.ref);
-    if (data.contains("capacitor"))     return CAS::cas_to_cias(data, f);
-    if (data.contains("semiconductor")) return SAS::sas_to_cias(data, f);
+    if (data.contains("capacitor"))     return CAS::cas_to_cias(data, f, cas_request(ctx.lowering, ctx.ref));
+    if (data.contains("semiconductor")) return SAS::sas_to_cias(data, f, sas_request(ctx.lowering));
     if (data.contains("magnetic"))      return MAS::mas_to_cias(data, f, "transformer", ctx.wiredSecondaries, ctx.leakageOf);
     if (data.contains("analog"))        return AAS::aas_to_cias(data, f);    // AAS analog block
     if (data.contains("controller")) {                                  // CTAS controller
@@ -587,9 +589,11 @@ const char* to_string(BomOnlyReason reason) {
     throw std::logic_error("to_string(BomOnlyReason): unknown enumerator");
 }
 
+// junctionTemperature: the caller's analysis junction temperature (AssemblyOptions); unset = not stated, and SAS
+// refuses every DATASHEET semiconductor then (no default).
 static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fidelity,
-                                CIAS::SpiceDialect dialect, const LeakageProvider& leakageProvider = {},
-                                AssemblyReport* report = nullptr) {
+                                CIAS::SpiceDialect dialect, std::optional<double> junctionTemperature,
+                                const LeakageProvider& leakageProvider = {}, AssemblyReport* report = nullptr) {
     // Every controller left out of the deck is recorded (ABT #2705 round 4: skip, but report it).
     // "stage.ref" of every controller left out of the deck (named by NoReferencePeriod when nothing else clocks it).
     std::vector<std::string> leftOutControllers;
@@ -672,9 +676,11 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             ambient = PEAS::resolve_dimensional_values(in.at("operatingPoints").at(0).at("ambientTemperature"));
     }
 
-    // The frequency a leakage provider evaluates at (see LeakageProvider): the stated design-wide switching
-    // frequency, else the pwm stimuli's common frequency. Looked up only when a choke needs the provider.
-    auto leakage_frequency = [&]() -> double {
+    // The converter's switching frequency: the stated design-wide switching frequency, else the pwm stimuli's
+    // common frequency; unset when neither states one. The frequency a leakage provider evaluates at (see
+    // LeakageProvider) and the one every CAS lowering request states (LoweringRequests.hpp). Looked up only when a
+    // lowering needs it.
+    auto deck_switching_frequency = [&]() -> std::optional<double> {
         const json& in = tasDoc.at("inputs");
         if (in.contains("designRequirements") && in.at("designRequirements").contains("switchingFrequency"))
             return PEAS::resolve_dimensional_values(in.at("designRequirements").at("switchingFrequency"));
@@ -683,6 +689,21 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm")
                 fs.insert(st.at("waveform").at("frequency").get<double>());
         if (fs.size() == 1) return *fs.begin();
+        return std::nullopt;
+    };
+    // The analysis junction temperature is the caller's (AssemblyOptions::junctionTemperature, Alf 2026-12-08).
+    auto lowering_conditions = [&]() -> LoweringConditions {
+        LoweringConditions c;
+        c.junctionTemperature = junctionTemperature;
+        c.switchingFrequency = deck_switching_frequency();
+        return c;
+    };
+    auto leakage_frequency = [&]() -> double {
+        if (const auto f = deck_switching_frequency()) return *f;
+        std::set<double> fs;
+        for (const auto& st : sim.value("stimulus", json::array()))
+            if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm")
+                fs.insert(st.at("waveform").at("frequency").get<double>());
         throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.switchingFrequency"},
                              "TasAssembler: a common-mode choke's leakage comes from the leakage provider at the "
                              "switching frequency, and the document states none (no designRequirements."
@@ -717,12 +738,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         if (stage.contains("circuit") && stage.at("circuit").is_object() && stage.at("circuit").contains("components"))
             for (const auto& comp : stage.at("circuit").at("components"))
                 deckData[{stage.at("name").get<std::string>(), comp.at("name").get<std::string>()}] = &comp.at("data");
-    // The value of a two-terminal passive, through its own family converter at its own fidelity.
+    // The value of a two-terminal passive at its own fidelity: a resistor through its own family converter; a
+    // capacitor's capacitance read without lowering it (capacitor_capacitance: no frequency, no ESR; Alf 2026-12-08).
     auto passive_value = [&](const std::string& ref, const json& d, const char* family) -> std::optional<double> {
         const PEAS::Fidelity pf = infer_fidelity(ref, d, fidelity);
         if (std::string(family) == "resistor")
             return passive_atom_value(RAS::ras_to_cias(d, pf), "resistor", "resistance");
-        return passive_atom_value(CAS::cas_to_cias(d, pf), "capacitor", "capacitance");
+        return capacitor_capacitance(d, pf, ref);
     };
 
     for (const auto& stage : stages) {
@@ -892,6 +914,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             ctx.ref = cname;
             ctx.ambientTemperature = ambient;
             ctx.leakageOf = leakageOf;
+            ctx.lowering = lowering_conditions();
             // Oscillator programming (CTAS electrical.oscillator): the resistor / capacitor on the part's
             // programmingPin are the circuit's R_T / C_T, each valued by its own family converter. Read only for a
             // controller with a behavioral law: one without is BOM-only or refused by CTAS, and no clock is built.
@@ -945,8 +968,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                          passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance"), "R_T");
                                 derived->timingResistor = CircuitComponentValue{sname, cp.first, *ctx.ctas.timingResistance};
                             } else if (nd.is_object() && nd.contains("capacitor")) {
-                                set_once(ctx.ctas.timingCapacitance,
-                                         passive_atom_value(CAS::cas_to_cias(nd, nf), "capacitor", "capacitance"), "C_T");
+                                // Only its capacitance is read: not lowered, no frequency, no ESR (Alf 2026-12-08).
+                                set_once(ctx.ctas.timingCapacitance, capacitor_capacitance(nd, nf, cp.first), "C_T");
                                 derived->timingCapacitor = CircuitComponentValue{sname, cp.first, *ctx.ctas.timingCapacitance};
                             }
                         }
@@ -1736,49 +1759,53 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
-    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ngspice);
+    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ngspice, std::nullopt);
 }
 
 // The catalogue URIs are resolved in memory, for this call only (ABT #2705): the resolved document is a
 // local here and is neither written nor returned.
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
     if (catalogueDir.empty()) return tas_to_ngspice(tasDoc, fidelity);
-    return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ngspice);
+    return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ngspice,
+                        std::nullopt);
 }
 
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
     if (catalogueDir.empty()) return tas_to_ltspice(tasDoc, fidelity);
-    return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ltspice);
+    return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ltspice,
+                        std::nullopt);
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.leakageProvider);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.junctionTemperature, options.leakageProvider);
 }
 
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.leakageProvider);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.junctionTemperature, options.leakageProvider);
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,
                            AssemblyReport& report) {
     report = AssemblyReport{};
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.leakageProvider, &report);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.junctionTemperature, options.leakageProvider,
+                        &report);
 }
 
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,
                            AssemblyReport& report) {
     report = AssemblyReport{};
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.leakageProvider, &report);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.junctionTemperature, options.leakageProvider,
+                        &report);
 }
 
 // Second backend: the SAME assembled circuit rendered in the LTspice dialect. Proves the CIAS→backend
 // boundary is simulator-agnostic, not ngspice-shaped (see tests/test_ltspice_backend.cpp).
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
-    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ltspice);
+    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ltspice, std::nullopt);
 }
 
 } // namespace Kirchhoff

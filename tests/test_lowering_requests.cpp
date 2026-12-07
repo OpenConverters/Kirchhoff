@@ -1,0 +1,267 @@
+// The PSMA wp0a2 lowering requests at Kirchhoff's call sites (src/LoweringRequests.hpp; Alf 2026-12-08).
+//
+//   [cas] a bound capacitor's ESR is read at the converter's own switching frequency (TAS designRequirements.
+//         switchingFrequency, else the pwm stimulus'); stated nowhere -> AssemblerError MissingField.
+//   [sas] a bound semiconductor is lowered at the analysis junction temperature the CALLER states
+//         (AssemblyOptions::junctionTemperature, no default); none stated -> SAS refuses it,
+//         SasErrorReason::JunctionTemperatureNotStated, never lowered at an assumed temperature. Kirchhoff asks for
+//         SPICE diode cards.
+//   [ideal] an ideal (REQUIREMENTS) deck states no temperature and lowers (replaces the 27 vs 150 degC inertness
+//         check: no placeholder temperature is stated any more).
+//   [capacitance] a capacitor whose capacitance alone is read (C_T, passive_value) is not lowered: no frequency,
+//         no ESR.
+//
+// Real parts: Panasonic EEHZA1H220P (22 uF polymer hybrid, esrPoints 100 Hz..), Vishay 1N5404 (Vf(I) curve; MUR460 is Ambiguous in the catalogue: Vishay and Taiwan Semiconductor), read
+// from KH_TAS_CATALOGUE_DIR. A missing catalogue directory FAILS these tests; it never skips them.
+
+#include "Buck.hpp"
+#include "Flyback.hpp"
+#include "Llc.hpp"
+#include "CatalogueResolver.hpp"
+#include "LoweringRequests.hpp"
+#include "TasAssembler.hpp"
+#include "CasConverter.hpp"
+#include "SasConverter.hpp"
+#include "Fidelity.hpp"
+
+#include <nlohmann/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+
+#include <cmath>
+#include <optional>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <sys/stat.h>
+
+using nlohmann::json;
+using Catch::Approx;
+
+#ifndef KH_TAS_CATALOGUE_DIR
+#define KH_TAS_CATALOGUE_DIR ""
+#endif
+
+namespace {
+
+std::string catalogue_dir() {
+    const std::string d = KH_TAS_CATALOGUE_DIR;
+    INFO("KH_TAS_CATALOGUE_DIR='" << d << "' (configure with -DKH_TAS_CATALOGUE_DIR=<TAS/data>)");
+    REQUIRE(!d.empty());
+    struct stat st{};
+    REQUIRE(::stat(d.c_str(), &st) == 0);
+    REQUIRE(S_ISDIR(st.st_mode));
+    return d;
+}
+
+// The catalogue record behind TAS/data/<catalogue>.ndjson?partNumber=<pn>, through Kirchhoff's resolver.
+json record(const std::string& catalogue, const std::string& pn) {
+    json c = json::array({json{{"name", "X"}, {"data", "TAS/data/" + catalogue + ".ndjson?partNumber=" + pn}}});
+    json stage;
+    stage["name"] = "s";
+    stage["circuit"] = json{{"name", "b"}, {"ports", json::array()}, {"components", c}, {"connections", json::array()}};
+    json doc;
+    doc["topology"]["stages"] = json::array({stage});
+    const json d = Kirchhoff::resolve_catalogue_uris(doc, catalogue_dir());
+    return d.at("topology").at("stages").at(0).at("circuit").at("components").at(0).at("data");
+}
+
+json buck_spec(double fsw) {
+    json s;
+    s["designRequirements"]["inputVoltage"] = {{"minimum", 20.0}, {"nominal", 24.0}, {"maximum", 28.0}};
+    s["designRequirements"]["switchingFrequency"]["nominal"] = fsw;
+    s["designRequirements"]["outputs"] = json::array({{{"name", "out"}, {"voltage", {{"nominal", 12.0}}}}});
+    s["operatingPoints"] = json::array({{{"name", "op"}, {"inputVoltage", 24.0}, {"ambientTemperature", 25.0},
+                                         {"outputs", json::array({{{"name", "out"}, {"power", 24.0}}})}}});
+    return s;
+}
+
+// The data slot of component `ref` in a TAS document.
+json& component_data(json& tas, const std::string& ref) {
+    for (auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").is_object())
+            for (auto& c : st.at("circuit").at("components"))
+                if (c.at("name") == ref) return c.at("data");
+    FAIL("no component " << ref);
+    throw std::logic_error("unreachable");
+}
+
+// The value of the resistor card `name` in a deck ("<name> <n1> <n2> <value>").
+std::optional<double> resistor_value(const std::string& deck, const std::string& name) {
+    std::istringstream in(deck);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::istringstream l(line);
+        std::string n, a, b, v;
+        if (!(l >> n >> a >> b >> v)) continue;
+        if (n == name) return std::stod(v);
+    }
+    return std::nullopt;
+}
+
+const PEAS::Fidelity kRequirements(PEAS::Fidelity::Origin::REQUIREMENTS);
+const PEAS::Fidelity kDatasheet(PEAS::Fidelity::Origin::DATASHEET);
+
+}  // namespace
+
+TEST_CASE("A bound capacitor's ESR is read at the converter's switching frequency (EEHZA1H220P)",
+          "[lowering-request][cas]") {
+    const json cap = record("capacitors", "EEHZA1H220P");
+    // What CAS reads off the part's esrPoints at 250 kHz, and that it is not what it reads at 100 kHz: a deck at
+    // any other frequency would carry another ESR.
+    const CAS::CasLowering at250 = CAS::cas_lower(cap, kDatasheet, CAS::CasLoweringRequest::at_switching_frequency(250e3));
+    const CAS::CasLowering at100 = CAS::cas_lower(cap, kDatasheet, CAS::CasLoweringRequest::at_switching_frequency(100e3));
+    REQUIRE(at250.esrSource == CAS::EsrSource::ESR_POINTS);
+    REQUIRE(at250.esr.has_value());
+    REQUIRE(at100.esr.has_value());
+    CHECK(std::abs(*at250.esr / *at100.esr - 1.0) > 0.1);
+
+    const Kirchhoff::BuckDesign d = Kirchhoff::design_buck(buck_spec(250e3));
+    json tas = Kirchhoff::build_buck_tas(d);
+    component_data(tas, "Cout") = cap;
+
+    // designRequirements.switchingFrequency (250 kHz) is the frequency.
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, kRequirements);
+    INFO(deck);
+    const auto esr = resistor_value(deck, "RCout_Resr");
+    REQUIRE(esr.has_value());
+    CHECK(*esr == Approx(*at250.esr).epsilon(1e-6));
+
+    // Without it, the pwm stimulus' frequency (the buck drives its switch at 250 kHz).
+    json noDr = tas;
+    noDr.at("inputs").at("designRequirements").erase("switchingFrequency");
+    const std::string deck2 = Kirchhoff::tas_to_ngspice(noDr, kRequirements);
+    const auto esr2 = resistor_value(deck2, "RCout_Resr");
+    REQUIRE(esr2.has_value());
+    CHECK(*esr2 == Approx(*at250.esr).epsilon(1e-6));
+}
+
+TEST_CASE("A capacitor lowering with no switching frequency stated anywhere is refused, MissingField",
+          "[lowering-request][cas]") {
+    const Kirchhoff::BuckDesign d = Kirchhoff::design_buck(buck_spec(250e3));
+    json tas = Kirchhoff::build_buck_tas(d);
+    tas.at("inputs").at("designRequirements").erase("switchingFrequency");
+    tas.at("simulation").erase("stimulus");
+    try {
+        Kirchhoff::tas_to_ngspice(tas, kRequirements);
+        FAIL("no throw");
+    } catch (const Kirchhoff::AssemblerError& e) {
+        CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+        REQUIRE(e.fields().size() == 1);
+        CHECK(e.fields()[0] == "inputs.designRequirements.switchingFrequency");
+    }
+}
+
+TEST_CASE("A bound semiconductor is refused when the caller states no junction temperature (1N5404)",
+          "[lowering-request][sas]") {
+    const json diode = record("diodes", "1N5404");
+    // The part lowers once a junction temperature is stated: the refusal below is the missing temperature, not
+    // the part.
+    const SAS::SasLowering low = SAS::sas_lower(diode, kDatasheet, SAS::SasLoweringRequest::spice_diode_card(25.0));
+    REQUIRE(low.leaf.at("components").size() >= 1);
+
+    const Kirchhoff::BuckDesign d = Kirchhoff::design_buck(buck_spec(250e3));
+    json tas = Kirchhoff::build_buck_tas(d);
+    component_data(tas, "D1") = diode;
+    auto refused = [&](auto&& assemble) {
+        try {
+            assemble();
+            FAIL("no throw");
+        } catch (const SAS::SasConversionError& e) {
+            CHECK(e.reason() == SAS::SasErrorReason::JunctionTemperatureNotStated);
+            CHECK(e.fields() == std::vector<std::string>{"junctionTemperature"});
+        }
+    };
+    // The forms without AssemblyOptions state none, and AssemblyOptions states none unless the caller sets it.
+    refused([&] { Kirchhoff::tas_to_ngspice(tas, kRequirements); });
+    refused([&] { Kirchhoff::tas_to_ngspice(tas, kRequirements, Kirchhoff::AssemblyOptions{}); });
+    // Stated by the caller: the part is lowered from its datasheet at that temperature.
+    Kirchhoff::AssemblyOptions at25;
+    at25.junctionTemperature = 25.0;
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, kRequirements, at25);
+    CHECK(deck.find("D1") != std::string::npos);
+    // The same part forced ideal is lowered with no temperature (SAS does not read it).
+    PEAS::Fidelity forcedIdeal = kRequirements;
+    forcedIdeal.componentOrigins["D1"] = PEAS::Fidelity::Origin::REQUIREMENTS;
+    CHECK_NOTHROW(Kirchhoff::tas_to_ngspice(tas, forcedIdeal));
+
+    // The flyback brick states no junction temperature: DATASHEET is refused by SAS, REQUIREMENTS lowers.
+    const Kirchhoff::FlybackDesign fd = Kirchhoff::design_flyback(buck_spec(100e3));
+    try {
+        Kirchhoff::build_flyback_brick(fd, kDatasheet);
+        FAIL("no throw");
+    } catch (const SAS::SasConversionError& e) {
+        CHECK(e.reason() == SAS::SasErrorReason::JunctionTemperatureNotStated);
+    }
+    CHECK_NOTHROW(Kirchhoff::build_flyback_brick(fd, kRequirements));
+}
+
+TEST_CASE("An ideal lowering with no junction temperature stated works", "[lowering-request][sas][ideal]") {
+    // Every ideal converter deck below states no temperature (AssemblyOptions left unset): it assembles, and every
+    // semiconductor seed of it lowers with a request stating none.
+    std::vector<json> seeds;
+    std::vector<json> decks;
+    auto collect = [&](const json& tas) {
+        decks.push_back(tas);
+        for (const auto& st : tas.at("topology").at("stages"))
+            if (st.contains("circuit") && st.at("circuit").is_object())
+                for (const auto& c : st.at("circuit").at("components"))
+                    if (c.at("data").is_object() && c.at("data").contains("semiconductor")) seeds.push_back(c.at("data"));
+    };
+    collect(Kirchhoff::build_buck_tas(Kirchhoff::design_buck(buck_spec(250e3))));
+    json sync = buck_spec(250e3);
+    sync["config"]["rectifier"] = "synchronous";
+    collect(Kirchhoff::build_buck_tas(Kirchhoff::design_buck(sync)));
+    json llc = buck_spec(100e3);
+    llc["designRequirements"]["inputVoltage"] = {{"minimum", 360.0}, {"nominal", 400.0}, {"maximum", 440.0}};
+    llc["operatingPoints"][0]["inputVoltage"] = 400.0;
+    collect(Kirchhoff::build_llc_tas(Kirchhoff::design_llc(llc)));
+    REQUIRE(seeds.size() >= 6);
+    const Kirchhoff::LoweringConditions none;
+    CHECK_FALSE(Kirchhoff::sas_request(none).junctionTemperature().has_value());
+    CHECK(Kirchhoff::sas_request(none).diodeModel() == SAS::DiodeModel::SPICE_DIODE_CARD);
+    for (const auto& s : seeds) {
+        INFO(s.dump());
+        CHECK_NOTHROW(SAS::sas_to_cias(s, kRequirements, Kirchhoff::sas_request(none)));
+    }
+    for (const auto& t : decks) CHECK_NOTHROW(Kirchhoff::tas_to_ngspice(t, kRequirements));
+    // A stated temperature is passed on as stated.
+    Kirchhoff::LoweringConditions stated;
+    stated.junctionTemperature = 100.0;
+    CHECK(Kirchhoff::sas_request(stated).junctionTemperature() == 100.0);
+}
+
+TEST_CASE("A capacitor whose capacitance alone is read is not lowered: a DATASHEET part without ESR still yields it",
+          "[lowering-request][capacitance]") {
+    // EEHZA1H220P with every ESR source removed (TEST INPUT derived from the real record): CAS cannot lower it at
+    // DATASHEET (EsrMissing), and its capacitance is still read, at no frequency.
+    json cap = record("capacitors", "EEHZA1H220P");
+    json& el = cap.at("capacitor").at("manufacturerInfo").at("datasheetInfo").at("electrical");
+    for (const char* k : {"esrPoints", "dissipationFactor", "dissipationFactorFrequency", "esr"}) el.erase(k);
+    try {
+        CAS::cas_lower(cap, kDatasheet, CAS::CasLoweringRequest::at_switching_frequency(100e3));
+        FAIL("no throw");
+    } catch (const CAS::CasConversionError& e) {
+        CHECK(e.reason() == CAS::CasErrorReason::EsrMissing);
+    }
+    const double expected = PEAS::resolve_dimensional_values(el.at("capacitance"));
+    CHECK(expected == Approx(22e-6).epsilon(1e-9));
+    CHECK(Kirchhoff::capacitor_capacitance(cap, kDatasheet, "CT") == expected);
+
+    // A seed: inputs.designRequirements.capacitance, through the resolver ({min, max} -> the mid-point).
+    json seed;
+    seed["capacitor"] = json::object();
+    seed["inputs"]["designRequirements"]["capacitance"] = {{"minimum", 0.9e-9}, {"maximum", 1.1e-9}};
+    CHECK(Kirchhoff::capacitor_capacitance(seed, kRequirements, "CT") == Approx(1e-9).epsilon(1e-12));
+
+    // Nothing stated: MissingField naming the field, never a default.
+    json bare = cap;
+    bare.at("capacitor").at("manufacturerInfo").at("datasheetInfo").at("electrical").erase("capacitance");
+    try {
+        Kirchhoff::capacitor_capacitance(bare, kDatasheet, "CT");
+        FAIL("no throw");
+    } catch (const Kirchhoff::AssemblerError& e) {
+        CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"capacitor.manufacturerInfo.datasheetInfo.electrical.capacitance"});
+    }
+}
