@@ -431,3 +431,98 @@ TEST_CASE("a chunked transient is the straight run, keeps every vector, and stop
     CHECK(after.success);
     CHECK(after.time.back() == Catch::Approx(straight.time.back()).epsilon(1e-9));
 }
+
+#if defined(ENABLE_NGSPICE) && !defined(__EMSCRIPTEN__)
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace {
+// Two RC decks that differ only in R (settle at different rates), so a run that picked up the other thread's
+// circuit or samples cannot pass for its own.
+std::string rc_deck_r(const char* r) {
+    return std::string("Vsrc in 0 PULSE(0 10 0 1n 1n 1 2)\nR1 in out ") + r + "\nC1 out 0 1u\n.options reltol=1e-4\n.tran 1u 4m 0\n.end\n";
+}
+std::string rc_console_deck_r(const char* r) {
+    return std::string("rc\nV1 in 0 PULSE(0 10 0 1n 1n 1 2)\nR1 in out ") + r + "\nC1 out 0 1u\n.tran 1u 4m\n.control\nrun\n"
+           "meas tran vend FIND v(out) AT=1m\n.endc\n.end\n";
+}
+std::string vend_line(const std::string& console) {
+    std::istringstream in(console);
+    for (std::string l; std::getline(in, l);)
+        if (l.find("vend") != std::string::npos && l.find('=') != std::string::npos) return l;
+    return "";
+}
+} // namespace
+
+// ABT #3015: libngspice holds one interpreter per process and the runner one run state, so runs from two threads
+// (in Python: a PyOpenMagnetics thread with the GIL released and a PyKirchhoff thread) must queue on the runner's
+// run lock. Each thread's results must equal the same deck run alone, bit for bit.
+TEST_CASE("in-process runs from two threads equal the same runs made one at a time", "[ngspice][runner][threads]") {
+    const std::string deckA = rc_deck_r("1k"), deckB = rc_deck_r("330");
+    const std::string consA = rc_console_deck_r("1k"), consB = rc_console_deck_r("330");
+    const Kirchhoff::NgspiceRunResult refA = Kirchhoff::run_ngspice_in_process(deckA, 60.0);
+    const Kirchhoff::NgspiceRunResult refB = Kirchhoff::run_ngspice_in_process(deckB, 60.0);
+    const std::string vendA = vend_line(Kirchhoff::run_ngspice_console(consA, 60.0));
+    const std::string vendB = vend_line(Kirchhoff::run_ngspice_console(consB, 60.0));
+    REQUIRE(refA.success);
+    REQUIRE(refB.success);
+    REQUIRE_FALSE(vendA.empty());
+    REQUIRE_FALSE(vendB.empty());
+    REQUIRE(vendA != vendB);
+    REQUIRE(refA.vectors != refB.vectors);
+
+    constexpr int kRounds = 6;
+    std::vector<Kirchhoff::NgspiceRunResult> gotA(kRounds), gotB(kRounds);
+    std::vector<std::string> vendGotA(kRounds), vendGotB(kRounds);
+    std::vector<std::string> errors;
+    std::mutex errMtx;
+    auto worker = [&](const std::string& deck, const std::string& cons, std::vector<Kirchhoff::NgspiceRunResult>& got,
+                      std::vector<std::string>& vends) {
+        try {
+            for (int i = 0; i < kRounds; ++i) {
+                got[i] = Kirchhoff::run_ngspice_in_process(deck, 60.0);
+                vends[i] = vend_line(Kirchhoff::run_ngspice_console(cons, 60.0));
+            }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(errMtx);
+            errors.emplace_back(e.what());
+        }
+    };
+    std::thread ta(worker, std::cref(deckA), std::cref(consA), std::ref(gotA), std::ref(vendGotA));
+    std::thread tb(worker, std::cref(deckB), std::cref(consB), std::ref(gotB), std::ref(vendGotB));
+    ta.join();
+    tb.join();
+    INFO((errors.empty() ? std::string() : errors.front()));
+    REQUIRE(errors.empty());
+    for (int i = 0; i < kRounds; ++i) {
+        INFO("round " << i);
+        CHECK(gotA[i].success);
+        CHECK(gotB[i].success);
+        CHECK(gotA[i].time == refA.time);
+        CHECK(gotB[i].time == refB.time);
+        CHECK(gotA[i].vectors == refA.vectors);
+        CHECK(gotB[i].vectors == refB.vectors);
+        CHECK(vendGotA[i] == vendA);
+        CHECK(vendGotB[i] == vendB);
+    }
+}
+
+// A run started from inside a run on the same thread cannot queue behind itself: it is refused with a typed error.
+TEST_CASE("a run started from inside a run is refused, not deadlocked", "[ngspice][runner][threads]") {
+    bool threw = false;
+    const Kirchhoff::NgspiceRunResult outer = Kirchhoff::run_ngspice_in_process_chunked(
+        rc_deck_r("1k"), 1e-3, 1e-6, [&](Kirchhoff::NgspiceRunResult&) {
+            try {
+                Kirchhoff::run_ngspice_in_process(rc_deck_r("330"), 60.0);
+            } catch (const std::logic_error&) {
+                threw = true;
+            }
+            return false;
+        }, 60.0);
+    CHECK(threw);
+    CHECK(outer.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    CHECK(Kirchhoff::run_ngspice_in_process(rc_deck_r("330"), 60.0).success);   // the lock was released
+}
+#endif

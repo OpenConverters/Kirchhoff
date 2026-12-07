@@ -19,6 +19,16 @@
 #include <optional>
 #include <stdexcept>
 
+// KH_RUNNER_API marks the runner's public surface. The runner objects are compiled with hidden visibility;
+// libKirchhoffApi exports exactly these names so the PyKirchhoff extension (and anything else in the process)
+// uses ITS runner: one set of libngspice callbacks, one initialisation state and one run lock per process
+// (ABT #3015). In a static link (tests, libkirchhoff.a) the attribute changes nothing.
+#if defined(_WIN32)
+  #define KH_RUNNER_API
+#else
+  #define KH_RUNNER_API __attribute__((visibility("default")))
+#endif
+
 namespace Kirchhoff {
 
 // The matrix solver every Kirchhoff ngspice deck selects on its `.options` card (Alf 2026-12-05, "KLU"). ngspice's
@@ -46,11 +56,11 @@ enum class NgspiceRunStatus : int {
     NO_DATA = 7,             // the run reported no error but produced no samples (in-process runs only)
 };
 
-const char* to_string(NgspiceRunStatus status);
+KH_RUNNER_API const char* to_string(NgspiceRunStatus status);
 
 // A run that did not complete, thrown by run_ngspice_console. status() says why; console() is everything ngspice
 // printed, so a caller can still show the .meas lines it reached. Never thrown with COMPLETED.
-class NgspiceRunError : public std::runtime_error {
+class KH_RUNNER_API NgspiceRunError : public std::runtime_error {
 public:
     NgspiceRunError(NgspiceRunStatus status, const std::string& message, std::string console);
     NgspiceRunStatus status() const noexcept { return status_; }
@@ -61,7 +71,7 @@ private:
     std::string console_;
 };
 
-struct NgspiceRunResult {
+struct KH_RUNNER_API NgspiceRunResult {
     bool success = false;                                     // status == COMPLETED
     NgspiceRunStatus status = NgspiceRunStatus::NO_DATA;
     std::string error;                                        // for people: what ngspice said (empty on success)
@@ -85,13 +95,13 @@ struct NgspiceRunResult {
 };
 
 // True iff Kirchhoff was built with libngspice (ENABLE_NGSPICE). When false, run_in_process throws.
-bool ngspice_in_process_available();
+KH_RUNNER_API bool ngspice_in_process_available();
 
 // Run an ngspice deck string in-process. Any trailing `.control … .endc` block is stripped (this runner
 // issues `run` itself and reads the vectors back through the shared-library data callback), so the deck
 // only needs the circuit + `.options`/`.ic`/`.tran` analysis + `.end`. `timeoutSeconds` bounds the wait
 // for the background simulation thread. Throws std::runtime_error if libngspice is unavailable.
-NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutSeconds = 300.0);
+KH_RUNNER_API NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutSeconds = 300.0);
 
 // Run a transient deck in-process in chunks of `chunkSeconds` of simulated time (ABT #2731): ngspice's own
 // breakpoints pause the ONE transient (`stop when time > t`, then `resume`), so the result is the same run, not a
@@ -101,7 +111,7 @@ NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutS
 // `timeoutSeconds` is checked between chunks (TIMED_OUT). Works without a background thread (the WASM build).
 // The pauses sit at breakOffset + k * chunkSeconds (k = 1, 2, ...): pass the offset that keeps them clear of gate
 // edges, as the assembler does for the stop time.
-NgspiceRunResult run_ngspice_in_process_chunked(const std::string& deck, double chunkSeconds, double breakOffset,
+KH_RUNNER_API NgspiceRunResult run_ngspice_in_process_chunked(const std::string& deck, double chunkSeconds, double breakOffset,
                                                 const std::function<bool(NgspiceRunResult&)>& keepRunning,
                                                 double timeoutSeconds = 300.0);
 
@@ -117,11 +127,11 @@ struct NgspiceConsoleRun {
 // that stops short is reported through `status`, not thrown: a .meas over a window the run never reached still
 // prints a number (ngspice prints "vout = 0" after "Timestep too small"), so read the console only when status is
 // COMPLETED. Throws if libngspice is unavailable or the deck does not load.
-NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeoutSeconds = 600.0);
+KH_RUNNER_API NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeoutSeconds = 600.0);
 
 // The same run, returning only the console text — for callers that parse `.meas` results (e.g.
 // Kirchhoff/scripts/regulate.py). Throws NgspiceRunError when the run did not complete, so an aborted run can
 // never be read as a measurement.
-std::string run_ngspice_console(const std::string& deck, double timeoutSeconds = 600.0);
+KH_RUNNER_API std::string run_ngspice_console(const std::string& deck, double timeoutSeconds = 600.0);
 
 } // namespace Kirchhoff

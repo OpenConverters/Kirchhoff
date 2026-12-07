@@ -243,6 +243,30 @@ extern "C" int kh_bg_running(bool running, int /*id*/, void* /*ud*/) {
 // enough; the next run replaces it only after that run has waited for its own thread to stop.
 std::shared_ptr<Capture> g_activeCapture;
 
+// ONE run at a time per process (ABT #3015). libngspice has one interpreter and one circuit list, and the state
+// above (g_runCapture, g_activeCapture, g_needsInit, the variable baseline) describes the single run in
+// progress. Threads that reach this runner at the same time -- a PyKirchhoff thread and a PyOpenMagnetics thread,
+// both through libKirchhoffApi's one copy of it -- queue here. A run started from inside a run on the same
+// thread (e.g. from a chunked run's keepRunning) would deadlock, so it throws instead.
+std::mutex g_runMutex;
+thread_local bool t_inRun = false;
+
+class RunLock {
+public:
+    RunLock() {
+        if (t_inRun)
+            throw std::logic_error("libngspice: a run was started from inside another run on the same thread");
+        lock_ = std::unique_lock<std::mutex>(g_runMutex);
+        t_inRun = true;
+    }
+    ~RunLock() { t_inRun = false; }
+    RunLock(const RunLock&) = delete;
+    RunLock& operator=(const RunLock&) = delete;
+
+private:
+    std::unique_lock<std::mutex> lock_;
+};
+
 // ---- Interpreter variables: one deck's settings must not reach the next run (ABT #2705) ----------------
 // libngspice keeps ONE front-end interpreter for the whole process, and a deck can write its global
 // variables: `.options cshunt=` sets `cshunt_value` (frontend/inp.c eval_opt), `.temp` sets `temp`,
@@ -387,6 +411,7 @@ std::string strip_control_block(const std::string& deck) {
 bool ngspice_in_process_available() { return true; }
 
 NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutSeconds) {
+    RunLock runLock;
     NgspiceRunResult result;
     // Heap-allocate the capture and publish it before wiring the callbacks. Replacing g_activeCapture here
     // drops the previous run's state (whose thread we already waited for) and keeps THIS run's state alive
@@ -483,6 +508,7 @@ NgspiceRunResult run_ngspice_in_process_chunked(const std::string& deck, double 
                                                 double timeoutSeconds) {
     if (!(chunkSeconds > 0.0))
         throw std::invalid_argument("run_ngspice_in_process_chunked: the chunk must be a positive time");
+    RunLock runLock;
     NgspiceRunResult result;
     auto cap = std::make_shared<Capture>();
     begin_run(cap);
@@ -608,6 +634,7 @@ NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeou
     // In-process replacement for `ngspice -b <deck>`: load the deck INCLUDING its
     // `.control … .endc` block, which libngspice executes on load (run/meas/wrdata),
     // and return the captured console text so the caller can parse `.meas` results.
+    RunLock runLock;
     auto cap = std::make_shared<Capture>();
     begin_run(cap);
 

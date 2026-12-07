@@ -5,8 +5,13 @@ Guards, against the PyKirchhoff package the running interpreter imports (run it 
   1. site-packages/PyKirchhoff holds exactly one PyKirchhoff*.so, libKirchhoffApi.so, libngspice.so.0,
      include/KirchhoffApi.hpp and include/ngspice/sharedspice.h; no PyKirchhoff.libs/ graft (auditwheel added
      no second copy) and no other libngspice* file anywhere in the package.
-  2. The extension and libKirchhoffApi.so have RUNPATH exactly $ORIGIN and NEED libngspice.so.0.
-  3. A fresh process (LD_LIBRARY_PATH / LD_PRELOAD removed) imports PyKirchhoff, runs an RC deck in-process to
+  2. The extension and libKirchhoffApi.so have RUNPATH exactly $ORIGIN; libKirchhoffApi.so NEEDs libngspice.so.0;
+     the extension NEEDs libKirchhoffApi.so and NOT libngspice.so.0.
+  3. ONE ngspice runner in the package: libKirchhoffApi.so DEFINES and exports Kirchhoff's runner entry points
+     (run_ngspice_in_process / _chunked / run_ngspice_console[_run]); the extension only IMPORTS them and
+     references no ngSpice_* function, so every module of the process drives libngspice through the same
+     runner (one initialisation state, one run lock).
+  4. A fresh process (LD_LIBRARY_PATH / LD_PRELOAD removed) imports PyKirchhoff, runs an RC deck in-process to
      COMPLETED with v(out) = 10 V within 0.1 %, loads libKirchhoffApi.so through ctypes, and maps exactly one
      libngspice and one libKirchhoffApi: the package's files.
 
@@ -26,6 +31,33 @@ def check(cond, what):
     print(("ok   " if cond else "FAIL ") + what)
     if not cond:
         FAILS.append(what)
+
+
+RUNNER = ("run_ngspice_in_process", "run_ngspice_in_process_chunked", "run_ngspice_console_run",
+          "run_ngspice_console")
+
+
+def dyn_syms(elf):
+    """{demangled-ish name: defined?} of the dynamic symbol table (readelf --dyn-syms -W, C++ demangled)."""
+    out = subprocess.run(["readelf", "--dyn-syms", "-W", "-C", str(elf)], check=True, capture_output=True,
+                         text=True).stdout
+    syms = []
+    for line in out.splitlines():
+        f = line.split(None, 7)
+        if len(f) == 8 and f[0].endswith(":"):
+            syms.append((f[7], f[6] != "UND", f[4], f[5]))   # name, defined, bind, visibility
+    return syms
+
+
+def runner_entries(syms, defined):
+    """The runner entry points (Kirchhoff::<name>(...)) among `syms` that are defined (or undefined)."""
+    found = set()
+    for name, isdef, bind, vis in syms:
+        for r in RUNNER:
+            if name.startswith(f"Kirchhoff::{r}(") and isdef == defined and (not defined or
+                                                                            (bind == "GLOBAL" and vis == "DEFAULT")):
+                found.add(r)
+    return found
 
 
 def dynamic(elf):
@@ -83,7 +115,20 @@ def main():
         if elf.is_file():
             needed, runpath = dynamic(elf)
             check(runpath == ["$ORIGIN"], f"{elf.name} RUNPATH is exactly $ORIGIN ({runpath})")
-            check("libngspice.so.0" in needed, f"{elf.name} NEEDs libngspice.so.0")
+            if elf.name == "libKirchhoffApi.so":
+                check("libngspice.so.0" in needed, f"{elf.name} NEEDs libngspice.so.0")
+            else:
+                check("libKirchhoffApi.so" in needed, f"{elf.name} NEEDs libKirchhoffApi.so ({needed})")
+                check("libngspice.so.0" not in needed, f"{elf.name} does not NEED libngspice.so.0 ({needed})")
+    if exts and (pkg / "libKirchhoffApi.so").is_file():
+        api, ext = dyn_syms(pkg / "libKirchhoffApi.so"), dyn_syms(exts[0])
+        check(runner_entries(api, True) == set(RUNNER),
+              f"libKirchhoffApi.so defines and exports the runner ({sorted(runner_entries(api, True))})")
+        check(runner_entries(ext, True) == set(), f"the extension defines no runner ({sorted(runner_entries(ext, True))})")
+        check(runner_entries(ext, False) >= {"run_ngspice_console_run"},
+              f"the extension imports the runner ({sorted(runner_entries(ext, False))})")
+        ng = sorted({n for n, *_ in ext if n.startswith("ngSpice_")})
+        check(ng == [], f"the extension references no ngSpice_* function ({ng})")
     env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD")}
     out = subprocess.run([sys.executable, "-c", CHILD], capture_output=True, text=True, env=env, cwd="/")
     print(out.stdout.strip())

@@ -98,11 +98,32 @@ if (NOT EXISTS "${MKF_WAVEFORM_PROCESSOR}")
         "-DMKF_DIR=<path-to-MKF-checkout> at a local MKF clone.")
 endif()
 
-add_library(kirchhoff STATIC src/Flyback.cpp src/Boost.cpp src/Buck.cpp src/Forward.cpp src/TwoSwitchForward.cpp src/Sepic.cpp src/Cuk.cpp src/Zeta.cpp src/InvertingBuckBoost.cpp src/Interleave.cpp src/TwoSwitchFlyback.cpp src/ActiveClampFlyback.cpp src/HardSwitchedBridge.cpp src/Lcc.cpp src/Fcml.cpp src/PushPull.cpp src/Psfb.cpp src/Ahb.cpp src/Acf.cpp src/Fsbb.cpp src/Pshb.cpp src/Dab.cpp src/IsolatedBuck.cpp src/IsolatedBuckBoost.cpp src/Weinberg.cpp src/Llc.cpp src/Src.cpp src/Cllc.cpp src/Clllc.cpp src/Pfc.cpp src/Vienna.cpp src/Cmc.cpp src/CmcSim.cpp src/Dmc.cpp src/DmcSim.cpp src/CurrentTransformer.cpp src/TasAssembler.cpp src/CatalogueResolver.cpp src/NgspiceRunner.cpp src/Analytical.cpp src/ConverterAnalytical.cpp src/ConverterExtract.cpp src/ComponentWaveforms.cpp src/DatasheetModels.cpp src/KelvinBridge.cpp src/WaveformCompare.cpp "${MKF_WAVEFORM_PROCESSOR}")
-target_include_directories(kirchhoff PUBLIC src)
+# The core is compiled ONCE as object files and archived twice (ABT #3015):
+#   * kirchhoff       = core + the in-process ngspice runner: every native test/demo and external static
+#                       consumer (Faraday links libkirchhoff.a) keeps the whole library, unchanged.
+#   * kirchhoff_core  = core WITHOUT the runner: linked by libKirchhoffApi (which compiles the runner itself and
+#                       EXPORTS it) and by the PyKirchhoff extension (which takes the runner from libKirchhoffApi).
+# So in a Python process there is ONE runner -- one set of libngspice callbacks, one initialisation state and one
+# run lock -- however many modules (PyKirchhoff, PyOpenMagnetics) reach the one libngspice.
+# kirchhoff_usage carries the usage requirements both archives (and their objects) share.
+add_library(kirchhoff_usage INTERFACE)
+add_library(kirchhoff_core_objs OBJECT src/Flyback.cpp src/Boost.cpp src/Buck.cpp src/Forward.cpp src/TwoSwitchForward.cpp src/Sepic.cpp src/Cuk.cpp src/Zeta.cpp src/InvertingBuckBoost.cpp src/Interleave.cpp src/TwoSwitchFlyback.cpp src/ActiveClampFlyback.cpp src/HardSwitchedBridge.cpp src/Lcc.cpp src/Fcml.cpp src/PushPull.cpp src/Psfb.cpp src/Ahb.cpp src/Acf.cpp src/Fsbb.cpp src/Pshb.cpp src/Dab.cpp src/IsolatedBuck.cpp src/IsolatedBuckBoost.cpp src/Weinberg.cpp src/Llc.cpp src/Src.cpp src/Cllc.cpp src/Clllc.cpp src/Pfc.cpp src/Vienna.cpp src/Cmc.cpp src/CmcSim.cpp src/Dmc.cpp src/DmcSim.cpp src/CurrentTransformer.cpp src/TasAssembler.cpp src/CatalogueResolver.cpp src/Analytical.cpp src/ConverterAnalytical.cpp src/ConverterExtract.cpp src/ComponentWaveforms.cpp src/DatasheetModels.cpp src/KelvinBridge.cpp src/WaveformCompare.cpp "${MKF_WAVEFORM_PROCESSOR}")
+target_link_libraries(kirchhoff_core_objs PUBLIC kirchhoff_usage)
+add_library(kirchhoff_ngspice_runner_objs OBJECT src/NgspiceRunner.cpp)
+target_link_libraries(kirchhoff_ngspice_runner_objs PUBLIC kirchhoff_usage)
+# Only the runner's public API (KH_RUNNER_API in NgspiceRunner.hpp) leaves libKirchhoffApi; the rest stays hidden.
+set_target_properties(kirchhoff_ngspice_runner_objs PROPERTIES
+    CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON POSITION_INDEPENDENT_CODE ON)
+set_target_properties(kirchhoff_core_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(kirchhoff_core STATIC $<TARGET_OBJECTS:kirchhoff_core_objs>)
+target_link_libraries(kirchhoff_core PUBLIC kirchhoff_usage)
+add_library(kirchhoff STATIC $<TARGET_OBJECTS:kirchhoff_core_objs> $<TARGET_OBJECTS:kirchhoff_ngspice_runner_objs>)
+target_link_libraries(kirchhoff PUBLIC kirchhoff_usage)
+set_target_properties(kirchhoff_core kirchhoff PROPERTIES LINKER_LANGUAGE CXX)
+target_include_directories(kirchhoff_usage INTERFACE src)
 # The PSMA/MAS/json dependency headers are marked SYSTEM so the -Wall/-Wextra enabled below reports only
 # Kirchhoff's OWN code, not warnings inside generated/vendored dependency headers (e.g. MAS.hpp).
-target_include_directories(kirchhoff SYSTEM PUBLIC
+target_include_directories(kirchhoff_usage SYSTEM INTERFACE
     "${PSMA_ROOT}/PEAS/src"
     "${PSMA_ROOT}/RAS/src" "${PSMA_ROOT}/CAS/src" "${PSMA_ROOT}/SAS/src"
     "${PSMA_ROOT}/AAS/src" "${PSMA_ROOT}/CTAS/src"
@@ -115,21 +136,25 @@ target_include_directories(kirchhoff SYSTEM PUBLIC
 # "support/Exceptions.h"), both self-contained (MAS types + std). PRIVATE so it's on the path for
 # kirchhoff's own TUs (ConverterAnalytical.cpp + WaveformProcessor.cpp) but does NOT propagate to test
 # binaries (no risk of an MKF header shadowing a Kirchhoff one).
-target_include_directories(kirchhoff SYSTEM PRIVATE "${MKF_DIR}/src")
-target_link_libraries(kirchhoff PUBLIC RAS CAS SAS AAS CTAS MAS_kirchhoff CIAS kelvin nlohmann_json::nlohmann_json)
+target_include_directories(kirchhoff_core_objs SYSTEM PRIVATE "${MKF_DIR}/src")
+target_link_libraries(kirchhoff_usage INTERFACE RAS CAS SAS AAS CTAS MAS_kirchhoff CIAS kelvin nlohmann_json::nlohmann_json)
 # MSVC's <cmath> only defines M_PI et al. when _USE_MATH_DEFINES is set. Define it PUBLICly (harmless /
 # ignored on GCC/Clang) so every TU that includes <cmath> — here and in anything linking kirchhoff — sees
 # the math constants, instead of sprinkling fragile per-file `#define _USE_MATH_DEFINES` that must precede
 # every include of <cmath>.
-target_compile_definitions(kirchhoff PUBLIC _USE_MATH_DEFINES)
+target_compile_definitions(kirchhoff_usage INTERFACE _USE_MATH_DEFINES)
 # Compile Kirchhoff's OWN sources with -Wall -Wextra (dep headers are SYSTEM above, so this flags only our
 # code). The vendored MKF WaveformProcessor is not ours to clean — suppress its warnings with a trailing -w.
 if (NOT MSVC)
-    target_compile_options(kirchhoff PRIVATE -Wall -Wextra)
+    target_compile_options(kirchhoff_core_objs PRIVATE -Wall -Wextra)
+    target_compile_options(kirchhoff_ngspice_runner_objs PRIVATE -Wall -Wextra)
     set_source_files_properties("${MKF_WAVEFORM_PROCESSOR}" PROPERTIES COMPILE_OPTIONS "-w")
 endif()
 if (ENABLE_NGSPICE)
-    target_compile_definitions(kirchhoff PUBLIC ENABLE_NGSPICE)
+    target_compile_definitions(kirchhoff_usage INTERFACE ENABLE_NGSPICE)
+    # libngspice is linked only where the runner is: the runner objects (headers), the full archive, and
+    # libKirchhoffApi -- never kirchhoff_core, so the PyKirchhoff extension does not link it itself.
+    target_link_libraries(kirchhoff_ngspice_runner_objs PRIVATE kh_ngspice)
     target_link_libraries(kirchhoff PUBLIC kh_ngspice)
     message(STATUS "Kirchhoff: in-process libngspice runner ENABLED (bundled ${KH_NGSPICE_LIBRARY})")
 else()
@@ -198,8 +223,12 @@ if (KIRCHHOFF_BUILD_PYBIND AND NOT EMSCRIPTEN)
     FetchContent_MakeAvailable(pybind11 pybind11_json)
     pybind11_add_module(PyKirchhoff src/bindings.cpp src/KirchhoffApi.cpp)
     target_include_directories(PyKirchhoff PRIVATE "${pybind11_json_SOURCE_DIR}/include")
-    target_link_libraries(PyKirchhoff PRIVATE kirchhoff)
-
+    # With libKirchhoffApi built (Linux, ngspice on: the PyKirchhoff wheel) the extension carries the core
+    # WITHOUT the ngspice runner and takes the runner from libKirchhoffApi, the library PyOpenMagnetics also
+    # loads -- so a process holds ONE runner (one libngspice initialisation state, one run lock) whichever
+    # module runs a deck (ABT #3015). Typed internals stay compiled in: libKirchhoffApi hides them on purpose
+    # (Kirchhoff's MAS:: types would collide with MKF's), so only the runner crosses. The link itself is set
+    # after the libKirchhoffApi block below, where TARGET KirchhoffApi is known.
     # Schema-conformance of Kirchhoff's generated TAS docs (needs jsonschema + referencing).
     add_test(NAME tas_schema_valid
              COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tas_schema.py)
@@ -240,7 +269,10 @@ endif()
 # Off by default (native tests/demos don't need it); MKF's ExternalProject turns it ON.
 option(KIRCHHOFF_BUILD_SHARED_API "Build libKirchhoffApi.so (string API only, hidden internals)" OFF)
 if (KIRCHHOFF_BUILD_SHARED_API AND NOT EMSCRIPTEN)
-    add_library(KirchhoffApi SHARED src/KirchhoffApi.cpp)
+    # The in-process ngspice runner is compiled in as OBJECTS (not from an archive, so --exclude-libs does not
+    # localize it) and its KH_RUNNER_API surface is exported: the PyKirchhoff extension links this library and
+    # uses THIS runner instead of carrying its own (ABT #3015: one runner, one run lock per process).
+    add_library(KirchhoffApi SHARED src/KirchhoffApi.cpp $<TARGET_OBJECTS:kirchhoff_ngspice_runner_objs>)
     target_compile_definitions(KirchhoffApi PRIVATE KIRCHHOFF_API_EXPORTS)
     target_compile_options(KirchhoffApi PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
     # Pull the ENTIRE static core (+ its deps) into the .so so nothing dangles, but keep it all hidden.
@@ -252,16 +284,16 @@ if (KIRCHHOFF_BUILD_SHARED_API AND NOT EMSCRIPTEN)
     # Every non-Apple platform keeps the original GNU spelling unchanged.
     if (APPLE)
         target_link_libraries(KirchhoffApi PRIVATE
-            kirchhoff RAS CAS SAS AAS CTAS MAS_kirchhoff CIAS nlohmann_json::nlohmann_json)
+            kirchhoff_core RAS CAS SAS AAS CTAS MAS_kirchhoff CIAS nlohmann_json::nlohmann_json)
         set(KIRCHHOFF_EXPORTS_LIST "${CMAKE_CURRENT_BINARY_DIR}/KirchhoffApi.exports")
         file(WRITE "${KIRCHHOFF_EXPORTS_LIST}" "__ZN9Kirchhoff3api*\n")
         target_link_options(KirchhoffApi PRIVATE
-            "LINKER:-force_load,$<TARGET_FILE:kirchhoff>"
+            "LINKER:-force_load,$<TARGET_FILE:kirchhoff_core>"
             "LINKER:-exported_symbols_list,${KIRCHHOFF_EXPORTS_LIST}")
         set_property(TARGET KirchhoffApi APPEND PROPERTY LINK_DEPENDS "${KIRCHHOFF_EXPORTS_LIST}")
     else()
         target_link_libraries(KirchhoffApi PRIVATE
-            -Wl,--whole-archive kirchhoff -Wl,--no-whole-archive
+            -Wl,--whole-archive kirchhoff_core -Wl,--no-whole-archive
             RAS CAS SAS AAS CTAS MAS_kirchhoff CIAS nlohmann_json::nlohmann_json)
         # the static core was compiled WITHOUT -fvisibility=hidden, so hide its symbols at link with a version
         # script that exports only the C++ mangled Kirchhoff::api names (and the std/global new/delete the .so
@@ -271,6 +303,15 @@ if (KIRCHHOFF_BUILD_SHARED_API AND NOT EMSCRIPTEN)
     endif()
     if (ENABLE_NGSPICE)
         target_link_libraries(KirchhoffApi PRIVATE kh_ngspice)
+    endif()
+endif()
+
+# PyKirchhoff's link (see the pybind block above for why the runner comes from libKirchhoffApi).
+if (TARGET PyKirchhoff)
+    if (TARGET KirchhoffApi AND ENABLE_NGSPICE AND NOT APPLE)
+        target_link_libraries(PyKirchhoff PRIVATE KirchhoffApi kirchhoff_core)
+    else()
+        target_link_libraries(PyKirchhoff PRIVATE kirchhoff)
     endif()
 endif()
 

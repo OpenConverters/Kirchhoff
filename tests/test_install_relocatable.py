@@ -4,7 +4,10 @@
 Guards, on a configured + built native build directory:
   1. `cmake --install <build> --component Kirchhoff_Runtime` puts PyKirchhoff (and libKirchhoffApi when built)
      next to libngspice.so.0, all in one directory.
-  2. Every installed Kirchhoff module has RUNPATH exactly $ORIGIN (no build-tree path) and NEEDs libngspice.so.0;
+  2. Every installed Kirchhoff module has RUNPATH exactly $ORIGIN (no build-tree path). The module that holds the
+     ngspice runner NEEDs libngspice.so.0: libKirchhoffApi when it is installed -- PyKirchhoff then NEEDs
+     libKirchhoffApi.so instead and does not NEED libngspice.so.0 (it uses libKirchhoffApi's runner, ABT #3015) --
+     otherwise PyKirchhoff itself;
      the installed libngspice.so.0 is byte-identical to the build's bundled library.
   3. After the tree is MOVED to another directory, a fresh Python process (LD_LIBRARY_PATH removed) imports
      PyKirchhoff from the moved tree, runs an RC deck in-process to COMPLETED with the right answer, and the
@@ -136,7 +139,11 @@ def main():
               "installed libngspice.so.0 == the build's bundled library (bytes)")
         for mod in py + ([api] if api.exists() else []):
             needed, runpath = dynamic(mod)
-            check("libngspice.so.0" in needed, f"{mod.name} NEEDs libngspice.so.0")
+            if mod == py[0] and api.exists():
+                check("libKirchhoffApi.so" in needed, f"{mod.name} NEEDs libKirchhoffApi.so ({needed})")
+                check("libngspice.so.0" not in needed, f"{mod.name} does not NEED libngspice.so.0 ({needed})")
+            else:
+                check("libngspice.so.0" in needed, f"{mod.name} NEEDs libngspice.so.0")
             check(runpath == ["$ORIGIN"], f"{mod.name} RUNPATH is exactly $ORIGIN (got {runpath})")
 
         env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONPATH")}
