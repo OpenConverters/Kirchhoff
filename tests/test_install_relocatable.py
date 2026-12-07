@@ -10,6 +10,10 @@ Guards, on a configured + built native build directory:
      PyKirchhoff from the moved tree, runs an RC deck in-process to COMPLETED with the right answer, and the
      ONLY libngspice mapped into that process is the moved tree's file (not the system libngspice.so.0, not the
      build tree's). libKirchhoffApi, when installed, is checked the same way through ctypes.
+  4. The bundled ngspice's headers are installed (<p>/<include>/kirchhoff/ngspice/sharedspice.h, byte-identical to
+     the build's), and a C++ consumer (MKF_tests / Faraday are C++; sharedspice.h uses `bool`, so a C caller would
+     need <stdbool.h> first) compiled with ONLY the moved tree's include dir and linked with ONLY its
+     libngspice.so.0 builds, runs, and maps that library.
 
 Run: python3 tests/test_install_relocatable.py <build-dir>     (exit 0 = pass, 1 = a guard failed)
 The Python interpreter must be the one PyKirchhoff was built for.
@@ -69,6 +73,24 @@ for p in sorted(maps):
 '''
 
 
+CONSUMER = r'''
+#include <ngspice/sharedspice.h>
+#include <cstdio>
+#include <cstring>
+int main(void) {
+    char line[4096];
+    std::FILE* f;
+    if (ngSpice_nospinit() != 0) return 3;
+    f = std::fopen("/proc/self/maps", "r");
+    if (!f) return 4;
+    while (std::fgets(line, sizeof line, f))
+        if (std::strstr(line, "libngspice")) std::printf("MAPPED %s", std::strrchr(line, ' ') + 1);
+    std::fclose(f);
+    return 0;
+}
+'''
+
+
 def main():
     if len(sys.argv) != 2:
         print(__doc__)
@@ -80,6 +102,15 @@ def main():
     if not m:
         return 1
     rel = m.group(1)
+    mi = re.search(r"^KIRCHHOFF_INSTALL_INCLUDE_DIR:STRING=(.*)$", cache, re.M)
+    check(mi is not None, "build cache defines KIRCHHOFF_INSTALL_INCLUDE_DIR (ngspice headers are installed)")
+    if not mi:
+        return 1
+    inc_rel = mi.group(1)
+    bundled_h = sorted(build.glob("_deps/ngspice-*/install/include/ngspice/sharedspice.h"))
+    check(len(bundled_h) == 1, f"exactly one bundled sharedspice.h in the build tree ({len(bundled_h)})")
+    if len(bundled_h) != 1:
+        return 1
     bundled = sorted(build.glob("_deps/ngspice-*/install/lib/libngspice.so.0"))
     check(len(bundled) == 1, f"exactly one bundled libngspice.so.0 in the build tree ({len(bundled)})")
     if len(bundled) != 1:
@@ -128,6 +159,23 @@ def main():
         mapped = re.findall(r"^MAPPED (.+)$", out, re.M)
         check(mapped == [str(ng.resolve())],
               f"the only libngspice in the process is the moved tree's ({mapped})")
+
+        inc = moved / inc_rel
+        hdr = inc / "ngspice" / "sharedspice.h"
+        check(hdr.is_file() and filecmp.cmp(hdr, bundled_h[0], shallow=False),
+              f"{inc_rel}/ngspice/sharedspice.h installed, == the build's bundled header (bytes)")
+        src, exe = Path(tmp) / "consumer.cpp", Path(tmp) / "consumer"
+        src.write_text(CONSUMER)
+        cc = subprocess.run(["c++", "-o", str(exe), str(src), f"-I{inc}", str(ng), f"-Wl,-rpath,{d}"],
+                            capture_output=True, text=True, env=env)
+        if cc.returncode != 0:
+            print(cc.stderr)
+        check(cc.returncode == 0, "a C++ consumer compiles against the moved include dir and links its libngspice.so.0")
+        if cc.returncode == 0:
+            r = subprocess.run([str(exe)], capture_output=True, text=True, env=env, cwd=tmp)
+            cmapped = sorted(set(re.findall(r"^MAPPED (.+)$", r.stdout, re.M)))   # one line per mapped segment
+            check(r.returncode == 0 and cmapped == [str(ng.resolve())],
+                  f"the consumer runs and maps only the moved tree's libngspice ({r.returncode}, {cmapped})")
     print("PASS" if not FAILS else f"{len(FAILS)} guard(s) failed")
     return 0 if not FAILS else 1
 

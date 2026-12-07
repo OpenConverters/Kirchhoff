@@ -282,7 +282,8 @@ endif()
 # private directory, <p>/${CMAKE_INSTALL_LIBDIR}/kirchhoff, and gives the Kirchhoff modules the RUNPATH $ORIGIN:
 # the tree can be moved anywhere and still loads its own ngspice, never a system or build-tree copy. The
 # directory is Kirchhoff's own (never the system lib dir, so installing to /usr cannot replace the system
-# libngspice). Python: PYTHONPATH=<p>/${CMAKE_INSTALL_LIBDIR}/kirchhoff. Check: tests/test_install_relocatable.py.
+# libngspice). Python: PYTHONPATH=<p>/${CMAKE_INSTALL_LIBDIR}/kirchhoff. The ngspice headers go to
+# <p>/${CMAKE_INSTALL_INCLUDEDIR}/kirchhoff/ngspice. Check: tests/test_install_relocatable.py.
 # Build-tree RUNPATHs are unchanged (INSTALL_RPATH applies to the installed copies only).
 if (NOT EMSCRIPTEN)
     include(GNUInstallDirs)
@@ -305,6 +306,13 @@ if (NOT EMSCRIPTEN)
                 RENAME "libngspice.so.0" COMPONENT Kirchhoff_Runtime
                 PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
                             WORLD_READ WORLD_EXECUTE)
+        # The bundled ngspice's API headers (ngspice/sharedspice.h), so a consumer (MKF_tests, Faraday) compiles
+        # against the SAME ngspice it links from the runtime directory: -I<p>/${CMAKE_INSTALL_INCLUDEDIR}/kirchhoff,
+        # #include <ngspice/sharedspice.h>, link <p>/${CMAKE_INSTALL_LIBDIR}/kirchhoff/libngspice.so.0.
+        set(KIRCHHOFF_INSTALL_INCLUDE_DIR "${CMAKE_INSTALL_INCLUDEDIR}/kirchhoff" CACHE STRING
+            "Install directory (relative to the prefix) under which the bundled ngspice's headers go (ngspice/)")
+        install(DIRECTORY "${KH_NGSPICE_INSTALL_DIR}/include/ngspice" DESTINATION "${KIRCHHOFF_INSTALL_INCLUDE_DIR}"
+                COMPONENT Kirchhoff_Runtime)
     endif()
 endif()
 
