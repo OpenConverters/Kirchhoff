@@ -43,9 +43,14 @@ if (EMSCRIPTEN)
     endif()
     list(APPEND KH_NGSPICE_PATCHES ${KH_NGSPICE_WASM_PATCHES})
 endif()
-# A changed patch must rebuild ngspice: the patches' content keys the build directory, and editing one
-# re-runs CMake configure.
-set(_kh_ng_key "${KH_NGSPICE_VERSION}")
+# configure's feature switches (the install prefix is added below). --without-fftw3 (ABT #3015): ngspice's
+# configure links fftw3 whenever the host has it, so the library would NEED the host's libfftw3.so.3 and two build
+# hosts would build different libraries; ngspice's own FFT code is used instead, on every host and in WASM.
+set(_kh_ng_feature_args --with-ngshared --disable-debug --enable-klu --enable-xspice
+                        --disable-cider --disable-openmp --with-readline=no --without-fftw3)
+# A changed patch or configure switch must rebuild ngspice: the patches' content and the switches key the build
+# directory, and editing a patch re-runs CMake configure.
+set(_kh_ng_key "${KH_NGSPICE_VERSION};${_kh_ng_feature_args}")
 if (EMSCRIPTEN)
     string(APPEND _kh_ng_key "wasm")
 endif()
@@ -88,8 +93,7 @@ else()
     set(_kh_ng_make make -j${KH_NGSPICE_JOBS})
 endif()
 
-set(_kh_ng_configure_args --with-ngshared --disable-debug --enable-klu --enable-xspice
-                           --disable-cider --disable-openmp --with-readline=no --prefix=${KH_NGSPICE_INSTALL_DIR})
+set(_kh_ng_configure_args ${_kh_ng_feature_args} --prefix=${KH_NGSPICE_INSTALL_DIR})
 if (EMSCRIPTEN)
     # The flags match the Kirchhoff WASM targets (CMakeLists.txt: -fwasm-exceptions, wasm longjmp).
     set(_kh_ng_wasm_flags "-O2 -fwasm-exceptions -sSUPPORT_LONGJMP=wasm")
@@ -117,7 +121,7 @@ ExternalProject_Add(ngspice_bundled
     INSTALL_COMMAND ${_kh_ng_make} install
     BUILD_BYPRODUCTS "${KH_NGSPICE_LIBRARY}")
 
-# The configure result must really carry KLU, XSPICE and the shared-library API, and the library must be
+# The configure result must really carry KLU, XSPICE and the shared-library API and no fftw3, and the library must be
 # installed where the targets link it; otherwise stop here.
 ExternalProject_Add_Step(ngspice_bundled verify
     DEPENDEES install
