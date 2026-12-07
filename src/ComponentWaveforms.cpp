@@ -543,6 +543,13 @@ double switching_frequency(const json& tas) {
 }  // namespace
 
 nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fidelity, const json& windowSpec) {
+    return component_waveforms(tas, fidelity, windowSpec, std::nullopt);
+}
+
+nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fidelity, const json& windowSpec,
+                                   std::optional<double> junctionTemperature) {
+    AssemblyOptions options;
+    options.junctionTemperature = junctionTemperature;   // caller-stated; none -> SAS refuses DATASHEET semis
     if (!ngspice_in_process_available())
         throw std::runtime_error("component_waveforms: Kirchhoff built without libngspice");
     if (!tas.contains("topology") || !tas.at("topology").contains("stages"))
@@ -566,7 +573,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
     std::optional<SteadyProbes> probes;
     if (linePeriod > 0) {
         // AC input: the TAS's own run length (its line cycles), read whole
-        r = run_ngspice_in_process(tas_to_ngspice(tas, fidelity));
+        r = run_ngspice_in_process(tas_to_ngspice(tas, fidelity, options));
     } else {
         // DC input, auto settle (ABT #2731): the run goes to at most maxPeriods and ends at the first check that
         // finds the period steady, so each design runs as long as it needs. The TAS's own stop time is replaced
@@ -584,7 +591,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
         for (auto& an : capped.at("simulation").at("analyses"))
             if (an.value("type", "") == "transient") { an["stopTime"] = maxPeriods * period; hasTran = true; }
         if (!hasTran) throw std::runtime_error("component_waveforms: the TAS has no transient analysis");
-        const std::string deck = tas_to_ngspice(capped, fidelity);
+        const std::string deck = tas_to_ngspice(capped, fidelity, options);
         std::smatch m;
         if (!std::regex_search(deck, m, std::regex(R"(\n\.tran\s+\S+\s+(\S+))")))
             throw std::runtime_error("component_waveforms: the assembled deck has no .tran line");

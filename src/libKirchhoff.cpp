@@ -9,6 +9,8 @@
 #include <emscripten/bind.h>
 #include <emscripten/val.h>
 
+#include <optional>
+#include <stdexcept>
 #include <string>
 
 #include "KirchhoffApi.hpp"
@@ -28,6 +30,18 @@ std::string bytes_of(const emscripten::val& bytes) {
     return out;
 }
 
+// The analysis junction temperature [degC] a DATASHEET semiconductor is lowered at
+// (Kirchhoff::AssemblyOptions::junctionTemperature), as JS passes it: a number states it; null / undefined state none
+// (no default temperature: SAS then refuses every DATASHEET semiconductor, SasErrorReason
+// JunctionTemperatureNotStated, reported in the api's coded "Exception: ..." envelope). Anything else is a caller
+// error and throws.
+std::optional<double> junction_temperature_of(const emscripten::val& t) {
+    if (t.isNull() || t.isUndefined()) return std::nullopt;
+    if (!t.isNumber())
+        throw std::invalid_argument("junctionTemperature must be a number (degC), null or undefined");
+    return t.as<double>();
+}
+
 }  // namespace
 
 EMSCRIPTEN_BINDINGS(kirchhoff) {
@@ -38,18 +52,46 @@ EMSCRIPTEN_BINDINGS(kirchhoff) {
     // design + the FULL analytical waveforms (per-magnetic MAS::OperatingPoint, out-of-band from the TAS)
     em::function("design_tas_full", &api::design_tas_full);
     // generic assemble -> deck, and run the deck (ngspice-in-wasm)
+    // Each run-or-assemble export has a second form (embind overloads by argument count) whose LAST argument is the
+    // analysis junction temperature (junction_temperature_of): the forms without it state none.
     em::function("generate_ngspice_circuit",
                  static_cast<std::string (*)(const std::string&, const std::string&)>(&api::generate_ngspice_circuit));
+    em::function("generate_ngspice_circuit",
+                 em::optional_override([](std::string tas, std::string fidelity, em::val junctionTemperature) {
+                     return api::generate_ngspice_circuit(tas, fidelity, std::string(), api::LeakageProviderJson(),
+                                                          junction_temperature_of(junctionTemperature));
+                 }));
     em::function("generate_ltspice_circuit", &api::generate_ltspice_circuit);
     em::function("simulate_ngspice",
                  static_cast<std::string (*)(const std::string&, const std::string&)>(&api::simulate_ngspice));
+    em::function("simulate_ngspice",
+                 em::optional_override([](std::string tas, std::string fidelity, em::val junctionTemperature) {
+                     return api::simulate_ngspice(tas, fidelity, std::string(), api::LeakageProviderJson(),
+                                                  junction_temperature_of(junctionTemperature));
+                 }));
     // raw .ac deck -> complex sweep (cross-engine verification, Hertz ABT #299)
     em::function("run_ngspice_ac", &api::run_ngspice_ac);
     // the extract surface (MKF simulate_and_extract trio replacement) + diagnostics + the adviser's Inputs
-    em::function("extract_operating_point", &api::extract_operating_point);
+    em::function("extract_operating_point",
+                 static_cast<std::string (*)(const std::string&, const std::string&, const std::string&,
+                                             const std::string&)>(&api::extract_operating_point));
+    em::function("extract_operating_point",
+                 em::optional_override([](std::string tas, std::string engine, std::string magnetic,
+                                          std::string fidelity, em::val junctionTemperature) {
+                     return api::extract_operating_point(tas, engine, magnetic, fidelity,
+                                                         junction_temperature_of(junctionTemperature));
+                 }));
     em::function("topology_waveforms", &api::topology_waveforms);
     // per-component V/I (switches, diodes, caps, resistors) from one ngspice run
-    em::function("component_waveforms", &api::component_waveforms);
+    em::function("component_waveforms",
+                 static_cast<std::string (*)(const std::string&, const std::string&, const std::string&)>(
+                     &api::component_waveforms));
+    em::function("component_waveforms",
+                 em::optional_override([](std::string tas, std::string fidelity, std::string window,
+                                          em::val junctionTemperature) {
+                     return api::component_waveforms(tas, fidelity, window,
+                                                     junction_temperature_of(junctionTemperature));
+                 }));
     // realize requirements-derived datasheet models (real conduction) onto a spec-designed TAS
     em::function("realize_tas", &api::realize_tas);
     // Kelvin component sourcing: candidate lists per seed + bind a chosen part (DATASHEET fidelity).

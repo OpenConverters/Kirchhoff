@@ -22,6 +22,7 @@
 #include "Fidelity.hpp"
 
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,13 @@ MAS::OperatingPoint extract_operating_point(const nlohmann::json& tas, ExtractEn
                                             const std::string& magneticName = "",
                                             const PEAS::Fidelity& fidelity =
                                                 PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
+// The same with the analysis junction temperature [degC] every DATASHEET semiconductor of the NGSPICE deck is
+// lowered at (AssemblyOptions::junctionTemperature). Stated by the caller, NO default: std::nullopt (and every form
+// above) states none, and SAS refuses a DATASHEET semiconductor with SasErrorReason::JunctionTemperatureNotStated.
+// ANALYTICAL never reads it.
+MAS::OperatingPoint extract_operating_point(const nlohmann::json& tas, ExtractEngine engine,
+                                            const std::string& magneticName, const PEAS::Fidelity& fidelity,
+                                            std::optional<double> junctionTemperature);
 
 // STEADY-STATE CHECK of an ngspice run (used by extract_operating_point(NGSPICE) for DC converters): how much the
 // winding currents still change between the last kSteadyStateWindowPeriods periods of the run and the same number

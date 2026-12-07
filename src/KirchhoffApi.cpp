@@ -728,10 +728,17 @@ std::string run_ngspice_ac(const std::string& deck) {
 
 std::string extract_operating_point(const std::string& tas, const std::string& engine,
                                     const std::string& magneticName, const std::string& fidelityJson) {
+    return extract_operating_point(tas, engine, magneticName, fidelityJson, std::nullopt);
+}
+
+std::string extract_operating_point(const std::string& tas, const std::string& engine,
+                                    const std::string& magneticName, const std::string& fidelityJson,
+                                    std::optional<double> junctionTemperature) {
     return guarded([&] {
         MAS::OperatingPoint op = Kirchhoff::extract_operating_point(json::parse(tas), engine_from(engine),
                                                                     magneticName,
-                                                                    PEAS::fidelity_from_json(json::parse(fidelityJson)));
+                                                                    PEAS::fidelity_from_json(json::parse(fidelityJson)),
+                                                                    junctionTemperature);
         json j = op; return j.dump();
     });
 }
@@ -748,6 +755,11 @@ std::string topology_waveforms(const std::string& tas) {
 }
 
 std::string component_waveforms(const std::string& tas, const std::string& fidelity, const std::string& window) {
+    return component_waveforms(tas, fidelity, window, std::nullopt);
+}
+
+std::string component_waveforms(const std::string& tas, const std::string& fidelity, const std::string& window,
+                                std::optional<double> junctionTemperature) {
     return guarded([&] {
         // Like simulate_ngspice, report the no-libngspice case as data (success:false), not an Exception
         // string, so the frontend can branch to "run analytical / rebuild" instead of erroring.
@@ -755,7 +767,8 @@ std::string component_waveforms(const std::string& tas, const std::string& fidel
             return json{{"success", false}, {"error", "Kirchhoff built without libngspice"}}.dump();
         return Kirchhoff::component_waveforms(json::parse(tas),
                                               PEAS::fidelity_from_json(json::parse(fidelity)),
-                                              json::parse(window.empty() ? std::string("{}") : window)).dump();
+                                              json::parse(window.empty() ? std::string("{}") : window),
+                                              junctionTemperature).dump();
     });
 }
 

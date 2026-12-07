@@ -119,6 +119,11 @@ KH_API std::string run_ngspice_ac(const std::string& deck);
 KH_API std::string extract_operating_point(const std::string& tasJson, const std::string& engine,
                                     const std::string& magneticName,
                                     const std::string& fidelityJson = "{\"origin\":\"REQUIREMENTS\"}");
+// The same with the analysis junction temperature [degC] the NGSPICE deck's DATASHEET semiconductors are lowered at
+// (see generate_ngspice_circuit's junctionTemperature form). No default: std::nullopt, and the form above, state none.
+KH_API std::string extract_operating_point(const std::string& tasJson, const std::string& engine,
+                                           const std::string& magneticName, const std::string& fidelityJson,
+                                           std::optional<double> junctionTemperature);
 KH_API std::string topology_waveforms(const std::string& tasJson);   // [{name,isMain,inputs}]
 
 // Per-component time-domain waveforms for every NON-magnetic power component (switches, diodes,
@@ -130,6 +135,9 @@ KH_API std::string topology_waveforms(const std::string& tasJson);   // [{name,i
 // DC converter, the inductor-current peak of the line cycle for a PFC / Vienna stage.
 KH_API std::string component_waveforms(const std::string& tasJson, const std::string& fidelityJson,
                                        const std::string& windowJson = "{}");
+// The same with the analysis junction temperature [degC] (as extract_operating_point's). No default.
+KH_API std::string component_waveforms(const std::string& tasJson, const std::string& fidelityJson,
+                                       const std::string& windowJson, std::optional<double> junctionTemperature);
 
 // Add a requirements-derived datasheet model (real Rds(on) / forward drop / ratings, NO fabricated
 // parasitics) to every MOSFET/diode that isn't already bound, so a subsequent DATASHEET-fidelity

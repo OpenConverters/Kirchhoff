@@ -200,7 +200,8 @@ MAS::OperatingPoint analytical_operating_point_of(const std::vector<RawMagnetic>
 // with the shared WaveformProcessor (sampled -> harmonics -> processed), preserving the winding labels &
 // structure the analytical operating point already has.
 MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vector<RawMagnetic>& mags, size_t idx,
-                                               const PEAS::Fidelity& fidelity) {
+                                               const PEAS::Fidelity& fidelity,
+                                               std::optional<double> junctionTemperature) {
     if (!ngspice_in_process_available())
         throw std::runtime_error("extract_operating_point(NGSPICE): Kirchhoff built without libngspice");
     // Start from the analytical operating point (correct winding count / labels / voltages) and overwrite
@@ -274,7 +275,9 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
     constexpr double kVerifyPeriods = 1024.0; // an unconverged shot is verified over this many periods: long
                                               // enough for a slow output-filter ring to show if it is there
     auto run_deck = [&](const json& t) {
-        std::string deck = tas_to_ngspice(t, fidelity);
+        AssemblyOptions options;
+        options.junctionTemperature = junctionTemperature;   // caller-stated; none -> SAS refuses DATASHEET semis
+        std::string deck = tas_to_ngspice(t, fidelity, options);
         // The extraction reads only inductor branch currents and node voltages, which ngspice saves by
         // default. `savecurrents` (every device terminal current, for the per-component overlays) is ~10x
         // the vectors and was what made long settle runs expensive in memory; drop it for these runs.
@@ -758,6 +761,11 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
 
 MAS::OperatingPoint extract_operating_point(const json& tas, ExtractEngine engine, const std::string& magneticName,
                                             const PEAS::Fidelity& fidelity) {
+    return extract_operating_point(tas, engine, magneticName, fidelity, std::nullopt);
+}
+
+MAS::OperatingPoint extract_operating_point(const json& tas, ExtractEngine engine, const std::string& magneticName,
+                                            const PEAS::Fidelity& fidelity, std::optional<double> junctionTemperature) {
     auto mags = raw_magnetics(tas);
     if (mags.empty())
         throw std::runtime_error("extract_operating_point: TAS has no magnetic components");
@@ -770,7 +778,7 @@ MAS::OperatingPoint extract_operating_point(const json& tas, ExtractEngine engin
     }
     switch (engine) {
         case ExtractEngine::ANALYTICAL: return analytical_operating_point_of(mags, idx);
-        case ExtractEngine::NGSPICE:    return ngspice_operating_point_of(tas, mags, idx, fidelity);
+        case ExtractEngine::NGSPICE:    return ngspice_operating_point_of(tas, mags, idx, fidelity, junctionTemperature);
     }
     throw std::runtime_error("extract_operating_point: unknown engine");
 }

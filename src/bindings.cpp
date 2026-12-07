@@ -500,13 +500,15 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "catalogueUriFailures [{component, uri, reason, matches}].");
 
     m.def("component_waveforms",
-          [unwrap](const json& tas, const json& fidelity, const json& window) {
-              return unwrap(Kirchhoff::api::component_waveforms(tas.dump(), fidelity.dump(), window.dump()));
+          [unwrap](const json& tas, const json& fidelity, const json& window, const py::object& junctionTemperature) {
+              return unwrap(Kirchhoff::api::component_waveforms(tas.dump(), fidelity.dump(), window.dump(),
+                                                                py_junction_temperature(junctionTemperature)));
           },
           py::arg("tas"), py::arg("fidelity") = json{{"origin", "REQUIREMENTS"}},
-          py::arg("window") = json::object(),
+          py::arg("window") = json::object(), py::arg("junction_temperature") = py::none(),
           "Per-component V/I (switches, diodes, caps, resistors) from ONE ngspice run →\n"
-          "{engine, referencePeriod, components:[...]}.");
+          "{engine, referencePeriod, components:[...]}. junction_temperature: as tas_to_ngspice's\n"
+          "(degC, None = not stated: DATASHEET semiconductors are refused).");
 
     m.def("realize_tas",
           [unwrap](const json& tas) { return unwrap(Kirchhoff::api::realize_tas(tas.dump())); },
@@ -516,15 +518,18 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
 
     m.def("extract_operating_point",
           [unwrap](const json& tas, const std::string& engine, const std::string& magnetic,
-                   const json& fidelity) {
+                   const json& fidelity, const py::object& junctionTemperature) {
               return unwrap(Kirchhoff::api::extract_operating_point(tas.dump(), engine, magnetic,
-                                                                    fidelity.dump()));
+                                                                    fidelity.dump(),
+                                                                    py_junction_temperature(junctionTemperature)));
           },
           py::arg("tas"), py::arg("engine") = std::string("analytical"),
           py::arg("magnetic") = std::string(""),
           py::arg("fidelity") = json{{"origin", "REQUIREMENTS"}},
+          py::arg("junction_temperature") = py::none(),
           "A magnetic's MAS operating point, computed analytically or from an ngspice run.\n"
-          "engine in {'analytical','ngspice'}; magnetic '' picks the main one.");
+          "engine in {'analytical','ngspice'}; magnetic '' picks the main one. junction_temperature:\n"
+          "as tas_to_ngspice's (degC, None = not stated: DATASHEET semiconductors are refused).");
 
     m.def("diagnostics", [unwrap](const json& tas) {
               return unwrap(Kirchhoff::api::diagnostics(tas.dump()));

@@ -8,6 +8,9 @@
 //         SPICE diode cards.
 //   [ideal] an ideal (REQUIREMENTS) deck states no temperature and lowers (replaces the 27 vs 150 degC inertness
 //         check: no placeholder temperature is stated any more).
+//   [paths] every path that assembles a deck takes the caller's junction temperature the same way: the core
+//         extract_operating_point(NGSPICE) and component_waveforms, and their string-api forms (which the WASM
+//         exports and the Python bindings call). Not stated -> SAS refuses; stated -> the part is lowered.
 //   [capacitance] a capacitor whose capacitance alone is read (C_T, passive_value) is not lowered: no frequency,
 //         no ESR.
 //
@@ -23,6 +26,10 @@
 #include "CasConverter.hpp"
 #include "SasConverter.hpp"
 #include "Fidelity.hpp"
+#include "ConverterExtract.hpp"
+#include "ComponentWaveforms.hpp"
+#include "KirchhoffApi.hpp"
+#include "ApiError.hpp"
 
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -264,4 +271,77 @@ TEST_CASE("A capacitor whose capacitance alone is read is not lowered: a DATASHE
         CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
         CHECK(e.fields() == std::vector<std::string>{"capacitor.manufacturerInfo.datasheetInfo.electrical.capacitance"});
     }
+}
+
+namespace {
+
+// The buck of the [sas] case with D1 bound to the 1N5404 datasheet record.
+json buck_with_datasheet_diode() {
+    json tas = Kirchhoff::build_buck_tas(Kirchhoff::design_buck(buck_spec(250e3)));
+    component_data(tas, "D1") = record("diodes", "1N5404");
+    return tas;
+}
+
+template <class F>
+void refused_without_tj(F&& run) {
+    try {
+        run();
+        FAIL("no throw");
+    } catch (const SAS::SasConversionError& e) {
+        CHECK(e.reason() == SAS::SasErrorReason::JunctionTemperatureNotStated);
+        CHECK(e.fields() == std::vector<std::string>{"junctionTemperature"});
+    }
+}
+
+// The string api's coded refusal for an unstated junction temperature.
+void api_refused_without_tj(const std::string& out) {
+    INFO(out.substr(0, 400));
+    REQUIRE(out.rfind(Kirchhoff::api::kErrorPrefix, 0) == 0);
+    const json e = json::parse(out.substr(std::string(Kirchhoff::api::kErrorPrefix).size())).at("error");
+    CHECK(e.at("code") == "SEMICONDUCTOR_CONVERSION_REFUSAL");
+    CHECK(e.at("data").at("reason") == "JunctionTemperatureNotStated");
+}
+
+void api_ok(const std::string& out) {
+    INFO(out.substr(0, 400));
+    CHECK(out.rfind(Kirchhoff::api::kErrorPrefix, 0) != 0);
+}
+
+}  // namespace
+
+TEST_CASE("extract_operating_point(NGSPICE) lowers a DATASHEET diode at the caller's junction temperature, refuses "
+          "it without one", "[lowering-request][sas][paths]") {
+    const json tas = buck_with_datasheet_diode();
+    using Kirchhoff::ExtractEngine;
+    refused_without_tj([&] { Kirchhoff::extract_operating_point(tas, ExtractEngine::NGSPICE, "", kRequirements); });
+    refused_without_tj([&] {
+        Kirchhoff::extract_operating_point(tas, ExtractEngine::NGSPICE, "", kRequirements, std::nullopt);
+    });
+    const MAS::OperatingPoint op =
+        Kirchhoff::extract_operating_point(tas, ExtractEngine::NGSPICE, "", kRequirements, 25.0);
+    CHECK_FALSE(op.get_excitations_per_winding().empty());
+
+    // The string api (WASM extract_operating_point, PyKirchhoff extract_operating_point).
+    const std::string t = tas.dump();
+    const std::string req = R"({"origin":"REQUIREMENTS"})";
+    api_refused_without_tj(Kirchhoff::api::extract_operating_point(t, "ngspice", "", req));
+    api_refused_without_tj(Kirchhoff::api::extract_operating_point(t, "ngspice", "", req, std::nullopt));
+    api_ok(Kirchhoff::api::extract_operating_point(t, "ngspice", "", req, 25.0));
+}
+
+TEST_CASE("component_waveforms lowers a DATASHEET diode at the caller's junction temperature, refuses it without one",
+          "[lowering-request][sas][paths]") {
+    const json tas = buck_with_datasheet_diode();
+    const json window = json::object();
+    refused_without_tj([&] { Kirchhoff::component_waveforms(tas, kRequirements, window); });
+    refused_without_tj([&] { Kirchhoff::component_waveforms(tas, kRequirements, window, std::nullopt); });
+    const json w = Kirchhoff::component_waveforms(tas, kRequirements, window, 25.0);
+    CHECK_FALSE(w.at("components").empty());
+
+    // The string api (WASM component_waveforms, PyKirchhoff component_waveforms).
+    const std::string t = tas.dump();
+    const std::string req = R"({"origin":"REQUIREMENTS"})";
+    api_refused_without_tj(Kirchhoff::api::component_waveforms(t, req, "{}"));
+    api_refused_without_tj(Kirchhoff::api::component_waveforms(t, req, "{}", std::nullopt));
+    api_ok(Kirchhoff::api::component_waveforms(t, req, "{}", 25.0));
 }

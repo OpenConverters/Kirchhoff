@@ -16,6 +16,7 @@
 // snubber, a control-IC seed, a real-model device not yet mapped) is simply omitted — the result reports
 // what the simulation actually contains, never an invented waveform.
 
+#include <optional>
 #include <string>
 #include <nlohmann/json.hpp>
 
@@ -44,5 +45,10 @@ namespace Kirchhoff {
 // THROWS std::runtime_error if libngspice is unavailable or the run fails (no silent fallback).
 nlohmann::json component_waveforms(const nlohmann::json& tas, const PEAS::Fidelity& fidelity,
                                    const nlohmann::json& window = nlohmann::json::object());
+// The same with the analysis junction temperature [degC] every DATASHEET semiconductor of the deck is lowered at
+// (AssemblyOptions::junctionTemperature). Stated by the caller, NO default: std::nullopt (and the form above) states
+// none, and SAS refuses a DATASHEET semiconductor with SasErrorReason::JunctionTemperatureNotStated.
+nlohmann::json component_waveforms(const nlohmann::json& tas, const PEAS::Fidelity& fidelity,
+                                   const nlohmann::json& window, std::optional<double> junctionTemperature);
 
 }  // namespace Kirchhoff
