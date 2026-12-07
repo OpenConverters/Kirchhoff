@@ -72,7 +72,13 @@ std::vector<Pt> sweep(const char* name, double fr, const std::vector<double>& fr
             wc::PeriodicComparison periodic{};
             std::ostringstream caseId; caseId << "resval " << name << " f/fr=" << fra << " load=" << lf;
             bool ok = eval(fra * fr, lf, caseId.str(), nrmse, aPk, sPk, vout, iout, trms, periodic);
-            if (!ok) { std::cerr << "  (sim failed at f/fr=" << fra << " load=" << lf << ")\n"; continue; }
+            // A grid point whose deck does not simulate (or yields no usable tank/output trace) is a FAILED check naming the
+            // point, never a silent skip: a skipped point would let the gate cover fewer points than the grid states.
+            if (!ok) {
+                std::cerr << "  (sim failed at f/fr=" << fra << " load=" << lf << ")\n";
+                FAIL_CHECK("grid point did not simulate: " << caseId.str());
+                continue;
+            }
             grid.push_back({fra, lf, vout, iout, nrmse, aPk, sPk, periodic, caseId.str()});
             std::cerr << "  " << std::fixed << std::setprecision(2) << fra << "   " << (int)(100 * lf)
                       << "    " << std::setprecision(2) << vout << "   " << iout << "   "
