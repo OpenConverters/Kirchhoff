@@ -1,0 +1,60 @@
+From: Kirchhoff (OpenConverters) <noreply@openconverters.com>
+Subject: [PATCH] shared library: make ngSpice_nospinit() / ngSpice_nospiceinit() work
+
+Applies to: ngspice-47 (release tarball), src/frontend/options.c and src/sharedspice.c. Kirchhoff
+applies it at build time (cmake/BundledNgspice.cmake, patch -p1 --fuzz=0). Not yet sent upstream.
+
+Problem
+-------
+sharedspice.h says to call ngSpice_nospinit() / ngSpice_nospiceinit() BEFORE ngSpice_Init() so
+that ngSpice_Init does not source spinit / a user's .spiceinit. In ngspice 47 neither works:
+1. Both set their variable with cp_vset(), which calls cp_usrset(), which offers every variable
+   to the simulator's option table through if_option() -> ft_find_analysis(), reading ft_sim.
+   ft_sim is set inside ngSpice_Init (SIMinit), so before it the call dereferences NULL:
+   SIGSEGV in if_option (seen on Linux, ngspice 47 shared library, first call of the process).
+2. ngSpice_Init checks `no_spiceinit` only in its `#else` branch (hosts without <pwd.h>). On every
+   host WITH <pwd.h> (Linux, macOS, emscripten: config.h HAVE_PWD_H 1) the `#ifdef HAVE_PWD_H`
+   branch sources ./.spiceinit, or else ~/.spiceinit (home directory from getpwuid),
+   unconditionally. A .spiceinit is a script of interpreter commands, so a file in the caller's
+   working or home directory changes every simulation the library runs (e.g.
+   `set cshunt_value=...` adds a capacitor from every node to ground).
+
+Fix
+---
+1. cp_usrset() returns US_OK (an ordinary variable) while ft_sim is NULL: before ngSpice_Init
+   there are no simulator options to match.
+2. The `#ifdef HAVE_PWD_H` branch checks `no_spiceinit` first, exactly like the `#else` branch, and
+   prints the same note when it is set.
+Without the two calls the behaviour is unchanged (ft_sim is set before any other variable is).
+
+--- a/src/frontend/options.c
++++ b/src/frontend/options.c
+@@ -453,6 +453,12 @@
+         return (0);
+     }
+ 
++    /* No simulator yet: a shared-library caller sets a variable before ngSpice_Init()
++       (ngSpice_nospinit(), ngSpice_nospiceinit()). There are no simulator options to
++       match, and if_option() would dereference the NULL ft_sim. */
++    if (!ft_sim)
++        return (US_OK);
++
+     if (ft_curckt && ft_curckt->ci_ckt) {
+         if (if_option(ft_curckt->ci_ckt, var->va_name, var->va_type, vv))
+             return US_SIMVAR;
+--- a/src/sharedspice.c
++++ b/src/sharedspice.c
+@@ -958,8 +958,11 @@
+ 
+     /* Read the user config files */
+ #ifdef HAVE_PWD_H
+-    /* Try to source either .spiceinit or ~/.spiceinit. */
+-    if (access(".spiceinit", 0) == 0) {
++    /* Try to source either .spiceinit or ~/.spiceinit.
++       Don't read .spiceinit, if ngSpice_nospiceinit() has been called. */
++    if (cp_getvar("no_spiceinit", CP_BOOL, NULL, 0)) {
++        fprintf(stdout, "Note: .spiceinit is ignored, because ngSpice_nospiceinit() has been called.\n");
++    } else if (access(".spiceinit", 0) == 0) {
+         inp_source(".spiceinit");
+     } else {
+         char *s;
