@@ -336,9 +336,10 @@ TEST_CASE("Assembler: a bound thermistor takes the operating point's ambient", "
 
 TEST_CASE("Protection: a fuse is its cold resistance; a fuse without one throws MissingField",
           "[abt2705][protection]") {
-    // A real catalogue fuse (none of the 1,378 catalogue fuses states coldResistance today). PMP10035's F1
-    // (37213150001) is not in the catalogue, so a Bel Fuse 0683-series fuse stands in.
-    const json rec = record("protection", "0683G1600-01");
+    // A real catalogue fuse that states no coldResistance (157 of the 1,383 catalogue fuses, all Bel Fuse, still
+    // lack one; 0683G1600-01, the fuse this test used before, now states it). PMP10035's F1 (37213150001) is not in
+    // the catalogue, so a Bel Fuse 0685-series fuse stands in.
+    const json rec = record("protection", "0685P6000-01");
     REQUIRE(rec.at("protection").at("manufacturerInfo").at("datasheetInfo").at("part").at("family") == "fuse");
     const json& el = rec.at("protection").at("manufacturerInfo").at("datasheetInfo").at("electrical");
     REQUIRE_FALSE(el.contains("coldResistance"));
