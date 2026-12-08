@@ -411,7 +411,8 @@ target_link_libraries(test_ltspice_backend PRIVATE kirchhoff Catch2::Catch2WithM
 # Requirements-conformance gate: every topology must deliver its spec'd output voltage + power.
 add_executable(test_requirements tests/test_requirements.cpp)
 target_link_libraries(test_requirements PRIVATE kirchhoff Catch2::Catch2WithMain)
-target_compile_definitions(test_requirements PRIVATE KIRCHHOFF_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
+target_compile_definitions(test_requirements PRIVATE KIRCHHOFF_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+                           KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")   # real-deck cases: TAS catalogue parts
 
 
 # Native consumer of libKirchhoffApi.so (mimics MKF's bridge: string header only, no MAS types) — a

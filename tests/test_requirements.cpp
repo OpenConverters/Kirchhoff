@@ -40,6 +40,8 @@
 #include "Src.hpp"
 #include "Cllc.hpp"
 #include "TasAssembler.hpp"
+#include "CatalogueResolver.hpp"
+#include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 
 #include <nlohmann/json.hpp>
@@ -54,6 +56,7 @@
 #include <iostream>
 #include <regex>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -63,6 +66,9 @@ using nlohmann::json;
 
 #ifndef KIRCHHOFF_TEST_DIR
 #define KIRCHHOFF_TEST_DIR "tests"
+#endif
+#ifndef KH_TAS_CATALOGUE_DIR
+#define KH_TAS_CATALOGUE_DIR ""
 #endif
 
 namespace {
@@ -159,11 +165,9 @@ json kirchhoff_inputs(const json& in) {
     return d;
 }
 
-// Steady-state Vout from the Kirchhoff deck (≥30 output-RC time constants, 400-period floor).
-double simulate_vout(const json& tasInputs, const json& tas, double loadResistance,
-                     double settleCap, const std::string& tag) {
-    PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
-    std::string deck = Kirchhoff::tas_to_ngspice(tas, ideal);
+// The deck re-timed to steady state: the .tran replaced and a Vout meas over the last period appended.
+struct SettledDeck { std::string deck; double settleTime, period; };
+SettledDeck settled_deck(std::string deck, const json& tasInputs, double loadResistance, double settleCap) {
     double fsw = 100000.0;
     for (const auto& st : tasInputs.value("simStimulusFsw", json::array())) fsw = st.get<double>();
     const double period = 1.0 / fsw;
@@ -181,13 +185,52 @@ double simulate_vout(const json& tasInputs, const json& tas, double loadResistan
     if (cpos != std::string::npos) deck = deck.substr(0, cpos);
     deck += "\n.control\nrun\nmeas tran vout AVG v(Vout) from=" + fmt(settleTime - period) +
             " to=" + fmt(settleTime) + "\nprint vout\n.endc\n.end\n";
-    std::string out = run_ngspice(deck, tag);
+    return {deck, settleTime, period};
+}
+
+// Steady-state Vout from the Kirchhoff deck (≥30 output-RC time constants, 400-period floor).
+double simulate_vout(const json& tasInputs, const json& tas, double loadResistance,
+                     double settleCap, const std::string& tag) {
+    PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+    const SettledDeck sd = settled_deck(Kirchhoff::tas_to_ngspice(tas, ideal), tasInputs, loadResistance, settleCap);
+    std::string out = run_ngspice(sd.deck, tag);
     // An aborted run still prints "vout = 0" from the meas on the partial trace — that is NOT a converged 0.
     if (out.find("Timestep too small") != std::string::npos || out.find("simulation(s) aborted") != std::string::npos)
         throw std::runtime_error("ngspice did not converge (aborted) for " + tag);
     double vout = 0;
     if (!parse_meas(out, "vout", vout)) throw std::runtime_error("could not parse Vout for " + tag);
     return vout;
+}
+
+// The real-deck run (check_real_deck): the deck assembled with the junction temperature STATED as 25 degC (SAS lowers
+// every DATASHEET semiconductor at it), settled like simulate_vout, and run in-process, so how the run ended is the
+// runner's NgspiceRunStatus — never the console text.
+struct RealDeckRun { Kirchhoff::NgspiceRunStatus status; std::string error; std::optional<double> vout; };
+RealDeckRun run_real_deck(const json& tasInputs, const json& tas, double loadResistance, double settleCap) {
+    Kirchhoff::AssemblyOptions at25;
+    at25.junctionTemperature = 25.0;
+    const SettledDeck sd = settled_deck(
+        Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS), at25),
+        tasInputs, loadResistance, settleCap);
+    const Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(sd.deck, 900.0);
+    RealDeckRun run{r.status, r.error, std::nullopt};
+    if (r.success) run.vout = r.average("Vout", sd.settleTime - sd.period, sd.settleTime);
+    return run;
+}
+
+// A TAS catalogue record (TAS/data/<catalogue>.ndjson?partNumber=<pn>), through Kirchhoff's resolver.
+json catalogue_record(const std::string& catalogue, const std::string& pn) {
+    const std::string dir = KH_TAS_CATALOGUE_DIR;
+    INFO("KH_TAS_CATALOGUE_DIR='" << dir << "' (configure with -DKH_TAS_CATALOGUE_DIR=<TAS/data>)");
+    REQUIRE(!dir.empty());
+    const json comps = json::array({json{{"name", "X"}, {"data", "TAS/data/" + catalogue + ".ndjson?partNumber=" + pn}}});
+    json stage;
+    stage["name"] = "s";
+    stage["circuit"] = json{{"name", "b"}, {"ports", json::array()}, {"components", comps}, {"connections", json::array()}};
+    json doc;
+    doc["topology"]["stages"] = json::array({stage});
+    return Kirchhoff::resolve_catalogue_uris(doc, dir).at("topology").at("stages").at(0).at("circuit")
+        .at("components").at(0).at("data");
 }
 
 // simulate_vout + a walltime measurement: always prints the per-simulation runtime (so each topology's
@@ -270,15 +313,6 @@ const std::set<std::string> kNotPinned = {"src"};  // resonant gain-headroom des
 // Flybuck-family: the MEASURED output is the primary buck rail; the design needs a second (internal
 // isolated secondary) output spec, taken from the fixture's design section.
 const std::set<std::string> kDualOutput = {"isolated_buck", "isolated_buck_boost"};
-// Real-deck sweep: topologies whose full-converter deck does NOT converge once the ideal numerical aids are
-// stripped. EMPTY at the FIXTURE operating points: the real-deck-only cshunt aid (cfg::node_shunt_cap, TasAssembler)
-// keeps the stripped resonant half-bridge tanks (llc/src) non-singular without detuning, so every fixture-point
-// real deck converges. NB this sweep validates ONE point per topology (the low-voltage fixture). Real-deck
-// convergence is operating-point fragile and NOT universal: e.g. a high-power 400->48 V DAB real deck still
-// diverges and cshunt does not close it at any value — a documented limitation, not a regression. Kept as the
-// mechanism for honestly recording any future hold-out rather than silencing it. See check_real_deck.
-const std::set<std::string> kRealDeckKnownHard = {};
-
 void check_meets_requirements(const std::string& name) {
     json fx = load_fixture(name);
     const json& in = fx.at("inputs");
@@ -425,25 +459,25 @@ void check_topo_points(const std::string& topo) {
     REQUIRE(n >= 1);
 }
 
-// --- REAL-DECK sweep: bind schema-valid real MOSFETs (Coss + body diode) and diodes (Cj) into EVERY
-// semiconductor of a topology, then simulate. This (a) validates the fidelity-aware snubber strip on every
-// topology where it fires, and (b) ENFORCES the snubber-naming contract: if a FUNCTIONAL element (the DAB's
-// Rbias midpoint bias, a loop-breaker) were ever misnamed as a snubber and wrongly stripped, the deck would
-// stop converging and the matching test below goes red. Coss defaults to 1 nF; pass a small value to probe
-// the timestep limit. ---
-std::pair<int,int> bind_real_semiconductors(json& tas, double coss) {
-    json rm = json::parse(R"({
-        "semiconductor": { "mosfet": { "manufacturerInfo": { "name": "T", "datasheetInfo": {
-            "part": { "partNumber": "TESTFET", "technology": "Si" },
-            "electrical": { "drainSourceVoltage": 1200, "onResistance": 0.02, "continuousDrainCurrent": 60,
-                "gateThresholdVoltage": { "nominal": 3.0 }, "totalGateCharge": 1.5e-7,
-                "outputCapacitance": 1e-9, "bodyDiodeForwardVoltage": 0.9 } } } } } })");
-    rm["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["outputCapacitance"] = coss;
-    json rd = json::parse(R"({
-        "semiconductor": { "diode": { "manufacturerInfo": { "name": "T", "datasheetInfo": {
-            "part": { "partNumber": "TESTDIODE", "technology": "SiC" },
-            "electrical": { "reverseVoltage": 1200, "forwardVoltage": 0.8, "forwardCurrent": 30,
-                "junctionCapacitance": 1e-9 } } } } } })");
+// --- REAL-DECK sweep: bind REAL TAS catalogue parts into EVERY semiconductor of a topology, lower them at a STATED
+// junction temperature of 25 degC, and simulate. Every switch is Wolfspeed C3M0021120K (1200 V / 21 mOhm SiC MOSFET,
+// part.subType nChannel; SAS lowers it from its own datasheet Ron, Vth, Coss-vs-Vds and body-diode curves) and
+// every diode Wolfspeed C4D10120A (1200 V / 10 A SiC Schottky, forward-voltage curve). 1200 V parts, because the
+// set reaches the 750 V CLLC.
+// Each case REQUIRES convergence: the simulation completes (the runner's NgspiceRunStatus is COMPLETED) and Vout is
+// sane, i.e. within kReqTol (5 %, this file's Vout spec tolerance, the one the fixture requirement gates use) of the
+// fixture's design Vout. src is the regulator-pinned gain-headroom design (kNotPinned): it takes the open-loop rule
+// check_topo_points applies to it, Vout >= 0.98 * spec with no upper bound.
+// This (a) validates the fidelity-aware snubber strip on every topology where it fires, and (b) ENFORCES the
+// snubber-naming contract: a FUNCTIONAL element (the DAB's Rbias midpoint bias, a loop-breaker) misnamed as a
+// snubber and wrongly stripped stops the deck from converging, and the matching case goes red.
+// ABT #3480: with the current curve Coss emitter (B ... I=ddt(pwl(V, Q(v)))) these decks abort with
+// TIMESTEP_TOO_SMALL, so these cases FAIL until that emitter is fixed. That is the honest state of the real decks. ---
+std::pair<int,int> bind_real_semiconductors(json& tas) {
+    const json rm = catalogue_record("mosfets", "C3M0021120K");
+    const json rd = catalogue_record("diodes", "C4D10120A");
+    REQUIRE(rm.at("semiconductor").at("mosfet").at("manufacturerInfo").at("datasheetInfo").at("part").at("subType")
+            == "nChannel");
     int nfet = 0, ndio = 0;
     for (auto& st : tas["topology"]["stages"])
         if (st.contains("circuit") && st["circuit"].is_object())
@@ -455,7 +489,7 @@ std::pair<int,int> bind_real_semiconductors(json& tas, double coss) {
     return {nfet, ndio};
 }
 
-void check_real_deck(const std::string& name, double coss = 1e-9, bool probe = false) {
+void check_real_deck(const std::string& name) {
     json fx = load_fixture(name);
     const json& in = fx.at("inputs");
     const double vReq = in.at("outputVoltage").get<double>();
@@ -470,37 +504,22 @@ void check_real_deck(const std::string& name, double coss = 1e-9, bool probe = f
     Built b; bool built = false;
     for (const auto& t : topologies()) if (t.name == name) { b = t.build(di); built = true; break; }
     REQUIRE(built);
-    const auto [nfet, ndio] = bind_real_semiconductors(b.tas, coss);
+    const auto [nfet, ndio] = bind_real_semiconductors(b.tas);
     REQUIRE(nfet + ndio > 0);            // there IS a semiconductor to make real (else the sweep is vacuous)
 
-    double vout = 0; bool converged = true; std::string err;
-    try { vout = std::fabs(simulate_vout(di, b.tas, b.loadR, b.settleCap, name + "_real")); }
-    catch (const std::exception& e) {
-        // ONLY ngspice non-convergence is the tolerated (non-gating) outcome below. A build/assembler error
-        // (malformed deck, schema violation, missing branch) is a real regression that this diagnostic must
-        // NOT swallow — rethrow it so the test fails instead of masquerading as "did not converge".
-        const std::string what = e.what();
-        if (what.find("did not converge") == std::string::npos &&
-            what.find("could not parse Vout") == std::string::npos)
-            throw;
-        converged = false; err = what;
-    }
-
-    // NON-GATING DIAGNOSTIC. Real-deck full-converter convergence after stripping the ideal numerical aids
-    // (snubber + topology body diode) is TOPOLOGY-SPECIFIC and provably not statically solvable: the
-    // full-bridge floating midpoint (psfb) needs the duplicate body diode stripped to converge, while the
-    // resonant tank (llc/src) needs it kept — opposite, and only simulation reveals which. So this records
-    // each topology's real-deck status rather than gating it; the strip itself is regression-gated by the
-    // focused [realdeck] cases in test_real_fidelity (psfb body-diode strip, DAB snubber strip + Rbias kept).
-    const bool knownHard = kRealDeckKnownHard.count(name) > 0;
-    const std::string tagNote = knownHard ? " [known-hard resonant]" : (probe ? " [small-Coss probe]" : "");
-    std::cout << "[realdeck] " << name << " (Coss=" << coss << "): "
-              << (converged ? "CONVERGED Vout=" + fmt(vout) + " / spec " + fmt(vReq)
-                            : "DID NOT CONVERGE" + tagNote)
+    const RealDeckRun run = run_real_deck(di, b.tas, b.loadR, b.settleCap);
+    std::cout << "[realdeck] " << name << " (C3M0021120K + C4D10120A, Tj 25 degC): "
+              << Kirchhoff::to_string(run.status)
+              << (run.vout ? " Vout=" + fmt(std::fabs(*run.vout)) + " / spec " + fmt(vReq) : std::string())
               << std::endl;
-    if (!converged && !knownHard && !probe)
-        WARN(name << " real-deck did not converge (and is not a known-hard resonant case): " << err);
-    SUCCEED();   // diagnostic: never fails the build
+    INFO(name << " real deck: " << Kirchhoff::to_string(run.status) << " " << run.error << " (ABT #3480)");
+    REQUIRE(run.status == Kirchhoff::NgspiceRunStatus::COMPLETED);   // the simulation completes
+    REQUIRE(run.vout.has_value());
+    const double vout = std::fabs(*run.vout);                        // |.| : Cuk inverts
+    INFO(name << " real deck: Vout=" << vout << " V (spec " << vReq << " V, err "
+         << 100.0 * (vout - vReq) / vReq << " %)");
+    if (kNotPinned.count(name)) CHECK(vout >= vReq * 0.98);
+    else                        CHECK(std::fabs(vout - vReq) / vReq <= kReqTol);
 }
 
 // --- MAGNETIC-SEED COMPLETENESS (ABT #34): every magnetic a topology emits must carry a COMPLETE MAS
@@ -823,8 +842,9 @@ TEST_CASE("IsolatedBuck PtP reference designs deliver spec", "[requirements][ptp
 TEST_CASE("IsolatedBuckBoost PtP reference designs deliver spec", "[requirements][ptp][isolated_buck_boost]") { check_topo_points("isolated_buck_boost"); }
 
 // --- REAL-DECK convergence + naming-contract enforcement: every snubber-bearing topology, simulated with
-// real semiconductors (Coss/Cj). A functional element misnamed as a snubber would be stripped -> no
-// convergence -> the matching case goes red. ---
+// real catalogue semiconductors (C3M0021120K / C4D10120A, Tj 25 degC). Each must converge to a sane Vout; a
+// functional element misnamed as a snubber would be stripped -> no convergence -> the matching case goes red.
+// RED until the curve Coss emitter converges (ABT #3480). ---
 TEST_CASE("real deck: psfb",      "[realdeck][real_psfb]")      { check_real_deck("psfb"); }
 TEST_CASE("real deck: pshb",      "[realdeck][real_pshb]")      { check_real_deck("pshb"); }
 TEST_CASE("real deck: ahb",       "[realdeck][real_ahb]")       { check_real_deck("ahb"); }
@@ -836,6 +856,3 @@ TEST_CASE("real deck: src",       "[realdeck][real_src]")       { check_real_dec
 TEST_CASE("real deck: cllc",      "[realdeck][real_cllc]")      { check_real_deck("cllc"); }
 TEST_CASE("real deck: cuk",       "[realdeck][real_cuk]")       { check_real_deck("cuk"); }
 TEST_CASE("real deck: weinberg",  "[realdeck][real_weinberg]")  { check_real_deck("weinberg"); }
-// Realistic small Coss (220 pF, vs the easy 1 nF) — probes whether the stripped deck still converges at the
-// coarse period/200 timestep.
-TEST_CASE("real deck: psfb @ small Coss", "[realdeck][smallcoss]") { check_real_deck("psfb", 220e-12, true); }
