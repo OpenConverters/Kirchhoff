@@ -11,6 +11,7 @@
 
 #include "Kirchhoff.hpp"
 #include "KirchhoffApi.hpp"
+#include "CatalogueResolver.hpp"
 #include "NgspiceRunner.hpp"
 #include "DatasheetModels.hpp"
 #include "SasConverter.hpp"
@@ -137,12 +138,43 @@ TEST_CASE("realize_tas derives real-conduction semiconductor models from require
 
 TEST_CASE("component_waveforms extracts real (multi-atom) devices via datasheet fidelity", "[components][realize]") {
     if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice — skipped"); return; }
-    // Realize a buck, then simulate at DATASHEET fidelity — Q1 becomes a real switch (real Rds(on)); with
-    // the requirements-derived model it is single-atom, so this also proves the prefix-match handles the
-    // real-fidelity token path. Every power part must still be present with a 128-pt current.
-    json tas = Kirchhoff::derive_datasheet_models(
-        Kirchhoff::build_buck_tas(Kirchhoff::design_buck(spec_for(48, 12, 60, 100000))));
-    const json j = json::parse(Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"DATASHEET"})"));
+    // Bind real TAS catalogue parts into a 48 V -> 12 V, 60 W buck and simulate at DATASHEET fidelity with the
+    // junction temperature stated as 25 degC: Q1 = Infineon IPP129N10NF2S (100 V / 12.9 mOhm, part.subType
+    // nChannel; SAS lowers it from its own datasheet Ron, Vth, Coss and body-diode curves -> multi-atom switch +
+    // Coss + body diode), D1 = Vishay V10PM10-M3/H (100 V / 10 A Schottky, forward curve). This proves the
+    // prefix-match handles the real-fidelity multi-atom token path. Every power part must still be present with a
+    // 128-pt current. RED until the curve Coss emitter converges (ABT #3480): the run aborts TIMESTEP_TOO_SMALL.
+    json tas = Kirchhoff::build_buck_tas(Kirchhoff::design_buck(spec_for(48, 12, 60, 100000)));
+    const auto record = [](const std::string& catalogue, const std::string& pn) {
+        const std::string dir = KH_TAS_CATALOGUE_DIR;
+        INFO("KH_TAS_CATALOGUE_DIR='" << dir << "' (configure with -DKH_TAS_CATALOGUE_DIR=<TAS/data>)");
+        REQUIRE(!dir.empty());
+        json stage;
+        stage["name"] = "s";
+        stage["circuit"] = json{{"name", "b"}, {"ports", json::array()}, {"connections", json::array()},
+            {"components", json::array({json{{"name", "X"}, {"data", "TAS/data/" + catalogue + ".ndjson?partNumber=" + pn}}})}};
+        json doc;
+        doc["topology"]["stages"] = json::array({stage});
+        return Kirchhoff::resolve_catalogue_uris(doc, dir).at("topology").at("stages").at(0).at("circuit")
+            .at("components").at(0).at("data");
+    };
+    const json q1 = record("mosfets", "IPP129N10NF2S");
+    const json d1 = record("diodes", "V10PM10-M3/H");
+    REQUIRE(q1.at("semiconductor").at("mosfet").at("manufacturerInfo").at("datasheetInfo").at("part").at("subType")
+            == "nChannel");
+    int bound = 0;
+    for (auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").is_object())
+            for (auto& c : st.at("circuit").at("components")) {
+                if (c.value("name", std::string{}) == "Q1") { c["data"] = q1; ++bound; }
+                if (c.value("name", std::string{}) == "D1") { c["data"] = d1; ++bound; }
+            }
+    REQUIRE(bound == 2);
+    const std::string out = Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"DATASHEET"})", "{}", 25.0);
+    // A refusal crosses as the coded envelope "Exception: {"error":{"code":...}}" (ApiError.hpp).
+    INFO(out.substr(0, 800));
+    REQUIRE(out.rfind("Exception:", 0) != 0);
+    const json j = json::parse(out);
     REQUIRE(j.at("engine") == "ngspice");
     std::set<std::string> refs;
     for (const auto& c : j.at("components")) {

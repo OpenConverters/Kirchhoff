@@ -350,6 +350,7 @@ target_link_libraries(test_dmc_ct PRIVATE kirchhoff Catch2::Catch2WithMain)
 
 add_executable(test_component_waveforms tests/test_component_waveforms.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_component_waveforms PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_component_waveforms PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")   # TAS catalogue parts
 
 # Kelvin component sourcing (select_components + bind_part) end-to-end against the TAS DB.
 add_executable(test_kelvin_sourcing tests/test_kelvin_sourcing.cpp src/KirchhoffApi.cpp)
