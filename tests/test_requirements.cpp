@@ -473,8 +473,9 @@ void check_topo_points(const std::string& topo) {
 // snubber and wrongly stripped stops the deck from converging, and the matching case goes red.
 // ABT #3480/#3481: the old curve Coss emitter (B ... I=ddt(pwl(V, Q(v))), an explicit charge derivative in ngspice)
 // made every one of these decks abort with TIMESTEP_TOO_SMALL. Since CIAS c4e3fa6 the measured Q(v) sits on an implicit
-// capacitor and psfb ahb fsbb push_pull dab src weinberg complete; pshb llc cllc cuk still abort (they also abort with a
-// plain linear Coss), and psfb/ahb complete below the 5 % band. Those cases FAIL: the honest state of the real decks. ---
+// capacitor and psfb ahb fsbb push_pull dab src weinberg complete. Since CIAS 8bd6021 (no series Vsense on the Coss
+// port) llc completes too; pshb cllc cuk still abort, and psfb/ahb complete below the 5 % band. Those cases FAIL: the
+// honest state of the real decks. ---
 std::pair<int,int> bind_real_semiconductors(json& tas) {
     const json rm = catalogue_record("mosfets", "C3M0021120K");
     const json rd = catalogue_record("diodes", "C4D10120A");
