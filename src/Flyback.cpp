@@ -253,7 +253,19 @@ json build_flyback_brick(const FlybackDesign& d, const PEAS::Fidelity& f) {
     LoweringConditions lowering;
     lowering.switchingFrequency = d.switchingFrequency;
     lowering.switchingFrequencySource = "FlybackDesign.switchingFrequency";
+    // The bare MOSFET seed states what req::mosfet states for every builder switch (SAS designRequirements): its
+    // channel and the design values it is simulated with (SAS refuses a seed stating neither; there is no ideal-switch
+    // default). The ratings req::mosfet also writes come from build_flyback_tas's stress analysis, which this brick
+    // does not run; SAS does not read them to lower a seed, so none are stated here.
     json mosfetDoc; mosfetDoc["semiconductor"]["mosfet"] = json::object();
+    {
+        json& dr = mosfetDoc["inputs"]["designRequirements"];
+        dr["deviceType"] = "mosfet";
+        dr["channel"] = "nChannel";
+        dr["role"] = "mainSwitch";
+        dr["onResistance"] = req::kIdealSwitchOnResistance;
+        dr["gateThresholdVoltage"] = req::kIdealSwitchGateThreshold;
+    }
     json Q1 = atom(SAS::sas_to_cias(mosfetDoc, f, sas_request(lowering)), "Q1");
 
     json diodeDoc; diodeDoc["semiconductor"]["diode"] = json::object();
