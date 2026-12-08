@@ -676,10 +676,119 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             ambient = PEAS::resolve_dimensional_values(in.at("operatingPoints").at(0).at("ambientTemperature"));
     }
 
+    // A behavioural controller's oscillator timing components in its brick (CTAS electrical.oscillator): the
+    // resistor / capacitor on the part's programmingPin are the circuit's R_T / C_T, each valued by its own family
+    // converter (a capacitor's capacitance only: not lowered, no frequency, no ESR; Alf 2026-12-08). nullopt for a
+    // part that is not resistor- / capacitor-programmed. The programming needs its component on the pin: never a
+    // default value.
+    struct OscillatorTiming {
+        std::string programming, pin;                  // electrical.oscillator.programming / programmingPin
+        std::optional<double> resistance, capacitance; // R_T [ohm], C_T [F]
+        std::string resistor, capacitor;               // their refs in the brick
+    };
+    auto oscillator_timing = [&](const json& brick, const std::string& cname,
+                                 const json& data) -> std::optional<OscillatorTiming> {
+        if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
+            || !data.at("controller").contains("behavioral") || !data.at("controller").contains("manufacturerInfo")
+            || !data.at("controller").at("manufacturerInfo").contains("datasheetInfo"))
+            return std::nullopt;
+        const json& di = data.at("controller").at("manufacturerInfo").at("datasheetInfo");
+        if (!di.contains("electrical") || !di.at("electrical").contains("oscillator")) return std::nullopt;
+        const json& osc = di.at("electrical").at("oscillator");
+        OscillatorTiming t;
+        t.programming = osc.value("programming", "");
+        if (t.programming != "resistor" && t.programming != "capacitor" && t.programming != "resistorCapacitor")
+            return std::nullopt;
+        if (!osc.contains("programmingPin"))
+            throw AssemblerError(AssemblerErrorReason::MissingField, {"electrical.oscillator.programmingPin"},
+                                 "TasAssembler: controller '" + cname + "' is " + t.programming +
+                                 "-programmed and states no oscillator programmingPin");
+        t.pin = osc.at("programmingPin").get<std::string>();
+        std::map<std::pair<std::string, std::string>, std::string> pinNet;   // (component, pin) -> net
+        for (const auto& conn : brick.at("connections"))
+            for (const auto& ep : conn.at("endpoints"))
+                if (ep.contains("component"))
+                    pinNet[{ep.at("component").get<std::string>(), ep.at("pin").get<std::string>()}] =
+                        conn.at("name").get<std::string>();
+        std::map<std::string, const json*> compData;
+        for (const auto& comp : brick.at("components")) compData[comp.at("name").get<std::string>()] = &comp.at("data");
+        const auto pit = pinNet.find({cname, t.pin});
+        if (pit == pinNet.end())
+            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + t.pin},
+                                 "TasAssembler: the oscillator programming pin '" + t.pin + "' of "
+                                 "controller '" + cname + "' is not wired in its brick");
+        const std::string pnet = pit->second;
+        for (const auto& [cp, net] : pinNet) {
+            if (net != pnet || cp.first == cname) continue;
+            const json& nd = *compData.at(cp.first);
+            const PEAS::Fidelity nf = infer_fidelity(cp.first, nd, fidelity);
+            auto set_once = [&](std::optional<double>& slot, std::optional<double> v, const char* what) {
+                // A second R (or C) on the pin is ambiguous even at an equal value: two equal resistors in
+                // parallel are R/2, so no single one of them is R_T.
+                if (!v || slot)
+                    throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + t.pin},
+                                         std::string("TasAssembler: no single ") + what + " on the oscillator "
+                                         "programming pin '" + t.pin + "' of controller '" + cname + "'");
+                slot = v;
+            };
+            if (nd.is_object() && nd.contains("resistor")) {
+                set_once(t.resistance, passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance"), "R_T");
+                t.resistor = cp.first;
+            } else if (nd.is_object() && nd.contains("capacitor")) {
+                set_once(t.capacitance, capacitor_capacitance(nd, nf, cp.first), "C_T");
+                t.capacitor = cp.first;
+            }
+        }
+        const bool needR = t.programming == "resistor" || t.programming == "resistorCapacitor";
+        const bool needC = t.programming == "capacitor" || t.programming == "resistorCapacitor";
+        if ((needR && !t.resistance) || (needC && !t.capacitance))
+            throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, {cname + "." + t.pin},
+                                 "TasAssembler: controller '" + cname + "' is " + t.programming + "-programmed and "
+                                 "no " + std::string(needR && !t.resistance ? "resistor" : "capacitor") +
+                                 " sits on its oscillator programming pin '" + t.pin + "'");
+        return t;
+    };
+    // The clocks of the behavioural controllers the deck renders (the stages the loop below renders), each at the
+    // frequency it switches at in this circuit: a part-form controller's oscillator as CTAS lowers it from its R_T /
+    // C_T, else its behavioral.switchingFrequency. Computed once, when a lowering first needs it.
+    std::optional<std::set<double>> renderedControllerClocks;
+    auto rendered_controller_clocks = [&]() -> const std::set<double>& {
+        if (renderedControllerClocks) return *renderedControllerClocks;
+        std::set<double> clocks;
+        for (const auto& stage : stages) {
+            if (!stage.contains("circuit") || !stage.at("circuit").is_object()) continue;
+            if (stage.value("role", "") == "control" && !stage_has_analog_control_law(stage)
+                && !stage_has_record_lowered_controller(stage))
+                continue;   // skipped by the loop below: BOM only
+            const json& brick = stage.at("circuit");
+            for (const auto& comp : brick.at("components")) {
+                const json& data = comp.at("data");
+                if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
+                    || !data.at("controller").contains("behavioral"))
+                    continue;
+                const std::string cname = comp.at("name").get<std::string>();
+                if (CTAS::uses_part_form(data)) {
+                    CTAS::CtasContext timing;
+                    if (const auto t = oscillator_timing(brick, cname, data)) {
+                        timing.timingResistance = t->resistance;
+                        timing.timingCapacitance = t->capacitance;
+                    }
+                    if (const auto f = CTAS::lowered_switching_frequency(data, timing)) clocks.insert(*f);
+                } else if (data.at("controller").at("behavioral").contains("switchingFrequency")) {
+                    clocks.insert(PEAS::resolve_dimensional_values(
+                        data.at("controller").at("behavioral").at("switchingFrequency")));
+                }
+            }
+        }
+        renderedControllerClocks = clocks;
+        return *renderedControllerClocks;
+    };
+
     // The converter's switching frequency: the stated design-wide switching frequency, else the pwm stimuli's
-    // common frequency; unset when neither states one. The frequency a leakage provider evaluates at (see
-    // LeakageProvider) and the one every CAS lowering request states (LoweringRequests.hpp). Looked up only when a
-    // lowering needs it.
+    // common frequency, else (no pwm stimulus at all) the clock of the deck's one rendered controller, which CTAS
+    // derives from the R_T / C_T in the circuit (TPS40200: 297.6 kHz; Alf 2026-12-08); unset when none states
+    // one. The frequency a leakage provider evaluates at (see LeakageProvider) and the one every CAS lowering
+    // request states (LoweringRequests.hpp). Looked up only when a lowering needs it.
     auto deck_switching_frequency = [&]() -> std::optional<double> {
         const json& in = tasDoc.at("inputs");
         if (in.contains("designRequirements") && in.at("designRequirements").contains("switchingFrequency"))
@@ -689,6 +798,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm")
                 fs.insert(st.at("waveform").at("frequency").get<double>());
         if (fs.size() == 1) return *fs.begin();
+        if (fs.empty()) {
+            const std::set<double>& clocks = rendered_controller_clocks();
+            if (clocks.size() == 1) return *clocks.begin();
+        }
         return std::nullopt;
     };
     // The analysis junction temperature is the caller's (AssemblyOptions::junctionTemperature, Alf 2026-12-08).
@@ -926,63 +1039,15 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 derived->stage = sname;
                 derived->component = cname;
             }
-            if (data.contains("controller") && data.at("controller").is_object()
-                && data.at("controller").contains("behavioral")
-                && data.at("controller").contains("manufacturerInfo")
-                && data.at("controller").at("manufacturerInfo").contains("datasheetInfo")) {
-                const json& di = data.at("controller").at("manufacturerInfo").at("datasheetInfo");
-                if (di.contains("electrical") && di.at("electrical").contains("oscillator")) {
-                    const json& osc = di.at("electrical").at("oscillator");
-                    const std::string prog = osc.value("programming", "");
-                    if (prog == "resistor" || prog == "capacitor" || prog == "resistorCapacitor") {
-                        if (!osc.contains("programmingPin"))
-                            throw AssemblerError(AssemblerErrorReason::MissingField,
-                                                 {"electrical.oscillator.programmingPin"},
-                                                 "TasAssembler: controller '" + cname + "' is " + prog +
-                                                 "-programmed and states no oscillator programmingPin");
-                        const std::string ppin = osc.at("programmingPin").get<std::string>();
-                        const std::string pnet = netOf(cname, ppin);
-                        if (pnet.empty())
-                            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + ppin},
-                                                 "TasAssembler: the oscillator programming pin '" + ppin + "' of "
-                                                 "controller '" + cname + "' is not wired in its brick");
-                        consumedPins.insert({cname, ppin});
-                        derived->oscillatorProgramming = prog;
-                        for (const auto& [cp, net] : pinNet) {
-                            if (net != pnet || cp.first == cname) continue;
-                            const json& nd = *compData.at(cp.first);
-                            const PEAS::Fidelity nf = infer_fidelity(cp.first, nd, fidelity);
-                            auto set_once = [&](std::optional<double>& slot, std::optional<double> v,
-                                                const char* what) {
-                                // A second R (or C) on the pin is ambiguous even at an equal value: two equal
-                                // resistors in parallel are R/2, so no single one of them is R_T.
-                                if (!v || slot)
-                                    throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + ppin},
-                                                         std::string("TasAssembler: no single ") + what + " on the "
-                                                         "oscillator programming pin '" + ppin + "' of controller '" +
-                                                         cname + "'");
-                                slot = v;
-                            };
-                            if (nd.is_object() && nd.contains("resistor")) {
-                                set_once(ctx.ctas.timingResistance,
-                                         passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance"), "R_T");
-                                derived->timingResistor = CircuitComponentValue{sname, cp.first, *ctx.ctas.timingResistance};
-                            } else if (nd.is_object() && nd.contains("capacitor")) {
-                                // Only its capacitance is read: not lowered, no frequency, no ESR (Alf 2026-12-08).
-                                set_once(ctx.ctas.timingCapacitance, capacitor_capacitance(nd, nf, cp.first), "C_T");
-                                derived->timingCapacitor = CircuitComponentValue{sname, cp.first, *ctx.ctas.timingCapacitance};
-                            }
-                        }
-                        // The programming needs its component on the pin: never a default value.
-                        const bool needR = prog == "resistor" || prog == "resistorCapacitor";
-                        const bool needC = prog == "capacitor" || prog == "resistorCapacitor";
-                        if ((needR && !ctx.ctas.timingResistance) || (needC && !ctx.ctas.timingCapacitance))
-                            throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, {cname + "." + ppin},
-                                                 "TasAssembler: controller '" + cname + "' is " + prog + "-programmed and "
-                                                 "no " + std::string(needR && !ctx.ctas.timingResistance ? "resistor" : "capacitor") +
-                                                 " sits on its oscillator programming pin '" + ppin + "'");
-                    }
-                }
+            if (const auto timing = oscillator_timing(brick, cname, data)) {
+                consumedPins.insert({cname, timing->pin});
+                derived->oscillatorProgramming = timing->programming;
+                ctx.ctas.timingResistance = timing->resistance;
+                ctx.ctas.timingCapacitance = timing->capacitance;
+                if (timing->resistance)
+                    derived->timingResistor = CircuitComponentValue{sname, timing->resistor, *timing->resistance};
+                if (timing->capacitance)
+                    derived->timingCapacitor = CircuitComponentValue{sname, timing->capacitor, *timing->capacitance};
             }
             // A catalogue controller's datasheet pins (ABT #2730): the part form's CS / ramp pins, the internal error
             // amplifier's FB / COMP, the gate pin and the gate-drive level pins are found in the circuit.

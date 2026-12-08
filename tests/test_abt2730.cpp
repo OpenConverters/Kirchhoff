@@ -508,6 +508,35 @@ TEST_CASE("TPS40200: the internal error amplifier holds FB at 0.696 V, and the d
     }
 }
 
+// The capacitors are lowered (CAS) at the converter's switching frequency. A deck that states none and has no pwm
+// stimulus switches at its rendered controller's clock, derived from the R_T / C_T in the circuit (Alf 2026-12-08):
+// a capacitor in the power stage, lowered before the control stage is rendered, lowers too. With neither a stated
+// nor a derived frequency, the lowering is refused with MissingField naming where the frequency is read from.
+TEST_CASE("A capacitor is lowered at the controller's derived clock; with no stated or derived frequency, MissingField",
+          "[abt2730][lowering][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    auto with_cout = [](json t) {
+        json& pwr = t["topology"]["stages"][0]["circuit"];
+        pwr["components"].push_back(comp("Cout", capacitor_seed(1e-6)));
+        for (auto& c : pwr["connections"]) {
+            if (c["name"] == "vout") c["endpoints"].push_back(json{{"component", "Cout"}, {"pin", "1"}});
+            if (c["name"] == "gnd") c["endpoints"].push_back(json{{"component", "Cout"}, {"pin", "2"}});
+        }
+        return t;
+    };
+    const json clocked = with_cout(tps_deck(12.0, tps_ctl_comps(tps40200_part()), tps_ctl_conns()));
+    REQUIRE_FALSE(clocked["inputs"]["designRequirements"].contains("switchingFrequency"));
+    REQUIRE_FALSE(clocked["simulation"].contains("stimulus"));
+    const auto& v = only_derived(assemble(clocked));
+    CHECK(*v.switchingFrequency == Approx(1.0 / (0.105 * 68.1e3 * 470e-12)).epsilon(1e-12));   // 297.6 kHz
+    // No controller: the control stage holds a resistor only (BOM, not rendered), no pwm stimulus, no stated frequency.
+    const json ctlComps = json::array({comp("Ra", resistor_seed(200e3))});
+    const json ctlConns = json::array({net("vsup", {{"Ra", "1"}}, "VSUP"), net("gnd", {{"Ra", "2"}}, "GND")});
+    const auto e = assembler_error(with_cout(tps_deck(12.0, ctlComps, ctlConns)));
+    CHECK(e.reason() == R::MissingField);
+    CHECK(e.fields() == std::vector<std::string>{"inputs.designRequirements.switchingFrequency"});
+}
+
 TEST_CASE("TPS40200: a switching loop through the amplifier is refused while the record prints no COMP levels",
           "[abt2730][erroramp][refusal]") {
     const auto e = assembler_error(tps_deck(12.0, tps_ctl_comps(tps40200_part()), tps_ctl_conns(), true));
