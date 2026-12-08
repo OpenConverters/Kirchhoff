@@ -168,7 +168,12 @@ TEST_CASE("hard-switched bridge in ngspice: Vout, primary current as solved, mid
             const json tas = build(d);
             PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
             std::string deck = Kirchhoff::tas_to_ngspice(tas, ideal);
-            const double T = 1.0 / c.fsw, tstop = 1500.0 * T, tstep = T / 400.0;
+            // Settling time. The half bridge's split capacitors and the transformer's DC flux ring after start-up
+            // (~2.56 kHz, decay ~11-15 ms in this ideal deck); at 1500 periods the ring still moves one half-period's
+            // sample by up to ~2 %, and by an amount that depends on the ngspice version. At 8000 periods it is below
+            // 0.1 % on ngspice 42 and 47 (ABT #3016). The full bridge has no split capacitors and keeps 1500 periods.
+            const double periods = c.full ? 1500.0 : 8000.0;
+            const double T = 1.0 / c.fsw, tstop = periods * T, tstep = T / 400.0;
             deck = std::regex_replace(deck, std::regex(R"(\.tran\s+\S+\s+\S+\s+\S+\s+\S+)"),
                                       ".tran " + num(tstep) + " " + num(tstop) + " 0 " + num(tstep));
             const Kirchhoff::NgspiceRunResult res = Kirchhoff::run_ngspice_in_process(deck);
