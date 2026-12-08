@@ -779,7 +779,10 @@ TEST_CASE("Assembler [int]: an optocoupler wired by package pins 1..4 maps them 
         const json conns = json::array({net("vin", {{"R2", "1"}}, "VIN"), net("drv", {{"R1", "1"}}, "GATE"),
                                         net("led", {{"R1", "2"}, {"U3", "1"}}), net("vout", {{"R2", "2"}, {"U3", "4"}}, "VOUT"),
                                         net("gnd", {{"U3", "2"}, {"U3", "3"}}, "GND")});
-        return Kirchhoff::tas_to_ngspice(dc_deck(comps, conns, nullptr, pwm_on("pwr", "R1", "1", 10e3)), kReq);
+        // The junction temperature every DATASHEET semiconductor is lowered at, stated as 25 degC.
+        Kirchhoff::AssemblyOptions at25;
+        at25.junctionTemperature = 25.0;
+        return Kirchhoff::tas_to_ngspice(dc_deck(comps, conns, nullptr, pwm_on("pwr", "R1", "1", 10e3)), kReq, at25);
     };
     const std::string deck = deck_of(vo617a3());
     // LED on: (5 - ~1.35) V / 1 kohm = 3.65 mA; CTR >= 1 asks >= 3.65 mA of the collector while R2 supplies <= 1.2 mA,
