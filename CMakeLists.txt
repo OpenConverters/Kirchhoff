@@ -167,6 +167,7 @@ target_link_libraries(test_mkf_equivalence PRIVATE kirchhoff Catch2::Catch2WithM
 
 add_executable(test_real_fidelity tests/test_real_fidelity.cpp)
 target_link_libraries(test_real_fidelity PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_real_fidelity PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")   # TAS catalogue parts
 
 add_executable(test_real_magnetic tests/test_real_magnetic.cpp)
 target_link_libraries(test_real_magnetic PRIVATE kirchhoff Catch2::Catch2WithMain)

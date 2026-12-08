@@ -11,6 +11,8 @@
 #include "Llc.hpp"
 #include "Src.hpp"
 #include "TasAssembler.hpp"
+#include "CatalogueResolver.hpp"
+#include "NgspiceRunner.hpp"
 #include "KirchhoffConfig.hpp"   // cfg::is_numerical_aid / mark_numerical_aid (ABT #96)
 #include "Fidelity.hpp"
 
@@ -19,6 +21,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <optional>
 #include <regex>
 #include <string>
 
@@ -46,22 +49,34 @@ json flyback_inputs() {
     })");
 }
 
-// Bind a schema-valid real MOSFET (Coss + body diode) into every switch and a real diode (Cj) into every
-// diode of a TAS. Returns {nfet, ndio}. Form per deps/SAS/tests/test_sas.cpp.
-std::pair<int,int> bind_real_semiconductors(json& tas, double coss = 1e-9) {
-    json realMosfet = json::parse(R"({
-        "semiconductor": { "mosfet": { "manufacturerInfo": { "name": "T", "datasheetInfo": {
-            "part": { "partNumber": "TESTFET", "technology": "Si" },
-            "electrical": { "drainSourceVoltage": 650, "onResistance": 0.02,
-                "continuousDrainCurrent": 30, "gateThresholdVoltage": { "nominal": 3.0 },
-                "totalGateCharge": 1.5e-7, "outputCapacitance": 1e-9,
-                "bodyDiodeForwardVoltage": 0.9 } } } } } })");
-    realMosfet["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["outputCapacitance"] = coss;
-    json realDiode = json::parse(R"({
-        "semiconductor": { "diode": { "manufacturerInfo": { "name": "T", "datasheetInfo": {
-            "part": { "partNumber": "TESTDIODE", "technology": "SiC" },
-            "electrical": { "reverseVoltage": 650, "forwardVoltage": 0.8, "forwardCurrent": 10,
-                "junctionCapacitance": 1e-9 } } } } } })");
+#ifndef KH_TAS_CATALOGUE_DIR
+#define KH_TAS_CATALOGUE_DIR ""
+#endif
+
+// A TAS catalogue record (TAS/data/<catalogue>.ndjson?partNumber=<pn>), through Kirchhoff's resolver.
+json catalogue_record(const std::string& catalogue, const std::string& pn) {
+    const std::string dir = KH_TAS_CATALOGUE_DIR;
+    INFO("KH_TAS_CATALOGUE_DIR='" << dir << "' (configure with -DKH_TAS_CATALOGUE_DIR=<TAS/data>)");
+    REQUIRE(!dir.empty());
+    const json comps = json::array({json{{"name", "X"}, {"data", "TAS/data/" + catalogue + ".ndjson?partNumber=" + pn}}});
+    json stage;
+    stage["name"] = "s";
+    stage["circuit"] = json{{"name", "b"}, {"ports", json::array()}, {"components", comps}, {"connections", json::array()}};
+    json doc;
+    doc["topology"]["stages"] = json::array({stage});
+    return Kirchhoff::resolve_catalogue_uris(doc, dir).at("topology").at("stages").at(0).at("circuit")
+        .at("components").at(0).at("data");
+}
+
+// A real MOSFET record must state its channel (part.subType); SAS lowers it from its own datasheet Ron and Vth.
+void require_n_channel(const json& mosfet) {
+    REQUIRE(mosfet.at("semiconductor").at("mosfet").at("manufacturerInfo").at("datasheetInfo").at("part").at("subType")
+            == "nChannel");
+}
+
+// Bind the given real MOSFET record into every switch and the given real diode record into every diode of a TAS.
+// Returns {nfet, ndio}.
+std::pair<int,int> bind_real_semiconductors(json& tas, const json& realMosfet, const json& realDiode) {
     int nfet = 0, ndio = 0;
     for (auto& st : tas["topology"]["stages"])
         if (st.contains("circuit") && st["circuit"].is_object())
@@ -71,6 +86,27 @@ std::pair<int,int> bind_real_semiconductors(json& tas, double coss = 1e-9) {
                     else if (c["data"]["semiconductor"].contains("diode")) { c["data"] = realDiode; ++ndio; }
                 }
     return {nfet, ndio};
+}
+
+// The assembly options of the real decks: the junction temperature every DATASHEET semiconductor is lowered at,
+// stated as 25 degC.
+Kirchhoff::AssemblyOptions at_25_degC() {
+    Kirchhoff::AssemblyOptions o;
+    o.junctionTemperature = 25.0;
+    return o;
+}
+
+// A real deck run in-process: how it ended (the runner's NgspiceRunStatus, never console text) and, when it
+// completed, the average Vout over the deck's own measurement window (its `meas tran vout AVG v(Vout) from= to=`).
+struct RealDeckRun { Kirchhoff::NgspiceRunStatus status; std::string error; std::optional<double> vout; };
+RealDeckRun run_real_deck(const std::string& deck) {
+    std::smatch m;
+    REQUIRE(std::regex_search(deck, m, std::regex(R"(meas tran vout AVG v\(Vout\) from=(\S+) to=(\S+))")));
+    const double from = std::stod(m[1].str()), to = std::stod(m[2].str());
+    const Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck, 600.0);
+    RealDeckRun run{r.status, r.error, std::nullopt};
+    if (r.success) run.vout = r.average("Vout", from, to);
+    return run;
 }
 }  // namespace
 
@@ -114,11 +150,12 @@ TEST_CASE("A bound real capacitor becomes a C+ESR model; seeds stay ideal", "[re
     CHECK(vout < 15.0);
 }
 
-// Real-fidelity deck: bind SCHEMA-VALID real MOSFETs (-> SAS multi-atom leaf: switch + Coss + body diode)
-// and real diodes (-> D model + Cj) into every semiconductor of a bridge, then SIMULATE. The point is the
-// thing that failed before: a real-device deck must actually converge and produce a sane output. (The
-// numerical snubbers are still present — kept for convergence; this proves real parasitics coexist and the
-// deck runs. Stripping them in favour of Coss-only is the separate accuracy refinement.)
+// Real-fidelity deck: bind REAL catalogue MOSFETs (-> SAS multi-atom leaf: switch + Coss + body diode) and real
+// diodes (-> D model + Cj) into every semiconductor of a bridge, lower them at a stated junction temperature of
+// 25 degC, then SIMULATE. The point is the thing that failed before: a real-device deck must actually converge and
+// produce a sane output. (The numerical snubbers are still present — kept for convergence; this proves real
+// parasitics coexist and the deck runs. Stripping them in favour of Coss-only is the separate accuracy refinement.)
+// RED until the curve Coss emitter converges (ABT #3480).
 TEST_CASE("A real-MOSFET bridge deck (Coss + body diode + real rectifier) converges and is sane",
           "[real][fidelity][realdeck]") {
     json psfb = json::parse(R"({
@@ -130,57 +167,41 @@ TEST_CASE("A real-MOSFET bridge deck (Coss + body diode + real rectifier) conver
     })");
     json tas = Kirchhoff::build_psfb_tas(Kirchhoff::design_psfb(psfb));
 
-    // Schema-valid real parts (form per deps/SAS/tests/test_sas.cpp) + the parasitics: Coss + Cj.
-    json realMosfet = json::parse(R"({
-        "semiconductor": { "mosfet": { "manufacturerInfo": { "name": "Infineon", "datasheetInfo": {
-            "part": { "partNumber": "IPW60R070", "technology": "Si" },
-            "electrical": { "drainSourceVoltage": 650, "onResistance": 0.02,
-                "continuousDrainCurrent": 30, "gateThresholdVoltage": { "nominal": 3.0 },
-                "totalGateCharge": 1.5e-7, "outputCapacitance": 1e-9,
-                "bodyDiodeForwardVoltage": 0.9 } } } } } })");
-    json realDiode = json::parse(R"({
-        "semiconductor": { "diode": { "manufacturerInfo": { "name": "Wolfspeed", "datasheetInfo": {
-            "part": { "partNumber": "TEST", "technology": "SiC" },
-            "electrical": { "reverseVoltage": 650, "forwardVoltage": 0.8, "forwardCurrent": 10,
-                "junctionCapacitance": 1e-9 } } } } } })");
-    int nfet = 0, ndio = 0;
-    for (auto& st : tas["topology"]["stages"])
-        if (st.contains("circuit") && st["circuit"].is_object())
-            for (auto& c : st["circuit"]["components"])
-                if (c["data"].is_object() && c["data"].contains("semiconductor")) {
-                    if (c["data"]["semiconductor"].contains("mosfet")) { c["data"] = realMosfet; ++nfet; }
-                    else if (c["data"]["semiconductor"].contains("diode")) { c["data"] = realDiode; ++ndio; }
-                }
+    // Real TAS catalogue parts: Infineon IPW60R024CFD7 (600 V / 24 mOhm / 77 A Si superjunction, scalar Coss
+    // 143 pF, Coss-vs-Vds and body-diode curves) and Wolfspeed C3D10065A (650 V / 10 A SiC Schottky, Cj).
+    const json realMosfet = catalogue_record("mosfets", "IPW60R024CFD7");
+    const json realDiode = catalogue_record("diodes", "C3D10065A");
+    require_n_channel(realMosfet);
+    auto [nfet, ndio] = bind_real_semiconductors(tas, realMosfet, realDiode);
     REQUIRE(nfet > 0);
     REQUIRE(ndio > 0);
 
-    const std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
-    // PSFB's node snubber is 2.2 nF; this 400 V part's Coss (1 nF) is SMALLER, so the MAGNITUDE GATE keeps
-    // the snubber — stripping it and relying on 1 nF wouldn't converge at the coarse period/200 timestep.
-    // The real device Coss is still emitted alongside it. (DAB + LLC below exercise the STRIP path, where the
-    // snubber is energy-/rectifier-sized below the device parasitic.)
-    CHECK(deck.find("Csn") != std::string::npos);  // node snubber KEPT (1 nF Coss < 2.2 nF snubber)
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS),
+                                                       at_25_degC());
+    // PSFB's node snubber is 2.2 nF; this part's Coss (143 pF) is SMALLER, so the MAGNITUDE GATE keeps the
+    // snubber — stripping it and relying on the device Coss wouldn't converge at the coarse period/200 timestep.
+    // The real device Coss is still emitted alongside it. (The DAB below keeps its snubber for the same reason.)
+    CHECK(deck.find("Csn") != std::string::npos);  // node snubber KEPT (143 pF Coss < 2.2 nF snubber)
     const bool hasCoss = deck.find("CQ") != std::string::npos || deck.find("Coss") != std::string::npos;
     CHECK(hasCoss);                                // real device Coss emitted alongside
-    std::string out = run_ngspice(deck);
-    std::smatch m;
-    const bool got = std::regex_search(out, m, std::regex(R"(vout\s*=\s*([-0-9.eE+]+))"));
-    INFO("real-deck ngspice tail:\n" << out.substr(out.size() > 800 ? out.size() - 800 : 0));
-    REQUIRE(got);                                  // converges (snubber kept + Coss)
-    const double v = std::stod(m[1].str());
+    const RealDeckRun run = run_real_deck(deck);
+    INFO("real-deck run: " << Kirchhoff::to_string(run.status) << " " << run.error << " (ABT #3480)");
+    REQUIRE(run.status == Kirchhoff::NgspiceRunStatus::COMPLETED);   // converges (snubber kept + Coss)
+    REQUIRE(run.vout.has_value());
+    const double v = *run.vout;
     INFO("real-deck vout = " << v);
     CHECK(v > 8.0);                                // delivers spec (real Ron/Vf cause some droop; not 0/blown up)
     CHECK(v < 14.0);
 }
 
-// DAB real deck: the strip MUST keep the functional Rbias* (DC midpoint bias — Coss can't replace it) while
-// stripping the Csn* dV/dt caps. Proves the fix for the bug where Rsn-named bias resistors were wrongly
-// stripped. All 8 switches real -> Csn stripped, Rbias kept, Coss present, and it still converges + delivers.
-TEST_CASE("Real-MOSFET DAB keeps its bias resistor, strips the dV/dt cap, converges + delivers",
+// DAB real deck: the strip MUST keep the functional Rbias* (DC midpoint bias — Coss can't replace it). With the real
+// Infineon IPW60R024CFD7 its scalar Coss (143 pF) is below the energy-sized dV/dt snubber (~0.46 nF), so the
+// magnitude gate KEEPS the Csn* caps too (Alf 2026-12-08: the assertion is "snubber kept"). All 8 switches real ->
+// Csn kept, Rbias kept, Coss present, and it still converges + delivers. RED until the curve Coss emitter
+// converges (ABT #3480).
+TEST_CASE("Real-MOSFET DAB keeps its bias resistor and its dV/dt snubber, converges + delivers",
           "[real][fidelity][realdeck]") {
-    // 48->12 V @ 24 W (the DAB reference fixture point). At this point the energy-sized snubber (~0.5 nF) is
-    // below the 1 nF Coss so the snubber strips, the body diodes strip, and the deck converges. (A 400 V
-    // high-power DAB point is operating-point-fragile under the strip — recorded by the non-gating sweep.)
+    // 48->12 V @ 24 W (the DAB reference fixture point).
     json dab = json::parse(R"({
         "designRequirements": { "efficiency": 1.0,
             "inputVoltage": { "minimum": 45, "nominal": 48, "maximum": 51 },
@@ -189,20 +210,23 @@ TEST_CASE("Real-MOSFET DAB keeps its bias resistor, strips the dV/dt cap, conver
         "operatingPoints": [ { "inputVoltage": 48, "outputs": [ { "power": 24 } ] } ]
     })");
     json tas = Kirchhoff::build_dab_tas(Kirchhoff::design_dab(dab));
-    auto [nfet, ndio] = bind_real_semiconductors(tas);
+    // Infineon IPW60R024CFD7 into the 8 switches; Wolfspeed C3D10065A into the topology's anti-parallel diodes.
+    const json realMosfet = catalogue_record("mosfets", "IPW60R024CFD7");
+    require_n_channel(realMosfet);
+    auto [nfet, ndio] = bind_real_semiconductors(tas, realMosfet, catalogue_record("diodes", "C3D10065A"));
     REQUIRE(nfet == 8);                            // DAB = two active full bridges, no rectifier diodes
 
-    const std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
-    CHECK(deck.find("Csn") == std::string::npos);  // dV/dt snubber caps stripped (Coss replaces them)
-    CHECK(deck.find("Rbias") != std::string::npos);// FUNCTIONAL midpoint bias resistor KEPT (the bug fix)
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS),
+                                                       at_25_degC());
+    CHECK(deck.find("Csn") != std::string::npos);  // dV/dt snubber caps KEPT (143 pF Coss < ~0.46 nF snubber)
+    CHECK(deck.find("Rbias") != std::string::npos);// FUNCTIONAL midpoint bias resistor KEPT
     const bool hasCoss = deck.find("CQ") != std::string::npos || deck.find("Coss") != std::string::npos;
     CHECK(hasCoss);
-    std::string out = run_ngspice(deck);
-    std::smatch m;
-    const bool got = std::regex_search(out, m, std::regex(R"(vout\s*=\s*([-0-9.eE+]+))"));
-    INFO("DAB real-deck tail:\n" << out.substr(out.size() > 800 ? out.size() - 800 : 0));
-    REQUIRE(got);
-    const double v = std::stod(m[1].str());
+    const RealDeckRun run = run_real_deck(deck);
+    INFO("DAB real-deck run: " << Kirchhoff::to_string(run.status) << " " << run.error << " (ABT #3480)");
+    REQUIRE(run.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    REQUIRE(run.vout.has_value());
+    const double v = *run.vout;
     INFO("DAB real-deck vout = " << v << " (spec 12)");
     CHECK(v > 9.0);
     CHECK(v < 15.0);
@@ -272,6 +296,6 @@ TEST_CASE("Numerical-aid predicate keys off the explicit marker, not the refdes 
 // floating midpoints REQUIRE to avoid a duplicate-diode singular mesh) removes the half-bridge switch body
 // diode, the resonant tank + real rectifier diodes go singular ("timestep too small" at the tank node).
 // That conflict is provably not statically resolvable (psfb needs the strip, llc needs it kept), so real-deck
-// convergence for llc/src is recorded as known-hard by the NON-GATING sweep in test_requirements.cpp
-// (check_real_deck), not asserted here. The DAB case above gates the snubber-strip + Rbias-kept mechanism on
-// a bridge; the bridge case gates the body-diode strip + magnitude-gated snubber keep.
+// convergence for llc/src is gated by the real-deck cases in test_requirements.cpp (check_real_deck), not here.
+// The DAB case above gates the Rbias-kept mechanism on a bridge; the bridge case gates the body-diode strip +
+// magnitude-gated snubber keep.
