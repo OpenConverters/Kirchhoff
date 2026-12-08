@@ -13,9 +13,13 @@
 #include "KirchhoffApi.hpp"
 #include "NgspiceRunner.hpp"
 #include "DatasheetModels.hpp"
+#include "SasConverter.hpp"
+#include "TasAssembler.hpp"
 
 #include <cmath>
+#include <functional>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -106,10 +110,29 @@ TEST_CASE("realize_tas derives real-conduction semiconductor models from require
     // idempotent: a second pass changes nothing
     CHECK(Kirchhoff::derive_datasheet_models(real) == real);
 
-    // the realized deck is now a "real" deck and uses the real on-resistance, not the ideal 0.01 Ω
-    const std::string deck = Kirchhoff::tas_to_ngspice(real, PEAS::Fidelity(PEAS::Fidelity::Origin::DATASHEET));
-    CHECK(deck.find("real, one subcircuit per stage") != std::string::npos);
-    CHECK(deck.find("Ron=0.01") == std::string::npos);
+    // SAS lowers a DATASHEET semiconductor from its curves (cossVsVds + bodyDiodeVf for a MOSFET,
+    // forwardVoltageVsCurrent for a diode). A requirements-derived model states single points only, so SAS
+    // refuses it with the typed reason, even at a stated junction temperature (Alf 2026-12-08). Whether
+    // derive_datasheet_models should synthesise labelled curves is the follow-up question (ABT #3477).
+    const PEAS::Fidelity datasheet(PEAS::Fidelity::Origin::DATASHEET);
+    const auto refusal = [](const std::function<void()>& f) -> std::optional<SAS::SasErrorReason> {
+        try { f(); } catch (const SAS::SasConversionError& e) { return e.reason(); }
+        return std::nullopt;
+    };
+    Kirchhoff::AssemblyOptions at25;
+    at25.junctionTemperature = 25.0;
+    const auto deckRefusal = refusal([&] { (void)Kirchhoff::tas_to_ngspice(real, datasheet, at25); });
+    REQUIRE(deckRefusal.has_value());
+    CHECK(*deckRefusal == SAS::SasErrorReason::CossCurveMissing);
+    // each derived part on its own: Q1 has no Coss curve, D1 no forward curve
+    const auto q1Refusal = refusal([&] {
+        (void)SAS::sas_lower(q1.at("data"), datasheet, SAS::SasLoweringRequest::spice_diode_card(25.0), "Q1"); });
+    REQUIRE(q1Refusal.has_value());
+    CHECK(*q1Refusal == SAS::SasErrorReason::CossCurveMissing);
+    const auto d1Refusal = refusal([&] {
+        (void)SAS::sas_lower(d1.at("data"), datasheet, SAS::SasLoweringRequest::spice_diode_card(25.0), "D1"); });
+    REQUIRE(d1Refusal.has_value());
+    CHECK(*d1Refusal == SAS::SasErrorReason::DiodeCurveMissing);
 }
 
 TEST_CASE("component_waveforms extracts real (multi-atom) devices via datasheet fidelity", "[components][realize]") {
