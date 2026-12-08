@@ -50,6 +50,23 @@ json spec_for(double vin, double vout, double power, double fsw, double eta = 1.
     return s;
 }
 
+// The periodic gate's window (Alf 2026-12-08, round 6 fix a): the deck's last kGatePeriods periods, which must start
+// at least kSettlePeriods into the run. A 10-period window sampled a deck that is not exactly periodic period to period
+// (the CLLC SR comparator's relay jitter, the CLLLC output ring) and the same deck scored up to 6x apart depending on
+// which 10 periods it ended on; over 200 periods the window-to-window spread of every metric falls below the 1 %
+// policy on the LLC and CLLC grids (runlogs/r7/window.base14.txt). The decks' rails settle in ~40 periods.
+constexpr std::size_t kGatePeriods = 200;
+constexpr std::size_t kSettlePeriods = 100;
+
+// The periodic comparison over the gate window, after checking the run reaches past the settle time.
+wc::PeriodicComparison periodic_window(const std::string& caseId, const wc::Trace& deck, const wc::Trace& solverPeriod,
+                                       double T) {
+    INFO(caseId << ": the run ends at " << deck.time.back() / T << " periods; the gate needs " << kSettlePeriods
+                << " settle + " << kGatePeriods << " gate periods");
+    REQUIRE(deck.time.back() >= static_cast<double>(kSettlePeriods + kGatePeriods) * T);
+    return wavegate::periodic_gate(caseId, deck, solverPeriod, T, kGatePeriods, false);
+}
+
 double analytical_tank_rms(const MAS::OperatingPoint& op) {
     return *op.get_excitations_per_winding()[0].get_current()->get_processed()->get_rms();
 }
@@ -124,7 +141,7 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
         const wc::Trace sTrace{r.time, r.vectors.at("l.xllccell.llr_pri#branch")};
         auto sRes = wc::resample_uniform(sTrace, r.time.back() - T, T, N);
         nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
-        periodic = wavegate::periodic_gate(caseId, sTrace, aTrace, T, 10, false);
+        periodic = periodic_window(caseId, sTrace, aTrace, T);
         aPk = *std::max_element(aRes.begin(), aRes.end()); sPk = *std::max_element(sRes.begin(), sRes.end());
         return true;
     }, tankAtFr);
@@ -140,8 +157,8 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
     // analytical solver cannot beat (see docs/RESONANT_ACCURACY_PLAN.md). Catches a regression, not the
     // abandoned < 0.10 TDA target.
     CHECK(worst < 0.40);
-    // Periodic steady state (ABT #2721) at every grid point, next to the NRMSE regression guard: the deck's last 10
-    // periods against the solver's period tiled, by period, mean, RMS and 2 % / 98 % levels (1 % of the deck's
+    // Periodic steady state (ABT #2721) at every grid point, next to the NRMSE regression guard: the deck's last
+    // kGatePeriods periods (after kSettlePeriods) against the solver's period tiled, by period, mean, RMS and 2 % / 98 % levels (1 % of the deck's
     // peak-to-peak). Phase-free, so the tank's phase against the drive neither helps nor hurts it.
     for (const auto& p : grid) {
         INFO("f/fr " << p.fratio << " load " << p.loadfac << ": rms err " << p.periodic.rmsError << " q02 "
@@ -183,7 +200,7 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
         const wc::Trace sTrace{r.time, r.vectors.at(tankVec)};
         auto sRes = wc::resample_uniform(sTrace, r.time.back() - T, T, N);
         nrmse = wc::phase_invariant_nrmse(aRes, sRes, wc::NrmseNormalisation::REFERENCE_RMS);
-        periodic = wavegate::periodic_gate(caseId, sTrace, aTrace, T, 10, false);
+        periodic = periodic_window(caseId, sTrace, aTrace, T);
         aPk = *std::max_element(aRes.begin(), aRes.end()); sPk = *std::max_element(sRes.begin(), sRes.end());
         return true;
     }, tankAtFr);
@@ -196,8 +213,8 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
     // a fast analytical solver cannot beat; see docs/RESONANT_ACCURACY_PLAN.md). This bound catches a
     // regression, it is NOT the (abandoned) < 0.10 corrected-TDA target.
     CHECK(worst < worstBound);
-    // Periodic steady state (ABT #2721) at every grid point, next to the NRMSE regression guard: the deck's last 10
-    // periods against the solver's period tiled, by period, mean, RMS and 2 % / 98 % levels (1 % of the deck's
+    // Periodic steady state (ABT #2721) at every grid point, next to the NRMSE regression guard: the deck's last
+    // kGatePeriods periods (after kSettlePeriods) against the solver's period tiled, by period, mean, RMS and 2 % / 98 % levels (1 % of the deck's
     // peak-to-peak). Phase-free, so the tank's phase against the drive neither helps nor hurts it.
     for (const auto& p : grid) {
         INFO("f/fr " << p.fratio << " load " << p.loadfac << ": rms err " << p.periodic.rmsError << " q02 "
