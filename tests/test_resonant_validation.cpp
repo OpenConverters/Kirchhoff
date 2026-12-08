@@ -75,6 +75,9 @@ double analytical_tank_rms(const MAS::OperatingPoint& op) {
     return *op.get_excitations_per_winding()[0].get_current()->get_processed()->get_rms();
 }
 
+// The resonant grids' transient maximum step (config tranMaxTimeStep) for LLC and CLLLC; the builders' default stays 5e-8 s.
+constexpr double kGridMaxTimeStep = 1e-8;
+
 // One measured grid point.
 struct Pt { double fratio, loadfac, vout, iout, nrmse, aPk, sPk; wc::PeriodicComparison periodic; std::string caseId; };
 
@@ -126,6 +129,10 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
         // The load the deck runs (the Rload line is replaced below): the CLLLC builder precharges Vout to the output it
         // predicts at this operating point (Alf 2026-12-05, fix A). The circuit is unchanged.
         dd.loadResistance = baseRload / lf;
+        // Resolved step (Alf 2026-12-08, ABT #3016): at the builder's default 5e-8 s (~150 steps per period) the gate
+        // metrics carry discretisation error and timestep-aliasing bursts; at 1e-8 s they sit within 0.0007 of the
+        // converged values (reltol 1e-5, tmax 5e-9) the known-difference bounds are pinned on.
+        dd.config["tranMaxTimeStep"] = kGridMaxTimeStep;
         std::string deck = Kirchhoff::tas_to_ngspice(Kirchhoff::build_llc_tas(dd), ideal);
         deck = std::regex_replace(deck, std::regex("method=gear"), "method=trap");
         deck = std::regex_replace(deck, std::regex(R"(Rload Vout 0 \S+)"), "Rload Vout 0 " + std::to_string(baseRload / lf));
@@ -177,7 +184,8 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
 // Shared body for the two-sided (CLLC/CLLLC) FB solvers across the freq x load grid.
 namespace {
 template <class DesignT, class BuildT, class AnaT>
-void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analyticalFn, const std::string& tankVec, bool trap, double worstBound) {
+void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analyticalFn, const std::string& tankVec, bool trap, double worstBound,
+                   std::optional<double> maxTimeStep) {
     PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
     const double fr = d.resonantFrequency, baseRload = d.outputVoltage / (d.outputPower / d.outputVoltage);
     std::vector<double> tankAtFr;
@@ -189,6 +197,9 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
         // The load the deck runs (the Rload line is replaced below): the CLLLC builder precharges Vout to the output it
         // predicts at this operating point (Alf 2026-12-05, fix A). The circuit is unchanged.
         dd.loadResistance = baseRload / lf;
+        // Per-topology step (ABT #3016): nullopt keeps the builder default (CLLC: its light-load decks do not complete
+        // at a finer step, so no converged reference exists for them yet).
+        if (maxTimeStep) dd.config["tranMaxTimeStep"] = *maxTimeStep;
         std::string deck = Kirchhoff::tas_to_ngspice(buildTas(dd), ideal);
         if (trap) deck = std::regex_replace(deck, std::regex("method=gear"), "method=trap");
         deck = std::regex_replace(deck, std::regex(R"(Rload Vout 0 \S+)"), "Rload Vout 0 " + std::to_string(baseRload / lf));
@@ -241,7 +252,7 @@ TEST_CASE("resonant validation grid: CLLC (FHA baseline)", "[resval][cllc]") {
         [](const Kirchhoff::CllcDesign& x){ return Kirchhoff::build_cllc_tas(x); },
         [](const Kirchhoff::CllcDesign& x, double vo, double io, double f){
             return Kirchhoff::analytical::analytical_cllc(x.inputVoltage,{vo},{io},{x.turnsRatio},f,x.magnetizingInductance,x.primaryResonantInductance,x.primaryResonantCapacitance,x.secondaryResonantInductance,x.secondaryResonantCapacitance,1.0); },
-        "l.xcllccell.llr1_pri#branch", false, /*worstBound=*/1.60);   // FHA off-unity worst ~1.37
+        "l.xcllccell.llr1_pri#branch", false, /*worstBound=*/1.60, /*maxTimeStep=*/std::nullopt);   // FHA off-unity worst ~1.37
 }
 
 TEST_CASE("resonant validation grid: CLLLC (FHA baseline)", "[resval][clllc]") {
@@ -251,7 +262,7 @@ TEST_CASE("resonant validation grid: CLLLC (FHA baseline)", "[resval][clllc]") {
         [](const Kirchhoff::ClllcDesign& x){ return Kirchhoff::build_clllc_tas(x); },
         [](const Kirchhoff::ClllcDesign& x, double vo, double io, double f){
             return Kirchhoff::analytical::analytical_clllc(x.inputVoltage,{vo},{io},{x.turnsRatio},f,x.magnetizingInductance,x.primaryResonantInductance,x.primaryResonantCapacitance,x.secondaryResonantInductance,x.secondaryResonantCapacitance,1.0); },
-        "l.xclllcpower.llr1_pri#branch", true, /*worstBound=*/0.75);   // FHA off-resonance worst ~0.57
+        "l.xclllcpower.llr1_pri#branch", true, /*worstBound=*/0.75, /*maxTimeStep=*/kGridMaxTimeStep);   // FHA off-resonance worst ~0.57
 }
 
 // ── SRC: the analytical tank agrees with the ngspice deck across the input range (ABT #2179) ──────────────────────
