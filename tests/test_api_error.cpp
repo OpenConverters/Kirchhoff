@@ -102,6 +102,11 @@ TEST_CASE("The reasons the PSMA lowerings added (CAS, SAS, RAS, CIAS typed refus
     CHECK(S(kapi::reason_name(C::BreakpointsNotMonotonic)) == "BreakpointsNotMonotonic");
 }
 
+TEST_CASE("The reason the SAS diode-card fit added is named", "[api-error][refusal]") {
+    // SAS 2b0ede6 (decision 10, 2026-12-08 evening): the fitted SPICE diode card misses the curve.
+    CHECK(std::string(kapi::reason_name(SAS::SasErrorReason::DiodeCardFitNotPhysical)) == "DiodeCardFitNotPhysical");
+}
+
 TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and request, MAS DATASHEET) are named",
           "[api-error][refusal]") {
     // SAS 115c826 + dadb580 (JunctionTemperatureNotStated), CAS 28017bd, MAS bb8391e (Alf 2026-12-08).

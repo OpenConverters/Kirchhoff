@@ -76,7 +76,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
     X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \
     X(CossCurveStartsAbove1V) X(CossCurveInvalid) X(BodyDiodeCurveMissing) X(BodyDiodeCurveInvalid) X(DiodeCurveMissing) \
-    X(DiodeCurveInvalid) X(DiodeFitNotPhysical) X(CurveFamilyTemperatureNotStated) X(CurveFamilyMembersAmbiguous) \
+    X(DiodeCurveInvalid) X(DiodeFitNotPhysical) X(DiodeCardFitNotPhysical) X(CurveFamilyTemperatureNotStated) X(CurveFamilyMembersAmbiguous) \
     X(CurveFamilyTemperatureOutsideRange) X(CurveFamilyMembersDoNotOverlap) X(FitRangeNotCovered) \
     X(PiecewiseLinearDiodeNotAvailable) X(InvalidRequest) X(JunctionTemperatureNotStated)
 #define KH_RAS_REASONS(X) X(MissingField) X(SeedNotRealizable) X(NotRisingCharacteristic) X(AmbientRequired) \
