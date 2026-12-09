@@ -20,8 +20,9 @@
 //   • push_pull SN6501 (+5%): the fixed 2.2 nF node-snubber rings on the ideal lossless (k=0.9999)
 //     transformer, injecting load-independent charge — worst at the lowest current (0.35 A); at a
 //     right-sized snubber → <0.3%. [independent investigation — ideal-deck artifact, not a bug]
-//   • pshb (+3%): the deliberate kOuterTrim=0.01 reproduces MKF's +4% reference over-delivery; at
-//     outerTrim=0 the deck lands <0.7% on target. [independent investigation — design margin, passes default]
+//   • pshb (+4%): the deliberate kOuterTrim=0.005 reproduces MKF's +4% reference over-delivery; at
+//     outerTrim=0 the deck lands +2.3% on target. [design margin, passes default; measured 2026-12-09
+//     after the S3 dead-time fix, which raised Vout ~1.7% at the old 0.01 trim]
 // (The deeper reconciliation — make the analytical engine predict the lossy open-loop point instead of
 // echoing the setpoint — is tracked as a follow-up; the per-topology source fixes all trade off KH's
 // deliberate MKF-reference matching, so they are left as explicit decisions, not auto-applied here.)
@@ -106,7 +107,7 @@ std::vector<Ref> refs() {
     using namespace Kirchhoff;
     std::vector<Ref> v;
     // Default G1/G2 tolerance: 5% — the open-loop deck lands on the regulation setpoint to <2% for most
-    // topologies; 5% covers the small understood margins (e.g. pshb's outerTrim ~3%). Anything wider is
+    // topologies; 5% covers the small understood margins (e.g. pshb's outerTrim ~4%). Anything wider is
     // an explicit per-design exception with a cited root-cause investigation (see header).
     auto add = [&](const char* topo, const char* design, auto designFn, auto buildFn,
                    double vin, double vout, double iout, double fs, double tol = 0.05, double ratio = 1.0,

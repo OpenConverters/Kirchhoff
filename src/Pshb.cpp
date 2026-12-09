@@ -20,7 +20,10 @@ constexpr double kCommandedDuty = 0.7;   // sizes n at MKF's operating point (ph
 // The NPC leg + dead time + body-diode drops deliver slightly less than the commanded width, so the
 // outer (power-transfer) switches are widened by this trim to land Vout on MKF's (the phase-shift
 // control knob; sizing n is left at the commanded duty so it matches MKF's turns ratio).
-constexpr double kOuterTrim     = 0.01;
+// Tuned on the ideal deck of the [equivalence][pshb] fixture (48 V -> 12 V / 24 W): 0.005 gives 12.476 V
+// against MKF's 12.479 V. (It was 0.01 while S3 overlapped S2 at the period boundary; the overlap cost
+// output, and with dead time at both inner edges 0.01 over-delivers by 1.6 % against MKF.)
+constexpr double kOuterTrim     = 0.005;
 constexpr double kRippleRatio   = 0.3;
 constexpr double kDeadFrac      = 0.01;
 } // namespace
