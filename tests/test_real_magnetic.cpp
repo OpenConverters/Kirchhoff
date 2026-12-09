@@ -10,6 +10,7 @@
 #include "Boost.hpp"
 #include "Flyback.hpp"
 #include "TasAssembler.hpp"
+#include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 
 #include <nlohmann/json.hpp>
@@ -24,16 +25,6 @@
 using nlohmann::json;
 
 namespace {
-
-std::string run_ngspice(const std::string& deck) {
-    { std::ofstream f("/tmp/kf_real_magnetic.cir"); f << deck; }
-    std::string out; char buf[4096];
-    FILE* p = popen("ngspice -b /tmp/kf_real_magnetic.cir 2>&1", "r");
-    if (!p) throw std::runtime_error("failed to launch ngspice");
-    while (fgets(buf, sizeof(buf), p)) out += buf;
-    pclose(p);
-    return out;
-}
 
 // Attach a real-magnetic subcircuit to the first magnetic component found in the TAS.
 bool bind_magnetic_subckt(json& node, const std::string& text, const std::string& ref) {
@@ -68,13 +59,13 @@ double settle_and_measure(const std::string& assembledDeck) {
     auto cpos = deck.rfind("\n.control"); if (cpos != std::string::npos) deck = deck.substr(0, cpos);
     deck += "\n.control\nrun\nmeas tran vout AVG v(Vout) from=" + F(settle - period) + " to=" + F(settle) +
             "\nprint vout\n.endc\n.end\n";
-    std::string out = run_ngspice(deck);
-    std::smatch m;
-    if (!std::regex_search(out, m, std::regex(R"(vout\s*=\s*([-0-9.eE+]+))"))) {
-        INFO("ngspice output:\n" << out);
-        REQUIRE(false);
-    }
-    return std::stod(m[1].str());
+    { std::ofstream f("/tmp/kf_real_magnetic.cir"); f << deck; }   // debug copy of the deck
+    const Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck, 600.0);   // in-process libngspice
+    INFO(Kirchhoff::to_string(r.status) << " " << r.error);
+    REQUIRE(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    const auto vout = r.average("Vout", settle - period, settle);
+    REQUIRE(vout.has_value());
+    return *vout;
 }
 
 } // namespace

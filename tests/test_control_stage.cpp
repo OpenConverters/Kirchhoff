@@ -18,6 +18,7 @@
 
 #include "Clllc.hpp"
 #include "TasAssembler.hpp"
+#include "NgspiceRunner.hpp"
 #include "CtasConverter.hpp"
 #include "CiasCircuitConverter.hpp"
 #include "Fidelity.hpp"
@@ -38,21 +39,6 @@ using nlohmann::json;
 namespace {
 std::string fmt(double v) { std::ostringstream os; os.precision(12); os << v; return os.str(); }
 
-std::string run_ngspice(const std::string& deck, const std::string& tag) {
-    const std::string path = "/tmp/kirchhoff_ctrl_" + tag + ".cir";
-    { std::ofstream f(path); f << deck; }
-    std::string out; char buf[4096];
-    FILE* p = popen(("ngspice -b " + path + " 2>&1").c_str(), "r");
-    if (!p) throw std::runtime_error("failed to launch ngspice");
-    while (fgets(buf, sizeof(buf), p)) out += buf;
-    pclose(p);
-    return out;
-}
-bool parse_meas(const std::string& out, const std::string& name, double& v) {
-    std::smatch m; std::regex re(name + R"(\s*=\s*([-0-9.eE+]+))");
-    if (!std::regex_search(out, m, re)) return false;
-    v = std::stod(m[1].str()); return true;
-}
 json clllc_inputs() {
     json di;
     di["designRequirements"]["efficiency"] = 1.0;
@@ -107,9 +93,13 @@ TEST_CASE("CLLLC synchronous rectifier: the current-sensed SR delivers a regulat
             "meas tran vo AVG v(Vout) from=" + fmt(tstop - period) + " to=" + fmt(tstop) + "\n"
             "print vo\n.endc\n.end\n";
 
-    std::string out = run_ngspice(deck, "clllc");
-    double vo = 0;
-    REQUIRE(parse_meas(out, "vo", vo));
+    { std::ofstream f("/tmp/kirchhoff_ctrl_clllc.cir"); f << deck; }   // debug copy of the deck
+    const Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck, 900.0);   // in-process libngspice
+    INFO(Kirchhoff::to_string(r.status) << " " << r.error);
+    REQUIRE(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    const auto voAvg = r.average("Vout", tstop - period, tstop);
+    REQUIRE(voAvg.has_value());
+    const double vo = *voAvg;
 
     INFO("CLLLC current-sensed SR: Vout=" << vo << " V");
     // Settles to a stable, sensible output — symmetric CLLLC at resonance is a ~unity-gain DC transformer

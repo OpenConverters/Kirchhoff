@@ -14,6 +14,7 @@
 #include "Pfc.hpp"
 #include "TasAssembler.hpp"
 #include "Fidelity.hpp"
+#include "NgspiceRunner.hpp"
 
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -140,9 +141,15 @@ TEST_CASE("LTspice backend: EXECUTION equivalence vs ngspice (needs Wine + LTspi
     // ngspice reference.
     const std::string ng = Kirchhoff::tas_to_ngspice(tas, ideal);
     { std::ofstream f("/tmp/kirchhoff_lt_ng.cir"); f << ng; }
-    std::string ngOut = run_shell("ngspice -b /tmp/kirchhoff_lt_ng.cir 2>&1");
-    double ngVout = 0;
-    REQUIRE(meas(ngOut, "vout", ngVout));
+    // In-process libngspice over the deck's own `meas tran vout AVG v(<node>) from= to=` window.
+    std::smatch ngWin;
+    REQUIRE(std::regex_search(ng, ngWin, std::regex(R"(\nmeas tran vout AVG v\((\w+)\) from=(\S+) to=(\S+))")));
+    const Kirchhoff::NgspiceRunResult ngRun = Kirchhoff::run_ngspice_in_process(ng, 600.0);
+    INFO("ngspice reference: " << Kirchhoff::to_string(ngRun.status) << " " << ngRun.error);
+    REQUIRE(ngRun.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    const auto ngAvg = ngRun.average(ngWin[1].str(), std::stod(ngWin[2].str()), std::stod(ngWin[3].str()));
+    REQUIRE(ngAvg.has_value());
+    const double ngVout = *ngAvg;
 
     // LTspice (Wine, batch). LTspice writes .meas results to <deck>.log. The call is bounded by `timeout`:
     // a GUI LTspice that cannot init headlessly (e.g. the WinUI/WebView2 LTspice 26 without an X display)

@@ -77,39 +77,56 @@ namespace {
 const std::string kRefDir = std::string(KIRCHHOFF_TEST_DIR) + "/reference";
 constexpr double kReqTol = 0.05;    // 5 % on Vout
 constexpr double kPowerTol = 0.10;  // ~2x on power (P proportional V^2, so a 5% Vout band IS a 10% power band)
-// Per-TOPOLOGY walltime budget (mirrors MKF PtP's per-design `tol_walltime` instead of one loose global
-// ceiling): ~2x each converter's measured worst-case sim, so a regression specific to ONE converter is
-// caught tightly rather than hiding under the slow resonant cases' headroom. A sim that meets spec but
-// takes too long is still a regression — the deck/timestep must stay tractable.
-double walltime_budget(const std::string& tag) {
+// Per-TOPOLOGY budget on ACCEPTED TIMEPOINTS of the in-process run (mirrors MKF PtP's per-design tolerance
+// instead of one loose global ceiling). The count is the deterministic work of a deck: unlike wall time it does
+// not move with machine load (the old per-topology wall budgets flaked at 1.4-2.1x load, with only ~1.5x headroom).
+// A sim that meets spec but needs far more timepoints is still a regression: the deck/timestep must stay tractable.
+//
+// MEASURED 2026-12-09 on 865dfc7 (bundled libngspice 47, KLU), Release build, over every fixture and PtP case of
+// each topology (108 runs, 4 per topology, 5 for cllc, 3 for src): the bound is 1.3 x the largest count seen in
+// that topology, rounded up to the next thousand. The count is identical run to run (the runner streams every
+// accepted timepoint; two full runs agreed exactly). The comment on each line states that measured maximum.
+// A topology not listed throws: nothing gets a default budget.
+size_t timepoint_budget(const std::string& tag) {
     std::string topo = tag;                       // strip the multi-point "_ptN" suffix to get the topology
     const auto p = topo.find("_pt");
     if (p != std::string::npos) topo = topo.substr(0, p);
-    if (topo == "llc")           return 85.0;     // stiff resonant tank @ full load, 400-period floor (~52 s)
-    if (topo == "isolated_buck") return 65.0;     // low-current / high-R output-cap settle (~35 s)
-    if (topo == "push_pull")     return 28.0;     // 410-420 kHz light load (~13 s)
-    if (topo == "dab")           return 22.0;     // 8-switch 800 V bridge (~10 s)
-    if (topo == "weinberg")      return 18.0;     // current-fed coupled magnetics (~8 s)
-    return 15.0;                                  // every other topology measured < 7 s (3x headroom)
+    static const std::map<std::string, size_t> kBudget = {
+        {"acf", 246000},   // measured max 188572
+        {"active_clamp_flyback", 245000},   // measured max 187707
+        {"ahb", 460000},   // measured max 353793
+        {"boost", 188000},   // measured max 143936
+        {"buck", 128000},   // measured max 98408
+        {"cllc", 162000},   // measured max 124432
+        {"cuk", 130000},   // measured max 99374
+        {"dab", 2207000},   // measured max 1696980
+        {"flyback", 176000},   // measured max 135053
+        {"forward", 196000},   // measured max 150460
+        {"fsbb", 464000},   // measured max 356877
+        {"full_bridge", 356000},   // measured max 273358
+        {"half_bridge", 1217000},   // measured max 936023
+        {"inverting_buck_boost", 230000},   // measured max 176752
+        {"isolated_buck", 14866000},   // measured max 11435002
+        {"isolated_buck_boost", 2294000},   // measured max 1764300
+        {"lcc", 223000},   // measured max 171438
+        {"llc", 244000},   // measured max 187011
+        {"psfb", 413000},   // measured max 317667
+        {"pshb", 355000},   // measured max 273061
+        {"push_pull", 3365000},   // measured max 2587925
+        {"sepic", 128000},   // measured max 98437
+        {"src", 253000},   // measured max 194108
+        {"two_switch_flyback", 181000},   // measured max 139181
+        {"two_switch_forward", 194000},   // measured max 148529
+        {"weinberg", 1994000},   // measured max 1533492
+        {"zeta", 128000},   // measured max 98422
+    };
+    const auto it = kBudget.find(topo);
+    if (it == kBudget.end()) throw std::runtime_error("no timepoint budget for topology '" + topo + "' (tag " + tag + ")");
+    return it->second;
 }
 
 std::string fmt(double v) { std::ostringstream os; os.precision(12); os << v; return os.str(); }
 
-std::string run_ngspice(const std::string& deck, const std::string& tag) {
-    const std::string path = "/tmp/kirchhoff_req_" + tag + ".cir";
-    { std::ofstream f(path); f << deck; }
-    std::string out; char buf[4096];
-    FILE* p = popen(("ngspice -b " + path + " 2>&1").c_str(), "r");
-    if (!p) throw std::runtime_error("failed to launch ngspice");
-    while (fgets(buf, sizeof(buf), p)) out += buf;
-    pclose(p);
-    return out;
-}
-bool parse_meas(const std::string& out, const std::string& name, double& v) {
-    std::smatch m; std::regex re(name + R"(\s*=\s*([-0-9.eE+]+))");
-    if (!std::regex_search(out, m, re)) return false;
-    v = std::stod(m[1].str()); return true;
-}
 // Topologies MKF never modelled (ABT #1432-#1440) have no .mkf.json to lift their requirement point from.
 // Their point is stated here instead, in the fixture's own `inputs` shape, so the per-topology gates below
 // read one source either way. A topology with NEITHER still throws: nothing is skipped for lack of data.
@@ -188,18 +205,23 @@ SettledDeck settled_deck(std::string deck, const json& tasInputs, double loadRes
     return {deck, settleTime, period};
 }
 
-// Steady-state Vout from the Kirchhoff deck (≥30 output-RC time constants, 400-period floor).
+// Steady-state Vout from the Kirchhoff deck (>=10 output-RC time constants, 400-period floor), simulated by
+// Kirchhoff's in-process libngspice. `timepoints`, when given, receives the number of accepted timepoints the
+// run produced (the deterministic work measure the per-topology budget gates on).
 double simulate_vout(const json& tasInputs, const json& tas, double loadResistance,
-                     double settleCap, const std::string& tag) {
+                     double settleCap, const std::string& tag, size_t* timepoints = nullptr) {
     PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
     const SettledDeck sd = settled_deck(Kirchhoff::tas_to_ngspice(tas, ideal), tasInputs, loadResistance, settleCap);
-    std::string out = run_ngspice(sd.deck, tag);
-    // An aborted run still prints "vout = 0" from the meas on the partial trace — that is NOT a converged 0.
-    if (out.find("Timestep too small") != std::string::npos || out.find("simulation(s) aborted") != std::string::npos)
-        throw std::runtime_error("ngspice did not converge (aborted) for " + tag);
-    double vout = 0;
-    if (!parse_meas(out, "vout", vout)) throw std::runtime_error("could not parse Vout for " + tag);
-    return vout;
+    { std::ofstream f("/tmp/kirchhoff_req_" + tag + ".cir"); f << sd.deck; }   // debug copy of the deck
+    const Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(sd.deck, 900.0);
+    // An aborted run is NOT a converged 0: only a COMPLETED run is read.
+    INFO(tag << ": " << Kirchhoff::to_string(r.status) << " " << r.error);
+    if (r.status != Kirchhoff::NgspiceRunStatus::COMPLETED)
+        throw std::runtime_error(std::string("ngspice did not complete for ") + tag + ": " + Kirchhoff::to_string(r.status));
+    if (timepoints) *timepoints = r.time.size();
+    const auto vout = r.average("Vout", sd.settleTime - sd.period, sd.settleTime);
+    if (!vout) throw std::runtime_error("no Vout samples in the measurement window for " + tag);
+    return *vout;
 }
 
 // The real-deck run (check_real_deck): the deck assembled with the junction temperature STATED as 25 degC (SAS lowers
@@ -233,17 +255,21 @@ json catalogue_record(const std::string& catalogue, const std::string& pn) {
         .at("components").at(0).at("data");
 }
 
-// simulate_vout + a walltime measurement: always prints the per-simulation runtime (so each topology's
-// cost is visible), and gates it against kMaxSimSeconds (a correct-but-slow deck is still a regression).
+// simulate_vout + the work gate: always prints the accepted timepoints (and, for information only, the wall
+// time) of each simulation, and gates the TIMEPOINTS against timepoint_budget(): a correct-but-intractable
+// deck/timestep is still a regression. Wall time is not gated (it follows machine load, not the deck); a hung
+// run ends as TIMED_OUT in the runner, which simulate_vout turns into a failure.
 double sim_and_gate(const json& tasInputs, const json& tas, double loadResistance,
                     double settleCap, const std::string& tag) {
     const auto t0 = std::chrono::steady_clock::now();
-    const double v = simulate_vout(tasInputs, tas, loadResistance, settleCap, tag);
+    size_t timepoints = 0;
+    const double v = simulate_vout(tasInputs, tas, loadResistance, settleCap, tag, &timepoints);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    const double budget = walltime_budget(tag);
-    std::cout << "    [runtime] " << tag << " = " << secs << " s  (budget " << budget << " s)\n";
-    INFO(tag << " sim walltime = " << secs << " s exceeds the " << budget << " s budget for this topology");
-    CHECK(secs <= budget);
+    const size_t budget = timepoint_budget(tag);
+    std::cout << "    [runtime] " << tag << " = " << timepoints << " timepoints (budget " << budget
+              << "), " << secs << " s wall (not gated)\n";
+    INFO(tag << " accepted timepoints = " << timepoints << " exceeds the " << budget << " budget for this topology");
+    CHECK(timepoints <= budget);
     return v;
 }
 

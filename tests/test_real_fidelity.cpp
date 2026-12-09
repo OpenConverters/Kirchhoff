@@ -28,16 +28,6 @@
 using nlohmann::json;
 
 namespace {
-std::string run_ngspice(const std::string& deck) {
-    { std::ofstream f("/tmp/kf_real_fidelity.cir"); f << deck; }
-    std::string out; char buf[4096];
-    FILE* p = popen("ngspice -b /tmp/kf_real_fidelity.cir 2>&1", "r");
-    if (!p) throw std::runtime_error("failed to launch ngspice");
-    while (fgets(buf, sizeof(buf), p)) out += buf;
-    pclose(p);
-    return out;
-}
-
 json flyback_inputs() {
     return json::parse(R"({
         "designRequirements": { "efficiency": 0.88, "inputType": "dc",
@@ -142,10 +132,11 @@ TEST_CASE("A bound real capacitor becomes a C+ESR model; seeds stay ideal", "[re
     CHECK(deck.find("RCin_Resr") == std::string::npos);
 
     // And the mixed-fidelity deck still simulates to a sane output.
-    std::string out = run_ngspice(deck);
-    std::smatch m;
-    REQUIRE(std::regex_search(out, m, std::regex(R"(vout\s*=\s*([-0-9.eE+]+))")));
-    const double vout = std::stod(m[1].str());
+    const RealDeckRun run = run_real_deck(deck);   // in-process libngspice, over the deck's own meas window
+    INFO(Kirchhoff::to_string(run.status) << " " << run.error);
+    REQUIRE(run.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    REQUIRE(run.vout.has_value());
+    const double vout = *run.vout;
     CHECK(vout > 9.0);
     CHECK(vout < 15.0);
 }

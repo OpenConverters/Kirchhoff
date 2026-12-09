@@ -18,6 +18,7 @@
 // Run directly:  ./build/test_vienna
 #include "Vienna.hpp"
 #include "TasAssembler.hpp"
+#include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 #include "ConverterAnalytical.hpp"
 #include "Kirchhoff.hpp"
@@ -45,20 +46,33 @@ using nlohmann::json;
 namespace {
 std::string fmt(double v) { std::ostringstream os; os.precision(12); os << v; return os.str(); }
 
-std::string run_ngspice(const std::string& deck, const std::string& tag) {
-    const std::string path = "/tmp/kirchhoff_vienna_" + tag + ".cir";
-    { std::ofstream f(path); f << deck; }
-    std::string out; char buf[4096];
-    FILE* p = popen(("ngspice -b " + path + " 2>&1").c_str(), "r");
-    if (!p) throw std::runtime_error("failed to launch ngspice");
-    while (fgets(buf, sizeof(buf), p)) out += buf;
-    pclose(p);
-    return out;
+// Runs the deck in Kirchhoff's in-process libngspice (the deck's trailing .control block is stripped by the
+// runner, which issues `run` itself) and requires the run to COMPLETE: an aborted run is never read as a result.
+Kirchhoff::NgspiceRunResult run_deck(const std::string& deck, const std::string& tag) {
+    { std::ofstream f("/tmp/kirchhoff_vienna_" + tag + ".cir"); f << deck; }   // debug copy of the deck
+    Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck, 600.0);
+    INFO("[" << tag << "] " << Kirchhoff::to_string(r.status) << " " << r.error);
+    REQUIRE(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    return r;
 }
-bool meas(const std::string& out, const std::string& name, double& v) {
-    std::smatch m; std::regex re(name + R"(\s*=\s*([-0-9.eE+]+))");
-    if (!std::regex_search(out, m, re)) return false;
-    v = std::stod(m[1].str()); return true;
+// A captured vector by (lower-case) raw name.
+const std::vector<double>& vec(const Kirchhoff::NgspiceRunResult& r, const std::string& name) {
+    const auto it = r.vectors.find(name);
+    REQUIRE(it != r.vectors.end());
+    return it->second;
+}
+// Window mean of a per-sample derived quantity (the in-process equivalent of `let x = ...` + `meas tran AVG x`).
+double window_avg(Kirchhoff::NgspiceRunResult& r, const std::vector<double>& samples, double t0, double t1) {
+    r.vectors["derived_x"] = samples;
+    const auto v = r.average("derived_x", t0, t1);
+    REQUIRE(v.has_value());
+    return *v;
+}
+// Window RMS of a vector (`meas tran RMS`): sqrt of the window mean of its square.
+double window_rms(Kirchhoff::NgspiceRunResult& r, const std::string& name, double t0, double t1) {
+    std::vector<double> sq = vec(r, name);
+    for (double& x : sq) x *= x;
+    return std::sqrt(window_avg(r, sq, t0, t1));
 }
 
 struct Oracle { double vbus, pin, pout, vllPeak, pf; };
@@ -119,11 +133,19 @@ Point run_vienna(double vrms, double vout, double fline, double pout, const std:
     const std::string base = Kirchhoff::tas_to_ngspice(tas, ideal);
 
     const double tstop = 10e-3, tstep = 5e-7, t0 = 7.5e-3, t1 = 10e-3;
-    std::string out = run_ngspice(make_deck(base, tstop, tstep, t0, t1), tag);
-    double vbus=0, busP=0, busN=0, pin=0, var=0, iar=0;
-    REQUIRE(meas(out, "vbus_avg", vbus)); REQUIRE(meas(out, "busp_avg", busP));
-    REQUIRE(meas(out, "busn_avg", busN)); REQUIRE(meas(out, "pin_avg", pin));
-    REQUIRE(meas(out, "var", var));       REQUIRE(meas(out, "iar", iar));
+    Kirchhoff::NgspiceRunResult r = run_deck(make_deck(base, tstop, tstep, t0, t1), tag);
+    const auto& vbp = vec(r, "busp"); const auto& vbn = vec(r, "busn");
+    const auto& vpa = vec(r, "phasea"); const auto& vpb = vec(r, "phaseb"); const auto& vpc = vec(r, "phasec");
+    const auto& iA = vec(r, "vpha#branch"); const auto& iB = vec(r, "vphb#branch"); const auto& iC = vec(r, "vphc#branch");
+    std::vector<double> vbusS(vbp.size()), pinS(vbp.size());   // let vbus = v(busP)-v(busN); let pin = sum v(Phase)*(-i(Vph))
+    for (size_t k = 0; k < vbp.size(); ++k) {
+        vbusS[k] = vbp[k] - vbn[k];
+        pinS[k] = vpa[k] * (-iA[k]) + vpb[k] * (-iB[k]) + vpc[k] * (-iC[k]);
+    }
+    const double vbus = window_avg(r, vbusS, t0, t1);
+    const double busP = *r.average("busP", t0, t1), busN = *r.average("busN", t0, t1);
+    const double pin = window_avg(r, pinS, t0, t1);
+    const double var = window_rms(r, "phasea", t0, t1), iar = window_rms(r, "vpha#branch", t0, t1);
     const double pf = pin / (3.0 * var * iar);
     const double rload = vout * vout / pout;
 
@@ -225,10 +247,10 @@ TEST_CASE("three-phase Vienna rectifier: active rail balancing under an asymmetr
               "meas tran bp AVG v(busP) from=9.5e-3 to=12e-3\n"
               "meas tran bn AVG v(busN) from=9.5e-3 to=12e-3\n"
               "print bp bn\n.endc\n.end\n";
-        std::string o = run_ngspice(dk, balancingOn ? "bal_on" : "bal_off");
-        double bp=0, bn=0;
-        REQUIRE(meas(o, "bp", bp));
-        REQUIRE(meas(o, "bn", bn));
+        const Kirchhoff::NgspiceRunResult o = run_deck(dk, balancingOn ? "bal_on" : "bal_off");
+        const auto bpv = o.average("busP", 9.5e-3, 12e-3), bnv = o.average("busN", 9.5e-3, 12e-3);
+        REQUIRE(bpv.has_value()); REQUIRE(bnv.has_value());
+        const double bp = *bpv, bn = *bnv;
         return std::abs(bp + bn);
     };
     const double imbOn  = rail_imbalance(true);
