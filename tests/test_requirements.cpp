@@ -500,8 +500,10 @@ void check_topo_points(const std::string& topo) {
 // ABT #3480/#3481: the old curve Coss emitter (B ... I=ddt(pwl(V, Q(v))), an explicit charge derivative in ngspice)
 // made every one of these decks abort with TIMESTEP_TOO_SMALL. Since CIAS c4e3fa6 the measured Q(v) sits on an implicit
 // capacitor and psfb ahb fsbb push_pull dab src weinberg complete. Since CIAS 8bd6021 (no series Vsense on the Coss
-// port) llc completes too; pshb cllc cuk still abort, and psfb/ahb complete below the 5 % band. Those cases FAIL: the
-// honest state of the real decks. ---
+// port) llc completes too. With the bundled ngspice 47 + KLU, the diode forward cards of CIAS decision 10 and CIAS
+// 2f51fe9 (Norton form: no voltage-source branch carries dQ/dt, tau 1e-14 s) all eleven complete; psfb (-5.5 %) and
+// cllc (Vout not settled, -60..-68 %) complete outside the 5 % band. Those cases FAIL: the honest state of the real
+// decks. ---
 std::pair<int,int> bind_real_semiconductors(json& tas) {
     const json rm = catalogue_record("mosfets", "C3M0021120K");
     const json rd = catalogue_record("diodes", "C4D10120A");
