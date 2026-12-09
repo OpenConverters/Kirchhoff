@@ -390,7 +390,12 @@ json build_pshb_tas(const PshbDesign& d) {
     tas["simulation"]["analyses"]=json::array({an});
     // 3-level NPC drive: inner pair S2/S3 ~50% complementary (S3 phase 180); outer pair S1/S4 narrower
     // (D_cmd/2 of the period) and in phase with S2/S4-leg, setting the +/-Vin/2 power-transfer width
-    // (the phase-shift modulation). Dead time trims the inner pair.
+    // (the phase-shift modulation). Dead time trims the inner pair at its END: S2 on [0, T/2 - dt],
+    // S3 on [T/2, T - dt], so each inner switch is off for dt before the other turns on, at BOTH edges.
+    // (S3 used to sit at phase (0.5 + dt)*360, i.e. on [T/2 + dt, T]: zero dead time at the period
+    // boundary, and with the PULSE's 1 ns edges S2 turned on while S3 was still on; with S1 on that is
+    // a shoot-through Vin -> S1 -> S2 -> S3 -> clamp diode -> mid_cap every period, and the real deck
+    // (C3M0021120K) aborted at that edge with "timestep too small".)
     const double D = d.commandedDuty, dt = d.deadFraction, outer = D / 2.0 + cfg::get(d.config, "outerTrim", kOuterTrim);
     auto stim = [&](const char* sw, double duty, double phaseDeg){
         json st; st["stage"]="pshbCell"; st["component"]=sw; st["signal"]="gate";
@@ -399,7 +404,7 @@ json build_pshb_tas(const PshbDesign& d) {
     tas["simulation"]["stimulus"]=json::array({
         stim("S1", outer, 0.0),
         stim("S2", 0.5 - dt, 0.0),
-        stim("S3", 0.5 - dt, (0.5 + dt) * 360.0),
+        stim("S3", 0.5 - dt, 180.0),
         stim("S4", outer, 180.0)});
     req::finalize_control_seeds(tas, Topology::PHASE_SHIFTED_HALF_BRIDGE_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
