@@ -137,6 +137,20 @@ constexpr double kSrTurnOffHysteresis = 1e-3;   // [V] of drain-source voltage
 // the deck runs at the default gmin too (1 pF already does). A numerical aid like the bridge's Csw (same value): it
 // is lossless and stores 2 x 0.5 x 100 pF x Vout^2 per edge (0.1 % of the rail's period energy at 48 V / 500 W).
 constexpr double kSrcRectifierNodeCap = 100e-12;
+// SRC centre-tapped rectifier: the capacitance of each secondary winding end (sec_top, sec_bot: the D1/D2 anodes) to
+// the secondary return (Alf 2026-12-08, ABT #3016). The full-bridge rectifier has kSrcRectifierNodeCap on its two
+// terminals; the centre-tapped one had nothing, so a rectifier diode's turn-on was an instantaneous change of an
+// algebraic constraint at a capacitance-free node. When that edge fell on a gate-edge breakpoint (order and step reset)
+// Newton could not converge: the resonant-validation "12V5A 36-72 V" deck at 36 V aborted at t = 6.5 T (Q2 turn-on in
+// the start-up, D2 just starting to conduct; "Timestep too small ... node xsrccell.pri_top"), and whether it did
+// depended on the stimulus timing to the ppm (6 of 10 perturbations of +-1..10 ppm aborted; a 2 ppm shift of fsw from
+// the SAS diode IS rule flipped it). Diagnosis: refdesigns_work/stimulus_migration/p6/cllc_light.md, Problem B. 10 pF
+// (as CLLLC's leg caps; 1 pF already cures it) completes every perturbation. On the six SRC agreement decks (12V5A at
+// 36/48/72 V, 500W-FB at 360/400/440 V) it moves Vout by -0.30 % to +0.16 % (the 36 V deck aborts without it; +0.01 % at
+// a stimulus timing where it completes) and costs x1.20 in-process ngspice time (x1.18..x1.20 over three rounds).
+// A numerical aid like kSrcRectifierNodeCap: lossless, it stores 0.5 x 10 pF x (2 Vout)^2 per edge, and is stripped at real fidelity,
+// where the rectifier diodes' own junction capacitance does the job.
+constexpr double kSrcSecondaryNodeCap = 10e-12;
 // CLLLC secondary-bridge legs: the capacitance of each leg node (node_c, node_d: the winding/tank ends of the SR bridge)
 // to the secondary return (Alf 2026-12-05). The deck's SR switches have no Coss and their body diodes no junction
 // capacitance, and the bridge's RC snubber sits leg to leg, so neither leg's own voltage had a C/dt stamp. On the
@@ -211,6 +225,7 @@ inline double qr_resonant_cap(const json& in)       { return get(in, "resonantCa
 inline double rectifier_snubber_cap(const json& in) { return get(in, "rectifierSnubberCap", kRectifierSnubberCap); }
 inline double diode_snubber_cap(const json& in)     { return get(in, "diodeSnubberCap",     kDiodeSnubberCap); }
 inline double src_rectifier_node_cap(const json& in) { return get(in, "rectifierNodeCap", kSrcRectifierNodeCap); }
+inline double src_secondary_node_cap(const json& in) { return get(in, "secondaryNodeCap", kSrcSecondaryNodeCap); }
 inline double clllc_rectifier_leg_cap(const json& in) { return get(in, "rectifierLegCap", kClllcRectifierLegCap); }
 
 // Series-RC / R∥C snubber damping resistance — the documented numerical constant above, overridable.

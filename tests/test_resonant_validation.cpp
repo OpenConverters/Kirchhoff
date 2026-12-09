@@ -614,3 +614,88 @@ TEST_CASE("CLLLC: the secondary-bridge legs carry a capacitance to sgnd and the 
         CHECK(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
     }
 }
+
+// ── SRC: the centre-tapped secondary ends carry a capacitance to sgnd, so the start-up does not hang on the stimulus ppm ─
+// Alf 2026-12-08 (ABT #3016, option (a) of refdesigns_work/stimulus_migration/p6/cllc_light.md Problem B). sec_top and
+// sec_bot (the D1/D2 anodes of the centre-tapped rectifier) had no capacitance, so D2's turn-on at the Q2 gate edge of
+// the start-up (t = 6.5 T) was an instantaneous change of an algebraic constraint on a gate-edge breakpoint. On the
+// agreement test's "12V5A 36-72 V" deck at 36 V, whether the transient got through ("Timestep too small ... node
+// xsrccell.pri_top" otherwise) depended on the stimulus timing to the ppm: with every PULSE time scaled by 1 + ppm, 6 of
+// the 10 perturbations of +-1..10 ppm aborted. Guards: the builder emits one capacitor (cfg::kSrcSecondaryNodeCap,
+// tagged as a numerical aid) from each secondary end to the secondary return, and the agreement deck completes at every
+// one of those perturbations.
+namespace {
+std::string scale_pulse_times(const std::string& deck, double factor) {
+    // PULSE(v1 v2 td tr tf pw per): scale the delay, the width and the period (the edge times stay).
+    static const std::regex pulse(R"(PULSE\(([^)]*)\))");
+    std::string out;
+    auto it = std::sregex_iterator(deck.begin(), deck.end(), pulse);
+    std::size_t last = 0;
+    for (; it != std::sregex_iterator(); ++it) {
+        const auto& m = *it;
+        out += deck.substr(last, m.position(0) - last);
+        std::istringstream in(m[1].str());
+        std::vector<std::string> f; for (std::string w; in >> w;) f.push_back(w);
+        REQUIRE(f.size() == 7);
+        for (const int i : {2, 5, 6}) f[i] = src_num(std::stod(f[i]) * factor);
+        out += "PULSE(";
+        for (std::size_t i = 0; i < f.size(); ++i) out += (i ? " " : "") + f[i];
+        out += ")";
+        last = m.position(0) + m.length(0);
+    }
+    return out + deck.substr(last);
+}
+}  // namespace
+
+TEST_CASE("SRC: the centre-tapped secondary ends carry a capacitance to sgnd and the start-up survives ppm stimulus shifts",
+          "[src][sec-cap]") {
+    REQUIRE(Kirchhoff::ngspice_in_process_available());
+    const Kirchhoff::SrcDesign d = Kirchhoff::design_src(
+        src_agreement_spec(36.0, 48.0, 72.0, 36.0, 12.0, 5.0, 100e3, 0.9, false));
+    REQUIRE(d.rectifierType == Kirchhoff::RectifierType::CenterTapped);
+
+    // The secondary-end capacitors in the cell.
+    const json tas = Kirchhoff::build_src_tas(d);
+    const json* cell = nullptr;
+    for (const auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").is_object() && st.at("circuit").at("name") == "src-cell")
+            cell = &st.at("circuit");
+    REQUIRE(cell != nullptr);
+    for (const char* cap : {"Cswst", "Cswsb"}) {
+        CAPTURE(cap);
+        const json* c = nullptr;
+        for (const auto& comp : cell->at("components")) if (comp.at("name") == cap) c = &comp.at("data");
+        REQUIRE(c != nullptr);
+        CHECK(Kirchhoff::cfg::is_numerical_aid(*c));
+        CHECK(c->at("inputs").at("designRequirements").at("capacitance").at("nominal").get<double>()
+              == Kirchhoff::cfg::kSrcSecondaryNodeCap);
+    }
+    std::map<std::string, const json*> nets;
+    for (const auto& net : cell->at("connections")) nets[net.at("name").get<std::string>()] = &net;
+    REQUIRE(nets.count("sec_top") == 1); REQUIRE(nets.count("sec_bot") == 1); REQUIRE(nets.count("sgnd_net") == 1);
+    CHECK(endpoint_in(*nets.at("sec_top"), "Cswst", "1"));
+    CHECK(endpoint_in(*nets.at("sec_bot"), "Cswsb", "1"));
+    CHECK(endpoint_in(*nets.at("sgnd_net"), "Cswst", "2"));
+    CHECK(endpoint_in(*nets.at("sgnd_net"), "Cswsb", "2"));
+
+    // The agreement deck at 36 V, every PULSE time scaled by 1 + ppm: each run completes.
+    const double T = 1.0 / d.switchingFrequency;
+    PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+    std::string deck = Kirchhoff::tas_to_ngspice(tas, ideal);
+    const double rc = d.loadResistance * d.outputCapacitance;
+    const double tstop = std::max(400.0 * T, std::ceil(30.0 * rc / T) * T), tstep = T / 200.0;
+    deck = std::regex_replace(deck, std::regex(R"(\.tran\s+\S+\s+\S+\s+\S+\s+\S+)"),
+                              ".tran " + src_num(tstep) + " " + src_num(tstop) + " 0 " + src_num(tstep));
+    REQUIRE(deck.find("PULSE(") != std::string::npos);
+    for (const int ppm : {-10, -5, -3, -2, -1, 0, 1, 2, 3, 5, 10}) {
+        const auto r = Kirchhoff::run_ngspice_in_process(scale_pulse_times(deck, 1.0 + ppm * 1e-6));
+        INFO("SRC 12V5A @ 36 V, PULSE times x (1 " << (ppm < 0 ? "- " : "+ ") << std::abs(ppm) << " ppm): run status "
+             << Kirchhoff::to_string(r.status) << " " << r.error);
+        CHECK(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+        if (r.status == Kirchhoff::NgspiceRunStatus::COMPLETED && ppm == 0) {
+            const auto vout = r.average("v(Vout)", tstop - 40.0 * T, tstop);
+            REQUIRE(vout.has_value());
+            std::cout << std::setprecision(8) << "[src sec-cap] 12V5A @ 36 V  Vout deck=" << std::abs(*vout) << "\n";
+        }
+    }
+}

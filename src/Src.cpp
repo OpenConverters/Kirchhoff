@@ -575,6 +575,14 @@ json build_src_tas(const SrcDesign& d) {
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::src_rectifier_node_cap(d.config);
         c["inputs"]["designRequirements"]["ratedVoltage"] = railVoltage * 2;
         cfg::mark_numerical_aid(c); return c; };
+    // Centre-tapped rectifier: each secondary winding end's (sec_top, sec_bot) capacitance to the secondary return,
+    // cfg::kSrcSecondaryNodeCap. Without it a rectifier diode's turn-on falling on a gate-edge breakpoint aborted the
+    // transient (Timestep too small at the Q2 turn-on of the start-up, decided by the stimulus timing to the ppm).
+    // Lossless; tagged for the real strip like Cja/Cjb, and named Csw* like every SRC dV/dt aid.
+    auto secNodeCap = [&](double railVoltage) { json c; c["capacitor"] = json::object();
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::src_secondary_node_cap(d.config);
+        c["inputs"]["designRequirements"]["ratedVoltage"] = railVoltage * 2;   // a winding end swings to 2 Vout
+        cfg::mark_numerical_aid(c); return c; };
     // CURRENT_DOUBLER output inductor (single-winding magnetic; carries Iout/2 DC with 2·fr ripple).
     auto outInductor = [&]() { json m; m["magnetic"] = json::object();
         const double Idc = Iout / 2.0, Irip = cfg::ripple_ratio(d.config, 0.30) * Idc;
@@ -674,11 +682,12 @@ json build_src_tas(const SrcDesign& d) {
     switch (d.rectifierType) {
     case RectifierType::CenterTapped: {
         comps.insert(comps.end(), {comp("D1", diodeReq(reqD)), comp("D2", diodeReq(reqD)), comp("Cout", cout),
-            comp("Csw1", swSnub())});
-        conns.push_back(conn("sec_top", {pin("T1", "secondary1_start"), pin("D1", rA)}));
-        conns.push_back(conn("sec_bot", {pin("T1", "secondary2_end"), pin("D2", rA)}));
+            comp("Csw1", swSnub()), comp("Cswst", secNodeCap(d.outputVoltage)), comp("Cswsb", secNodeCap(d.outputVoltage))});
+        conns.push_back(conn("sec_top", {pin("T1", "secondary1_start"), pin("D1", rA), pin("Cswst", "1")}));
+        conns.push_back(conn("sec_bot", {pin("T1", "secondary2_end"), pin("D2", rA), pin("Cswsb", "1")}));
         railEps = {pin("D1", rK), pin("D2", rK), pin("Cout", "1")};
-        secGndEps = {pin("T1", "secondary1_end"), pin("T1", "secondary2_start"), pin("Cout", "2")};
+        secGndEps = {pin("T1", "secondary1_end"), pin("T1", "secondary2_start"), pin("Cout", "2"),
+                     pin("Cswst", "2"), pin("Cswsb", "2")};
         break; }
     case RectifierType::FullBridge: {
         comps.insert(comps.end(), {comp("DH1", diodeReq(reqD)), comp("DH2", diodeReq(reqD)),
@@ -748,13 +757,18 @@ json build_src_tas(const SrcDesign& d) {
         std::vector<json> legRail, legGnd;
         switch (d.rectifierType) {
         case RectifierType::CenterTapped: {
-            const std::string D1 = "D1_" + sfx, D2 = "D2_" + sfx, Co = "Cout_" + sfx;
+            const std::string D1 = "D1_" + sfx, D2 = "D2_" + sfx, Co = "Cout_" + sfx, Cst = "Cswst_" + sfx,
+                Csb = "Cswsb_" + sfx;
             comps.insert(comps.end(), {comp(D1.c_str(), diodeReq(reqDi)), comp(D2.c_str(), diodeReq(reqDi)),
-                comp(Co.c_str(), couti)});
-            conns.push_back(conn(("sec_top" + sfx).c_str(), {pin("T1", wA.c_str()), pin(D1.c_str(), "anode")}));
-            conns.push_back(conn(("sec_bot" + sfx).c_str(), {pin("T1", wBe.c_str()), pin(D2.c_str(), "anode")}));
+                comp(Co.c_str(), couti), comp(Cst.c_str(), secNodeCap(leg.voltage)),
+                comp(Csb.c_str(), secNodeCap(leg.voltage))});
+            conns.push_back(conn(("sec_top" + sfx).c_str(), {pin("T1", wA.c_str()), pin(D1.c_str(), "anode"),
+                                                             pin(Cst.c_str(), "1")}));
+            conns.push_back(conn(("sec_bot" + sfx).c_str(), {pin("T1", wBe.c_str()), pin(D2.c_str(), "anode"),
+                                                             pin(Csb.c_str(), "1")}));
             legRail = {pin(D1.c_str(), "cathode"), pin(D2.c_str(), "cathode"), pin(Co.c_str(), "1")};
-            legGnd  = {pin("T1", wAe.c_str()), pin("T1", wB.c_str()), pin(Co.c_str(), "2")};
+            legGnd  = {pin("T1", wAe.c_str()), pin("T1", wB.c_str()), pin(Co.c_str(), "2"),
+                       pin(Cst.c_str(), "2"), pin(Csb.c_str(), "2")};
             break; }
         case RectifierType::FullBridge: {
             const std::string DH1 = "DH1_" + sfx, DH2 = "DH2_" + sfx, DL1 = "DL1_" + sfx, DL2 = "DL2_" + sfx,
