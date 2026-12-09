@@ -51,24 +51,6 @@ std::string strip_control_and_end(std::string deck) {
     return deck;
 }
 
-// Run a deck through the ngspice CLI, returning the AVG of v(node) over [from,to] via `meas`.
-double cli_average(const std::string& circuit, const std::string& node, double from, double to) {
-    std::string deck = strip_control_and_end(circuit);
-    std::ostringstream m; m.precision(12);
-    deck += "\n.control\nrun\nmeas tran val AVG v(" + node + ") from=" + num(from) +
-            " to=" + num(to) + "\nprint val\n.endc\n.end\n";
-    const std::string path = "/tmp/kirchhoff_runner_cli.cir";
-    { std::ofstream f(path); f << deck; }
-    std::string out; char buf[4096];
-    FILE* p = popen(("ngspice -b " + path + " 2>&1").c_str(), "r");
-    REQUIRE(p != nullptr);
-    while (fgets(buf, sizeof(buf), p)) out += buf;
-    pclose(p);
-    std::smatch sm;
-    REQUIRE(std::regex_search(out, sm, std::regex(R"(val\s*=\s*([-0-9.eE+]+))")));
-    return std::stod(sm[1].str());
-}
-
 } // namespace
 
 TEST_CASE("in-process libngspice runner reads back a simple RC deck", "[ngspice][runner]") {
@@ -126,7 +108,10 @@ TEST_CASE("in-process runner matches the ngspice CLI on a converter deck", "[ngs
                               ".tran " + num(tstep) + " " + num(tstop) + " 0 " + num(tstep));
     const double from = tstop - period;
 
-    double cli = cli_average(deck, "Vout", from, tstop);
+    // STORED REFERENCE: recorded once from system ngspice-42 on 2026-12-09 at base 865dfc7 -- the Vout that
+    // `meas tran val AVG v(Vout)` printed over [from, tstop] for this exact deck. The test does not run
+    // the external binary.
+    const double cli = 23.9595;
     Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck);
     REQUIRE(r.success);
     auto inproc = r.average("v(Vout)", from, tstop);
