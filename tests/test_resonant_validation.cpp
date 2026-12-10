@@ -699,3 +699,22 @@ TEST_CASE("SRC: the centre-tapped secondary ends carry a capacitance to sgnd and
         }
     }
 }
+
+// ── Shooting: a trial state the circuit cannot be in is a rejected step, not a 300 s stall (ABT #3535) ─────────────
+// The web CLLLC wizard's default at its 420 V point (design pinned from the analytical call, as the web sends it).
+// The forward CLLLC declares its whole tank state, including the secondary legs a conducting diode clamps (senseM,
+// node_d). The shooting solve's first Newton step extrapolated those 77 V past their clamps; ngspice's t = 0 solve
+// from that state never converges and never aborts, so the extraction waited out the full 300 s and threw. The trial
+// run now has a time limit scaled to the solve's first run, and a run that does not complete rejects the step.
+TEST_CASE("CLLLC web default at 420 V: the ngspice extraction completes when a shooting trial stalls",
+          "[resval][clllc][abt3535]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice"); return; }
+    const std::string spec = R"KH({"designRequirements":{"inputType":"dc","inputVoltage":{"minimum":380,"maximum":420},"switchingFrequency":{"nominal":120000},"outputs":[{"name":"out","voltage":{"nominal":48},"regulation":"voltage"}],"efficiency":0.95,"magnetizingInductance":{"nominal":0.0014352948241192335},"turnsRatios":[{"nominal":7.612280069555241}]},"operatingPoints":[{"name":"Max. input (420 V)","inputVoltage":420,"ambientTemperature":25,"outputs":[{"name":"out","power":240}]}],"config":{"qualityFactor":0.4,"resonantBandMin":90000,"resonantBandMax":150000,"tranStopTime":0.0004333333333333333,"primarySeriesInductance":0.00023921580401987225,"primaryResonantCapacitance":7.353395125088772e-9}})KH";
+    const json out = json::parse(Kirchhoff::api::process_converter("clllc", spec, "ngspice"));
+    REQUIRE_FALSE(out.contains("error"));
+    const auto& windings = out.at("operatingPoint").at("excitationsPerWinding");
+    REQUIRE(windings.size() == 2);
+    // The secondary carries the 48 V output (square-wave rms ~ Vout) and the 5 A load (near-sinusoidal rms ~ 1.1 Io).
+    CHECK(windings[1].at("voltage").at("processed").at("rms").get<double>() == Catch::Approx(48.0).epsilon(0.05));
+    CHECK(windings[1].at("current").at("processed").at("rms").get<double>() == Catch::Approx(5.55).epsilon(0.05));
+}

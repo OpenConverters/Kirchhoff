@@ -1,3 +1,4 @@
+#include <chrono>
 #include "ConverterExtract.hpp"
 
 #include "TasAssembler.hpp"          // tas_to_ngspice
@@ -275,15 +276,17 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
                                               // the end (undeclared fast states settle in the first one)
     constexpr double kVerifyPeriods = 1024.0; // an unconverged shot is verified over this many periods: long
                                               // enough for a slow output-filter ring to show if it is there
-    auto run_deck = [&](const json& t) {
-        // The extraction reads only inductor branch currents and node voltages, which ngspice saves by
-        // default. Device currents (every terminal current, for the per-component overlays) are ~10x
-        // the vectors and were what made long settle runs expensive in memory: not saved for these runs.
+    // The extraction reads only inductor branch currents and node voltages, which ngspice saves by
+    // default. Device currents (every terminal current, for the per-component overlays) are ~10x
+    // the vectors and were what made long settle runs expensive in memory: not saved for these runs.
+    auto run_deck_status = [&](const json& t, double timeoutSeconds) {
         AssemblyOptions options;
         options.junctionTemperature = junctionTemperature;   // caller-stated; none -> SAS refuses DATASHEET semis
         options.deviceCurrents = DeviceCurrents::NOT_SAVED;
-        const std::string deck = tas_to_ngspice(t, fidelity, options);
-        NgspiceRunResult rr = run_ngspice_in_process(deck);
+        return run_ngspice_in_process(tas_to_ngspice(t, fidelity, options), timeoutSeconds);
+    };
+    auto run_deck = [&](const json& t) {
+        NgspiceRunResult rr = run_deck_status(t, 300.0);
         if (!rr.success)
             throw std::runtime_error("extract_operating_point(NGSPICE): sim failed: " + rr.error);
         if (rr.time.size() < 2)
@@ -364,9 +367,18 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         json ts = t;
         const double tShoot = kShootPeriods * period;
         set_stop_time(ts, tShoot);
-        auto phi = [&](const std::vector<double>& xx) {
+        // A trial state Newton proposes can be one the circuit cannot be in: the step is a linear extrapolation,
+        // and a declared node a conducting diode clamps (a rectifier leg, the forward CLLLC's senseM / node_d)
+        // extrapolates straight past its clamp. Started 77 V into forward conduction, ngspice's first Newton
+        // solve at t = 0 never converges and never aborts either: it stalls, and the run hit the full 300 s limit
+        // (ABT #3535, the web CLLLC at 420 V). So a shooting run gets a time limit scaled to the first run of the
+        // solve (from the declared state, which ran), and a trial whose run does not complete -- stalled, aborted,
+        // timestep collapsed, as the runner's status says -- is a rejected step, like one that raises the residual.
+        double shotTimeout = 300.0;
+        auto phi = [&](const std::vector<double>& xx) -> std::optional<std::vector<double>> {
             for (size_t i = 0; i < n; ++i) ts.at("simulation").at("initialConditions")[i][isCurrent[i] ? "current" : "voltage"] = xx[i];
-            const NgspiceRunResult rr = run_deck(ts);
+            const NgspiceRunResult rr = run_deck_status(ts, shotTimeout);
+            if (rr.status != NgspiceRunStatus::COMPLETED || rr.time.size() < 2) return std::nullopt;
             // The state just before the edge that starts the next cycle — where the initial conditions sit.
             const double tSample = std::min(tShoot, rr.time.back()) - 1e-6 * period;
             std::vector<double> out(n);
@@ -387,7 +399,18 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         std::vector<double> pxNext;
         double residual = std::numeric_limits<double>::infinity();
         for (int it = 0; it < kMaxNewton; ++it) {
-            const std::vector<double> px = pxNext.empty() ? phi(x) : pxNext;
+            std::vector<double> px = pxNext;
+            if (px.empty()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto first = phi(x);
+                if (!first) break;   // the declared state itself does not run: nothing to solve from
+                px = *first;
+                // A trial run is allowed kShotTimeoutFactor times as long as this one, never less than
+                // kShotTimeoutFloor (the run time of a few-period deck is milliseconds and jitters).
+                constexpr double kShotTimeoutFactor = 50.0, kShotTimeoutFloor = 2.0;
+                shotTimeout = std::max(kShotTimeoutFloor, kShotTimeoutFactor
+                    * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            }
             std::vector<double> sc = scales(x, px);
             double worst = 0.0;
             for (size_t i = 0; i < n; ++i) if (sc[i] > 0) worst = std::max(worst, std::abs(px[i] - x[i]) / sc[i]);
@@ -395,12 +418,16 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
             if (worst <= kShootTolerance) break;
             // J = dΦ/dx − I, column by column.
             std::vector<std::vector<double>> J(n, std::vector<double>(n + 1));
+            bool jacobianFailed = false;
             for (size_t j = 0; j < n; ++j) {
                 const double h = 1e-4 * (sc[j] > 0 ? sc[j] : 1.0);
                 std::vector<double> xp = x; xp[j] += h;
-                const std::vector<double> pp = phi(xp);
-                for (size_t i = 0; i < n; ++i) J[i][j] = (pp[i] - px[i]) / h - (i == j ? 1.0 : 0.0);
+                const auto pp = phi(xp);
+                if (!pp) { jacobianFailed = true; break; }
+                for (size_t i = 0; i < n; ++i) J[i][j] = ((*pp)[i] - px[i]) / h - (i == j ? 1.0 : 0.0);
             }
+            // A perturbation of 1e-4 of the scale that does not run: no Jacobian, Newton has done what it can.
+            if (jacobianFailed) break;
             for (size_t i = 0; i < n; ++i) J[i][n] = -(px[i] - x[i]);
             // Gaussian elimination with partial pivoting.
             bool singular = false;
@@ -435,7 +462,9 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
             double worstN = 0.0;
             for (int bt = 0; bt < 6; ++bt, step *= 0.5) {
                 for (size_t i = 0; i < n; ++i) xn[i] = x[i] + step * dx[i];
-                pn = phi(xn);
+                const auto trial = phi(xn);
+                if (!trial) { worstN = std::numeric_limits<double>::infinity(); continue; }   // rejected step
+                pn = *trial;
                 const std::vector<double> scn = scales(xn, pn);
                 worstN = 0.0;
                 for (size_t i = 0; i < n; ++i) if (scn[i] > 0) worstN = std::max(worstN, std::abs(pn[i] - xn[i]) / scn[i]);
