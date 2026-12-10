@@ -73,7 +73,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(AmbiguousSwitchingFrequency)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
-    X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting)
+    X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \
+    X(InvalidBehavioralValue)
 #define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported) X(EsrMissing) X(InvalidValue) \
     X(EsrFrequencyOutsideCurve) X(InvalidRequest)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
