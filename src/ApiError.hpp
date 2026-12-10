@@ -20,6 +20,8 @@
 //                         A family's typed refusal (*_REFUSAL codes, ABT #2730) carries {"reason": the family's
 //                         reason enumerator name, "fields": [document paths]}; CATALOGUE_URI_REFUSAL adds
 //                         "failures": [{component, uri, reason, matches}]. Switch on code + data.reason.
+//                         A refusal raised while the assembler lowered one TAS component also carries
+//                         "component" (its ref, as fidelity.components keys it) and "stage" (ABT #3539).
 //
 // Building the report never throws. Every name table below is a switch over the whole enum, compiled with -Wswitch as
 // an ERROR (pragma below): a family that adds a reason enumerator this file does not list breaks the Kirchhoff build,
@@ -182,7 +184,7 @@ nlohmann::json refusal_data(const E& e, std::vector<std::string> fields) {
 
 // The coded error object {code, codeNumber, message, data} for the exception being handled, or nullopt when it is
 // not a coded refusal (then the api reports UNCLASSIFIED). Call it ONLY inside a catch block.
-inline std::optional<nlohmann::json> coded_error() {
+inline std::optional<nlohmann::json> coded_error_unlocated() {
     try {
         throw;
     } catch (const KirchhoffError& e) {
@@ -214,6 +216,22 @@ inline std::optional<nlohmann::json> coded_error() {
     } catch (...) {
         return std::nullopt;
     }
+}
+
+// coded_error_unlocated() plus, for a refusal the assembler raised while lowering one TAS component (Located<E>,
+// TasAssembler.hpp; ABT #3539), data.component (the ref as fidelity.components keys it) and data.stage. Call it ONLY
+// inside a catch block.
+inline std::optional<nlohmann::json> coded_error() {
+    std::optional<nlohmann::json> err = coded_error_unlocated();
+    if (!err) return err;
+    try {
+        throw;
+    } catch (const ComponentLocation& at) {
+        (*err)["data"]["component"] = at.component();
+        (*err)["data"]["stage"] = at.stage();
+    } catch (...) {
+    }
+    return err;
 }
 
 // The error string for the exception being handled. Call it ONLY inside a catch block. It does not throw: should

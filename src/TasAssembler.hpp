@@ -82,6 +82,31 @@ private:
     std::vector<std::string> fields_;
 };
 
+// The TAS component a typed refusal was raised for (ABT #3539). The family converters do not know which component of
+// the TAS they lower, so the assembler rethrows each family's typed refusal (SAS / CAS / RAS / MAS / CTAS / CIAS
+// *ConversionError, and its own AssemblerError from a component's lowering) as Located<E>: still an E, so every catch
+// of the family type keeps working, and also a ComponentLocation, which the api reports as data.component /
+// data.stage (ApiError.hpp). component() is the ref exactly as PEAS::Fidelity::componentOrigins keys it (the
+// component's name in its brick, e.g. "Q1"), so a caller can override that component's fidelity on the typed field.
+// The innermost location wins: a refusal already located is never relabelled by an enclosing lowering.
+class ComponentLocation {
+public:
+    ComponentLocation(std::string stage, std::string component)
+        : stage_(std::move(stage)), component_(std::move(component)) {}
+    virtual ~ComponentLocation() = default;
+    const std::string& stage() const noexcept { return stage_; }          // topology.stages[].name
+    const std::string& component() const noexcept { return component_; }  // the ref in that stage's brick
+private:
+    std::string stage_, component_;
+};
+
+template <class E>
+class Located : public E, public ComponentLocation {
+public:
+    Located(const E& e, std::string stage, std::string component)
+        : E(e), ComponentLocation(std::move(stage), std::move(component)) {}
+};
+
 /**
  * @brief Turn any TAS topology document into a runnable ngspice deck.
  *

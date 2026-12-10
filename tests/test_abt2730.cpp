@@ -6,6 +6,8 @@
 //               TPS40200's voltage amplifier and LM3478's transconductance amplifier (gm, source / sink clamps)
 //   [vmpart]    TPS40200's printed f_SW law at its R / C and its VDD/10 feed-forward ramp, simulated
 //   [drivelevels] the gate follows the part's pins through gateDrive.outputLevels (CTAS 404684e)
+//   [abt3539]   R_T on the programming pin found across an interStageConnections wire; every family refusal raised
+//               while lowering a TAS component names it (Located<E>: component / stage, and the api's data fields)
 //
 // Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
 // LM3478 R_T curve and part-form block; the pins[] tables, LM3478's errorAmplifier and referenceVoltage (copied from
@@ -17,6 +19,8 @@
 #include "TasAssembler.hpp"
 #include "KirchhoffApi.hpp"
 #include "CtasConverter.hpp"
+#include "SasConverter.hpp"
+#include "RasConverter.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 
@@ -649,5 +653,123 @@ TEST_CASE("LM3478: the transconductance amplifier drives gm (V_ref - V_FB) into 
             CHECK(i < 0.0);
             CHECK(-i < 140e-6 * 0.999);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- ABT #3539
+
+namespace {
+// The low-side LM3478 deck with R_T moved to the POWER stage: ctl net "fa" (U1.FA/SD) is exposed on port FA, wired
+// to pwr port FA, where RT (40 kohm) runs to the power ground (PMP7207's shape: TPS40200's RC net crosses
+// control -> power). `ctlRt`: a second 40 kohm resistor ALSO on FA/SD, in the control stage (to its ground).
+json crossstage_rt_deck(bool ctlRt = false) {
+    json cc = json::array({comp("U1", lm3478_part()), comp("Ra", resistor_seed(61e3)), comp("Rb", resistor_seed(1e3)),
+                           comp("Rf", resistor_seed(1e3))});
+    json gndEps = json::array({{{"component", "Rb"}, {"pin", "2"}}, {{"component", "U1"}, {"pin", "errM"}},
+                               {{"component", "U1"}, {"pin", "AGND"}}, {{"component", "U1"}, {"pin", "PGND"}}, {{"port", "GND"}}});
+    json fa = net("fa", {{"U1", "FA/SD"}}, "FA");
+    if (ctlRt) {
+        cc.push_back(comp("RT2", resistor_seed(40e3)));
+        fa["endpoints"].push_back({{"component", "RT2"}, {"pin", "1"}});
+        gndEps.push_back({{"component", "RT2"}, {"pin", "2"}});
+    }
+    json cn = json::array({net("vsup", {{"Ra", "1"}, {"U1", "VIN"}}, "VSUP"), net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                           json{{"name", "gnd"}, {"endpoints", gndEps}}, fa, net("gate", {{"U1", "DR"}}, "GATE"),
+                           net("isen", {{"U1", "ISEN"}, {"Rf", "1"}}), net("csf", {{"Rf", "2"}}, "CS")});
+    json pc = lowside_pwr_comps({10.0});
+    pc.push_back(comp("RT", resistor_seed(40e3)));
+    json pn = lowside_pwr_conns(1);
+    for (auto& c : pn) if (c["name"] == "gnd") c["endpoints"].push_back({{"component", "RT"}, {"pin", "2"}});
+    pn.push_back(net("fa", {{"RT", "1"}}, "FA"));
+    return deck(12.0, pc, pn, {"VIN", "VOUT", "GND", "GATE", "CS", "FA"}, cc, cn, {"VSUP", "GND", "GATE", "CS", "FA"},
+                {{"CS", "CS"}, {"FA", "FA"}});
+}
+// The location of the typed refusal E that f throws, read while it is caught by reference (expect_error returns E by
+// value, which slices a Located<E> back to E). {"", ""}: E was thrown unlocated.
+template <class E, class F>
+std::pair<std::string, std::string> location_of(F&& f) {
+    try { f(); } catch (const E& e) {
+        if (const auto* at = dynamic_cast<const Kirchhoff::ComponentLocation*>(&e)) return {at->stage(), at->component()};
+        return {"", ""};
+    }
+    FAIL("expected the typed exception");
+    return {"", ""};
+}
+using StageRef = std::pair<std::string, std::string>;
+json api_envelope(const json& t, const std::string& fidelity) {
+    const std::string s = Kirchhoff::api::assemble_ngspice_circuit(t.dump(), fidelity, "", {}, 25.0);
+    const std::string prefix = "Exception: ";
+    INFO(s.substr(0, 400));
+    REQUIRE(s.rfind(prefix, 0) == 0);
+    return json::parse(s.substr(prefix.size())).at("error");
+}
+}  // namespace
+
+TEST_CASE("R_T on the oscillator programming pin is found across an interStageConnections wire",
+          "[abt2730][abt3539][crossstage]") {
+    std::string d;
+    const auto& v = only_derived(assemble(crossstage_rt_deck(), &d));
+    REQUIRE(v.timingResistor);
+    CHECK(v.timingResistor->stage == "pwr");
+    CHECK(v.timingResistor->component == "RT");
+    CHECK(v.timingResistor->value == Approx(40e3));
+    REQUIRE(v.switchingFrequency);
+    CHECK(*v.switchingFrequency == Approx(300e3).epsilon(1e-12));   // the test curve at 40 kohm, as in-stage
+    // A second resistor on the same deck net, in the controller's own stage: no single R_T.
+    const auto e = assembler_error(crossstage_rt_deck(true));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::AmbiguousTimingComponent);
+    CHECK(e.fields() == std::vector<std::string>{"U1.FA/SD"});
+    // Without the FA wire, the pin's net holds no resistor: ProgrammingComponentNotFound (not a silent default).
+    json t = crossstage_rt_deck();
+    auto& isc = t["topology"]["interStageConnections"];
+    for (size_t i = 0; i < isc.size(); ++i)
+        if (isc[i]["name"] == "w_FA") { isc.erase(i); break; }
+    const auto n = assembler_error(t);
+    CHECK(n.reason() == Kirchhoff::AssemblerErrorReason::ProgrammingComponentNotFound);
+}
+
+TEST_CASE("A family refusal raised while lowering a TAS component names that component and its stage",
+          "[abt3539][located][refusal]") {
+    Kirchhoff::AssemblyOptions o;
+    o.junctionTemperature = 25.0;
+    // SAS: Q1 (a pre-sourcing seed) forced to DATASHEET by a per-component override.
+    {
+        PEAS::Fidelity f(PEAS::Fidelity::Origin::REQUIREMENTS);
+        f.componentOrigins["Q1"] = PEAS::Fidelity::Origin::DATASHEET;
+        CHECK(location_of<SAS::SasConversionError>([&] {
+                  Kirchhoff::tas_to_ngspice(lowside_deck(lm3478_part(), {10.0}), f, o);
+              }) == StageRef{"pwr", "Q1"});
+        const json a = api_envelope(lowside_deck(lm3478_part(), {10.0}), R"({"origin":"REQUIREMENTS","components":{"Q1":"DATASHEET"}})");
+        CHECK(a.at("code") == "SEMICONDUCTOR_CONVERSION_REFUSAL");
+        CHECK(a.at("data").at("reason") == "MissingField");   // a seed has no datasheet to lower
+        CHECK(a.at("data").at("component") == "Q1");
+        CHECK(a.at("data").at("stage") == "pwr");
+    }
+    // RAS: the cross-stage R_T forced to DATASHEET. The refusal names RT in the power stage (the innermost lowering),
+    // not the controller whose oscillator reads it.
+    {
+        PEAS::Fidelity f(PEAS::Fidelity::Origin::REQUIREMENTS);
+        f.componentOrigins["RT"] = PEAS::Fidelity::Origin::DATASHEET;
+        CHECK(location_of<RAS::RasConversionError>([&] { Kirchhoff::tas_to_ngspice(crossstage_rt_deck(), f, o); }) ==
+              StageRef{"pwr", "RT"});
+    }
+    // CTAS: R_T outside the curve -> OutOfCurveRange, located at the controller.
+    {
+        json t = lowside_deck(lm3478_part(), {10.0});
+        t["topology"]["stages"][1]["circuit"]["components"][3]["data"] = resistor_seed(5e3);
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(t); });
+        CHECK(e.reason() == CTAS::CtasConversionReason::OutOfCurveRange);
+        CHECK(location_of<CTAS::CtasConversionError>([&] { assemble(t); }) == StageRef{"ctl", "U1"});
+        const json c = api_envelope(t, R"({"origin":"REQUIREMENTS"})");
+        CHECK(c.at("code") == "CONTROLLER_CONVERSION_REFUSAL");
+        CHECK(c.at("data").at("component") == "U1");
+        CHECK(c.at("data").at("stage") == "ctl");
+    }
+    // A refusal not raised while lowering one component carries no location fields.
+    {
+        const json a = api_envelope(highside_deck(true), R"({"origin":"REQUIREMENTS"})");
+        CHECK(a.at("code") == "ASSEMBLER_REFUSAL");
+        CHECK_FALSE(a.at("data").contains("component"));
+        CHECK_FALSE(a.at("data").contains("stage"));
     }
 }

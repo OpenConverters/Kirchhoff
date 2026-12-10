@@ -415,6 +415,32 @@ json behavioral_to_leaf(const json& data, const std::string& ref) {
     return leaf;
 }
 
+// Run one family lowering of the TAS component (stage, component) and rethrow its typed refusal as Located<E> naming
+// that component (ABT #3539; TasAssembler.hpp). A refusal already located keeps its innermost location. An untyped
+// exception passes unchanged: it has no code to attach a location to.
+template <class F>
+decltype(auto) lowering_of(const std::string& stage, const std::string& component, F&& lower) {
+    try {
+        return std::forward<F>(lower)();
+    } catch (const ComponentLocation&) {
+        throw;
+    } catch (const SAS::SasConversionError& e) {
+        throw Located<SAS::SasConversionError>(e, stage, component);
+    } catch (const CAS::CasConversionError& e) {
+        throw Located<CAS::CasConversionError>(e, stage, component);
+    } catch (const RAS::RasConversionError& e) {
+        throw Located<RAS::RasConversionError>(e, stage, component);
+    } catch (const MAS::MasConversionError& e) {
+        throw Located<MAS::MasConversionError>(e, stage, component);
+    } catch (const CTAS::CtasConversionError& e) {
+        throw Located<CTAS::CtasConversionError>(e, stage, component);
+    } catch (const CIAS::CiasConversionError& e) {
+        throw Located<CIAS::CiasConversionError>(e, stage, component);
+    } catch (const AssemblerError& e) {
+        throw Located<AssemblerError>(e, stage, component);
+    }
+}
+
 // What a family lowering needs from the circuit around the component, beyond its own data.
 struct LeafContext {
     std::string ref;                            // the component's name in its brick
@@ -922,17 +948,30 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             ambient = PEAS::resolve_dimensional_values(in.at("operatingPoints").at(0).at("ambientTemperature"));
     }
 
-    // A behavioural controller's oscillator timing components in its brick (CTAS electrical.oscillator): the
-    // resistor / capacitor on the part's programmingPin are the circuit's R_T / C_T, each valued by its own family
-    // converter (a capacitor's capacitance only: not lowered, no frequency, no ESR; Alf 2026-12-08). nullopt for a
-    // part that is not resistor- / capacitor-programmed. The programming needs its component on the pin: never a
-    // default value.
+    // The design's nets across stages and every component's data, for what a controller reads from the circuit
+    // around it (ABT #2730: the shunt its CS pin senses may sit in another stage;
+    // ABT #3539: so may the R_T / C_T on its oscillator programming pin).
+    const DeckNets deckNets(tasDoc);
+    std::map<std::pair<std::string, std::string>, const json*> deckData;   // (stage, ref) -> data
+    // Pointers into the document itself: json::value() returns a copy, whose elements would dangle.
+    for (const auto& stage : stages)
+        if (stage.contains("circuit") && stage.at("circuit").is_object() && stage.at("circuit").contains("components"))
+            for (const auto& comp : stage.at("circuit").at("components"))
+                deckData[{stage.at("name").get<std::string>(), comp.at("name").get<std::string>()}] = &comp.at("data");
+
+    // A behavioural controller's oscillator timing components (CTAS electrical.oscillator): the resistor / capacitor on
+    // the part's programmingPin are the circuit's R_T / C_T, each valued by its own family converter (a capacitor's
+    // capacitance only: not lowered, no frequency, no ESR; Alf 2026-12-08). The pin's net is the DECK net: R_T / C_T
+    // may sit in another stage, joined by an interStageConnections wire (ABT #3539, PMP7207: TPS40200's RC net crosses
+    // control -> power). nullopt for a part that is not resistor- / capacitor-programmed. The programming needs its
+    // component on the pin: never a default value.
     struct OscillatorTiming {
         std::string programming, pin;                  // electrical.oscillator.programming / programmingPin
         std::optional<double> resistance, capacitance; // R_T [ohm], C_T [F]
-        std::string resistor, capacitor;               // their refs in the brick
+        std::string resistor, capacitor;               // their refs in their bricks
+        std::string resistorStage, capacitorStage;     // the stages holding them
     };
-    auto oscillator_timing = [&](const json& brick, const std::string& cname,
+    auto oscillator_timing = [&](const std::string& sname, const std::string& cname,
                                  const json& data) -> std::optional<OscillatorTiming> {
         if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
             || !data.at("controller").contains("behavioral") || !data.at("controller").contains("manufacturerInfo")
@@ -950,24 +989,15 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                  "TasAssembler: controller '" + cname + "' is " + t.programming +
                                  "-programmed and states no oscillator programmingPin");
         t.pin = osc.at("programmingPin").get<std::string>();
-        std::map<std::pair<std::string, std::string>, std::string> pinNet;   // (component, pin) -> net
-        for (const auto& conn : brick.at("connections"))
-            for (const auto& ep : conn.at("endpoints"))
-                if (ep.contains("component"))
-                    pinNet[{ep.at("component").get<std::string>(), ep.at("pin").get<std::string>()}] =
-                        conn.at("name").get<std::string>();
-        std::map<std::string, const json*> compData;
-        for (const auto& comp : brick.at("components")) compData[comp.at("name").get<std::string>()] = &comp.at("data");
-        const auto pit = pinNet.find({cname, t.pin});
-        if (pit == pinNet.end())
+        const std::string pnet = deckNets.net_of(sname, cname, t.pin);
+        if (pnet.empty())
             throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + t.pin},
                                  "TasAssembler: the oscillator programming pin '" + t.pin + "' of "
                                  "controller '" + cname + "' is not wired in its brick");
-        const std::string pnet = pit->second;
-        for (const auto& [cp, net] : pinNet) {
-            if (net != pnet || cp.first == cname) continue;
-            const json& nd = *compData.at(cp.first);
-            const PEAS::Fidelity nf = infer_fidelity(cp.first, nd, fidelity);
+        for (const auto& term : deckNets.terminals_on(pnet)) {
+            if (term.stage == sname && term.component == cname) continue;
+            const json& nd = *deckData.at({term.stage, term.component});
+            const PEAS::Fidelity nf = infer_fidelity(term.component, nd, fidelity);
             auto set_once = [&](std::optional<double>& slot, std::optional<double> v, const char* what) {
                 // A second R (or C) on the pin is ambiguous even at an equal value: two equal resistors in
                 // parallel are R/2, so no single one of them is R_T.
@@ -978,11 +1008,17 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 slot = v;
             };
             if (nd.is_object() && nd.contains("resistor")) {
-                set_once(t.resistance, passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance"), "R_T");
-                t.resistor = cp.first;
+                set_once(t.resistance, lowering_of(term.stage, term.component, [&] {
+                             return passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance");
+                         }), "R_T");
+                t.resistor = term.component;
+                t.resistorStage = term.stage;
             } else if (nd.is_object() && nd.contains("capacitor")) {
-                set_once(t.capacitance, capacitor_capacitance(nd, nf, cp.first), "C_T");
-                t.capacitor = cp.first;
+                set_once(t.capacitance, lowering_of(term.stage, term.component, [&] {
+                             return capacitor_capacitance(nd, nf, term.component);
+                         }), "C_T");
+                t.capacitor = term.component;
+                t.capacitorStage = term.stage;
             }
         }
         const bool needR = t.programming == "resistor" || t.programming == "resistorCapacitor";
@@ -1015,11 +1051,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 const std::string cname = comp.at("name").get<std::string>();
                 if (CTAS::uses_part_form(data)) {
                     CTAS::CtasContext timing;
-                    if (const auto t = oscillator_timing(brick, cname, data)) {
+                    if (const auto t = oscillator_timing(stage.at("name").get<std::string>(), cname, data)) {
                         timing.timingResistance = t->resistance;
                         timing.timingCapacitance = t->capacitance;
                     }
-                    if (const auto f = CTAS::lowered_switching_frequency(data, timing)) clocks.insert(*f);
+                    if (const auto f = lowering_of(stage.at("name").get<std::string>(), cname,
+                                                   [&] { return CTAS::lowered_switching_frequency(data, timing); }))
+                        clocks.insert(*f);
                 } else if (data.at("controller").at("behavioral").contains("switchingFrequency")) {
                     clocks.insert(PEAS::resolve_dimensional_values(
                         data.at("controller").at("behavioral").at("switchingFrequency")));
@@ -1088,15 +1126,6 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                          "' but no component with that ref exists in the TAS");
     }
 
-    // The design's nets across stages and every component's data, for what a controller reads from the circuit
-    // around it (ABT #2730: the shunt its CS pin senses may sit in another stage).
-    const DeckNets deckNets(tasDoc);
-    std::map<std::pair<std::string, std::string>, const json*> deckData;   // (stage, ref) -> data
-    // Pointers into the document itself: json::value() returns a copy, whose elements would dangle.
-    for (const auto& stage : stages)
-        if (stage.contains("circuit") && stage.at("circuit").is_object() && stage.at("circuit").contains("components"))
-            for (const auto& comp : stage.at("circuit").at("components"))
-                deckData[{stage.at("name").get<std::string>(), comp.at("name").get<std::string>()}] = &comp.at("data");
     // The value of a two-terminal passive at its own fidelity: a resistor through its own family converter; a
     // capacitor's capacitance read without lowering it (capacitor_capacitance: no frequency, no ESR; Alf 2026-12-08).
     auto passive_value = [&](const std::string& ref, const json& d, const char* family) -> std::optional<double> {
@@ -1364,15 +1393,17 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 derived->stage = sname;
                 derived->component = cname;
             }
-            if (const auto timing = oscillator_timing(brick, cname, data)) {
+            if (const auto timing = oscillator_timing(sname, cname, data)) {
                 consumedPins.insert({cname, timing->pin});
                 derived->oscillatorProgramming = timing->programming;
                 ctx.ctas.timingResistance = timing->resistance;
                 ctx.ctas.timingCapacitance = timing->capacitance;
                 if (timing->resistance)
-                    derived->timingResistor = CircuitComponentValue{sname, timing->resistor, *timing->resistance};
+                    derived->timingResistor =
+                        CircuitComponentValue{timing->resistorStage, timing->resistor, *timing->resistance};
                 if (timing->capacitance)
-                    derived->timingCapacitor = CircuitComponentValue{sname, timing->capacitor, *timing->capacitance};
+                    derived->timingCapacitor =
+                        CircuitComponentValue{timing->capacitorStage, timing->capacitor, *timing->capacitance};
             }
             // A catalogue controller's datasheet pins (ABT #2730): the part form's CS / ramp pins, the internal error
             // amplifier's FB / COMP, the gate pin and the gate-drive level pins are found in the circuit.
@@ -1432,7 +1463,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 const json& beh = data.at("controller").at("behavioral");
                 auto resistor_value = [&](const std::string& st, const std::string& ref) -> double {
                     const json& d = *deckData.at({st, ref});
-                    const std::optional<double> v = passive_value(ref, d, "resistor");
+                    const std::optional<double> v = lowering_of(st, ref, [&] { return passive_value(ref, d, "resistor"); });
                     if (!v)
                         throw AssemblerError(AssemblerErrorReason::MissingField, {st + "." + ref + ".resistance"},
                                              "TasAssembler: resistor '" + st + "." + ref + "' has no single resistance");
@@ -1466,7 +1497,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                 throw AssemblerError(AssemblerErrorReason::CatalogueDirectoryRequired, {},
                                                      "TasAssembler: component '" + t.stage + "." + t.component +
                                                      "' names a catalogue part by URI; pass the catalogue directory");
-                            if (is_switch_current_terminal(d, t.pin)) return true;
+                            if (lowering_of(t.stage, t.component, [&] { return is_switch_current_terminal(d, t.pin); }))
+                                return true;
                         }
                         return false;
                     };
@@ -1562,7 +1594,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         pinAlias[{cname, csPin}].push_back("isenseM");
                     }
                 }
-                if (const std::optional<CTAS::RampSetting> ramp = CTAS::ramp_setting(data)) {
+                if (const std::optional<CTAS::RampSetting> ramp =
+                        lowering_of(sname, cname, [&] { return CTAS::ramp_setting(data); })) {
                     derived->rampKind = ramp->kind == CTAS::RampSetting::Kind::Fixed ? "fixed" : "inputFeedForward";
                     if (ramp->kind == CTAS::RampSetting::Kind::Fixed) derived->rampAmplitude = ramp->amplitude;
                     else {
@@ -1586,7 +1619,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 static const std::set<std::string> singleGate{"voltageModePWM", "peakCurrentMode", "constantOnTime",
                                                               "pfcAverageCurrentMode", "quasiResonant"};
                 const json& beh = data.at("controller").at("behavioral");
-                const std::optional<CTAS::GateDriveLevels> levels = CTAS::gate_drive_levels(data);
+                const std::optional<CTAS::GateDriveLevels> levels =
+                    lowering_of(sname, cname, [&] { return CTAS::gate_drive_levels(data); });
                 // With gateDrive.outputLevels the output pin(s) are the entry's (CTAS fd30421; CTAS checks they are
                 // gate pins): single pin / split sourcePin -> gate, split sinkPin -> gateSink. Otherwise every gate pin.
                 std::vector<std::string> wiredGatePins;
@@ -1642,7 +1676,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                              fbWired + "', and its record lists " + std::to_string(compPins.size()) +
                                              " pins with function 'compensation' (the amplifier's output needs one)");
                     for (const char* port : {"errP", "errM", "fb", "comp", "ampRef"}) no_direct_port(port);
-                    const CTAS::ErrorAmplifierModel m = CTAS::error_amplifier(data);
+                    const CTAS::ErrorAmplifierModel m =
+                        lowering_of(sname, cname, [&] { return CTAS::error_amplifier(data); });
                     const bool gm = m.type == CTAS::ErrorAmplifierModel::Type::Transconductance;
                     // A transconductance output is a current: the design's COMP network is what gives it a voltage.
                     if (gm && !ctlPins.count(compPins.front()))
@@ -1731,12 +1766,14 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 }
                 ctx.wiredSecondaries = wired;
             }
-            json leaf = component_to_leaf(data, compFidelity, ctx);
+            json leaf = lowering_of(sname, cname, [&] { return component_to_leaf(data, compFidelity, ctx); });
             if (behaviouralController && CTAS::uses_part_form(data)) {
                 // The clock the part's oscillator runs at in this circuit (CTAS has just lowered it).
-                derived->switchingFrequency = CTAS::lowered_switching_frequency(data, ctx.ctas);
+                derived->switchingFrequency =
+                    lowering_of(sname, cname, [&] { return CTAS::lowered_switching_frequency(data, ctx.ctas); });
                 if (derived->switchingFrequency) controllerFrequencies.insert(*derived->switchingFrequency);
-                derived->currentSenseGain = CTAS::current_sense_gain(data, ctx.ctas);
+                derived->currentSenseGain =
+                    lowering_of(sname, cname, [&] { return CTAS::current_sense_gain(data, ctx.ctas); });
             } else if (behaviouralController && data.at("controller").at("behavioral").contains("switchingFrequency")) {
                 derived->switchingFrequency = PEAS::resolve_dimensional_values(
                     data.at("controller").at("behavioral").at("switchingFrequency"));
@@ -1829,7 +1866,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         // A package pin designator ('1', '2', ...) of a semiconductor maps to its leaf port through
                         // the record's mechanical.pinout (SAS; throws SasConversionError PinoutRequired / UnknownPin /
                         // PinoutInconsistent when it cannot).
-                        if (cd.is_object() && cd.contains("semiconductor")) pn = SAS::leaf_port_for_pin(cd, pn);
+                        if (cd.is_object() && cd.contains("semiconductor"))
+                            pn = lowering_of(sname, cn, [&] { return SAS::leaf_port_for_pin(cd, pn); });
                     }
                     if (cit == portToAtomPin.end() || !cit->second.count(pn))
                         throw AssemblerError(AssemblerErrorReason::PinNotExposed, {sname + "." + cn + "." + rawPin},
