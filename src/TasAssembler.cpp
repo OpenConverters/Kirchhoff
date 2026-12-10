@@ -2202,13 +2202,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         // the brick instead (see e.g. Psfb). (cshunt used to persist into later in-process runs as ngspice's
         // global `cshunt_value`; NgspiceRunner now restores the interpreter's variables before every run.)
         const json in = cfg::object_of(tasDoc.at("inputs"));
-        // PSHB's stiff gapped MKF_MODEL core (the low turns ratio the realism gate pins) leaves its fast primary /
-        // Lr nodes with no defined dV/dt at 1 pF and the transient collapses across the whole control bracket
-        // (abt #66); 1 nF (~1.6 MΩ at fsw) is electrically negligible there. Keyed on the topology the deck's
-        // components declare (PEAS designRequirements.topology) — the TAS has no schema-legal place for a solver
-        // option, which is why the design no longer writes tas.inputs.config (ABT #1674).
-        const double shunt = deck_declares_topology(tasDoc, "phaseShiftedHalfBridgeConverter")
-            ? cfg::get(in, "nodeShuntCap", 1e-9) : cfg::node_shunt_cap(in);
+        const double shunt = cfg::node_shunt_cap(in);
         os << " cshunt=" << shunt
            << " rshunt=" << cfg::node_shunt_res(in)
            << " itl4="   << cfg::tran_iter_limit(in);
