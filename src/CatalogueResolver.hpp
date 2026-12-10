@@ -6,7 +6,9 @@
 // The resolved document exists only inside tas_to_spice: it is never written and never returned to the
 // caller (ABT #2705, Alf 2026-12-01). A record matches a URI when
 // manufacturerInfo.datasheetInfo.part.partNumber OR manufacturerInfo.reference EQUALS the queried part number
-// exactly. Several records for one part number are Ambiguous and are never narrowed by picking one.
+// exactly. The URI may add "&manufacturer=<name>" (CIAS, ABT #3539): then only records whose matching
+// manufacturerInfo.name EQUALS that name match. Several matching records are Ambiguous and are never narrowed by
+// picking one.
 //
 // Each catalogue file is streamed once per call for all the part numbers the document asks of it (the
 // resistor and capacitor catalogues are several GB: they are never loaded whole).
@@ -20,10 +22,11 @@ namespace Kirchhoff {
 
 // Why a catalogue URI could not be resolved. Callers branch on this, never on the message text.
 enum class CatalogueUriError {
-    Malformed,          // not of the form TAS/data/<catalogue>.ndjson?partNumber=<part number>
+    Malformed,          // not of the form TAS/data/<catalogue>.ndjson?partNumber=<pn>[&manufacturer=<name>] (any other
+                        // key, a repeated key, a raw '=' / '?' in a value, a bad %XX escape)
     UnknownCatalogue,   // <catalogue-dir>/<catalogue>.ndjson does not exist
-    NotFound,           // no record of that catalogue states that part number
-    Ambiguous,          // more than one record states it
+    NotFound,           // no record of that catalogue states that part number (by that manufacturer, if asked)
+    Ambiguous,          // more than one record states it (by that manufacturer, if asked)
 };
 
 const char* to_string(CatalogueUriError e);

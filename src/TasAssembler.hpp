@@ -67,8 +67,12 @@ enum class AssemblerErrorReason {
     InvalidStimulus,             // onLevel == offLevel: not a drive; fields() names both
     UnsupportedStimulus,         // a stimulus form the emitter does not lower (an unknown reference kind, a
                                  // "<stage>.<net>" reference in another stage than the stimulus's own)
-    InitialConditionNodeNotFound // simulation.initialConditions names a node the assembled netlist does not have;
+    InitialConditionNodeNotFound, // simulation.initialConditions names a node the assembled netlist does not have;
                                  // fields() = {"simulation.initialConditions[i].node"}
+    AmbiguousSwitchingFrequency  // a part is lowered at the converter's switching frequency, the design states none and
+                                 // drives no pwm stimulus, and its controllers' clocks (from their R_T / C_T) differ:
+                                 // no single frequency. fields() = {"stage.ref"} of every clocked controller
+                                 // (ABT #3539, ruling 20 of ABT #3049)
 };
 
 class AssemblerError : public std::runtime_error {
@@ -139,10 +143,11 @@ std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& f
 
 /**
  * @brief tas_to_ngspice for a document whose brick components name catalogue parts by URI
- *        ("TAS/data/<catalogue>.ndjson?partNumber=<part number>").
+ *        ("TAS/data/<catalogue>.ndjson?partNumber=<part number>[&manufacturer=<name>]").
  *
  * Every URI is resolved IN MEMORY against `<catalogueDir>/<catalogue>.ndjson` (exact match on the
- * record's datasheetInfo.part.partNumber or manufacturerInfo.reference; see CatalogueResolver.hpp) before
+ * record's datasheetInfo.part.partNumber or manufacturerInfo.reference, and manufacturerInfo.name when the
+ * URI states a manufacturer; see CatalogueResolver.hpp) before
  * the deck is assembled. The resolved document is never written or returned. Throws
  * Kirchhoff::CatalogueUriException (reason enum: Malformed / UnknownCatalogue / NotFound / Ambiguous) when
  * any URI cannot be resolved. An empty catalogueDir is the two-argument overload.

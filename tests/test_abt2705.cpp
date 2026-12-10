@@ -1,7 +1,8 @@
 // ABT #2705: the TAS -> ngspice path emits the parts real power reference designs contain.
 //
 //   [resolver]   catalogue URIs ("TAS/data/<catalogue>.ndjson?partNumber=<pn>") resolved in memory, typed
-//                CatalogueUriError reasons (Malformed / UnknownCatalogue / NotFound / Ambiguous)
+//                CatalogueUriError reasons (Malformed / UnknownCatalogue / NotFound / Ambiguous); the optional
+//                second key &manufacturer=<exact manufacturerInfo.name> (ABT #3539)
 //   [ras]        varistor (two-point clamping law) and thermistor (R25 + B at the operating point's ambient)
 //   [protection] a fuse is its cold resistance; without one it throws (Alf 2026-12-01)
 //
@@ -27,6 +28,9 @@
 #include <catch2/catch_approx.hpp>
 
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -205,6 +209,72 @@ TEST_CASE("Resolver: malformed URIs and unknown catalogues are typed, and all ar
     }
     CHECK(malformed == 3);
     CHECK(unknown == 1);
+}
+
+// CIAS component URI, second key (ABT #3539, ruling 22 of ABT #3049): "&manufacturer=<exact manufacturerInfo.name>"
+// binds one of several records sharing a part number. UF4007 is stated by Vishay, Taiwan Semiconductor and onsemi.
+TEST_CASE("Resolver: &manufacturer= narrows a shared part number to that manufacturer's record (exact name)",
+          "[abt2705][abt3539][resolver][manufacturer]") {
+    auto maker_of = [](const json& r) {
+        return r.at("semiconductor").at("diode").at("manufacturerInfo").at("name").get<std::string>();
+    };
+    // The premise: without the manufacturer the part number is Ambiguous.
+    REQUIRE(resolve_failure(doc_with({{"D1", uri("diodes", "UF4007")}})).reason() ==
+            Kirchhoff::CatalogueUriError::Ambiguous);
+    CHECK(maker_of(record("diodes", "UF4007&manufacturer=Vishay")) == "Vishay");
+    CHECK(maker_of(record("diodes", "UF4007&manufacturer=Taiwan Semiconductor")) == "Taiwan Semiconductor");
+    CHECK(maker_of(record("diodes", "UF4007&manufacturer=Vish%61y")) == "Vishay");   // values are percent-decoded
+    // Exact name only: no prefix, case or alias matching.
+    for (const char* m : {"Vishay Intertechnology", "vishay", "Visha"}) {
+        INFO(m);
+        const auto e = resolve_failure(doc_with({{"D1", uri("diodes", std::string("UF4007&manufacturer=") + m)}}));
+        CHECK(e.reason() == Kirchhoff::CatalogueUriError::NotFound);
+    }
+}
+
+TEST_CASE("Resolver: a part number + manufacturer pair stated by two records is still Ambiguous",
+          "[abt2705][abt3539][resolver][manufacturer]") {
+    // TEST INPUT: a catalogue directory whose diodes.ndjson holds the real Vishay UF4007 record twice (the TAS
+    // catalogue has no such pair today).
+    const json vishay = record("diodes", "UF4007&manufacturer=Vishay");
+    char tmpl[] = "/tmp/kh_resolver_XXXXXX";
+    REQUIRE(::mkdtemp(tmpl) != nullptr);
+    const std::string dir = tmpl, file = dir + "/diodes.ndjson";
+    {
+        std::ofstream o(file);
+        o << vishay.dump() << "\n" << vishay.dump() << "\n";
+    }
+    auto failure = [&](const std::string& u) {
+        try {
+            Kirchhoff::resolve_catalogue_uris(doc_with({{"D1", u}}), dir);
+        } catch (const Kirchhoff::CatalogueUriException& e) {
+            return e;
+        }
+        FAIL("no throw");
+        throw std::logic_error("unreachable");
+    };
+    const auto e = failure(uri("diodes", "UF4007&manufacturer=Vishay"));
+    CHECK(e.reason() == Kirchhoff::CatalogueUriError::Ambiguous);
+    CHECK(e.failures()[0].matches == 2);
+    CHECK(failure(uri("diodes", "UF4007&manufacturer=onsemi")).reason() == Kirchhoff::CatalogueUriError::NotFound);
+    std::remove(file.c_str());
+    ::rmdir(dir.c_str());
+}
+
+TEST_CASE("Resolver: any key but partNumber then manufacturer is Malformed", "[abt2705][abt3539][resolver][manufacturer]") {
+    const auto e = resolve_failure(doc_with({
+        {"A", "TAS/data/diodes.ndjson?partNumber=UF4007&maker=Vishay"},                         // unknown key
+        {"B", "TAS/data/diodes.ndjson?manufacturer=Vishay&partNumber=UF4007"},                  // keys reversed
+        {"C", "TAS/data/diodes.ndjson?partNumber=UF4007&manufacturer=Vishay&manufacturer=onsemi"},   // repeated
+        {"D", "TAS/data/diodes.ndjson?partNumber=UF4007&manufacturer="},                        // empty value
+        {"E", "TAS/data/diodes.ndjson?partNumber=UF4007&manufacturer=A=B"},                     // raw '=' in a value
+        {"F", "TAS/data/diodes.ndjson?partNumber=UF4007&"},                                     // dangling '&'
+    }));
+    REQUIRE(e.failures().size() == 6);
+    for (const auto& f : e.failures()) {
+        INFO(f.uri);
+        CHECK(f.reason == Kirchhoff::CatalogueUriError::Malformed);
+    }
 }
 
 TEST_CASE("Assembler: a catalogue URI without a catalogue directory throws CatalogueDirectoryRequired",

@@ -7,7 +7,8 @@
 //   [vmpart]    TPS40200's printed f_SW law at its R / C and its VDD/10 feed-forward ramp, simulated
 //   [drivelevels] the gate follows the part's pins through gateDrive.outputLevels (CTAS 404684e)
 //   [abt3539]   R_T on the programming pin found across an interStageConnections wire; every family refusal raised
-//               while lowering a TAS component names it (Located<E>: component / stage, and the api's data fields)
+//               while lowering a TAS component names it (Located<E>: component / stage, and the api's data fields);
+//               the clock of a controller without a behavioral law is derived before a part needing f_SW is lowered
 //
 // Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
 // LM3478 R_T curve and part-form block; the pins[] tables, LM3478's errorAmplifier and referenceVoltage (copied from
@@ -726,6 +727,73 @@ TEST_CASE("R_T on the oscillator programming pin is found across an interStageCo
         if (isc[i]["name"] == "w_FA") { isc.erase(i); break; }
     const auto n = assembler_error(t);
     CHECK(n.reason() == Kirchhoff::AssemblerErrorReason::ProgrammingComponentNotFound);
+}
+
+// Ruling 20 of ABT #3049 (ABT #3539): the controller clock is derived from the circuit's R_T BEFORE a part that needs
+// f_SW is lowered, also for a catalogue PWM controller without a behavioral law (BOM-only: its control stage is not
+// rendered). Deck: the LM3478 low-side deck with its behavioral block removed, a capacitor Cout in the power stage
+// (stage order pwr, ctl: Cout is lowered before the control stage is reached), no stated switchingFrequency, no pwm
+// stimulus. The capacitor lowers at the 300 kHz of the R_T curve at 40 kohm; the deck then has no drive, the next
+// refusal is NoReferencePeriod naming the BOM-only controller. Without an oscillator: MissingField naming the design
+// field and the controller's oscillator. Two controllers at different clocks: AmbiguousSwitchingFrequency.
+TEST_CASE("The clock of a controller without a behavioral law is derived before a power-stage capacitor is lowered",
+          "[abt3539][lowering][clock]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    auto bom_only_lm3478 = [] {
+        json u = lm3478_part();
+        u["controller"].erase("behavioral");
+        return u;
+    };
+    auto with_cout = [](json t) {
+        json& pwr = t["topology"]["stages"][0]["circuit"];
+        pwr["components"].push_back(comp("Cout", capacitor_seed(1e-6)));
+        for (auto& c : pwr["connections"]) {
+            if (c["name"] == "vout") c["endpoints"].push_back(json{{"component", "Cout"}, {"pin", "1"}});
+            if (c["name"] == "gnd") c["endpoints"].push_back(json{{"component", "Cout"}, {"pin", "2"}});
+        }
+        return t;
+    };
+    const json clocked = with_cout(lowside_deck(bom_only_lm3478(), {0.1}));
+    REQUIRE_FALSE(clocked["inputs"]["designRequirements"].contains("switchingFrequency"));
+    REQUIRE_FALSE(clocked["simulation"].contains("stimulus"));
+    REQUIRE(clocked["topology"]["stages"][0]["name"] == "pwr");
+    {
+        const auto e = assembler_error(clocked);
+        INFO(e.what());
+        CHECK(e.reason() == R::NoReferencePeriod);
+        CHECK(e.fields() == std::vector<std::string>{"ctl.U1"});
+    }
+    // The clock read is the controller's own R_T: one outside the curve refuses, located at the controller.
+    {
+        json t = clocked;
+        t["topology"]["stages"][1]["circuit"]["components"][3]["data"] = resistor_seed(5e3);
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(t); });
+        CHECK(e.reason() == CTAS::CtasConversionReason::OutOfCurveRange);
+    }
+    // No oscillator in the record: nothing to derive the clock from.
+    {
+        json u = bom_only_lm3478();
+        electrical(u).erase("oscillator");
+        const auto e = assembler_error(with_cout(lowside_deck(u, {0.1})));
+        INFO(e.what());
+        CHECK(e.reason() == R::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"inputs.designRequirements.switchingFrequency",
+                                                     "ctl.U1.manufacturerInfo.datasheetInfo.electrical.oscillator"});
+    }
+    // A second controller U2 with R_T 100 kohm (120 kHz) beside U1 at 300 kHz: no single frequency.
+    {
+        json t = clocked;
+        json& ctl = t["topology"]["stages"][1]["circuit"];
+        ctl["components"].push_back(comp("U2", bom_only_lm3478()));
+        ctl["components"].push_back(comp("RT2", resistor_seed(100e3)));
+        ctl["connections"].push_back(net("fa2", {{"U2", "FA/SD"}, {"RT2", "1"}}));
+        for (auto& c : ctl["connections"])
+            if (c["name"] == "gnd") c["endpoints"].push_back(json{{"component", "RT2"}, {"pin", "2"}});
+        const auto e = assembler_error(t);
+        INFO(e.what());
+        CHECK(e.reason() == R::AmbiguousSwitchingFrequency);
+        CHECK(e.fields() == std::vector<std::string>{"ctl.U2", "ctl.U1"});   // ascending clock: 120 kHz, 300 kHz
+    }
 }
 
 TEST_CASE("A family refusal raised while lowering a TAS component names that component and its stage",

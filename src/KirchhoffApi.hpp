@@ -62,7 +62,7 @@ KH_API std::string generate_ltspice_circuit(const std::string& tasJson, const st
 // string) when the build has no libngspice, so callers can branch on it.
 KH_API std::string simulate_ngspice(const std::string& tasJson, const std::string& fidelityJson);
 // Same, for a TAS whose brick components name catalogue parts by URI ("TAS/data/<catalogue>.ndjson?
-// partNumber=<pn>"): the URIs are resolved in memory against <catalogueDir>/<catalogue>.ndjson for this call
+// partNumber=<pn>[&manufacturer=<name>]"): the URIs are resolved in memory against <catalogueDir>/<catalogue>.ndjson for this call
 // only (Kirchhoff::resolve_catalogue_uris). An unresolvable URI is reported as {"success":false,"error":...,
 // "catalogueUriFailures":[{component,uri,reason}]} with reason in Malformed/UnknownCatalogue/NotFound/
 // Ambiguous. An empty catalogueDir is the two-argument form.

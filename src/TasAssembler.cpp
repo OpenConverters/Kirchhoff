@@ -971,10 +971,14 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         std::string resistor, capacitor;               // their refs in their bricks
         std::string resistorStage, capacitorStage;     // the stages holding them
     };
-    auto oscillator_timing = [&](const std::string& sname, const std::string& cname,
-                                 const json& data) -> std::optional<OscillatorTiming> {
+    // requireBehavioral: only a controller with a behavioral law (the one the deck renders); false also reads the
+    // oscillator of a catalogue controller without one, whose clock is still the design's switching frequency (ABT
+    // #3539, ruling 20 of ABT #3049).
+    auto oscillator_timing = [&](const std::string& sname, const std::string& cname, const json& data,
+                                 bool requireBehavioral = true) -> std::optional<OscillatorTiming> {
         if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
-            || !data.at("controller").contains("behavioral") || !data.at("controller").contains("manufacturerInfo")
+            || (requireBehavioral && !data.at("controller").contains("behavioral"))
+            || !data.at("controller").contains("manufacturerInfo")
             || !data.at("controller").at("manufacturerInfo").contains("datasheetInfo"))
             return std::nullopt;
         const json& di = data.at("controller").at("manufacturerInfo").at("datasheetInfo");
@@ -1030,49 +1034,73 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                  " sits on its oscillator programming pin '" + t.pin + "'");
         return t;
     };
-    // The clocks of the behavioural controllers the deck renders (the stages the loop below renders), each at the
-    // frequency it switches at in this circuit: a part-form controller's oscillator as CTAS lowers it from its R_T /
-    // C_T, else its behavioral.switchingFrequency. Computed once, when a lowering first needs it.
-    std::optional<std::set<double>> renderedControllerClocks;
-    auto rendered_controller_clocks = [&]() -> const std::set<double>& {
-        if (renderedControllerClocks) return *renderedControllerClocks;
-        std::set<double> clocks;
+    // The clocks of the design's controllers (ABT #3539, ruling 20 of ABT #3049: the clock is derived from the
+    // circuit's R_T / C_T before any part that needs f_SW is lowered, whatever the order of the stages). Every
+    // controller of every stage counts, rendered or BOM-only: a capacitor's ESR is read at the frequency the real
+    // converter switches at, which is its controller's clock whether or not the deck models the controller.
+    //   * behavioral part form: CTAS lowered_switching_frequency at its R_T / C_T; behavioural form: its
+    //     behavioral.switchingFrequency;
+    //   * a catalogue controller without a behavioral law: its datasheet oscillator (CTAS oscillator_frequency) at the
+    //     R_T / C_T on its programming pin;
+    //   * a controller CTAS lowers from its record (shunt regulator, gate driver) and a seed have no clock.
+    // A controller whose clock cannot be read (programming component missing, out of curve, ...) refuses with its
+    // own typed error. clockless: "stage.ref" of each catalogue controller with no clock (no oscillator, or a
+    // 'variable' one). Computed once, when a lowering first needs it.
+    struct ControllerClocks {
+        std::map<double, std::vector<std::string>> clocks;   // frequency [Hz] -> "stage.ref" of the controllers at it
+        std::vector<std::string> clockless;
+    };
+    std::optional<ControllerClocks> controllerClocks;
+    auto controller_clocks = [&]() -> const ControllerClocks& {
+        if (controllerClocks) return *controllerClocks;
+        ControllerClocks out;
         for (const auto& stage : stages) {
             if (!stage.contains("circuit") || !stage.at("circuit").is_object()) continue;
-            if (stage.value("role", "") == "control" && !stage_has_analog_control_law(stage)
-                && !stage_has_record_lowered_controller(stage))
-                continue;   // skipped by the loop below: BOM only
-            const json& brick = stage.at("circuit");
-            for (const auto& comp : brick.at("components")) {
+            const std::string sname = stage.at("name").get<std::string>();
+            for (const auto& comp : stage.at("circuit").at("components")) {
                 const json& data = comp.at("data");
                 if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
-                    || !data.at("controller").contains("behavioral"))
+                    || controller_lowered_from_record(data))
                     continue;
                 const std::string cname = comp.at("name").get<std::string>();
-                if (CTAS::uses_part_form(data)) {
+                const std::string at = sname + "." + cname;
+                const json& ctl = data.at("controller");
+                std::optional<double> f;
+                if (ctl.contains("behavioral")) {
+                    if (CTAS::uses_part_form(data)) {
+                        CTAS::CtasContext timing;
+                        if (const auto t = oscillator_timing(sname, cname, data)) {
+                            timing.timingResistance = t->resistance;
+                            timing.timingCapacitance = t->capacitance;
+                        }
+                        f = lowering_of(sname, cname, [&] { return CTAS::lowered_switching_frequency(data, timing); });
+                    } else if (ctl.at("behavioral").contains("switchingFrequency")) {
+                        f = PEAS::resolve_dimensional_values(ctl.at("behavioral").at("switchingFrequency"));
+                    }
+                    if (!f && !ctl.contains("manufacturerInfo")) continue;   // a behavioural block with no clock
+                } else if (ctl.contains("manufacturerInfo")) {
                     CTAS::CtasContext timing;
-                    if (const auto t = oscillator_timing(stage.at("name").get<std::string>(), cname, data)) {
+                    if (const auto t = oscillator_timing(sname, cname, data, false)) {
                         timing.timingResistance = t->resistance;
                         timing.timingCapacitance = t->capacitance;
                     }
-                    if (const auto f = lowering_of(stage.at("name").get<std::string>(), cname,
-                                                   [&] { return CTAS::lowered_switching_frequency(data, timing); }))
-                        clocks.insert(*f);
-                } else if (data.at("controller").at("behavioral").contains("switchingFrequency")) {
-                    clocks.insert(PEAS::resolve_dimensional_values(
-                        data.at("controller").at("behavioral").at("switchingFrequency")));
+                    f = lowering_of(sname, cname, [&] { return CTAS::oscillator_frequency(data, timing); });
+                } else {
+                    continue;   // a controller seed: no part, no clock
                 }
+                if (f) out.clocks[*f].push_back(at);
+                else out.clockless.push_back(at);
             }
         }
-        renderedControllerClocks = clocks;
-        return *renderedControllerClocks;
+        controllerClocks = out;
+        return *controllerClocks;
     };
 
     // The converter's switching frequency: the stated design-wide switching frequency, else the pwm stimuli's
-    // common frequency, else (no pwm stimulus at all) the clock of the deck's one rendered controller, which CTAS
-    // derives from the R_T / C_T in the circuit (TPS40200: 297.6 kHz; Alf 2026-12-08); unset when none states
-    // one. The frequency a leakage provider evaluates at (see LeakageProvider) and the one every CAS lowering
-    // request states (LoweringRequests.hpp). Looked up only when a lowering needs it.
+    // common frequency, else (no pwm stimulus at all) the one clock of the design's controllers, which CTAS
+    // derives from the R_T / C_T in the circuit (TPS40200: 297.6 kHz; Alf 2026-12-08). The frequency a leakage
+    // provider evaluates at (see LeakageProvider) and the one every CAS lowering request states
+    // (LoweringRequests.hpp). Looked up only when a lowering needs it; never a default.
     auto deck_switching_frequency = [&]() -> std::optional<double> {
         const json& in = tasDoc.at("inputs");
         if (in.contains("designRequirements") && in.at("designRequirements").contains("switchingFrequency"))
@@ -1083,29 +1111,58 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 fs.insert(st.at("waveform").at("frequency").get<double>());
         if (fs.size() == 1) return *fs.begin();
         if (fs.empty()) {
-            const std::set<double>& clocks = rendered_controller_clocks();
-            if (clocks.size() == 1) return *clocks.begin();
+            const ControllerClocks& c = controller_clocks();
+            if (c.clocks.size() == 1) return c.clocks.begin()->first;
         }
         return std::nullopt;
     };
-    // The analysis junction temperature is the caller's (AssemblyOptions::junctionTemperature, Alf 2026-12-08).
-    auto lowering_conditions = [&]() -> LoweringConditions {
-        LoweringConditions c;
-        c.junctionTemperature = junctionTemperature;
-        c.switchingFrequency = deck_switching_frequency();
-        return c;
-    };
-    auto leakage_frequency = [&]() -> double {
+    // deck_switching_frequency, or the typed refusal saying why there is none: MissingField naming the design field
+    // and every controller with no clock; AmbiguousSwitchingFrequency naming the clocked controllers when their
+    // clocks differ.
+    auto deck_switching_frequency_or_refuse = [&](const std::string& what) -> double {
         if (const auto f = deck_switching_frequency()) return *f;
         std::set<double> fs;
         for (const auto& st : sim.value("stimulus", json::array()))
             if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm")
                 fs.insert(st.at("waveform").at("frequency").get<double>());
-        throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.switchingFrequency"},
-                             "TasAssembler: a common-mode choke's leakage comes from the leakage provider at the "
-                             "switching frequency, and the document states none (no designRequirements."
-                             "switchingFrequency, and " + std::to_string(fs.size()) + " distinct pwm stimulus "
-                             "frequencies)");
+        const std::string field = "inputs.designRequirements.switchingFrequency";
+        if (!fs.empty())
+            throw AssemblerError(AssemblerErrorReason::MissingField, {field},
+                                 "TasAssembler: " + what + " is lowered at the converter's switching frequency; the "
+                                 "design states none and its pwm stimuli run at " + std::to_string(fs.size()) +
+                                 " distinct frequencies");
+        const ControllerClocks& c = controller_clocks();
+        if (c.clocks.size() > 1) {
+            std::vector<std::string> at;
+            std::string list;
+            for (const auto& [f, refs] : c.clocks)
+                for (const auto& r : refs) {
+                    at.push_back(r);
+                    list += (list.empty() ? "" : ", ") + r + " " + std::to_string(f) + " Hz";
+                }
+            throw AssemblerError(AssemblerErrorReason::AmbiguousSwitchingFrequency, at,
+                                 "TasAssembler: " + what + " is lowered at the converter's switching frequency; the "
+                                 "design states none, drives no pwm stimulus, and its controllers' clocks differ (" +
+                                 list + ")");
+        }
+        std::vector<std::string> fields{field};
+        for (const auto& r : c.clockless) fields.push_back(r + ".manufacturerInfo.datasheetInfo.electrical.oscillator");
+        throw AssemblerError(AssemblerErrorReason::MissingField, fields,
+                             "TasAssembler: " + what + " is lowered at the converter's switching frequency; the "
+                             "design states none (" + field + "), drives no pwm stimulus, and no controller's clock "
+                             "can be derived" + (c.clockless.empty() ? std::string(" (no controller part)")
+                                                                      : " (no oscillator: " + std::to_string(c.clockless.size()) +
+                                                                            " controller(s))"));
+    };
+    // The analysis junction temperature is the caller's (AssemblyOptions::junctionTemperature, Alf 2026-12-08).
+    auto lowering_conditions = [&](const std::string& ref) -> LoweringConditions {
+        LoweringConditions c;
+        c.junctionTemperature = junctionTemperature;
+        c.deriveSwitchingFrequency = [&, ref] { return deck_switching_frequency_or_refuse("capacitor '" + ref + "'"); };
+        return c;
+    };
+    auto leakage_frequency = [&]() -> double {
+        return deck_switching_frequency_or_refuse("a common-mode choke's leakage (from the leakage provider)");
     };
     MAS::LeakageOf leakageOf;
     if (leakageProvider)
@@ -1381,7 +1438,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             ctx.ref = cname;
             ctx.ambientTemperature = ambient;
             ctx.leakageOf = leakageOf;
-            ctx.lowering = lowering_conditions();
+            ctx.lowering = lowering_conditions(cname);
             // Oscillator programming (CTAS electrical.oscillator): the resistor / capacitor on the part's
             // programmingPin are the circuit's R_T / C_T, each valued by its own family converter. Read only for a
             // controller with a behavioral law: one without is BOM-only or refused by CTAS, and no clock is built.

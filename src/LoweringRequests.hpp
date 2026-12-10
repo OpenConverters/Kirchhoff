@@ -9,12 +9,16 @@
 //        (SasErrorReason::JunctionTemperatureNotStated, SAS dadb580); a REQUIREMENTS (ideal) lowering never reads it
 //        and is lowered with none stated.
 //   CAS: the converter's operating switching frequency (a DATASHEET capacitor's ESR is read there). Not stated ->
-//        AssemblerError MissingField naming where it is read from (never an assumed frequency).
+//        AssemblerError MissingField naming where it is read from (never an assumed frequency). The TAS assembler
+//        derives it where the design states none (deriveSwitchingFrequency: the pwm stimulus, else the controller's
+//        clock from its R_T / C_T, ruling 20 of ABT #3049) only when a lowering first needs it, so the controller clock
+//        is known before the first part that needs it is lowered; the derivation throws its own typed refusal.
 //
 // A capacitor whose CAPACITANCE alone is read (a controller's C_T timing capacitor, passive_value) is not lowered at
 // all: capacitor_capacitance reads the value through PEAS::resolve_dimensional_values, so it needs no frequency and
 // no ESR (Alf 2026-12-08).
 
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -34,6 +38,9 @@ struct LoweringConditions {
     std::optional<double> switchingFrequency;    // the converter's operating switching frequency [Hz]
     // Where switchingFrequency is read from, for the MissingField refusal when it is absent.
     std::string switchingFrequencySource = "inputs.designRequirements.switchingFrequency";
+    // When switchingFrequency is unset: derives it on first need, or throws the typed refusal saying why it cannot
+    // (never returns a default). Empty: nothing to derive from (MissingField naming switchingFrequencySource).
+    std::function<double()> deriveSwitchingFrequency;
 };
 
 // The SAS request: SPICE diode cards at the stated junction temperature, or none stated (SAS refuses a DATASHEET
@@ -44,6 +51,8 @@ inline SAS::SasLoweringRequest sas_request(const LoweringConditions& c) {
 
 // The CAS request for the part `ref`: the operating switching frequency, whatever the origin.
 inline CAS::CasLoweringRequest cas_request(const LoweringConditions& c, const std::string& ref) {
+    if (!c.switchingFrequency && c.deriveSwitchingFrequency)
+        return CAS::CasLoweringRequest::at_switching_frequency(c.deriveSwitchingFrequency());
     if (!c.switchingFrequency)
         throw AssemblerError(AssemblerErrorReason::MissingField, {c.switchingFrequencySource},
                              "Kirchhoff: capacitor '" + ref + "' is lowered at the converter's switching frequency, "

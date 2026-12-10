@@ -3,6 +3,7 @@
 #include <cctype>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <set>
 #include <sys/stat.h>
 
@@ -27,16 +28,20 @@ std::string describe(const std::vector<CatalogueUriFailure>& failures) {
     for (const auto& f : failures) {
         s += "\n  " + f.component + " '" + f.uri + "': " + to_string(f.reason);
         if (f.reason == CatalogueUriError::Ambiguous)
-            s += " (" + std::to_string(f.matches) + " records state this part number; none is picked)";
+            s += " (" + std::to_string(f.matches) + " records state this part number (and manufacturer, if asked); "
+                 "none is picked)";
     }
     return s;
 }
 
-struct ParsedUri { std::string catalogue, partNumber; };
+struct ParsedUri {
+    std::string catalogue, partNumber;
+    std::optional<std::string> manufacturer;   // &manufacturer=<exact manufacturerInfo.name> (CIAS, ABT #3539)
+};
 
-// %XX -> the byte XX (two hex digits). The URI grammar forbids '%&=?' raw in a part number, so a part number holding
-// one is written percent-encoded ("DFE201612E-1R0M=P2" -> "DFE201612E-1R0M%3DP2"). '+' is NOT a space here. A '%'
-// not followed by two hex digits makes the URI Malformed (false).
+// %XX -> the byte XX (two hex digits). The URI grammar reserves '%&=?' in a value, so a value holding one is written
+// percent-encoded ("DFE201612E-1R0M=P2" -> "DFE201612E-1R0M%3DP2"). '+' is NOT a space here. A '%' not followed by two
+// hex digits makes the URI Malformed (false).
 bool percent_decode(const std::string& in, std::string& out) {
     out.clear();
     out.reserve(in.size());
@@ -51,11 +56,22 @@ bool percent_decode(const std::string& in, std::string& out) {
     return true;
 }
 
-// TAS/data/<catalogue>.ndjson?partNumber=<part number>. The part number is everything after '=', percent-decoded,
-// and is compared verbatim (part numbers carry spaces and slashes: "CMPT3904 LEAD FREE", "GBU4K-E3/45").
+// One "<key>=<value>" pair of the query: the key as written, the value percent-decoded and non-empty. A raw '=' or
+// '?' in the value is Malformed (the grammar reserves them; '&' already split the pairs).
+bool parse_pair(const std::string& pair, const std::string& key, std::string& value) {
+    if (pair.compare(0, key.size() + 1, key + "=") != 0) return false;
+    const std::string raw = pair.substr(key.size() + 1);
+    if (raw.empty() || raw.find_first_of("=?") != std::string::npos) return false;
+    return percent_decode(raw, value) && !value.empty();
+}
+
+// TAS/data/<catalogue>.ndjson?partNumber=<part number>[&manufacturer=<manufacturer name>] (CIAS component URI). Each
+// value is percent-decoded and compared verbatim (part numbers carry spaces and slashes: "CMPT3904 LEAD FREE",
+// "GBU4K-E3/45"; manufacturer names carry spaces: "Taiwan Semiconductor"). Any other key, a repeated key, or the
+// keys in another order is Malformed.
 bool parse_uri(const std::string& uri, ParsedUri& out) {
     static const std::string prefix = "TAS/data/";
-    static const std::string mid = ".ndjson?partNumber=";
+    static const std::string mid = ".ndjson?";
     if (uri.compare(0, prefix.size(), prefix) != 0) return false;
     const size_t m = uri.find(mid, prefix.size());
     if (m == std::string::npos) return false;
@@ -63,10 +79,18 @@ bool parse_uri(const std::string& uri, ParsedUri& out) {
     if (cat.empty()) return false;
     for (char c : cat)
         if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_')) return false;
-    std::string pn;
-    if (!percent_decode(uri.substr(m + mid.size()), pn)) return false;
-    if (pn.empty()) return false;
-    out = {cat, pn};
+    const std::string query = uri.substr(m + mid.size());
+    const size_t amp = query.find('&');
+    ParsedUri p{cat, {}, std::nullopt};
+    if (!parse_pair(query.substr(0, amp), "partNumber", p.partNumber)) return false;
+    if (amp != std::string::npos) {
+        const std::string second = query.substr(amp + 1);
+        if (second.find('&') != std::string::npos) return false;   // at most two keys
+        std::string mfr;
+        if (!parse_pair(second, "manufacturer", mfr)) return false;
+        p.manufacturer = std::move(mfr);
+    }
+    out = std::move(p);
     return true;
 }
 
@@ -116,17 +140,23 @@ std::vector<const json*> manufacturer_infos(const json& rec) {
     return out;
 }
 
-bool states_part_number(const json& rec, const std::string& pn) {
+// The record states the part number in one of its manufacturerInfo objects, and (when a manufacturer is asked) that
+// same manufacturerInfo's name is exactly the manufacturer.
+bool states_part_number(const json& rec, const std::string& pn,
+                        const std::optional<std::string>& manufacturer = std::nullopt) {
     for (const json* mi : manufacturer_infos(rec)) {
-        if (mi->contains("reference") && mi->at("reference").is_string() && mi->at("reference").get<std::string>() == pn)
-            return true;
-        if (mi->contains("datasheetInfo") && mi->at("datasheetInfo").is_object()) {
+        bool pnMatch = mi->contains("reference") && mi->at("reference").is_string()
+                       && mi->at("reference").get<std::string>() == pn;
+        if (!pnMatch && mi->contains("datasheetInfo") && mi->at("datasheetInfo").is_object()) {
             const json& di = mi->at("datasheetInfo");
-            if (di.contains("part") && di.at("part").is_object() && di.at("part").contains("partNumber")
-                && di.at("part").at("partNumber").is_string()
-                && di.at("part").at("partNumber").get<std::string>() == pn)
-                return true;
+            pnMatch = di.contains("part") && di.at("part").is_object() && di.at("part").contains("partNumber")
+                      && di.at("part").at("partNumber").is_string()
+                      && di.at("part").at("partNumber").get<std::string>() == pn;
         }
+        if (!pnMatch) continue;
+        if (!manufacturer) return true;
+        if (mi->contains("name") && mi->at("name").is_string() && mi->at("name").get<std::string>() == *manufacturer)
+            return true;
     }
     return false;
 }
@@ -204,10 +234,16 @@ json resolve_catalogue_uris(const json& tasDoc, const std::string& catalogueDir)
             continue;
         }
         auto it = found.find({s.parsed.catalogue, s.parsed.partNumber});
-        const size_t n = (it == found.end()) ? 0 : it->second.size();
+        // The records stating the part number, narrowed to the asked manufacturer's (exact manufacturerInfo.name).
+        std::vector<const json*> matches;
+        if (it != found.end())
+            for (const json& rec : it->second)
+                if (!s.parsed.manufacturer || states_part_number(rec, s.parsed.partNumber, s.parsed.manufacturer))
+                    matches.push_back(&rec);
+        const size_t n = matches.size();
         if (n == 0) { failures.push_back({s.component, s.uri, CatalogueUriError::NotFound, 0}); continue; }
         if (n > 1)  { failures.push_back({s.component, s.uri, CatalogueUriError::Ambiguous, n}); continue; }
-        *s.data = it->second.front();
+        *s.data = *matches.front();
     }
     if (!failures.empty()) throw CatalogueUriException(std::move(failures));
     return doc;
