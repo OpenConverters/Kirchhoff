@@ -414,7 +414,7 @@ out-of-range `phaseCount` throws. `phaseCount=1` (default) is byte-identical to 
 |---|---|---|---|---|
 | **ahb** (asymmetric half-bridge) | 0.9 | inductance, turnsRatios[0] | `operatingDutyCycle`(0.30), `deadTimeFraction`(0.01), `rectifierType`("fullBridge") | Lm emitted as **{minimum}** (ungapped); `voltageDoubler` throws |
 | **psfb** (phase-shifted full bridge) | 0.9 | inductance, turnsRatios[0] | `commandedDuty`(0.7), `switchDutyFraction`(0.48), `rectifierType`("fullBridge") | Lr computed (not pinnable); Lm {minimum}; `voltageDoubler` throws |
-| **pshb** (phase-shifted half bridge) | 0.9 | inductance, turnsRatios[0] | `commandedDuty`(0.7), `magnetizingCurrentFraction`(0.3), `rectifierType`("fullBridge") | 3-level NPC; ratings on **half** bus Vin/2; sets `config.nodeShuntCap=1e-9` internally |
+| **pshb** (phase-shifted half bridge) | 0.9 | inductance, turnsRatios[0] | `commandedDuty`(0.7), `magnetizingCurrentFraction`(0.3), `rectifierType`("fullBridge") | 3-level NPC; ratings on **half** bus Vin/2 |
 | **dab** (dual active bridge) | 0.9 | inductance, turnsRatios[0] | `dabPhaseShiftDeg`(25.0), `switchDutyFraction`(0.499) | **SPS only** (see below); Lr from phase shift; 8 driven switches ; negative rails NOT supported (active bridge — throws) |
 
 **DAB modulation — SPS / EPS / DPS / TPS.** The DAB accepts all three phase shifts (degrees):

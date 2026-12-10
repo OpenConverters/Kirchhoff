@@ -908,7 +908,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // Switching frequencies of the controllers rendered into the deck (controller.behavioral.switchingFrequency, which
     // CTAS has checked against the part's oscillator): the deck's timescale when no pwm stimulus sets one.
     std::set<double> controllerFrequencies;
-    bool deckHasRealComponent = false;   // any real part (DATASHEET semi OR MKF_MODEL magnetic) -> gets cshunt
+    bool deckHasRealComponent = false;   // any real part (DATASHEET semi OR MKF_MODEL magnetic) -> gets rshunt
     bool deckHasPwmStimulus = false;
     for (const auto& st : sim.value("stimulus", json::array()))
         if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm") deckHasPwmStimulus = true;
@@ -1333,13 +1333,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             // Hoist a real magnetic's MKF subcircuit to the deck top level (once per reference); the
             // stage body (below) only emits the X instance that references it. Gated on the RESOLVED
             // per-component fidelity, not just data presence: a magnetic the user overrode to ideal
-            // must not leave its (unreferenced) .subckt in the deck nor trigger the real-deck cshunt.
+            // must not leave its (unreferenced) .subckt in the deck nor trigger the real-deck rshunt.
             if (compFidelity.origin == PEAS::Fidelity::Origin::MKF_MODEL
                 && data.contains("magnetic") && data.at("magnetic").is_object()
                 && data.contains("outputs")
                 && data.at("outputs").is_object()
                 && data.at("outputs").contains("spiceSubcircuit")) {
-                deckHasRealComponent = true;   // an MKF_MODEL magnetic is a stiff real core -> needs cshunt too
+                deckHasRealComponent = true;   // an MKF_MODEL magnetic is a stiff real core -> needs rshunt too
                 const json& sk = data.at("outputs").at("spiceSubcircuit");
                 if (seenMagRefs.insert(sk.at("reference").get<std::string>()).second) {
                     std::string text = sk.at("text").get<std::string>();
@@ -2129,7 +2129,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // device stamps (netlist_nodes): a node any R / C / diode / switch / semiconductor terminal touches has it (the
     // input rail, a switch node, a diode-only node); a node reached only through inductors, voltage sources and
     // controlled-source branches does not (the CLLC's pri_top / sec_p, between two inductors). A real deck's rshunt
-    // and cshunt options (options card below) put a resistor and a capacitor on EVERY node, so there every node has
+    // option (options card below) puts a resistor on EVERY node, so there every node has
     // one. What a dropped .ic loses: under uic ngspice computes no operating point and reads a node's .ic only as the
     // devices' initial state (capacitor, diode, semiconductor junction voltages -- all diagonal-owning devices) and as
     // the first Newton guess; a node without a diagonal entry feeds no such initial state. A dropped node is named in
@@ -2138,7 +2138,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // (initial currents, above), never as node voltages. A node named by the TAS (or an input-source node) that the
     // netlist does not have is refused (InitialConditionNodeNotFound): ngspice would create a dangling node for it.
     const NetlistNodes deckNodes = useIc ? netlist_nodes(os.str()) : NetlistNodes{};
-    const bool everyNodeHasDiagonal = lt || deckHasRealComponent;   // LTspice: no KLU; real: rshunt/cshunt on every node
+    const bool everyNodeHasDiagonal = lt || deckHasRealComponent;   // LTspice: no KLU; real: rshunt on every node
     auto emit_ic = [&](const std::string& deckNode, double voltage, const std::string& field) {
         const std::string key = to_lower(deckNode);
         if (deckNodes.all.count(key) == 0)
@@ -2179,9 +2179,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         for (const auto& n : dcSourceNodes) emit_ic(n, vin, "inputs.designRequirements.inputVoltage (source node " + n + ")");
 
     // Gear integration + tight tolerances tame the stiff ideal diodes; both ngspice and LTspice accept these
-    // option names + the Gear method. For a REAL deck only, append cshunt (cfg::node_shunt_cap, overridable):
-    // a tiny node-to-ground cap that keeps a stiff stripped-body-diode resonant tank (llc/src) from going
-    // singular. Gated on real semiconductors — it would detune the pinned ideal decks (see KirchhoffConfig).
+    // option names + the Gear method.
     os << ".options reltol=1e-3 abstol=1e-9 vntol=" << kDeckVoltageTolerance << " method=gear";
     // savecurrents makes ngspice record every device's terminal current as an @dev[key] vector
     // (@s.<inst>.<sw>[i], @d...[id], @c...[i], @r...[i], @l...[i]) — the data the per-component
@@ -2194,17 +2192,15 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // per-circuit option and goes away with the circuit.
     if (deck_declares_topology(tasDoc, "seriesResonantConverter")) os << " gmin=" << cfg::kSrcJunctionGmin;
     if (deckHasRealComponent) {
-        // Real-deck convergence aids (ABT #33): cshunt = node-to-ground dV/dt; rshunt = node-to-ground DC
-        // reference that breaks a stiff MKF_MODEL core's near-singular branch (cshunt alone can't); itl4 lets
+        // Real-deck convergence aids (ABT #33): rshunt = node-to-ground DC
+        // reference that breaks a stiff MKF_MODEL core's near-singular branch; itl4 lets
         // the transient grind through a hard point instead of collapsing to "timestep too small". These apply
         // to the whole deck (every node), so a topology that needs a per-node DC path on its IDEAL deck must
         // NOT bolt them on here — it would detune the pinned ideal results; use a deck-local bleed resistor in
-        // the brick instead (see e.g. Psfb). (cshunt used to persist into later in-process runs as ngspice's
-        // global `cshunt_value`; NgspiceRunner now restores the interpreter's variables before every run.)
+        // the brick instead (see e.g. Psfb). No cshunt is emitted: the ABT #3512 sweep showed every real
+        // deck settles without it.
         const json in = cfg::object_of(tasDoc.at("inputs"));
-        const double shunt = cfg::node_shunt_cap(in);
-        os << " cshunt=" << shunt
-           << " rshunt=" << cfg::node_shunt_res(in)
+        os << " rshunt=" << cfg::node_shunt_res(in)
            << " itl4="   << cfg::tran_iter_limit(in);
     }
     os << "\n";

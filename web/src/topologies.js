@@ -451,7 +451,7 @@ export const KNOBS = {
     kDead(0.01), kOutCap(100e-6),
     num('cdOutputFactor', 'Current-doubler factor', 0.5, { min: 0, max: 1, step: 0.05 }),
     num('outerTrim', 'Outer trim', 0.01, { min: 0, max: 0.2, step: 0.005 }),
-    num('nodeShuntCap', 'Node shunt cap', 1e-9, { sym: 'C', unit: 'F', min: 0 }), kVderate()],
+    kVderate()],
   dab: [
     num('dabPhaseShiftDeg', 'Phase shift', 25, { tier: 1, sym: 'φ', unit: '°', min: -90, max: 90, step: 1, tip: 'Outer phase shift D3 (the SPS control variable).' }),
     enm('dabModulationType', 'Modulation', [{ id: 'SPS', name: 'SPS' }, { id: 'EPS', name: 'EPS' }, { id: 'DPS', name: 'DPS' }, { id: 'TPS', name: 'TPS' }], 'SPS', 1),
