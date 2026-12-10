@@ -720,3 +720,26 @@ TEST_CASE("Active-clamp forward: a swing short of the reset voltage turns Sc on 
     CHECK_THAT(vcDeck, WithinRel(vcModel, 0.05));
     (void)vin;
 }
+
+// ── ABT #3501: the diagnostics give each winding's mean current, not only the offset ──────────────────────────
+// The web's Windings table showed current_offset (a pulse's ramp midpoint, a shape parameter) as "Average current":
+// on the single-switch forward at 36 V it read 1.965 A on the primary against an RMS of 1.942 A. The envelope now
+// carries current_average, the waveform's mean. The secondary carries the inductor current Io +- dI/2, symmetric
+// about Io, during the on-time and nothing after it, so its mean is exactly D * Io.
+TEST_CASE("Forward family: the diagnostics carry each winding's mean current, D * Io on the secondary",
+          "[forward-family][diagnostics-average][abt3501]") {
+    for (const char* topo : {"forward", "two_switch_forward"}) {
+        INFO(topo);
+        const json out = process(topo, web_spec(kVinMin));
+        const json& diag = out.at("diagnostics");
+        const double duty = diag.at("dutyCycle").get<double>();
+        const json& windings = diag.at("operatingPoints").at(0).at("windings");
+        const size_t secondary = std::string(topo) == "forward" ? 2 : 1;
+        for (size_t w = 0; w < windings.size(); ++w) {
+            INFO("winding " << w);
+            REQUIRE(windings.at(w).contains("current_average"));
+            CHECK(std::abs(windings.at(w).at("current_average").get<double>()) <= windings.at(w).at("current_rms").get<double>());
+        }
+        CHECK_THAT(windings.at(secondary).at("current_average").get<double>(), WithinRel(duty * kIo, 0.01));
+    }
+}

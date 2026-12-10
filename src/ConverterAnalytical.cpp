@@ -63,6 +63,9 @@ void emit_processed(nlohmann::json& dst, const char* side, const std::optional<M
         p["offset"] = proc->get_offset();                  // double (required)
         if (proc->get_peak())         p["peak"]       = *proc->get_peak();
         if (proc->get_rms())          p["rms"]        = *proc->get_rms();
+        // The waveform's mean. Without it the diagnostics had only the offset (a pulse's ramp midpoint), which the
+        // web showed as the average current, above the RMS (ABT #3501).
+        if (proc->get_average())      p["average"]    = *proc->get_average();
         if (proc->get_peak_to_peak()) p["peakToPeak"] = *proc->get_peak_to_peak();
         if (proc->get_duty_cycle())   p["dutyCycle"]  = *proc->get_duty_cycle();
         dst[side]["processed"] = std::move(p);

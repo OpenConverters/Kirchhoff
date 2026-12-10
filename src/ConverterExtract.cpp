@@ -957,7 +957,9 @@ json diagnostics(const json& tas) {
                 if (exc.contains("frequency") && exc.at("frequency").is_number())
                     we["frequency"] = exc.at("frequency").get<double>();
                 for (auto side : {"current", "voltage"})
-                    for (auto field : {"peak", "rms", "offset", "peakToPeak", "dutyCycle"})
+                    // average is the waveform's mean; offset is the label's shape parameter (a pulse's ramp midpoint),
+                    // which the web had shown as the average current, above the RMS (ABT #3501).
+                    for (auto field : {"peak", "rms", "average", "offset", "peakToPeak", "dutyCycle"})
                         if (auto v = processed_field(exc, side, field)) we[std::string(side) + "_" + field] = *v;
                 windings.push_back(std::move(we));
                 // CCM inference from the PRIMARY winding current: continuous if it never crosses zero.
