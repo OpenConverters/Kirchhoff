@@ -69,10 +69,17 @@ enum class AssemblerErrorReason {
                                  // "<stage>.<net>" reference in another stage than the stimulus's own)
     InitialConditionNodeNotFound, // simulation.initialConditions names a node the assembled netlist does not have;
                                  // fields() = {"simulation.initialConditions[i].node"}
-    AmbiguousSwitchingFrequency  // a part is lowered at the converter's switching frequency, the design states none and
+    AmbiguousSwitchingFrequency, // a part is lowered at the converter's switching frequency, the design states none and
                                  // drives no pwm stimulus, and its controllers' clocks (from their R_T / C_T) differ:
                                  // no single frequency. fields() = {"stage.ref"} of every clocked controller
                                  // (ABT #3539, ruling 20 of ABT #3049)
+    // ABT #3541 (CTAS 83ccfde: converter ICs with integrated switches)
+    ModeSelectLevelUnknown,      // the part's electrical.modeSelect.pin sits on a net that is neither the controller's
+                                 // ground nor one of its vin / vcc pins, so its level cannot be told;
+                                 // fields() = {"stage.ref.pin"}
+    PowerGoodNetLoaded           // a four-switch buck-boost's open-drain power-good pin drives a net that holds more than
+                                 // pull-up resistors (the flag is not modelled, so nothing may read it); fields() =
+                                 // {"stage.ref.<PGOOD pin>"}  (ABT #3543)
 };
 
 class AssemblerError : public std::runtime_error {
@@ -272,6 +279,15 @@ struct DerivedControllerValues {
     // driveHigh / driveLow), and the part pins the gate levels follow.
     std::string gateDriveLevels;
     std::vector<std::string> gateDrivePins;
+    // Four-switch buck-boost (CTAS fourSwitchBuckBoost, ABT #3543): the circuit values its lowering reads.
+    std::optional<CircuitComponentValue> slopeCapacitor;  // C_SLOPE on behavioral.slopeCompensation.pin
+    std::optional<CircuitComponentValue> modeStrapResistor;  // R_MODE from electrical.modeStrap.pin to the analog ground
+    std::string modeStrapTie;                           // "analogGround" / "biasSupply" ("" = resistor or not read)
+    std::optional<double> modeStrapVoltage;             // V, the strap voltage the part decodes
+    std::string modeLightLoad;                          // "ccm" / "diodeEmulation" ("" = not read)
+    std::string modeOverload;                           // "hiccup" / "cycleByCycle" / "ambiguous" (not simulated)
+    std::optional<CircuitComponentValue> ditherCapacitor;  // C_DITH on electrical.frequencyDither.pin
+    bool ditherDisabled = false;                        // the dither pin tied to the analog ground
 };
 
 /**

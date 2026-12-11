@@ -70,11 +70,13 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(CurrentSenseShuntAmbiguous) X(ControllerGroundAmbiguous) X(ConflictingPinWiring) X(NoReferencePeriod) \
     X(PinNotExposed) X(CurrentSenseShuntNotOnPowerInput) X(ErrorAmplifierOutputUnclamped) \
     X(StimulusReferenceNotFound) X(InvalidStimulus) X(UnsupportedStimulus) X(InitialConditionNodeNotFound) \
-    X(AmbiguousSwitchingFrequency)
+    X(AmbiguousSwitchingFrequency) \
+    X(ModeSelectLevelUnknown) \
+    X(PowerGoodNetLoaded)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \
-    X(InvalidBehavioralValue)
+    X(InvalidBehavioralValue) X(UnmodelledOperatingRegion) X(VendorModelValueNotStored)
 #define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported) X(EsrMissing) X(InvalidValue) \
     X(EsrFrequencyOutsideCurve) X(InvalidRequest)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \

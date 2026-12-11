@@ -392,6 +392,15 @@ target_compile_definitions(test_abt2705 PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_C
 add_executable(test_abt2730 tests/test_abt2730.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_abt2730 PRIVATE kirchhoff Catch2::Catch2WithMain)
 target_compile_definitions(test_abt2730 PRIVATE KH_PSMA_ROOT="${PSMA_ROOT}")
+# ABT #3541: converter ICs with integrated switches (CTAS 83ccfde), the LM5017 constant-on-time part form.
+add_executable(test_abt3541 tests/test_abt3541.cpp src/KirchhoffApi.cpp)
+target_link_libraries(test_abt3541 PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_abt3541 PRIVATE KH_PSMA_ROOT="${PSMA_ROOT}")
+
+# ABT #3543: the four-switch buck-boost controller (CTAS fourSwitchBuckBoost). Its record is the pinned CTAS example.
+add_executable(test_abt3543 tests/test_abt3543.cpp src/KirchhoffApi.cpp)
+target_link_libraries(test_abt3543 PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_abt3543 PRIVATE KH_CTAS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/deps/CTAS")
 
 # The api's coded error envelope: every family reason enumerator crosses by name; the report never throws.
 add_executable(test_api_error tests/test_api_error.cpp)

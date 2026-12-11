@@ -806,6 +806,15 @@ std::vector<std::string> controller_pins_of(const json& data, const std::string&
     return out;
 }
 
+// A converter IC's variable-frequency timing law (ABT #3541, CTAS 83ccfde): the constant-on-time part form's onTimeLaw
+// or constantOffTime's offTimeLaw. Its steady-state frequency (CTAS steady_state_switching_frequency) is the clock the
+// deck is sized at (Alf 2026-12-10 ruling 20).
+bool has_part_law(const json& data) {
+    const json& b = data.at("controller").at("behavioral");
+    const std::string scheme = b.value("controlScheme", "");
+    return (scheme == "constantOnTime" && b.contains("onTimeLaw")) || (scheme == "constantOffTime" && b.contains("offTimeLaw"));
+}
+
 
 } // namespace
 
@@ -843,7 +852,11 @@ json to_json(const DerivedControllerValues& d) {
                 {"errorAmplifierOutputLow", opt(d.errorAmplifierOutputLow)},
                 {"referenceVoltage", opt(d.referenceVoltage)},
                 {"amplifierReferencePin", str(d.amplifierReferencePin)},
-                {"gateDriveLevels", str(d.gateDriveLevels)}, {"gateDrivePins", d.gateDrivePins}};
+                {"gateDriveLevels", str(d.gateDriveLevels)}, {"gateDrivePins", d.gateDrivePins},
+                {"slopeCapacitor", comp(d.slopeCapacitor)}, {"modeStrapResistor", comp(d.modeStrapResistor)},
+                {"modeStrapTie", str(d.modeStrapTie)}, {"modeStrapVoltage", opt(d.modeStrapVoltage)},
+                {"modeLightLoad", str(d.modeLightLoad)}, {"modeOverload", str(d.modeOverload)},
+                {"ditherCapacitor", comp(d.ditherCapacitor)}, {"ditherDisabled", d.ditherDisabled}};
 }
 
 const char* to_string(InitialConditionDropReason reason) {
@@ -1034,6 +1047,85 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                  " sits on its oscillator programming pin '" + t.pin + "'");
         return t;
     };
+    // The resistor a converter IC's timing law reads (CTAS law_programming, ABT #3541): exactly one resistor on the
+    // law's programmingPin, its far end on the net of the law's farEndPin when the law ties it (onTimeLaw inverseInput:
+    // t_ON = k R / V_IN assumes R is fed from V_IN). nullopt when the law reads no resistor. Never a default value.
+    struct LawTiming { std::string pin, resistor; double resistance = 0.0; };
+    auto law_timing = [&](const json& brick, const std::string& cname, const json& data) -> std::optional<LawTiming> {
+        if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
+            || !data.at("controller").contains("behavioral"))
+            return std::nullopt;
+        const std::optional<CTAS::LawProgramming> lp = CTAS::law_programming(data);
+        if (!lp) return std::nullopt;
+        std::map<std::pair<std::string, std::string>, std::string> pinNet;   // (component, pin) -> net
+        for (const auto& conn : brick.at("connections"))
+            for (const auto& ep : conn.at("endpoints"))
+                if (ep.contains("component"))
+                    pinNet[{ep.at("component").get<std::string>(), ep.at("pin").get<std::string>()}] =
+                        conn.at("name").get<std::string>();
+        std::map<std::string, const json*> compData;
+        for (const auto& comp : brick.at("components")) compData[comp.at("name").get<std::string>()] = &comp.at("data");
+        const auto pit = pinNet.find({cname, lp->pin});
+        if (pit == pinNet.end())
+            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + lp->pin},
+                                 "TasAssembler: the timing-law programming pin '" + lp->pin + "' of controller '" +
+                                 cname + "' is not wired in its brick");
+        std::string farNet;
+        if (!lp->farEndPin.empty()) {
+            const auto fit = pinNet.find({cname, lp->farEndPin});
+            if (fit == pinNet.end())
+                throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + lp->farEndPin},
+                                     "TasAssembler: the timing law of controller '" + cname + "' reads its resistor "
+                                     "from pin '" + lp->farEndPin + "', which is not wired in its brick");
+            farNet = fit->second;
+        }
+        LawTiming t;
+        t.pin = lp->pin;
+        std::string resistorFar;
+        for (const auto& [cp, net] : pinNet) {
+            if (net != pit->second || cp.first == cname) continue;
+            const json& nd = *compData.at(cp.first);
+            if (!nd.is_object() || !nd.contains("resistor")) continue;
+            if (!t.resistor.empty())
+                throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + lp->pin},
+                                     "TasAssembler: no single resistor on the timing-law programming pin '" + lp->pin +
+                                     "' of controller '" + cname + "'");
+            const std::optional<double> v = passive_atom_value(
+                RAS::ras_to_cias(nd, infer_fidelity(cp.first, nd, fidelity)), "resistor", "resistance");
+            if (!v)
+                throw AssemblerError(AssemblerErrorReason::MissingField, {cp.first + ".resistance"},
+                                     "TasAssembler: the timing-law resistor '" + cp.first + "' has no single resistance");
+            t.resistor = cp.first;
+            t.resistance = *v;
+            for (const auto& [cp2, n2] : pinNet)
+                if (cp2.first == cp.first && cp2.second != cp.second) resistorFar = n2;
+        }
+        if (t.resistor.empty() || (!farNet.empty() && resistorFar != farNet)) {
+            std::vector<std::string> f{cname + "." + lp->pin};
+            if (!farNet.empty()) f.push_back(cname + "." + lp->farEndPin);
+            throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, f,
+                                 "TasAssembler: no resistor sits on the timing-law programming pin '" + lp->pin +
+                                 "' of controller '" + cname + "'" +
+                                 (farNet.empty() ? std::string() : " with its far end on pin '" + lp->farEndPin + "'"));
+        }
+        return t;
+    };
+    // The converter's one output voltage (designRequirements.outputs[0].voltage, resolved), which a converter IC's
+    // timing law is solved at for its steady-state frequency. More or fewer than one output: MissingField.
+    auto deck_output_voltage = [&]() -> double {
+        const json& dr = tasDoc.at("inputs").at("designRequirements");
+        if (!dr.contains("outputs") || !dr.at("outputs").is_array() || dr.at("outputs").size() != 1)
+            throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs"},
+                                 "TasAssembler: the steady-state frequency of a converter IC's timing law is solved at "
+                                 "the converter's output voltage, and the design states other than one output");
+        return PEAS::resolve_dimensional_values(dr.at("outputs").at(0).at("voltage"));
+    };
+    // The steady-state frequency of a converter IC's timing law at the deck's input / output voltages (ruling 20).
+    auto part_law_frequency = [&](const json& brick, const std::string& cname, const json& data,
+                                  CTAS::CtasContext c) -> std::optional<double> {
+        if (const auto lt = law_timing(brick, cname, data)) c.lawProgrammingResistance = lt->resistance;
+        return CTAS::steady_state_switching_frequency(data, c, op_input_voltage(tasDoc.at("inputs")), deck_output_voltage());
+    };
     // The clocks of the design's controllers (ABT #3539, ruling 20 of ABT #3049: the clock is derived from the
     // circuit's R_T / C_T before any part that needs f_SW is lowered, whatever the order of the stages). Every
     // controller of every stage counts, rendered or BOM-only: a capacitor's ESR is read at the frequency the real
@@ -1088,6 +1180,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 } else {
                     continue;   // a controller seed: no part, no clock
                 }
+                // A converter IC's variable-frequency timing law (ABT #3541): its steady-state frequency at the
+                // deck's voltages is its clock (ruling 20).
+                if (!f && ctl.contains("behavioral") && has_part_law(data))
+                    f = part_law_frequency(stage.at("circuit"), cname, data, CTAS::CtasContext{});
                 if (f) out.clocks[*f].push_back(at);
                 else out.clockless.push_back(at);
             }
@@ -1475,6 +1571,12 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             std::set<std::string> groundSet(pinsGround.begin(), pinsGround.end());
             groundSet.insert(pinsAgnd.begin(), pinsAgnd.end());
             groundSet.insert(pinsPgnd.begin(), pinsPgnd.end());
+            if (catalogueController) {
+                // ABT #3541: integrated-switch R_DS(on) rows are read at the operating point's ambient (Alf 2026-12-10
+                // ruling 2, self-heating not modelled); the wired pins tell CTAS which bootstrap / VCC pins are used.
+                ctx.ctas.junctionTemperature = ambient;
+                for (const auto& [pin, net] : ctlPins) ctx.ctas.wiredPins.push_back(pin);
+            }
             enum class GroundRole { Analog, Power };
             // The ground pins of one role (analog: agnd, else ground, else pgnd; power: pgnd, else ground, else agnd),
             // all wired and on one net: {net, pins}.
@@ -1515,8 +1617,146 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                          "TasAssembler: controller '" + cname + "' is wired by its datasheet pins, and "
                                          "its brick also wires the leaf port '" + port + "'");
             };
+            // Four-switch buck-boost (CTAS fourSwitchBuckBoost, ABT #3543): every pin the leaf reads is aliased onto its
+            // port, and the design values CTAS needs are found on the strap / timing pins.
+            const bool fourSwitch = catalogueController && CTAS::is_four_switch_buck_boost(data);
+            std::vector<std::string> fourSwitchGateNets;   // its four gate outputs' nets (the amplifier check below)
+            if (fourSwitch) {
+                const CTAS::FourSwitchBuckBoostPins fp = CTAS::four_switch_buck_boost_pins(data);
+                const std::string el = "manufacturerInfo.datasheetInfo.electrical.";
+                // EN/UVLO: the record has no slot for the enable comparator's threshold (a schema gap), so a wired
+                // enable pin cannot be modelled and is refused rather than ignored.
+                for (const auto& p : controller_pins_of(data, "enable"))
+                    if (ctlPins.count(p))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {sname + "." + cname + "." + p, el + "enable"},
+                                             "TasAssembler: controller '" + cname + "' wires its enable pin '" + p +
+                                             "', and the CTAS record has no field for the enable threshold");
+                for (const auto& [pin, port] : fp.pinPorts) {
+                    if (!ctlPins.count(pin))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
+                                             "TasAssembler: the four-switch buck-boost '" + cname + "' reads its pin '" +
+                                             pin + "', which is not wired");
+                    no_direct_port(port.c_str());
+                    pinAlias[{cname, pin}].push_back(port);
+                }
+                for (const char* p : {"gBuckH", "gBuckL", "gBoostH", "gBoostL"}) {
+                    for (const auto& [pin, port] : fp.pinPorts)
+                        if (port == p) fourSwitchGateNets.push_back(ctlPins.at(pin));
+                }
+                const std::string agndNet = ground(GroundRole::Analog).first;
+                std::string vccNet;
+                for (const auto& [pin, port] : fp.pinPorts) if (port == "vcc") vccNet = ctlPins.at(pin);
+                // The two-terminal passives of one family on a pin's net (the controller itself excluded).
+                auto passives_on = [&](const std::string& net, const char* family) {
+                    std::vector<DeckNets::Terminal> out;
+                    for (const auto& t : deckNets.terminals_on(net)) {
+                        if (t.stage == sname && t.component == cname) continue;
+                        const json& d = *deckData.at({t.stage, t.component});
+                        if (d.is_object() && d.contains(family)) out.push_back(t);
+                    }
+                    return out;
+                };
+                auto single_capacitor = [&](const std::string& pin) -> std::optional<CircuitComponentValue> {
+                    const std::vector<DeckNets::Terminal> caps = passives_on(ctlPins.at(pin), "capacitor");
+                    if (caps.empty()) return std::nullopt;
+                    if (caps.size() > 1)
+                        throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + pin},
+                                             "TasAssembler: several capacitors sit on pin '" + pin + "' of controller '" +
+                                             cname + "'");
+                    const std::optional<double> c = passive_value(caps.front().component,
+                                                                  *deckData.at({caps.front().stage, caps.front().component}),
+                                                                  "capacitor");
+                    if (!c)
+                        throw AssemblerError(AssemblerErrorReason::MissingField,
+                                             {caps.front().stage + "." + caps.front().component + ".capacitance"},
+                                             "TasAssembler: capacitor '" + caps.front().component + "' has no capacitance");
+                    return CircuitComponentValue{caps.front().stage, caps.front().component, *c};
+                };
+                // C_SLOPE: the single capacitor on the slope pin (the pin is also aliased: the leaf drives it).
+                if (const auto c = single_capacitor(fp.slopePin)) {
+                    ctx.ctas.slopeCapacitance = c->value;
+                    derived->slopeCapacitor = c;
+                }
+                // MODE: tied to the analog ground or the bias output, or strapped by one resistor to the analog ground.
+                if (ctlPins.count(fp.modePin)) {
+                    const std::string mnet = ctlPins.at(fp.modePin);
+                    if (mnet == agndNet || mnet == "0") {
+                        ctx.ctas.modeStrapTie = CTAS::CtasContext::StrapTie::AnalogGround;
+                        derived->modeStrapTie = "analogGround";
+                    } else if (mnet == vccNet) {
+                        ctx.ctas.modeStrapTie = CTAS::CtasContext::StrapTie::BiasSupply;
+                        derived->modeStrapTie = "biasSupply";
+                    } else {
+                        std::vector<DeckNets::Terminal> straps;
+                        for (const auto& t : passives_on(mnet, "resistor"))
+                            for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component))
+                                if (rp != t.pin && (rn == agndNet || rn == "0")) straps.push_back(t);
+                        if (straps.size() > 1)
+                            throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + fp.modePin},
+                                                 "TasAssembler: several resistors strap the mode pin '" + fp.modePin +
+                                                 "' of controller '" + cname + "' to its analog ground");
+                        if (straps.empty())
+                            throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, {cname + "." + fp.modePin},
+                                                 "TasAssembler: the mode pin '" + fp.modePin + "' of controller '" + cname +
+                                                 "' is neither tied to a rail nor strapped by a resistor to its analog ground");
+                        const double r = *passive_value(straps.front().component,
+                                                        *deckData.at({straps.front().stage, straps.front().component}),
+                                                        "resistor");
+                        ctx.ctas.modeStrapResistance = r;
+                        derived->modeStrapResistor = CircuitComponentValue{straps.front().stage, straps.front().component, r};
+                    }
+                    consumedPins.insert({cname, fp.modePin});
+                    const CTAS::ModeStrapSelection sel = CTAS::mode_strap_selection(data, ctx.ctas);
+                    derived->modeStrapVoltage = sel.voltage;
+                    derived->modeLightLoad = sel.lightLoad == CTAS::ModeStrapSelection::LightLoad::Ccm ? "ccm" : "diodeEmulation";
+                    switch (sel.overload) {
+                    case CTAS::ModeStrapSelection::Overload::Hiccup: derived->modeOverload = "hiccup"; break;
+                    case CTAS::ModeStrapSelection::Overload::CycleByCycle: derived->modeOverload = "cycleByCycle"; break;
+                    case CTAS::ModeStrapSelection::Overload::Ambiguous: derived->modeOverload = "ambiguous"; break;
+                    }
+                }
+                // DITH: tied to the analog ground (dither off), or a capacitor the leaf drives (aliased to dith).
+                if (fp.ditherPin && ctlPins.count(*fp.ditherPin)) {
+                    const std::string dnet = ctlPins.at(*fp.ditherPin);
+                    if (dnet == agndNet || dnet == "0") {
+                        ctx.ctas.ditherDisabled = true;
+                        derived->ditherDisabled = true;
+                        consumedPins.insert({cname, *fp.ditherPin});
+                    } else if (const auto c = single_capacitor(*fp.ditherPin)) {
+                        ctx.ctas.ditherCapacitance = c->value;
+                        derived->ditherCapacitor = c;
+                        no_direct_port("dith");
+                        pinAlias[{cname, *fp.ditherPin}].push_back("dith");
+                    }
+                }
+                // PGOOD (open drain, not modelled): consumed only while nothing but pull-up resistors reads it.
+                for (const auto& p : controller_pins_of(data, "powerGood")) {
+                    if (!ctlPins.count(p)) continue;
+                    for (const auto& t : deckNets.terminals_on(ctlPins.at(p))) {
+                        if (t.stage == sname && t.component == cname) continue;
+                        const json& d = *deckData.at({t.stage, t.component});
+                        if (!d.is_object() || !d.contains("resistor"))
+                            throw AssemblerError(AssemblerErrorReason::PowerGoodNetLoaded, {sname + "." + cname + "." + p},
+                                                 "TasAssembler: the power-good pin '" + p + "' of controller '" + cname +
+                                                 "' drives '" + t.stage + "." + t.component + "', and the flag is not modelled");
+                    }
+                    consumedPins.insert({cname, p});
+                }
+                // The operating point must lie outside the unprinted transition region (single output only).
+                const json& in = tasDoc.at("inputs");
+                const json& dr = in.at("designRequirements");
+                if (dr.at("outputs").size() != 1)
+                    throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs"},
+                                         "TasAssembler: a four-switch buck-boost converter is lowered for one output only");
+                double vout = PEAS::resolve_dimensional_values(dr.at("outputs").at(0).at("voltage"));
+                if (in.contains("operatingPoints") && !in.at("operatingPoints").empty()) {
+                    const json& oo = in.at("operatingPoints").at(0).at("outputs").at(0);
+                    if (oo.contains("voltage")) vout = oo.at("voltage").get<double>();
+                }
+                CTAS::check_four_switch_operating_point(data, ctx.ctas, op_input_voltage(in), vout);
+            }
             // Part form (CTAS c633e52 / c9bf2fb): the pins the leaf reads are found in the circuit (ABT #2730).
-            if (behaviouralController && CTAS::uses_part_form(data)) {
+            if (behaviouralController && CTAS::uses_part_form(data) && !fourSwitch) {
                 const json& beh = data.at("controller").at("behavioral");
                 auto resistor_value = [&](const std::string& st, const std::string& ref) -> double {
                     const json& d = *deckData.at({st, ref});
@@ -1526,7 +1766,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                              "TasAssembler: resistor '" + st + "." + ref + "' has no single resistance");
                     return *v;
                 };
-                if (beh.contains("currentSense")) {
+                if (CTAS::uses_current_sense(data)) {   // the external shunt form (ABT #3541: not the internal sense)
                     const json& cs = beh.at("currentSense");
                     if (!cs.is_object() || !cs.contains("pin") || !cs.at("pin").is_string())
                         throw AssemblerError(AssemblerErrorReason::MissingField, {"behavioral.currentSense.pin"},
@@ -1670,9 +1910,60 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     }
                 }
             }
+            // A converter IC (ABT #3541, CTAS 83ccfde): its switch pins and law pins become the leaf's sw<i>D / sw<i>S /
+            // tonIn / tonOut / offIn / offOut (one pin may carry several ports: SW = sw0S and sw1D); the timing law's
+            // resistor, the mode-select level and a thermal pad on the ground are consumed as circuit context.
+            if (catalogueController) {
+                for (const auto& [pin, port] : CTAS::integrated_pin_ports(data)) {
+                    if (!ctlPins.count(pin))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
+                                             "TasAssembler: pin '" + pin + "' of controller '" + cname + "' (leaf port " +
+                                             port + ") is not wired");
+                    no_direct_port(port.c_str());
+                    pinAlias[{cname, pin}].push_back(port);
+                }
+                if (const auto lt = law_timing(brick, cname, data)) {
+                    consumedPins.insert({cname, lt->pin});
+                    ctx.ctas.lawProgrammingResistance = lt->resistance;
+                }
+                const json& di = data.at("controller").at("manufacturerInfo").at("datasheetInfo");
+                if (di.contains("electrical") && di.at("electrical").contains("modeSelect")) {
+                    const json& ms = di.at("electrical").at("modeSelect");
+                    const std::string mp = ms.at("pin").get<std::string>();
+                    const auto mit = ctlPins.find(mp);
+                    if (mit == ctlPins.end())
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + mp},
+                                             "TasAssembler: the mode-select pin '" + mp + "' of controller '" + cname +
+                                             "' is not wired");
+                    bool low = mit->second == "0", high = false;
+                    for (const auto& g : groundSet)
+                        if (ctlPins.count(g) && ctlPins.at(g) == mit->second) low = true;
+                    for (const char* fn : {"vin", "vcc"})
+                        for (const auto& hp : controller_pins_of(data, fn))
+                            if (ctlPins.count(hp) && ctlPins.at(hp) == mit->second) high = true;
+                    if (low == high)
+                        throw AssemblerError(AssemblerErrorReason::ModeSelectLevelUnknown, {sname + "." + cname + "." + mp},
+                                             "TasAssembler: the mode-select pin '" + mp + "' of controller '" + cname +
+                                             "' sits on a net that is " + (low ? "both a ground and a supply" :
+                                             "neither its ground nor a vin / vcc pin") + ", so its level cannot be told");
+                    const std::string mode = ms.at(low ? "low" : "high").get<std::string>();
+                    ctx.ctas.lightLoadMode = mode == "autoLightLoad" ? CTAS::CtasContext::LightLoadMode::AutoLightLoad
+                                                                     : CTAS::CtasContext::LightLoadMode::ForcedPwm;
+                    consumedPins.insert({cname, mp});
+                }
+                for (const auto& tp : controller_pins_of(data, "thermalPad")) {
+                    const auto tit = ctlPins.find(tp);
+                    if (tit == ctlPins.end()) continue;
+                    bool onGround = tit->second == "0";
+                    for (const auto& g : groundSet)
+                        if (ctlPins.count(g) && ctlPins.at(g) == tit->second) onGround = true;
+                    if (onGround) consumedPins.insert({cname, tp});   // electrically the ground: nothing to model
+                }
+            }
             // The gate output pin (pins[] function "gate") of a scheme with one gate output -> the leaf's "gate" port.
             std::vector<std::string> gateNets;   // the deck nets the controller's gate output drives
-            if (catalogueController) {
+            gateNets.insert(gateNets.end(), fourSwitchGateNets.begin(), fourSwitchGateNets.end());
+            if (catalogueController && !fourSwitch) {
                 static const std::set<std::string> singleGate{"voltageModePWM", "peakCurrentMode", "constantOnTime",
                                                               "pfcAverageCurrentMode", "quasiResonant"};
                 const json& beh = data.at("controller").at("behavioral");
@@ -1725,7 +2016,33 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (catalogueController) {
                 std::string fbWired;
                 for (const auto& p : controller_pins_of(data, "feedback")) if (ctlPins.count(p)) fbWired = p;
-                if (!fbWired.empty()) {
+                // A fixed-output part senses its output on electrical.fixedOutput.sensePin (ABT #3541).
+                const std::optional<std::string> fixedSense = CTAS::fixed_output_sense_pin(data);
+                if (fixedSense) fbWired = ctlPins.count(*fixedSense) ? *fixedSense : std::string();
+                const json& behFb = data.at("controller").at("behavioral");
+                const bool cotPart = behFb.value("controlScheme", "") == "constantOnTime" && behFb.contains("onTimeLaw");
+                const bool comparatorFb = (cotPart || !fbWired.empty())
+                                          && CTAS::feedback_input(data) == CTAS::FeedbackInput::Comparator;
+                if (comparatorFb) {
+                    // The constant-on-time part form compares FB with its reference directly (no amplifier, no COMP):
+                    // FB -> fb, the analog ground -> ampRef.
+                    if (fbWired.empty()) {
+                        const std::vector<std::string> fbPins =
+                            fixedSense ? std::vector<std::string>{*fixedSense} : controller_pins_of(data, "feedback");
+                        std::vector<std::string> f;
+                        for (const auto& p : fbPins) f.push_back(cname + "." + p);
+                        if (f.empty()) f.push_back("manufacturerInfo.datasheetInfo.pins");
+                        throw AssemblerError(AssemblerErrorReason::MissingField, f,
+                                             "TasAssembler: the feedback comparator of controller '" + cname +
+                                             "' reads its feedback pin, which is not wired");
+                    }
+                    for (const char* port : {"fb", "ampRef"}) no_direct_port(port);
+                    const auto gnd = ground(GroundRole::Analog);
+                    pinAlias[{cname, fbWired}].push_back("fb");
+                    for (const auto& gp : gnd.second) pinAlias[{cname, gp}].push_back("ampRef");
+                    derived->feedbackPin = fbWired;
+                    derived->amplifierReferencePin = gnd.second.front();
+                } else if (!fbWired.empty()) {
                     const std::vector<std::string> compPins = controller_pins_of(data, "compensation");
                     if (compPins.size() != 1)
                         throw AssemblerError(AssemblerErrorReason::MissingField, {"manufacturerInfo.datasheetInfo.pins"},
@@ -1748,7 +2065,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         std::set<std::string> seen;
                         std::vector<std::string> q;
                         for (const auto& n : gateNets) if (n != "0" && seen.insert(n).second) q.push_back(n);
-                        bool switching = false;
+                        // A converter IC's own switches always switch (ABT #3541).
+                        bool switching = CTAS::has_integrated_switches(data);
                         for (size_t qi = 0; qi < q.size() && !switching; ++qi)
                             for (const auto& t : deckNets.terminals_on(q[qi])) {
                                 if (t.stage == sname && t.component == cname) continue;
@@ -1835,6 +2153,11 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 derived->switchingFrequency = PEAS::resolve_dimensional_values(
                     data.at("controller").at("behavioral").at("switchingFrequency"));
                 controllerFrequencies.insert(*derived->switchingFrequency);
+            }
+            // A converter IC's timing law: its steady-state frequency at the deck's voltages (ruling 20).
+            if (behaviouralController && !derived->switchingFrequency && has_part_law(data)) {
+                derived->switchingFrequency = part_law_frequency(brick, cname, data, ctx.ctas);
+                if (derived->switchingFrequency) controllerFrequencies.insert(*derived->switchingFrequency);
             }
             if (derived && report) report->derivedControllerValues.push_back(*derived);
             const bool single = leaf.at("components").size() == 1;

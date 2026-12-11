@@ -1,0 +1,539 @@
+// ABT #3541 (proposal B, CTAS 83ccfde): converter ICs with integrated switches.
+//
+//   [ctas]     the CTAS lowering of the LM5017 record (CTAS examples/lm5017-cot-integrated-switches.json, SNVS783K)
+//   [refusal]  typed CtasConversionError / AssemblerError reasons, one per refusal
+//   [cot]      a synthetic constant-on-time buck around the LM5017 record, simulated in-process (libngspice)
+//
+// TEST INPUTS, marked where set: offStateLeakage {1 uA at 24 V} on both switches (the record prints none); the circuit
+// values (R_ON, L, C, divider, load). Run directly:  ./build/test_abt3541 "[abt3541]"
+
+#include "TasAssembler.hpp"
+#include "KirchhoffApi.hpp"
+#include "CtasConverter.hpp"
+#include "NgspiceRunner.hpp"
+#include "Fidelity.hpp"
+
+#include <nlohmann/json.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+
+#include <chrono>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using nlohmann::json;
+using Catch::Approx;
+using R = CTAS::CtasConversionReason;
+
+#ifndef KH_PSMA_ROOT
+#define KH_PSMA_ROOT ""
+#endif
+
+namespace {
+
+json psma_file(const std::string& rel) {
+    const std::string path = std::string(KH_PSMA_ROOT) + "/" + rel;
+    INFO("fixture " << path);
+    std::ifstream f(path);
+    REQUIRE(f.good());
+    return json::parse(f);
+}
+
+json& electrical(json& d) { return d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]; }
+json& switches(json& d) { return electrical(d)["integratedPowerStage"]["switches"]; }
+
+// The LM5017 record as the CTAS example states it; with TEST INPUT offStateLeakage 1 uA at 24 V on both switches.
+json lm5017(bool leakage = true) {
+    json d = psma_file("CTAS/examples/lm5017-cot-integrated-switches.json");
+    if (leakage)
+        for (auto& s : switches(d)) s["offStateLeakage"] = {{"current", {{"nominal", 1e-6}}}, {"voltage", 24.0}};
+    return d;
+}
+
+CTAS::CtasContext lm5017_ctx() {
+    CTAS::CtasContext c;
+    c.solverVoltageTolerance = 1e-6;
+    c.junctionTemperature = 25.0;
+    c.lawProgrammingResistance = 166.7e3;
+    return c;
+}
+
+json lower(const json& d, const CTAS::CtasContext& c) { return CTAS::ctas_to_cias(d, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS), "controller", c); }
+
+template <class F>
+CTAS::CtasConversionError ctas_error(F&& f) {
+    try { f(); } catch (const CTAS::CtasConversionError& e) { return e; }
+    FAIL("expected CtasConversionError");
+    throw std::logic_error("unreachable");
+}
+
+std::vector<std::string> port_names(const json& leaf) {
+    std::vector<std::string> out;
+    for (const auto& p : leaf.at("ports")) out.push_back(p.at("name").get<std::string>());
+    return out;
+}
+const json& component(const json& leaf, const std::string& name) {
+    for (const auto& c : leaf.at("components"))
+        if (c.at("name") == name) return c.at("data");
+    FAIL("no component " << name);
+    throw std::logic_error("unreachable");
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------- CTAS lowering
+
+TEST_CASE("LM5017: the switches, pin ports, law resistor and steady-state frequency from the record",
+          "[abt3541][ctas]") {
+    const json d = lm5017();
+    REQUIRE(CTAS::has_integrated_switches(d));
+    const auto sws = CTAS::integrated_switches(d, lm5017_ctx());
+    REQUIRE(sws.size() == 2);
+    CHECK(sws[0].role == CTAS::IntegratedSwitchModel::Role::Main);
+    CHECK(sws[0].onResistance == Approx(0.8));
+    CHECK(sws[0].offResistance == Approx(24.0 / 1e-6));
+    CHECK(sws[0].offResistanceSource == "offStateLeakage");
+    REQUIRE(sws[0].peak);
+    CHECK(*sws[0].peak == Approx(1.02));
+    CHECK(sws[1].role == CTAS::IntegratedSwitchModel::Role::Synchronous);
+    CHECK(sws[1].onResistance == Approx(0.45));
+    CHECK_FALSE(sws[1].zeroCross);
+    const auto pp = CTAS::integrated_pin_ports(d);
+    const std::vector<std::pair<std::string, std::string>> want{
+        {"VIN", "sw0D"}, {"SW", "sw0S"}, {"SW", "sw1D"}, {"RTN", "sw1S"}, {"VIN", "tonIn"}};
+    CHECK(pp == want);
+    const auto lp = CTAS::law_programming(d);
+    REQUIRE(lp);
+    CHECK(lp->pin == "RON");
+    CHECK(lp->farEndPin == "VIN");
+    CHECK(CTAS::feedback_input(d) == CTAS::FeedbackInput::Comparator);
+    CHECK_FALSE(CTAS::fixed_output_sense_pin(d));
+    // f = V_out / (k R) = 5 / (1e-10 x 166.7e3) = 299.9 kHz, independent of V_in.
+    const auto f = CTAS::steady_state_switching_frequency(d, lm5017_ctx(), 24.0, 5.0);
+    REQUIRE(f);
+    CHECK(*f == Approx(5.0 / (1e-10 * 166.7e3)));
+    CHECK_FALSE(CTAS::lowered_switching_frequency(d, lm5017_ctx()));
+}
+
+TEST_CASE("LM5017: the lowered leaf runs the on-time law on the switch ports, no gate port", "[abt3541][ctas]") {
+    const json leaf = lower(lm5017(), lm5017_ctx());
+    CHECK(port_names(leaf) == std::vector<std::string>{"fb", "ampRef", "tonIn", "sw0D", "sw0S", "sw1D", "sw1S"});
+    // On-time rate V(VIN) / (k R_ON); off-time decay to w within minOffTime = 144 ns.
+    const std::string ton = component(leaf, "Ton").at("behavioral").at("output").at("expression");
+    CHECK(ton.rfind("v(q,ref)*v(vi,vr)/(1.667e-05)-max(v(b,ref),(time>0)?(0):(1))*v(ts,ref)/(", 0) == 0);
+    CHECK(component(leaf, "Blank").at("timeBase").at("timer").at("behavioral").at("onTime") == Approx(1.44e-7));
+    const std::string swm = component(leaf, "SwM").at("behavioral").at("output").at("expression");
+    CHECK(swm == "v(d,s)*(v(g,ref)/(0.8)+(1-v(g,ref))/(24000000))");
+    // Peak limit printed on main (1.02 A): its comparator exists; no valley / zero-cross on the synchronous switch.
+    CHECK_NOTHROW(component(leaf, "Pk"));
+    for (const auto& c : leaf.at("components")) {
+        CHECK(c.at("name") != "Z");
+        CHECK(c.at("name") != "Vly");
+    }
+    CHECK(component(leaf, "Qs").at("behavioral").at("output").at("expression") == "(1-v(q,ref))");
+}
+
+// ---------------------------------------------------------------------------------------------- CTAS refusals
+
+TEST_CASE("Integrated switches: R_DS(on) at the junction temperature, R_off from leakage or a staged vendor value",
+          "[abt3541][ctas][refusal]") {
+    // No offStateLeakage on either switch: one refusal naming both.
+    {
+        const auto e = ctas_error([&] { lower(lm5017(false), lm5017_ctx()); });
+        CHECK(e.reason() == R::VendorModelValueNotStored);
+        CHECK(e.missing() == std::vector<std::string>{"electrical.integratedPowerStage.switches[0]#offStateResistance",
+                                                      "electrical.integratedPowerStage.switches[1]#offStateResistance"});
+    }
+    // A staged vendor-model value fills what is not printed.
+    {
+        CTAS::CtasContext c = lm5017_ctx();
+        c.vendorModelValues["electrical.integratedPowerStage.switches[0]#offStateResistance"] = 1e7;
+        c.vendorModelValues["electrical.integratedPowerStage.switches[1]#offStateResistance"] = 2e7;
+        const auto sws = CTAS::integrated_switches(lm5017(false), c);
+        CHECK(sws[1].offResistance == Approx(2e7));
+        CHECK(sws[1].offResistanceSource == "vendorModel");
+    }
+    // The row is printed at Tj = 25 degC: the context must state the junction temperature, and it must be on a row.
+    {
+        CTAS::CtasContext c = lm5017_ctx();
+        c.junctionTemperature.reset();
+        const auto e = ctas_error([&] { CTAS::integrated_switches(lm5017(), c); });
+        CHECK(e.reason() == R::MissingCircuitValue);
+        CHECK(e.missing() == std::vector<std::string>{"context.junctionTemperature"});
+        c.junctionTemperature = 40.0;
+        CHECK(ctas_error([&] { CTAS::integrated_switches(lm5017(), c); }).reason() == R::OutOfCurveRange);
+    }
+    // TEST INPUT: rows 0.8 ohm at 25 degC and 1.2 ohm at 125 degC -> 1.0 ohm at 75 degC (synchronous 0.45 / 0.65 ->
+    // 0.55); two rows at one Tj refuse.
+    {
+        json d = lm5017();
+        switches(d)[0]["onResistancePoints"].push_back({{"onResistance", {{"nominal", 1.2}}}, {"junctionTemperature", 125}});
+        switches(d)[1]["onResistancePoints"].push_back({{"onResistance", {{"nominal", 0.65}}}, {"junctionTemperature", 125}});
+        CTAS::CtasContext c = lm5017_ctx();
+        c.junctionTemperature = 75.0;
+        CHECK(CTAS::integrated_switches(d, c)[0].onResistance == Approx(1.0));
+        CHECK(CTAS::integrated_switches(d, c)[1].onResistance == Approx(0.55));
+        switches(d)[0]["onResistancePoints"][1]["junctionTemperature"] = 25;
+        const auto e = ctas_error([&] { CTAS::integrated_switches(d, c); });
+        CHECK(e.reason() == R::Unsupported);
+        CHECK(e.missing() == std::vector<std::string>{
+            "manufacturerInfo.datasheetInfo.electrical.integratedPowerStage.switches[0].onResistancePoints"});
+    }
+    // A switch characterised by a semiconductorRef, a second converter channel: not lowered.
+    {
+        json d = lm5017();
+        switches(d)[1].erase("onResistancePoints");
+        switches(d)[1]["semiconductorRef"] = "SAS/data/x.ndjson?partNumber=X";
+        CHECK(ctas_error([&] { CTAS::integrated_switches(d, lm5017_ctx()); }).reason() == R::Unsupported);
+        json d2 = lm5017();
+        switches(d2)[1]["converterChannel"] = 2;
+        CHECK(ctas_error([&] { CTAS::integrated_switches(d2, lm5017_ctx()); }).missing() == std::vector<std::string>{
+            "manufacturerInfo.datasheetInfo.electrical.integratedPowerStage.switches[1].converterChannel"});
+    }
+}
+
+TEST_CASE("Constant-on-time part form: refusals of the law, the reference and the ripple", "[abt3541][ctas][refusal]") {
+    {
+        CTAS::CtasContext c = lm5017_ctx();
+        c.lawProgrammingResistance.reset();
+        const auto e = ctas_error([&] { lower(lm5017(), c); });
+        CHECK(e.reason() == R::MissingCircuitValue);
+        CHECK(e.missing() == std::vector<std::string>{"context.lawProgrammingResistance"});
+    }
+    {
+        json d = lm5017();
+        electrical(d).erase("minOffTime");
+        const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
+        CHECK(e.reason() == R::MissingDatasheetField);
+        CHECK(e.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.electrical.minOffTime"});
+    }
+    {
+        json d = lm5017();
+        d["controller"]["behavioral"].erase("feedbackReference");
+        CHECK(ctas_error([&] { lower(d, lm5017_ctx()); }).reason() == R::MissingBehavioralField);
+        d["controller"]["behavioral"]["feedbackReference"] = "errorAmplifierOutput";
+        CHECK(ctas_error([&] { CTAS::feedback_input(d); }).reason() == R::Unsupported);
+    }
+    {
+        json d = lm5017();
+        d["controller"]["behavioral"]["rippleSource"] = "internalEmulated";
+        const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
+        CHECK(e.reason() == R::VendorModelValueNotStored);
+        CHECK(e.missing() == std::vector<std::string>{"behavioral#internalRipple"});
+    }
+    // The same law without integrated switches drives no switch it knows of.
+    {
+        json d = lm5017();
+        electrical(d).erase("integratedPowerStage");
+        const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
+        CHECK(e.reason() == R::MissingDatasheetField);
+        CHECK(e.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.electrical.integratedPowerStage.switches"});
+    }
+    // Drive rails on a part whose switches are its own.
+    {
+        json d = lm5017();
+        d["controller"]["behavioral"]["driveHigh"] = 5.0;
+        const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
+        CHECK(e.reason() == R::Unsupported);
+        CHECK(e.missing() == std::vector<std::string>{"behavioral.driveHigh"});
+    }
+}
+
+TEST_CASE("Converter ICs: wired bootstrap / VCC pins and the unprinted error-to-current laws refuse",
+          "[abt3541][ctas][refusal]") {
+    {
+        CTAS::CtasContext c = lm5017_ctx();
+        c.wiredPins = {"VIN", "SW", "RTN", "RON", "FB", "BST"};
+        const auto e = ctas_error([&] { lower(lm5017(), c); });
+        CHECK(e.reason() == R::VendorModelValueNotStored);
+        CHECK(e.missing() == std::vector<std::string>{"pins[BST]#bootstrapRechargeDiode"});
+        c.vendorModelValues["pins[BST]#bootstrapRechargeDiode"] = 1.0;
+        CHECK(ctas_error([&] { lower(lm5017(), c); }).reason() == R::Unsupported);
+    }
+    {
+        CTAS::CtasContext c = lm5017_ctx();
+        c.wiredPins = {"VCC"};
+        const auto e = ctas_error([&] { lower(lm5017(), c); });
+        CHECK(e.reason() == R::Unsupported);
+        CHECK(e.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.pins[VCC]"});
+    }
+    // TEST INPUTS: the LM5017 record's switches under the Part 5 boost schemes.
+    {
+        json d = lm5017();
+        d["controller"]["behavioral"] = {{"controlScheme", "hystereticCurrentMode"}, {"currentRipple", {{"nominal", 0.3}}}};
+        const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
+        CHECK(e.reason() == R::VendorModelValueNotStored);
+        CHECK(e.missing() == std::vector<std::string>{"behavioral#errorToCurrentLaw"});
+        d["controller"]["behavioral"] = {{"controlScheme", "valleyCurrentConstantOnTime"}};
+        CHECK(ctas_error([&] { lower(d, lm5017_ctx()); }).reason() == R::MissingBehavioralField);
+        d["controller"]["behavioral"]["onTimeLaw"] = {{"form", "outputOverInput"}, {"k", 1e-6}, {"inputPin", "VIN"}, {"outputPin", "SW"}};
+        CHECK(ctas_error([&] { lower(d, lm5017_ctx()); }).reason() == R::VendorModelValueNotStored);
+    }
+}
+
+namespace {
+// TEST INPUT: a synthetic adaptive constant-off-time boost IC (TPS61089-like, SLVSD38C Eq 3 constants k 4, C 24 pF,
+// delay 86 ns) built on the LM5017 record's switch table; pins VIN (offIn), VOUT (offOut), FSW, COMP, FB, GND.
+json cofft_part() {
+    json d = lm5017();
+    json& di = d["controller"]["manufacturerInfo"]["datasheetInfo"];
+    di["electrical"]["minOnTime"] = 1e-7;
+    di["electrical"]["integratedPowerStage"]["switches"][0]["drainPin"] = "SW";
+    di["electrical"]["integratedPowerStage"]["switches"][0]["sourcePin"] = "GND";
+    di["electrical"]["integratedPowerStage"]["switches"][1]["drainPin"] = "VOUT";
+    di["electrical"]["integratedPowerStage"]["switches"][1]["sourcePin"] = "SW";
+    di["pins"] = json::array({{{"pin", "1"}, {"name", "VIN"}, {"function", "vin"}}, {{"pin", "2"}, {"name", "SW"}, {"function", "switchNode"}},
+                              {{"pin", "3"}, {"name", "VOUT"}, {"function", "vout"}}, {{"pin", "4"}, {"name", "FSW"}, {"function", "frequencySet"}},
+                              {{"pin", "5"}, {"name", "COMP"}, {"function", "compensation"}}, {{"pin", "6"}, {"name", "FB"}, {"function", "feedback"}},
+                              {{"pin", "7"}, {"name", "GND"}, {"function", "ground"}}});
+    d["controller"]["behavioral"] = {{"controlScheme", "constantOffTime"},
+                                     {"currentSense", {{"switch", "main"}, {"transresistance", 0.1}}},
+                                     {"offTimeLaw", {{"form", "boostFrequencyResistor"}, {"k", 4.0}, {"capacitance", 24e-12},
+                                                     {"delay", 86e-9}, {"programmingPin", "FSW"}, {"inputPin", "VIN"},
+                                                     {"outputPin", "VOUT"}}}};
+    return d;
+}
+}  // namespace
+
+TEST_CASE("constantOffTime and internal-sense peakCurrentMode leaves (TEST INPUT records)", "[abt3541][ctas]") {
+    CTAS::CtasContext c = lm5017_ctx();
+    c.lawProgrammingResistance = 100e3;
+    const json leaf = lower(cofft_part(), c);
+    CHECK(port_names(leaf) == std::vector<std::string>{"errP", "errM", "offIn", "offOut", "sw0D", "sw0S", "sw1D", "sw1S"});
+    // t_off = (C R / k) V_in / V_out + delay: f = (V_in / V_out) / t_off at 5 -> 12 V.
+    const double toff = 24e-12 * 100e3 / 4.0 * 5.0 / 12.0 + 86e-9;
+    CHECK(*CTAS::steady_state_switching_frequency(cofft_part(), c, 5.0, 12.0) == Approx((5.0 / 12.0) / toff));
+    {
+        json d = cofft_part();
+        electrical(d).erase("minOnTime");
+        CHECK(ctas_error([&] { lower(d, c); }).missing() == std::vector<std::string>{
+            "manufacturerInfo.datasheetInfo.electrical.minOnTime"});
+    }
+    // peakCurrentMode, internal sense, perCycle ramp 0.45 V at a fixed 500 kHz oscillator (TEST INPUT).
+    json p = cofft_part();
+    electrical(p)["oscillator"] = {{"programming", "fixed"}, {"fixedFrequency", {{"nominal", 500e3}}}};
+    p["controller"]["behavioral"] = {{"controlScheme", "peakCurrentMode"},
+                                     {"currentSense", {{"switch", "main"}, {"transresistance", 0.1}}},
+                                     {"slopeRamp", {{"kind", "perCycle"}, {"amplitude", 0.45}}}};
+    const json pl = lower(p, c);
+    CHECK(port_names(pl) == std::vector<std::string>{"errP", "errM", "sw0D", "sw0S", "sw1D", "sw1S"});
+    CHECK(component(pl, "Slope").at("timeBase").at("oscillator").at("behavioral").at("amplitude") == Approx(0.45));
+    CHECK(component(pl, "Sense").at("behavioral").at("output").at("expression") == "(0.125)*v(d,s)*v(g,gr)+v(rampP,rampM)");
+    CHECK(component(pl, "OrR").at("behavioral").at("output").at("expression") == "max(v(a,ref),v(p,ref))");
+    p["controller"]["behavioral"]["slopeRamp"] = {{"kind", "notPrinted"}};
+    CHECK(ctas_error([&] { lower(p, c); }).reason() == R::MissingDatasheetField);
+    // The amplifier is compensated inside when the record lists no compensation pin.
+    for (auto& pin : p["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"])
+        if (pin["name"] == "COMP") pin["function"] = "other";
+    const auto e = ctas_error([&] { CTAS::feedback_input(p); });
+    CHECK(e.reason() == R::VendorModelValueNotStored);
+    CHECK(e.missing() == std::vector<std::string>{"electrical.errorAmplifier#internalCompensation"});
+}
+
+TEST_CASE("Light-load mode: modeSelect needs the circuit's level; auto light load needs the zero-cross limit",
+          "[abt3541][ctas][refusal]") {
+    json d = lm5017();
+    electrical(d)["modeSelect"] = {{"pin", "UVLO"}, {"low", "forcedPwm"}, {"high", "autoLightLoad"}};   // TEST INPUT
+    CHECK(ctas_error([&] { lower(d, lm5017_ctx()); }).reason() == R::MissingCircuitValue);
+    CTAS::CtasContext c = lm5017_ctx();
+    c.lightLoadMode = CTAS::CtasContext::LightLoadMode::AutoLightLoad;
+    CHECK(ctas_error([&] { lower(d, c); }).reason() == R::MissingDatasheetField);
+    switches(d)[1]["currentLimits"] = json::array({{{"kind", "zeroCross"}, {"current", {{"nominal", 0.0}}}}});
+    const json leaf = lower(d, c);
+    CHECK(component(leaf, "Qs").at("behavioral").at("output").at("expression") == "(1-v(q,ref))*(1-v(z,ref))");
+    c.lightLoadMode = CTAS::CtasContext::LightLoadMode::ForcedPwm;   // no negative limit printed: no latch
+    CHECK(component(lower(d, c), "Qs").at("behavioral").at("output").at("expression") == "(1-v(q,ref))");
+}
+
+// ---------------------------------------------------------------------------------------------- assembled COT buck
+
+namespace {
+json jcomp(const std::string& name, const json& data) { return json{{"name", name}, {"data", data}}; }
+json jnet(const std::string& name, std::vector<std::pair<std::string, std::string>> pins, const std::string& port = "") {
+    json eps = json::array();
+    for (const auto& [c, p] : pins) eps.push_back(json{{"component", c}, {"pin", p}});
+    if (!port.empty()) eps.push_back(json{{"port", port}});
+    return json{{"name", name}, {"endpoints", eps}};
+}
+json resistor_seed(double r) {
+    json d;
+    d["resistor"] = json::object();
+    d["inputs"]["designRequirements"] = json{{"deviceType", "resistor"}, {"resistance", json{{"nominal", r}}}};
+    return d;
+}
+json capacitor_seed(double c) {
+    json d;
+    d["capacitor"] = json::object();
+    d["inputs"]["designRequirements"] = json{{"capacitance", json{{"nominal", c}}}};
+    return d;
+}
+json inductor_seed(double l) {
+    json d;
+    d["magnetic"] = json::object();
+    d["inputs"]["designRequirements"] = json{{"magnetizingInductance", {{"nominal", l}}}, {"turnsRatios", json::array()}};
+    return d;
+}
+json ext(const std::string& name, const std::string& dir, const std::string& port) {
+    return json{{"name", name}, {"kind", "externalPort"}, {"direction", dir},
+                {"endpoints", json::array({json{{"stage", "pwr"}, {"port", port}}})}};
+}
+
+// TEST INPUT circuit: a synthetic LM5017 constant-on-time buck, one switchingCell stage. 24 V in; R_ON 166.7 kohm from
+// VIN (t_on = 1e-10 x 166.7k / 24 = 694.6 ns, f = 5 / (1e-10 x 166.7k) = 299.9 kHz); L 22 uH; C 22 uF + ESR 0.1 ohm (the
+// comparator's ripple); divider 30.8k / 10k (V_out = 1.225 x 4.08 = 4.998 V); 0.5 A load. BST / VCC / UVLO unwired.
+json cot_deck(const json& u1, double vin = 24.0) {
+    const json comps = json::array({jcomp("U1", u1), jcomp("RON", resistor_seed(166.7e3)), jcomp("L1", inductor_seed(22e-6)),
+                                    jcomp("Cout", capacitor_seed(22e-6)), jcomp("Resr", resistor_seed(0.1)),
+                                    jcomp("Rtop", resistor_seed(30.8e3)), jcomp("Rbot", resistor_seed(10e3))});
+    const json conns = json::array({jnet("vin", {{"U1", "VIN"}, {"RON", "1"}}, "VIN"), jnet("ron", {{"U1", "RON"}, {"RON", "2"}}),
+                                    jnet("sw", {{"U1", "SW"}, {"L1", "primary_start"}}),
+                                    jnet("vout", {{"L1", "primary_end"}, {"Resr", "1"}, {"Rtop", "1"}}, "VOUT"),
+                                    jnet("cesr", {{"Resr", "2"}, {"Cout", "1"}}),
+                                    jnet("fb", {{"U1", "FB"}, {"Rtop", "2"}, {"Rbot", "1"}}),
+                                    jnet("gnd", {{"U1", "RTN"}, {"Cout", "2"}, {"Rbot", "2"}}, "GND")});
+    json tas;
+    json& dr = tas["inputs"]["designRequirements"];
+    dr["efficiency"] = 0.9;
+    dr["inputType"] = "dc";
+    dr["inputVoltage"] = json{{"nominal", vin}};
+    dr["outputs"] = json::array({json{{"name", "out"}, {"voltage", json{{"nominal", 5.0}}}, {"regulation", "voltage"}}});
+    tas["inputs"]["operatingPoints"] = json::array({json{{"name", "op"}, {"inputVoltage", vin}, {"ambientTemperature", 25.0},
+                                                         {"outputs", json::array({json{{"name", "out"}, {"current", 0.5}}})}}});
+    json ports = json::array({json{{"name", "VIN"}}, json{{"name", "VOUT"}}, json{{"name", "GND"}}});
+    json pwr{{"name", "pwr"}, {"role", "switchingCell"},
+             {"circuit", {{"name", "pwr-brick"}, {"ports", ports}, {"components", comps}, {"connections", conns}}},
+             {"inputPort", {{"port", "VIN"}, {"type", "dcBus"}}}, {"outputPort", {{"port", "VOUT"}, {"type", "dcOutput"}}}};
+    tas["topology"]["stages"] = json::array({pwr});
+    tas["topology"]["interStageConnections"] = json::array({ext("Vin", "input", "VIN"), ext("Vout", "output", "VOUT"),
+                                                            ext("GND", "bidirectional", "GND")});
+    tas["simulation"]["analyses"] = json::array({json{{"type", "transient"}, {"stopTime", 4e-4}, {"maximumTimeStep", 2e-8}}});
+    return tas;
+}
+json& cot_conns(json& tas) { return tas["topology"]["stages"][0]["circuit"]["connections"]; }
+json& cot_comps(json& tas) { return tas["topology"]["stages"][0]["circuit"]["components"]; }
+
+const PEAS::Fidelity kReq(PEAS::Fidelity::Origin::REQUIREMENTS);
+Kirchhoff::AssemblyReport assemble(const json& tas, std::string* deckOut = nullptr) {
+    Kirchhoff::AssemblyReport report;
+    const std::string d = Kirchhoff::tas_to_ngspice(tas, kReq, Kirchhoff::AssemblyOptions{}, report);
+    if (deckOut) *deckOut = d;
+    return report;
+}
+template <class E, class F>
+E expect_error(F&& f) {
+    try { f(); } catch (const E& e) { return e; }
+    FAIL("expected the typed exception");
+    throw std::logic_error("unreachable");
+}
+const std::vector<double>& raw_vector(const Kirchhoff::NgspiceRunResult& r, const std::string& node) {
+    for (const auto& [k, v] : r.vectors) {
+        std::string n = k;
+        for (auto& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (n == node || n == "v(" + node + ")") return v;
+    }
+    FAIL("no vector " << node);
+    throw std::logic_error("unreachable");
+}
+}  // namespace
+
+TEST_CASE("LM5017 constant-on-time buck: V_out regulates at the divider, on-time and frequency follow the printed law",
+          "[abt3541][cot]") {
+    std::string d;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto rep = assemble(cot_deck(lm5017()), &d);
+    const auto t1 = std::chrono::steady_clock::now();
+    REQUIRE(rep.derivedControllerValues.size() == 1);
+    const auto& v = rep.derivedControllerValues.front();
+    CHECK(v.feedbackPin == "FB");
+    CHECK(v.amplifierReferencePin == "RTN");
+    REQUIRE(v.switchingFrequency);
+    CHECK(*v.switchingFrequency == Approx(5.0 / (1e-10 * 166.7e3)));
+    const auto r = Kirchhoff::run_ngspice_in_process(d);
+    const auto t2 = std::chrono::steady_clock::now();
+    INFO(d << "\nngspice: " << r.error);
+    REQUIRE(r.success);
+    const double tA = 3e-4, tB = 4e-4;
+    const double vout = *r.average("v(vout)", tA, tB);
+    // On-time and period from the switch node's crossings of V_in / 2 in the window.
+    const std::vector<double>& sw = raw_vector(r, "xpwr.sw");
+    std::vector<double> rise, fall;
+    for (size_t i = 1; i < r.time.size(); ++i) {
+        if (r.time[i] < tA) continue;
+        const double a = sw[i - 1] - 12.0, b = sw[i] - 12.0;
+        const double tc = r.time[i - 1] + (r.time[i] - r.time[i - 1]) * a / (a - b);
+        if (a < 0 && b >= 0) rise.push_back(tc);
+        if (a >= 0 && b < 0 && !rise.empty()) fall.push_back(tc);
+    }
+    REQUIRE(rise.size() > 10);
+    REQUIRE(fall.size() > 10);
+    double ton = 0.0;
+    for (size_t i = 0; i < fall.size(); ++i) ton += fall[i] - rise[i];
+    ton /= static_cast<double>(fall.size());
+    const double f = static_cast<double>(rise.size() - 1) / (rise.back() - rise.front());
+    const double assembleMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double runMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    std::cout << "[abt3541][cot] V_out " << vout << " V, t_on " << ton * 1e9 << " ns, f " << f / 1e3 << " kHz; assemble "
+              << assembleMs << " ms, ngspice " << runMs << " ms (" << r.time.size() << " points)\n";
+    INFO("V_out " << vout << " t_on " << ton << " f " << f);
+    CHECK(vout == Approx(1.225 * (1.0 + 30.8 / 10.0)).epsilon(0.02));   // regulated at V_ref through the divider
+    CHECK(ton == Approx(1e-10 * 166.7e3 / 24.0).epsilon(0.05));           // t_on = k R_ON / V_in
+    CHECK(f == Approx(*v.switchingFrequency).epsilon(0.10));               // D = V_out / V_in, losses shift it
+}
+
+TEST_CASE("LM5017 constant-on-time buck: the assembler's refusals", "[abt3541][cot][refusal]") {
+    using A = Kirchhoff::AssemblerErrorReason;
+    // An unwired switch pin.
+    {
+        json t = cot_deck(lm5017());
+        for (auto& c : cot_conns(t))
+            if (c["name"] == "sw") c["endpoints"] = json::array({{{"component", "L1"}, {"pin", "primary_start"}}});
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == A::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"U1.SW"});
+    }
+    // R_ON's far end on the output instead of VIN: the law t_on = k R / V_in does not hold.
+    {
+        json t = cot_deck(lm5017());
+        for (auto& c : cot_conns(t)) {
+            if (c["name"] == "vin") c["endpoints"] = json::array({{{"component", "U1"}, {"pin", "VIN"}}, {{"port", "VIN"}}});
+            if (c["name"] == "vout") c["endpoints"].push_back({{"component", "RON"}, {"pin", "1"}});
+        }
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == A::ProgrammingComponentNotFound);
+        CHECK(e.fields() == std::vector<std::string>{"U1.RON", "U1.VIN"});
+    }
+    // FB unwired: the comparator has nothing to compare.
+    {
+        json t = cot_deck(lm5017());
+        for (auto& c : cot_conns(t))
+            if (c["name"] == "fb") c["endpoints"] = json::array({{{"component", "Rtop", }, {"pin", "2"}}, {{"component", "Rbot"}, {"pin", "1"}}});
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == A::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"U1.FB"});
+    }
+    // modeSelect (TEST INPUT on UVLO) tied to the feedback divider: neither ground nor supply.
+    {
+        json u1 = lm5017();
+        electrical(u1)["modeSelect"] = {{"pin", "UVLO"}, {"low", "forcedPwm"}, {"high", "autoLightLoad"}};
+        json t = cot_deck(u1);
+        for (auto& c : cot_conns(t))
+            if (c["name"] == "fb") c["endpoints"].push_back({{"component", "U1"}, {"pin", "UVLO"}});
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == A::ModeSelectLevelUnknown);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.U1.UVLO"});
+    }
+    // A wired bootstrap pin reaches CTAS, which refuses it.
+    {
+        json t = cot_deck(lm5017());
+        cot_comps(t).push_back(jcomp("Cbst", capacitor_seed(10e-9)));
+        cot_conns(t).push_back(jnet("bst", {{"U1", "BST"}, {"Cbst", "1"}}));
+        for (auto& c : cot_conns(t))
+            if (c["name"] == "sw") c["endpoints"].push_back({{"component", "Cbst"}, {"pin", "2"}});
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(t); });
+        CHECK(e.reason() == R::VendorModelValueNotStored);
+        CHECK(e.missing() == std::vector<std::string>{"pins[BST]#bootstrapRechargeDiode"});
+    }
+}
