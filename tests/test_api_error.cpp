@@ -100,6 +100,7 @@ TEST_CASE("The reasons the PSMA lowerings added (CAS, SAS, RAS, CIAS typed refus
     CHECK(S(kapi::reason_name(C::NetAtTwoPorts)) == "NetAtTwoPorts");
     CHECK(S(kapi::reason_name(C::UnsupportedSimulator)) == "UnsupportedSimulator");
     CHECK(S(kapi::reason_name(C::BreakpointsNotMonotonic)) == "BreakpointsNotMonotonic");
+    CHECK(S(kapi::reason_name(C::VariableRangeNotStated)) == "VariableRangeNotStated");
 }
 
 TEST_CASE("Every CAS ESR source has its enumerator's name (the capacitorEsr label)", "[api-error][esrdf]") {

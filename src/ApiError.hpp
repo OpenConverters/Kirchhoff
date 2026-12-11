@@ -102,7 +102,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(LeakageInvalid) X(MultiLineLeakageUnmapped) X(DcResistanceCountMismatch) X(DcResistanceMissing) X(LeakageMissing) \
     X(DmImpedanceCurveInvalid) X(DmImpedanceNotInductive)
 #define KH_CIAS_REASONS(X) X(MissingField) X(InvalidValue) X(UnknownPin) X(UnknownDiscriminator) X(UnknownNature) \
-    X(UnsupportedDevice) X(UnresolvedReference) X(NetAtTwoPorts) X(UnsupportedSimulator) X(BreakpointsNotMonotonic)
+    X(UnsupportedDevice) X(UnresolvedReference) X(NetAtTwoPorts) X(UnsupportedSimulator) X(BreakpointsNotMonotonic) \
+    X(VariableRangeNotStated)
 #define KH_CATALOGUE_REASONS(X) X(Malformed) X(UnknownCatalogue) X(NotFound) X(Ambiguous)
 // The api's error codes themselves (KirchhoffErrorCode), bound to Python as PyKirchhoff.KirchhoffErrorCode so a script
 // compares e.code with KirchhoffErrorCode.X.name, never with message text.
