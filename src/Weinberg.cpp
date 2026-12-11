@@ -61,7 +61,7 @@ WeinbergDesign design_weinberg(const json& tasInputs) {
 
     // Turns ratio sized at MAX Vin to keep D ≥ 0.55 (boost regime) across the input range:
     //   n = 1 / (2·M·(1−D_target)),  M = Vo/(Vin_max·η).   (MKF process_design_requirements)
-const double Vd = req::rectifier_drop(d.config, d.outputPower / Vo);  // DIDEAL Vf at the rectifier current
+const double Vd = req::rectifier_drop(d.config, d.outputPower / Vo);  // bound rectifier diode Vf at the rectifier current (ABT #3480)
     const double Mmax = (Vo + Vd) / (vinMax * eta);
     double n = 1.0 / (2.0 * Mmax * (1.0 - cfg::get(d.config, "boostDutyTarget", kDTarget)));
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides

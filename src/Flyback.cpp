@@ -96,7 +96,7 @@ FlybackDesign design_flyback(const json& tasInputs) {
     // Steady-state CCM duty at the nominal operating Vin (the open-loop PWM duty). The secondary must
     // produce Vout+Vd so the output AFTER the rectifier drop is the spec'd Vout:
     //   Vout+Vd = Vin·D / (n·(1-D))  ->  D = n·(Vout+Vd) / (Vin + n·(Vout+Vd)).
-    d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage);  // DIDEAL Vf at the operating rectifier current
+    d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage);  // bound rectifier diode Vf at the operating current (ABT #3480)
     const double Vor = n * (d.outputVoltage + d.diodeDrop);
     d.dutyCycle = Vor / (d.inputVoltage + Vor);
 

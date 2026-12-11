@@ -101,7 +101,7 @@ CukDesign design_cuk(const json& tasInputs) {
     const double n = d.isolated ? d.turnsRatio : 1.0;
     // Sync MOSFET has no forward drop → size duty with Vd=0 so the open-loop deck lands on target.
     d.diodeDrop = req::fixed_diode_drop(d.config) ? *req::fixed_diode_drop(d.config)
-                                         : (d.synchronousRectifier ? 0.0 : req::dideal_diode_drop(iout));
+                                         : (d.synchronousRectifier ? 0.0 : req::rectifier_drop(d.config, iout));
     // Direction-aware D/(1-D) sizing. Forward: Vin drives, delivers the primary-referred output |Vo|·n (the
     // transformer, if isolated, restores |Vo|). Reverse (V5): the |Vo| rail drives and delivers Vin, so the
     // driving/driven voltages swap — sizing the duty here makes the OPEN-LOOP reverse deck land on the Vin

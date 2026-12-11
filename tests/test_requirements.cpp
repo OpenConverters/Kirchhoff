@@ -43,6 +43,9 @@
 #include "CatalogueResolver.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
+#include "RectifierDiode.hpp"
+#include "ComponentRequirements.hpp"
+#include "SasConverter.hpp"
 
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -227,10 +230,11 @@ double simulate_vout(const json& tasInputs, const json& tas, double loadResistan
 // The real-deck run (check_real_deck): the deck assembled with the junction temperature STATED as 25 degC (SAS lowers
 // every DATASHEET semiconductor at it), settled like simulate_vout, and run in-process, so how the run ended is the
 // runner's NgspiceRunStatus — never the console text.
+constexpr double kRealDeckTj = 25.0;   // degC, the junction temperature the real decks are lowered at
 struct RealDeckRun { Kirchhoff::NgspiceRunStatus status; std::string error; std::optional<double> vout; };
 RealDeckRun run_real_deck(const json& tasInputs, const json& tas, double loadResistance, double settleCap) {
     Kirchhoff::AssemblyOptions at25;
-    at25.junctionTemperature = 25.0;
+    at25.junctionTemperature = kRealDeckTj;
     const SettledDeck sd = settled_deck(
         Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS), at25),
         tasInputs, loadResistance, settleCap);
@@ -501,24 +505,31 @@ void check_topo_points(const std::string& topo) {
 // made every one of these decks abort with TIMESTEP_TOO_SMALL. Since CIAS c4e3fa6 the measured Q(v) sits on an implicit
 // capacitor and psfb ahb fsbb push_pull dab src weinberg complete. Since CIAS 8bd6021 (no series Vsense on the Coss
 // port) llc completes too. With the bundled ngspice 47 + KLU, the diode forward cards of CIAS decision 10 and CIAS
-// 2f51fe9 (Norton form: no voltage-source branch carries dQ/dt, tau 1e-14 s) all eleven complete; psfb (-5.5 %) and
-// cllc (Vout not settled, -60..-68 %) complete outside the 5 % band. Those cases FAIL: the honest state of the real
-// decks. ---
-std::pair<int,int> bind_real_semiconductors(json& tas) {
-    const json rm = catalogue_record("mosfets", "C3M0021120K");
-    const json rd = catalogue_record("diodes", "C4D10120A");
-    REQUIRE(rm.at("semiconductor").at("mosfet").at("manufacturerInfo").at("datasheetInfo").at("part").at("subType")
+// 2f51fe9 (Norton form: no voltage-source branch carries dQ/dt, tau 1e-14 s) all eleven complete. psfb completed at
+// -5.5 % because its design sized n for the ideal diode while the deck ran the C4D10120A card; since ABT #3480 the
+// design reads the bound diode's card (rectifier_binding below) and psfb lands at -1.1 % (2026-12-11). ---
+// The real parts of the sweep, loaded before the design (ABT #3480): the design sizes its rectifier around the bound
+// diode, so the diode is bound to the design input first, then every semiconductor position of the TAS gets its part.
+struct RealParts { json mosfet, diode; };
+RealParts real_parts() {
+    RealParts p{catalogue_record("mosfets", "C3M0021120K"), catalogue_record("diodes", "C4D10120A")};
+    REQUIRE(p.mosfet.at("semiconductor").at("mosfet").at("manufacturerInfo").at("datasheetInfo").at("part").at("subType")
             == "nChannel");
+    return p;
+}
+std::pair<int,int> bind_real_semiconductors(json& tas, const RealParts& p) {
     int nfet = 0, ndio = 0;
     for (auto& st : tas["topology"]["stages"])
         if (st.contains("circuit") && st["circuit"].is_object())
             for (auto& c : st["circuit"]["components"])
                 if (c["data"].is_object() && c["data"].contains("semiconductor")) {
-                    if (c["data"]["semiconductor"].contains("mosfet")) { c["data"] = rm; ++nfet; }
-                    else if (c["data"]["semiconductor"].contains("diode")) { c["data"] = rd; ++ndio; }
+                    if (c["data"]["semiconductor"].contains("mosfet")) { c["data"] = p.mosfet; ++nfet; }
+                    else if (c["data"]["semiconductor"].contains("diode")) { c["data"] = p.diode; ++ndio; }
                 }
     return {nfet, ndio};
 }
+// The design input's rectifier binding: the part and the junction temperature the deck lowers it at (run_real_deck).
+json rectifier_binding(const json& diode) { return json{{"part", diode}, {"junctionTemperature", kRealDeckTj}}; }
 
 void check_real_deck(const std::string& name) {
     json fx = load_fixture(name);
@@ -532,10 +543,12 @@ void check_real_deck(const std::string& name) {
         json osp; osp["power"] = des.at("secondaryPower").get<double>();
         di["operatingPoints"][0]["outputs"].push_back(osp);
     }
+    const RealParts parts = real_parts();
+    di["config"]["rectifierDiode"] = rectifier_binding(parts.diode);   // bound BEFORE the design (ABT #3480)
     Built b; bool built = false;
     for (const auto& t : topologies()) if (t.name == name) { b = t.build(di); built = true; break; }
     REQUIRE(built);
-    const auto [nfet, ndio] = bind_real_semiconductors(b.tas);
+    const auto [nfet, ndio] = bind_real_semiconductors(b.tas, parts);
     REQUIRE(nfet + ndio > 0);            // there IS a semiconductor to make real (else the sweep is vacuous)
 
     const RealDeckRun run = run_real_deck(di, b.tas, b.loadR, b.settleCap);
@@ -887,3 +900,79 @@ TEST_CASE("real deck: src",       "[realdeck][real_src]")       { check_real_dec
 TEST_CASE("real deck: cllc",      "[realdeck][real_cllc]")      { check_real_deck("cllc"); }
 TEST_CASE("real deck: cuk",       "[realdeck][real_cuk]")       { check_real_deck("cuk"); }
 TEST_CASE("real deck: weinberg",  "[realdeck][real_weinberg]")  { check_real_deck("weinberg"); }
+
+// --- ABT #3480: the design sizes its rectifier around the BOUND diode, read through the lowering the deck's diode is
+// built from. PSFB fixture, 48 V -> 12 V / 2 A, full-bridge rectifier (two diodes in the path), C4D10120A at 25 degC.
+// Measured 2026-12-11: the fitted card gives 1.1529 V at 2 A (the deck's own drop), the ideal seed's DIDEAL card
+// 0.8513 V; n = 2.30 vs 2.40 (runlogs_psfb/budget_table.txt). ---
+TEST_CASE("rectifier drop: the design's Vf is the bound part's fitted card at Io (ABT #3480)", "[rectdrop][psfb]") {
+    const RealParts parts = real_parts();
+    json di = kirchhoff_inputs(load_fixture("psfb").at("inputs"));
+    const double Io = di.at("operatingPoints").at(0).at("outputs").at(0).at("power").get<double>()
+                    / di.at("designRequirements").at("outputs").at(0).at("voltage").at("nominal").get<double>();
+    REQUIRE(Io == Catch::Approx(2.0));
+
+    // The card the deck's diode is built from: SAS DATASHEET lowering, SPICE_DIODE_CARD at the deck's Tj.
+    const SAS::SasLowering deckLow = SAS::sas_lower(parts.diode, PEAS::Fidelity(PEAS::Fidelity::Origin::DATASHEET),
+                                                    SAS::SasLoweringRequest::spice_diode_card(kRealDeckTj), "Dr1");
+    REQUIRE(deckLow.diodeCard.has_value());
+    const SAS::DiodeCardFit& c = *deckLow.diodeCard;
+    const double deckVf = c.cardEmissionCoefficient * SAS::IDEAL_DIODE_VT * std::log1p(Io / c.saturationCurrent)
+                        + c.seriesResistance * Io;
+
+    json bound = json::object();
+    bound["rectifierDiode"] = rectifier_binding(parts.diode);
+    const Kirchhoff::RectifierDrop r = Kirchhoff::rectifier_diode_drop(bound, Io);
+    CHECK(r.source == Kirchhoff::RectifierDropSource::BOUND_PART_CARD);
+    REQUIRE(r.card.has_value());
+    CHECK(r.card->saturationCurrent == c.saturationCurrent);
+    CHECK(r.card->cardEmissionCoefficient == c.cardEmissionCoefficient);
+    CHECK(r.card->seriesResistance == c.seriesResistance);
+    CHECK(r.voltage == Catch::Approx(deckVf).epsilon(1e-12));
+    CHECK(r.voltage == Catch::Approx(1.1529).margin(5e-4));
+    CHECK(Kirchhoff::req::rectifier_drop(bound, Io) == r.voltage);
+
+    // No part bound: the ideal seed, lowered through the same path, is the DIDEAL card.
+    const Kirchhoff::RectifierDrop ideal = Kirchhoff::rectifier_diode_drop(json::object(), Io);
+    CHECK(ideal.source == Kirchhoff::RectifierDropSource::IDEAL_SEED_CARD);
+    CHECK(ideal.voltage == SAS::ideal_diode_drop(Io));
+    CHECK(ideal.voltage == Catch::Approx(0.8513).margin(5e-4));
+
+    // A caller-stated drop is used as stated, bound part or not.
+    json stated = bound; stated["diodeVoltageDrop"] = 0.7;
+    const Kirchhoff::RectifierDrop st = Kirchhoff::rectifier_diode_drop(stated, Io);
+    CHECK(st.source == Kirchhoff::RectifierDropSource::STATED_DROP);
+    CHECK(st.voltage == 0.7);
+
+    // The design sizes n with it: 2Vd of the bound card -> n 2.30; the ideal seed -> n 2.40.
+    json dib = di; dib["config"]["rectifierDiode"] = rectifier_binding(parts.diode);
+    const auto db = Kirchhoff::design_psfb(dib);
+    const auto d0 = Kirchhoff::design_psfb(di);
+    CHECK(db.turnsRatio == Catch::Approx(2.30).margin(1e-12));
+    CHECK(d0.turnsRatio == Catch::Approx(2.40).margin(1e-12));
+}
+
+TEST_CASE("rectifier drop: an unresolvable binding is refused, typed (ABT #3480)", "[rectdrop]") {
+    const RealParts parts = real_parts();
+    json di = kirchhoff_inputs(load_fixture("psfb").at("inputs"));
+    auto reason_of = [](const json& config) -> std::optional<Kirchhoff::RectifierDiodeError> {
+        try { (void)Kirchhoff::rectifier_diode_drop(config, 2.0); }
+        catch (const Kirchhoff::RectifierDiodeException& e) { return e.reason(); }
+        return std::nullopt;
+    };
+    json noTj; noTj["rectifierDiode"] = json{{"part", parts.diode}};
+    CHECK(reason_of(noTj) == Kirchhoff::RectifierDiodeError::BindingMalformed);
+    json notObj; notObj["rectifierDiode"] = "TAS/data/diodes.ndjson?partNumber=C4D10120A";
+    CHECK(reason_of(notObj) == Kirchhoff::RectifierDiodeError::BindingMalformed);
+    json fet; fet["rectifierDiode"] = rectifier_binding(parts.mosfet);
+    CHECK(reason_of(fet) == Kirchhoff::RectifierDiodeError::NotADiode);
+
+    // A bound part without a forward curve: SAS refuses it with its own reason, and so does the design.
+    json noCurve = parts.diode;
+    noCurve["semiconductor"]["diode"]["manufacturerInfo"]["datasheetInfo"]["curves"].erase("forwardVoltageVsCurrent");
+    di["config"]["rectifierDiode"] = rectifier_binding(noCurve);
+    std::optional<SAS::SasErrorReason> sasReason;
+    try { (void)Kirchhoff::design_psfb(di); }
+    catch (const SAS::SasConversionError& e) { sasReason = e.reason(); }
+    CHECK(sasReason == SAS::SasErrorReason::DiodeCurveMissing);
+}

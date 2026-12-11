@@ -24,7 +24,7 @@ struct BoostDesign {
     nlohmann::json config;
 };
 
-// The rectifier drop design_boost computed the duty with: the diode's Vf (DIDEAL at the operating rectifier
+// The rectifier drop design_boost computed the duty with: the diode's Vf (the bound rectifier diode, ABT #3480, at the operating rectifier
 // current, or the spec's fixed diodeVoltageDrop) with a diode, 0 V with a synchronous rectifier. The analytical
 // solver must be given THIS drop, so its duty and waveforms are those of the designed (and simulated) converter
 // (ABT #2721: it used to get analytical_rectifier_drop = 0 V while the duty compensated Vf).

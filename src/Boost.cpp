@@ -86,7 +86,7 @@ BoostDesign design_boost(const json& tasInputs) {
         d.synchronousRectifier = true;
     }
 
-    d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage / N);  // DIDEAL Vf at the operating rectifier current
+    d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage / N);  // bound rectifier diode Vf at the operating current (ABT #3480)
     const double Vo = d.outputVoltage + d.diodeDrop;
     // With a synchronous rectifier the output path is a near-ideal MOSFET (no Vf), so NO diode-drop
     // compensation: D = 1 - Vin*eff/Vout. With a diode, compensate for its forward drop as MKF does.

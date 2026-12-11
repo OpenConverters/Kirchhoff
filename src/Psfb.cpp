@@ -22,13 +22,10 @@ double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
 constexpr double kCommandedDuty = 0.7;
 constexpr double kRippleRatio   = 0.3;    // output-inductor current ripple (MKF PSFB default)
 
-// Kirchhoff's ideal rectifier diode drop. The CIAS ideal-diode model is .model D(IS=1e-14) (= MKF
-// DIDEAL family), so Vd(I) = Vt*ln(I/IS). The full-bridge rectifier conducts through TWO diodes in
-// series, so the design compensates the turns ratio for 2*Vd at the rated output current — exactly
-// what MKF's Psfb::compute_turns_ratio does (FULL_BRIDGE: n = Vin*Deff/(Vo + 2*Vd)). Without this
-// compensation the ideal-but-non-zero diode drop would pull Vout ~12% low. Vd here uses Kirchhoff's
-// OWN diode IS so the Kirchhoff deck delivers the target Vo; MKF's deck compensates for its own
-// (IS=1e-12 RS=0.005) drop and lands within tolerance.
+// Rectifier diode drop: the full-bridge rectifier conducts through TWO diodes in series, so the design compensates
+// the turns ratio for 2*Vd at the rated output current, n = Vin*Deff/(Vo + 2*Vd) (MKF Psfb::compute_turns_ratio,
+// FULL_BRIDGE). Vd is the drop of the diode BOUND to the rectifier (req::rectifier_drop, ABT #3480): the bound part's
+// fitted SPICE card, or with none bound the ideal seed's DIDEAL card, the same card the deck simulates.
 
 // Per-switch on-fraction. The bridge runs at ~50% duty; a dead time (here via duty < 0.5) keeps the
 // ideal switches from shoot-through at the leg crossover (duty=0.5 exactly = a vin->gnd short for the

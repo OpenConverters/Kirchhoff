@@ -61,7 +61,7 @@ ZetaDesign design_zeta(const json& tasInputs) {
                                     + std::to_string(d.couplingCoefficient));
     // Sync MOSFET has no forward drop → size duty with Vd=0 so the open-loop deck lands on target.
     d.diodeDrop = req::fixed_diode_drop(d.config) ? *req::fixed_diode_drop(d.config)
-                                         : (d.synchronousRectifier ? 0.0 : req::dideal_diode_drop(d.outputPower / d.outputVoltage));
+                                         : (d.synchronousRectifier ? 0.0 : req::rectifier_drop(d.config, d.outputPower / d.outputVoltage));
     d.dutyCycle = duty(d.inputVoltage, d.outputVoltage, d.diodeDrop, d.efficiency);
 
     // L1 sized at the worst corner (max Vin) for its current-ripple target (MKF).

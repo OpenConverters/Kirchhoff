@@ -47,7 +47,7 @@ IsolatedBuckBoostDesign design_isolated_buck_boost(const json& tasInputs) {
     const size_t nOut = dr.at("outputs").size();
 
     // Flyback duty D = V_pri / (Vin·η + V_pri).  N = V_pri/(V_sec + Vd), ideal Vd=0.
-const double Vd = req::rectifier_drop(d.config, Ipri);  // DIDEAL Vf at the primary rectifier current
+const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode Vf at the primary rectifier current (ABT #3480)
     d.dutyCycle  = (Vpri + Vd) / (Vin * d.efficiency + Vpri + Vd);
     double N = Vpri / Vsec;  // measured output is the primary buck rail (no rectifier drop); secondary is internal
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides

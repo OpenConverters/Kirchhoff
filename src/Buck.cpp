@@ -78,7 +78,7 @@ BuckDesign design_buck(const json& tasInputs) {
     }
 
     // Buck duty (MKF): D = (Vout+Vd) / ((Vin+Vd)*eff). Ideal -> Vout/Vin.
-    d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage / N);  // DIDEAL Vf at the operating rectifier current
+    d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage / N);  // bound rectifier diode Vf at the operating current (ABT #3480)
     const double Vo = d.outputVoltage + d.diodeDrop;
     // With a synchronous rectifier the freewheel path is a near-ideal MOSFET (no Vf), so NO diode-drop
     // compensation: D = Vout/(Vin*eff). With a diode, compensate for its forward drop as MKF does.

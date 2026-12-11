@@ -44,7 +44,7 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
     d.inputVoltageMax = vinMax;
 
     const double iout = d.outputPower / d.outputVoltage;
-    d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage);  // DIDEAL Vf at the operating rectifier current
+    d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage);  // bound rectifier diode Vf at the operating current (ABT #3480)
     const double maxDuty = cfg::get(d.config, "maxDutyCycle", kMaxDuty);
     double n = etaConv * vinMin * maxDuty / (d.outputVoltage + d.diodeDrop);
     n = std::round(n * 100.0) / 100.0;

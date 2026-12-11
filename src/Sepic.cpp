@@ -63,7 +63,7 @@ SepicDesign design_sepic(const json& tasInputs) {
     // A synchronous MOSFET rectifier has no forward drop, so the duty (and hence Vout) must be sized with
     // Vd=0 — otherwise the open-loop deck over-delivers by ~Vd/Vout (Buck does the same).
     d.diodeDrop = req::fixed_diode_drop(d.config) ? *req::fixed_diode_drop(d.config)
-                                         : (d.synchronousRectifier ? 0.0 : req::dideal_diode_drop(d.outputPower / d.outputVoltage));
+                                         : (d.synchronousRectifier ? 0.0 : req::rectifier_drop(d.config, d.outputPower / d.outputVoltage));
     // Operating duty (deck/stimulus) at the nominal input.
     d.dutyCycle = duty(d.inputVoltage, d.outputVoltage, d.diodeDrop, d.efficiency);
 

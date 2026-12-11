@@ -232,6 +232,12 @@ struct AssemblyOptions {
 std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
 std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
 
+// The fidelity the assembler lowers the component `ref` with: an explicit fidelity.componentOrigins[ref] entry wins;
+// otherwise a BOUND part (manufacturerInfo, or a magnetic's core/coil) is DATASHEET (MKF_MODEL for a magnetic carrying
+// an MKF subcircuit) and a requirements seed is REQUIREMENTS. Exposed so a design reads a part exactly as its deck
+// lowers it (the rectifier drop, ABT #3480).
+PEAS::Fidelity component_fidelity(const std::string& ref, const nlohmann::json& data, const PEAS::Fidelity& base);
+
 /**
  * @brief Why a controller was left out of the deck and kept for the BOM only (ABT #2705, Alf 2026-12-01 round 4).
  *

@@ -885,6 +885,10 @@ bool has_part_law(const json& data) {
 
 } // namespace
 
+PEAS::Fidelity component_fidelity(const std::string& ref, const json& data, const PEAS::Fidelity& base) {
+    return infer_fidelity(ref, data, base);
+}
+
 static std::string to_lower(std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
 
 json to_json(const DerivedControllerValues& d) {

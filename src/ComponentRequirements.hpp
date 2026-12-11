@@ -34,17 +34,9 @@ using nlohmann::json;
 constexpr double V_DERATE = 0.8;   // operate at <= 80% of the device voltage rating
 constexpr double ESR_RIPPLE_FRACTION = 0.005;  // ESR ripple-voltage budget = 0.5% of Vout
 
-// Forward drop of the DIDEAL rectifier the deck emits, for a converter that must COMPENSATE for it when
-// sizing turns ratios etc. This DELEGATES to SAS::ideal_diode_drop — SAS owns the ideal-diode model (it
-// stamps the leaf's forwardVoltage, which the CIAS emitter turns into the ngspice IS), so the design-time
-// compensation here and the emitted .model share ONE definition and cannot drift. (NB: the IDEAL-fidelity
-// diode; a real sourced diode carries its own datasheet Vf@I — real-rectifier compensation must use that.)
-inline double dideal_diode_drop(double current) { return SAS::ideal_diode_drop(current); }
-
 // The rectifier forward drop a converter design sizes around. A spec that states the drop (config
 // "diodeVoltageDrop", mapped from the MAS topology schemas' diodeVoltageDrop) gets exactly that FIXED drop,
-// independent of current; only a spec that carries none falls back to the DIDEAL model above (the drop the
-// ngspice deck's ideal diode really has at that current). Throws on a malformed or negative value.
+// independent of current: a caller-stated input, not a default. Throws on a malformed or negative value.
 inline std::optional<double> fixed_diode_drop(const json& config) {
     if (!config.is_object() || !config.contains("diodeVoltageDrop")) return std::nullopt;
     const json& v = config.at("diodeVoltageDrop");
@@ -55,10 +47,11 @@ inline std::optional<double> fixed_diode_drop(const json& config) {
         throw std::invalid_argument("config.diodeVoltageDrop must be >= 0 V, got " + std::to_string(vd));
     return vd;
 }
-inline double rectifier_drop(const json& config, double current) {
-    if (const auto vd = fixed_diode_drop(config)) return *vd;
-    return dideal_diode_drop(current);
-}
+// Otherwise the drop of the diode BOUND to the rectifier positions at that current, read through the lowering the
+// deck's diode is built from (ABT #3480, RectifierDiode.hpp): the bound part's fitted SPICE card
+// (config.rectifierDiode), or, with no part bound, the ideal seed's DIDEAL card. Throws typed when it cannot.
+// Defined in RectifierDiode.cpp.
+double rectifier_drop(const json& config, double current);
 // The efficiency a design compensates its conversion ratio for (turns ratio / duty / processed power): the
 // spec's stated designRequirements.efficiency, or 1 (the ideal, historical conversion) when it states none.
 inline double conversion_efficiency(const json& designRequirements) {
