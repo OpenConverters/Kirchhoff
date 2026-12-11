@@ -17,6 +17,7 @@ import './style.css'
 import './app.css'
 import { initTelemetry, trackEvent } from './telemetry.js'
 import { createKirchhoff } from './kh.js'
+import { recordEngineError } from './stores/engineDiagnostics.js'
 
 // Interaction telemetry (production-only; no-ops on localhost / the dev server).
 // Umami website-id for kirchhoff.openconverters.com, registered in the shared OM
@@ -40,6 +41,8 @@ const kh = createKirchhoff({
   kelvinUrl: '/kelvin',
   openMagneticsOrigin: resolveOmOrigin(),
   telemetry: true,
+  // Every failed engine call, with its code, into the engine log panel (EngineLogPanel, always shown).
+  onEngineError: recordEngineError,
   // The engine worker, emitted by Vite as its own file next to the bundle.
   createWorker: () => new Worker(new URL('./worker.js', import.meta.url), { type: 'module' }),
 })

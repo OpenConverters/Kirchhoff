@@ -163,6 +163,14 @@ async function onSolve() {
       <span class="fld-label">Cyc shown</span>
       <input class="fld-in" type="number" min="1" max="50" v-model.number="form.showPeriods" />
     </label>
+    <!-- A setting of the ngspice runs, not of the design: never written into the TAS. Empty states none, and the
+         engine then refuses every datasheet semiconductor model (JunctionTemperatureNotStated). -->
+    <label class="fld fld-wide">
+      <span class="fld-label">Semiconductor junction temp. (simulated at) <span class="u">°C</span></span>
+      <input class="fld-in" type="number" step="5" v-model.lazy.number="form.junctionTemperature" placeholder="not stated"
+             data-testid="junction-temperature"
+             title="The junction temperature the datasheet semiconductor models (bound Kelvin parts, datasheet models) are simulated at, in °C. Empty: not stated, and the engine refuses those models." />
+    </label>
   </div>
 
   <details class="adv">

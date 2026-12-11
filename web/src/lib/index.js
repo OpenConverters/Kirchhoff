@@ -10,7 +10,7 @@
 //     <KhConverterForm @solved="(r) => (design = r)" />
 //     <KhSchematic v-if="design" topology="flyback" :result="design"
 //                  :selectable="(c) => c.kind === 'Capacitor'" :selected-ref="picked" @select="(r) => (picked = r)" />
-//     <KhWaveforms v-if="picked" :component-ref="picked" :tas="design.tas" />
+//     <KhWaveforms v-if="picked" :component-ref="picked" :tas="design.tas" :junction-temperature="100" />
 //   </div>
 //
 // Importing this module has no side effects: no worker, no fetch, no telemetry, no window globals.

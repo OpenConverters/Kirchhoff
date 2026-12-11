@@ -516,6 +516,7 @@
 }
 
 :where(.kh-root) .fld { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+:where(.kh-root) .fld.fld-wide { grid-column: 1 / -1; }   /* a field whose label needs the full row */
 :where(.kh-root) .fld-label {
   font-family: var(--kh-mono);
   font-size: 0.66rem;

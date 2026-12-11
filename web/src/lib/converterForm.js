@@ -62,6 +62,8 @@ export function useConverterForm({ engine = null, topology = 'flyback', onReset 
       inputType: p.inputType,
       vinMin: p.vinMin, vinNom: p.vinNom, vinMax: p.vinMax,
       fs: p.fs, efficiency: p.efficiency, ambient: p.ambient,
+      // the simulation's junction temperature (topologies.js): a setting of the runs, never part of the spec
+      junctionTemperature: p.junctionTemperature,
       isolation: p.isolation, lineFrequency: p.lineFrequency,
       minOutputs: p.minOutputs, maxOutputs: p.maxOutputs,
       outputs: p.outputs.map((o) => ({ ...o })),

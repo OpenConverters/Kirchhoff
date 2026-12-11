@@ -15,6 +15,11 @@
 //   telemetry            false (default) sends nothing; true forwards product events to the
 //                        OpenConverters telemetry sink (telemetry.js — which itself stays inert until the
 //                        host calls initTelemetry); a function (eventType, props) receives them instead.
+//   onEngineError        (record) => void, called once per engine call that fails, BEFORE the call rejects:
+//                        { fn, code, codeNumber, reason, message, data }. code / codeNumber / reason (data.reason)
+//                        are the engine's coded refusal (src/ApiError.hpp), null when the failure carried no
+//                        code (the worker threw: an embind argument error, a WASM trap). The app feeds its
+//                        engine log panel from this. Default: none.
 //   createWorker         () => Worker running src/worker.js. Required here: how the worker file is
 //                        shipped is the bundle's business — the Kirchhoff app emits it as its own file
 //                        (main.js), the package inlines it (lib/index.js supplies this default).
@@ -43,6 +48,7 @@ export function createKirchhoff({
   kelvinUrl = null,
   telemetry = false,
   openMagneticsOrigin = 'https://openmagnetics.com',
+  onEngineError = null,
   createWorker = null,
 } = {}) {
   if (typeof wasmUrl !== 'string' && !(wasmUrl instanceof URL))
@@ -51,6 +57,8 @@ export function createKirchhoff({
     throw new Error('createKirchhoff: kelvinUrl must be a URL string, or null to disable Kelvin')
   if (typeof createWorker !== 'function')
     throw new Error('createKirchhoff: createWorker (() => new Worker(…worker.js…)) is required')
+  if (onEngineError !== null && typeof onEngineError !== 'function')
+    throw new Error('createKirchhoff: onEngineError must be a function or null')
   // Absolute before it crosses into the worker, whose own base URL (a file under assets/, or a blob:)
   // is not the page's: a relative wasmUrl means relative to the page.
   const WASM_URL = typeof document !== 'undefined' ? new URL(String(wasmUrl), document.baseURI).href : String(wasmUrl)
@@ -110,8 +118,37 @@ export function createKirchhoff({
     return out
   }
 
+  // Hands one failed engine call to the host's onEngineError. A listener that throws must not replace the
+  // engine's own error (the caller still gets that one), so its failure is logged, not rethrown.
+  function reportEngineError(fn, e) {
+    if (!onEngineError) return
+    try {
+      onEngineError({ fn, code: e.code ?? null, codeNumber: e.codeNumber ?? null, reason: e.data?.reason ?? null,
+                      message: e.message, data: e.data ?? null })
+    } catch (listenerError) {
+      console.error('[kirchhoff] onEngineError listener failed:', listenerError)
+    }
+  }
+
   async function call(fn, ...args) {
-    return unwrap(await rpc(fn, ...args))
+    try {
+      return unwrap(await rpc(fn, ...args))
+    } catch (e) {
+      reportEngineError(fn, e)
+      throw e
+    }
+  }
+
+  // The analysis junction temperature [degC] the DATASHEET semiconductor models are lowered at — the trailing
+  // argument of the engine's component_waveforms / extract_operating_point / generate_ngspice_circuit /
+  // simulate_ngspice forms (src/libKirchhoff.cpp). The CALLER states it; there is no default: a finite number
+  // states it, null states none (the engine then refuses every DATASHEET semiconductor with
+  // SEMICONDUCTOR_CONVERSION_REFUSAL / JunctionTemperatureNotStated). Anything else — undefined included, i.e. a
+  // caller that forgot it — is a caller bug and throws here.
+  function junctionTemperatureArg(t) {
+    if (t === null) return null
+    if (typeof t === 'number' && Number.isFinite(t)) return t
+    throw new Error(`junctionTemperature must be a finite number (degC) or null (not stated), got ${t === undefined ? 'undefined' : JSON.stringify(t)}`)
   }
 
   const callJson = async (fn, ...args) => JSON.parse(await call(fn, ...args))
@@ -133,9 +170,10 @@ export function createKirchhoff({
   // `window` = { at: 'auto' | 'end' | 'inductorPeak' | 'linePhase', magnetic?, linePhaseDegrees? } (see the
   // engine's ComponentWaveforms.hpp; 'auto' = last period for DC input, inductor-current peak of the line
   // cycle for PFC / Vienna). Returns { engine, referencePeriod, window, components:[...] } or
-  // { success:false } if no libngspice.
-  function componentWaveforms(tas, fidelity = { origin: 'REQUIREMENTS' }, window = { at: 'auto' }) {
-    return callJson('component_waveforms', JSON.stringify(tas), JSON.stringify(fidelity), JSON.stringify(window ?? {}))
+  // { success:false } if no libngspice. junctionTemperature: see junctionTemperatureArg (required; null = not stated).
+  function componentWaveforms(tas, fidelity, window, junctionTemperature) {
+    return callJson('component_waveforms', JSON.stringify(tas), JSON.stringify(fidelity), JSON.stringify(window ?? {}),
+                    junctionTemperatureArg(junctionTemperature))
   }
 
   // Add requirements-derived datasheet models (real Rds(on)/Vf) to every semiconductor so a
@@ -146,8 +184,10 @@ export function createKirchhoff({
 
   // fidelity is the NGSPICE deck directive — base origin + optional per-component origin overrides
   // ({ origin, components: { T1: 'MKF_MODEL', ... } }), same shape generateNetlist/simulateNgspice take.
-  function extractOperatingPoint(tas, engine = 'analytical', magneticName = '', fidelity = { origin: 'REQUIREMENTS' }) {
-    return callJson('extract_operating_point', JSON.stringify(tas), engine, magneticName, JSON.stringify(fidelity))
+  // junctionTemperature: see junctionTemperatureArg (required; null = not stated).
+  function extractOperatingPoint(tas, engine, magneticName, fidelity, junctionTemperature) {
+    return callJson('extract_operating_point', JSON.stringify(tas), engine, magneticName, JSON.stringify(fidelity),
+                    junctionTemperatureArg(junctionTemperature))
   }
 
   // ref names which magnetic to design (BOM ref == component name). '' → the main magnetic. Multi-magnetic
@@ -262,13 +302,18 @@ export function createKirchhoff({
     return callJson('bind_part', JSON.stringify(tas), ref, JSON.stringify({ magnetic }))
   }
 
-  function generateNetlist(tas, flavor = 'ngspice', fidelity = { origin: 'REQUIREMENTS' }) {
-    const fn = flavor === 'ltspice' ? 'generate_ltspice_circuit' : 'generate_ngspice_circuit'
-    return call(fn, JSON.stringify(tas), JSON.stringify(fidelity))
+  // junctionTemperature: see junctionTemperatureArg (required; null = not stated). The engine's LTspice export
+  // has no junction-temperature form, so for flavor 'ltspice' it is checked but not passed.
+  function generateNetlist(tas, flavor, fidelity, junctionTemperature) {
+    const tj = junctionTemperatureArg(junctionTemperature)
+    if (flavor === 'ltspice') return call('generate_ltspice_circuit', JSON.stringify(tas), JSON.stringify(fidelity))
+    if (flavor !== 'ngspice') throw new Error(`generateNetlist: flavor must be 'ngspice' or 'ltspice', got ${JSON.stringify(flavor)}`)
+    return call('generate_ngspice_circuit', JSON.stringify(tas), JSON.stringify(fidelity), tj)
   }
 
-  function simulateNgspice(tas, fidelity = { origin: 'REQUIREMENTS' }) {
-    return callJson('simulate_ngspice', JSON.stringify(tas), JSON.stringify(fidelity))
+  // junctionTemperature: see junctionTemperatureArg (required; null = not stated).
+  function simulateNgspice(tas, fidelity, junctionTemperature) {
+    return callJson('simulate_ngspice', JSON.stringify(tas), JSON.stringify(fidelity), junctionTemperatureArg(junctionTemperature))
   }
 
   // A raw ngspice .ac deck through the engine's in-process libngspice (run_ngspice_ac). Resolves to

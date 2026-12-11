@@ -4,6 +4,14 @@
 //
 // Preset fields drive the spec form; buildSpec() assembles the TAS
 // design-requirements JSON the engine expects.
+//
+// junctionTemperature is a SIMULATION setting, not a design requirement: the junction temperature [degC] the
+// DATASHEET semiconductor models are simulated at (kh.js passes it to every ngspice call). It is never written
+// into the TAS — the TAS operating point (inputs.json operatingPoint) has no field for it — and buildSpec ignores
+// it. Every built-in design states 100 degC: 75 K above the presets' 25 degC ambient, the hot-but-derated
+// operating junction a power stage is designed to run at (a 25-50 K margin below the 125-175 degC Tj(max) the
+// catalogue MOSFETs, diodes and IGBTs are rated to). Until the engine computes Tj from the losses (ABT #3549)
+// it is the user's to state; an emptied field states none and the engine refuses the datasheet models.
 
 // The converter families, named and ordered EXACTLY as the OpenMagnetics wizard picker groups them
 // (the /wizards dropdown): Filters/PFC → Non-Isolated → Forward/Flyback → Bridge/Push-Pull → Resonant
@@ -33,7 +41,7 @@ const T = (id, name, family, desc, preset = {}) => ({
   id, name, family, desc,
   preset: {
     vinMin: null, vinNom: 48, vinMax: null,
-    fs: 100e3, efficiency: 0.9, ambient: 25,
+    fs: 100e3, efficiency: 0.9, ambient: 25, junctionTemperature: 100,
     isolation: null, lineFrequency: null, inputType: 'dc',
     outputs: [{ name: 'out', voltage: 12, power: 60 }],
     minOutputs: 1, maxOutputs: 4,

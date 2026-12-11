@@ -9,6 +9,10 @@
 //                 Omitted → the component runs it itself from `tas` (+ `fidelity`) on the engine.
 //   tas           the design to simulate when `waves` is not given
 //   fidelity      the NGSPICE fidelity directive for that run (default { origin: 'REQUIREMENTS' })
+//   junctionTemperature  the junction temperature [degC] that run simulates the DATASHEET semiconductor models at.
+//                 Needed with `tas`, and stated by the host: a number, or null for none (the engine then refuses
+//                 every DATASHEET semiconductor, JunctionTemperatureNotStated). No default: leaving it out with
+//                 `tas` is reported as an error.
 //   engine        a createKirchhoff() instance (default: the injected one; only needed with `tas`)
 //   periods       switching periods to draw (default 1)
 //   fill          fill the parent's height (the bench's pane layout)
@@ -27,6 +31,7 @@ const props = defineProps({
   waves: { type: Object, default: null },
   tas: { type: Object, default: null },
   fidelity: { type: Object, default: () => ({ origin: 'REQUIREMENTS' }) },
+  junctionTemperature: { type: Number, default: undefined },
   engine: { type: Object, default: null },
   periods: { type: Number, default: 1 },
   fill: { type: Boolean, default: false },
@@ -39,7 +44,7 @@ const ownWaves = ref(null)
 const busy = ref(false)
 const failure = ref(null)
 let gen = 0
-watch(() => [props.waves, props.tas, props.fidelity], async () => {
+watch(() => [props.waves, props.tas, props.fidelity, props.junctionTemperature], async () => {
   if (props.waves || !props.tas) return
   const g = ++gen
   busy.value = true
@@ -47,7 +52,7 @@ watch(() => [props.waves, props.tas, props.fidelity], async () => {
   try {
     const engine = props.engine ?? injected
     if (!engine) throw new Error('no Kirchhoff engine: app.use(createKirchhoff({ wasmUrl })) or pass an `engine` prop')
-    const cw = await engine.componentWaveforms(props.tas, props.fidelity)
+    const cw = await engine.componentWaveforms(props.tas, props.fidelity, { at: 'auto' }, props.junctionTemperature)
     if (g !== gen) return
     if (cw?.success === false) throw new Error('this engine build has no ngspice — component waveforms need it')
     ownWaves.value = cw

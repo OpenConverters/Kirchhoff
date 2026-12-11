@@ -11,6 +11,7 @@ import { useConverterForm } from './lib/converterForm.js'
 import KhConverterForm from './lib/KhConverterForm.vue'
 import PartDrawer from './components/PartDrawer.vue'
 import OutputPane from './components/OutputPane.vue'
+import EngineLogPanel from './components/EngineLogPanel.vue'
 
 // The engine instance main.js installed (createKirchhoff — WASM path, Kelvin shards, telemetry).
 const kh = useKirchhoff()
@@ -79,6 +80,14 @@ const simFidelity = computed(() => {
     ? { origin: 'REQUIREMENTS', components }
     : { origin: 'REQUIREMENTS' }
 })
+
+// The junction temperature [degC] every ngspice run simulates the DATASHEET semiconductor models at — the spec
+// form's simulation setting (preset per design in topologies.js), passed to the engine as a run argument and
+// never written into the TAS. An emptied field states none: null, and the engine refuses those models
+// (JunctionTemperatureNotStated) — there is no default here. kh.js rejects anything that is not a number or null.
+const simJunctionTemperature = computed(() =>
+  form.junctionTemperature === '' || form.junctionTemperature === null || form.junctionTemperature === undefined
+    ? null : form.junctionTemperature)
 
 // The user picked a model for one magnetic (PartDrawer) — re-run every ngspice-derived view so the
 // verdict table / waveforms / netlist reflect it, exactly like binding a part does.
@@ -154,7 +163,7 @@ async function fetchMagneticOps() {
   ngspiceBusy.value = true
   try {
     for (const m of waveMagnetics.value) {
-      const op = await extractOperatingPoint(simTas.value, 'ngspice', m.name, simFidelity.value)
+      const op = await extractOperatingPoint(simTas.value, 'ngspice', m.name, simFidelity.value, simJunctionTemperature.value)
       if (gen !== magGen) return             // superseded by a newer solve / model change — discard
       ngspiceOps.value = { ...ngspiceOps.value, [m.name]: op }
     }
@@ -185,7 +194,7 @@ async function fetchComponentWaves() {
   const gen = ++cwGen
   componentBusy.value = true
   try {
-    const cw = await componentWaveforms(simTas.value, simFidelity.value, componentWindow.value)
+    const cw = await componentWaveforms(simTas.value, simFidelity.value, componentWindow.value, simJunctionTemperature.value)
     if (gen !== cwGen) return                // superseded by a newer solve — discard
     // Keep the waveform list consistent with the BOM: drop anything not in the BOM (FET body diodes,
     // which are intrinsic to their MOSFET, are excluded from the BOM) so waveforms ⊆ BOM ⊆ schematic.
@@ -220,6 +229,17 @@ watch(() => form.models, async (m) => {
   componentWaves.value = null
   if (form.engine === 'ngspice') fetchMagneticOps()
   fetchComponentWaves()
+})
+
+// A new simulation junction temperature after a solve: every ngspice-derived view was simulated at the old one, so
+// re-run them (like a model change). Compared as the value kh.js receives, so retyping the same number is a no-op.
+watch(simJunctionTemperature, () => {
+  if (!result.value) return
+  ngspiceOps.value = {}
+  componentWaves.value = null
+  if (form.engine === 'ngspice') fetchMagneticOps()
+  fetchComponentWaves()
+  if (paneA.value === 'netlist' || paneB.value === 'netlist') makeDeck()
 })
 
 // Magnetics rows get the FULL analytical operating point (waveforms incl. resonant/custom labels)
@@ -496,7 +516,8 @@ async function simulateMagnetic() {
   ngspiceBusy.value = true
   runError.value = null
   try {
-    const op = await extractOperatingPoint(simTas.value, 'ngspice', waveMag.value.name, simFidelity.value)
+    const op = await extractOperatingPoint(simTas.value, 'ngspice', waveMag.value.name, simFidelity.value,
+                                           simJunctionTemperature.value)
     ngspiceOps.value = { ...ngspiceOps.value, [waveMag.value.name]: op }
   } catch (e) {
     runError.value = e.message
@@ -537,7 +558,8 @@ async function makeDeck() {
       if (simStep.value) an.maximumTimeStep = simStep.value
     }
     deck.value = await generateNetlist(tas, deckFlavor.value,
-                                       { origin: deckFidelity.value, ...(simFidelity.value.components ? { components: simFidelity.value.components } : {}) })
+                                       { origin: deckFidelity.value, ...(simFidelity.value.components ? { components: simFidelity.value.components } : {}) },
+                                       simJunctionTemperature.value)
   } catch (e) {
     deck.value = `* generation failed:\n* ${e.message}`
   } finally {
@@ -744,5 +766,8 @@ provide('kh', {
       @bound-magnetic="onBoundMagnetic"
       @magnetic-model="onMagneticModel"
     />
+
+    <!-- failed engine calls with their codes: always on, above the drawer -->
+    <EngineLogPanel />
   </div>
 </template>
