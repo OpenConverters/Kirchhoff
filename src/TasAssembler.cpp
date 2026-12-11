@@ -731,6 +731,7 @@ public:
             const std::string g = "G:" + ic.at("name").get<std::string>();
             if (ic.at("kind").get<std::string>() == "externalPort" && contains_ci(ic.at("name").get<std::string>(), "gnd"))
                 unite(g, "0");
+            if (ic.at("kind").get<std::string>() == "externalPort") externalPorts_.push_back(ic.at("name").get<std::string>());
             if (ic.at("kind").get<std::string>() == "externalPort" && ic.value("direction", "") == "output")
                 outputPorts_.push_back(ic.at("name").get<std::string>());
             for (const auto& ep : ic.at("endpoints"))
@@ -769,10 +770,10 @@ public:
         for (const auto& n : outputPorts_) if (find("G:" + n) == net) out.push_back(n);
         return out;
     }
-    // Is this deck net any externalPort's?
+    // Is this deck net any externalPort's? An inter-stage "wire" group is not: it only continues a net from one
+    // stage into another (ABT #3049: PMP15006's feedback net N_C5_2 is a stage port wired to the control stage).
     bool is_external(const std::string& net) const {
-        for (const auto& [k, root] : parent_)
-            if (k.rfind("G:", 0) == 0 && find(k) == net) return true;
+        for (const auto& n : externalPorts_) if (find("G:" + n) == net) return true;
         return false;
     }
     // Is this deck net a power-stage input port?
@@ -819,6 +820,7 @@ private:
     std::map<std::string, std::vector<Terminal>> onNet_;
     std::vector<std::string> powerInputs_;
     std::vector<std::string> outputPorts_;
+    std::vector<std::string> externalPorts_;
 };
 
 // Does this pin of a semiconductor carry the switch current (drain / source, collector / emitter)? A package pin
@@ -1157,8 +1159,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // output (designRequirements.outputs[0].voltage, resolved), or, when the design states several outputs (a Fly-Buck's
     // primary and isolated rails, ABT #3049), the one the controller regulates: the output terminal its feedback pin
     // reaches through resistors (its divider). The walk stops at node 0, at every externalPort net and at the
-    // controller's other pins. No output: RegulatedOutputNotFound; several: RegulatedOutputAmbiguous. No outputs
-    // stated at all: MissingField. The output is joined to designRequirements.outputs[] by name.
+    // controller's other pins; an inter-stage wire only continues the net into the next stage. An output terminal on the
+    // controller's own ground net is its reference, not a regulated output, and is not counted. No output:
+    // RegulatedOutputNotFound; several: RegulatedOutputAmbiguous. No outputs stated at all: MissingField. The output is joined to designRequirements.outputs[] by name.
     auto deck_output_voltage = [&](const std::string& sname, const std::string& cname, const json& data) -> double {
         const json& dr = tasDoc.at("inputs").at("designRequirements");
         if (!dr.contains("outputs") || !dr.at("outputs").is_array() || dr.at("outputs").empty())
@@ -1183,11 +1186,19 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                  "' wires no feedback pin to tell which one it regulates");
         }
         const std::map<std::string, std::string> ownPins = deckNets.pins_of(sname, cname);
+        // The controller's own ground (pins[] functions ground / agnd / pgnd): a divider returning to it is the IC's
+        // reference, not an output it regulates, even when that net is an output terminal (PMP10733, an inverting
+        // Fly-Buck whose IC ground is the -15 V rail: the COT law is not modelled for it, RegulatedOutputNotFound).
+        std::set<std::string> groundNets;
+        for (const char* fn : {"ground", "agnd", "pgnd"})
+            for (const auto& p : controller_pins_of(data, fn))
+                if (const auto it = ownPins.find(p); it != ownPins.end()) groundNets.insert(it->second);
         std::set<std::string> seen{fbNet}, reached;
         std::vector<std::string> todo{fbNet};
         while (!todo.empty()) {
             const std::string net = todo.back();
             todo.pop_back();
+            if (net != fbNet && groundNets.count(net)) continue;
             for (const auto& o : deckNets.outputs_on(net)) reached.insert(o);
             if (net == "0" || deckNets.is_external(net)) continue;
             bool otherPin = false;

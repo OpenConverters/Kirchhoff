@@ -599,6 +599,58 @@ TEST_CASE("Several outputs: the timing law is solved at the output the feedback 
     }
 }
 
+// ABT #3049 (census 2026-12-11b: PMP15006 refused RegulatedOutputNotFound): the feedback net is also a stage port, joined
+// to a control stage by an inter-stage "wire" (not an externalPort), and the divider's bottom resistor sits in that
+// control stage. The walk continues through the wire and still crosses the top resistor to the output terminal. Deck:
+// two_output_cot_deck with Rbot moved into a physical control stage "ctl" (ports FB, GND), the pwr brick's fb net
+// exposing port FB, and the wire FBW joining pwr/FB and ctl/FB.
+TEST_CASE("Several outputs: the feedback net continues through an inter-stage wire", "[abt3541][abt3049][cot]") {
+    json t = two_output_cot_deck();
+    json& comps = cot_comps(t);
+    for (auto it = comps.begin(); it != comps.end(); ++it)
+        if ((*it)["name"] == "Rbot") { comps.erase(it); break; }
+    for (auto& c : cot_conns(t)) {
+        if (c["name"] == "fb") c["endpoints"] = json::array({{{"component", "U1"}, {"pin", "FB"}},
+                                                             {{"component", "Rtop"}, {"pin", "2"}}, {{"port", "FB"}}});
+        if (c["name"] == "gnd") {
+            json eps = json::array();
+            for (const auto& ep : c["endpoints"]) if (ep.value("component", "") != "Rbot") eps.push_back(ep);
+            c["endpoints"] = eps;
+        }
+    }
+    t["topology"]["stages"][0]["circuit"]["ports"].push_back(json{{"name", "FB"}});
+    json ctl{{"name", "ctl"}, {"role", "control"}, {"controlImplementation", "physical"},
+             {"ports", json::array({json{{"port", "FB"}, {"type", "control"}}, json{{"port", "GND"}, {"type", "control"}}})},
+             {"circuit", {{"name", "ctl-brick"}, {"ports", json::array({json{{"name", "FB"}}, json{{"name", "GND"}}})},
+                          {"components", json::array({jcomp("Rbot", resistor_seed(10e3))})},
+                          {"connections", json::array({jnet("fb", {{"Rbot", "1"}}, "FB"), jnet("gnd", {{"Rbot", "2"}}, "GND")})}}}};
+    t["topology"]["stages"].push_back(ctl);
+    json& isc = t["topology"]["interStageConnections"];
+    for (auto& ic : isc)
+        if (ic["name"] == "GND") ic["endpoints"].push_back({{"stage", "ctl"}, {"port", "GND"}});
+    isc.push_back(json{{"name", "FBW"}, {"kind", "wire"},
+                       {"endpoints", json::array({json{{"stage", "pwr"}, {"port", "FB"}}, json{{"stage", "ctl"}, {"port", "FB"}}})}});
+    {
+        const auto rep = assemble(t);
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        REQUIRE(rep.derivedControllerValues.front().switchingFrequency);
+        CHECK(*rep.derivedControllerValues.front().switchingFrequency == Approx(5.0 / (1e-10 * 166.7e3)));   // Vout, not Vaux
+    }
+    // PMP10733's shape: the IC's ground pin (RTN, function ground) sits on the output terminal the divider's top reaches.
+    // That terminal is the IC's reference (an inverting Fly-Buck), not an output it regulates: RegulatedOutputNotFound.
+    for (auto& c : cot_conns(t)) {
+        if (c["name"] == "gnd") {
+            json eps = json::array();
+            for (const auto& ep : c["endpoints"]) if (ep.value("component", "") != "U1") eps.push_back(ep);
+            c["endpoints"] = eps;
+        }
+        if (c["name"] == "vout") c["endpoints"].push_back({{"component", "U1"}, {"pin", "RTN"}});
+    }
+    const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::RegulatedOutputNotFound);
+    CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB"});
+}
+
 // ABT #3049 (PMP20330 declares V5 then V3V3; its output terminals sort V3V3 first): with several outputs, each output
 // terminal's load is sized from the outputs[] entry and operating-point load OF ITS NAME, and Rload<i> is outputs[i]
 // (orp reads Rload<i> as outputs[i]). Deck: two_output_cot_deck with the outputs declared Vout, Vaux (name order: Vaux,
