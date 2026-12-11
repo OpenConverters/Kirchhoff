@@ -275,7 +275,8 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         .value("FATAL_ERROR", Kirchhoff::NgspiceRunStatus::FATAL_ERROR)
         .value("EXITED_WITH_ERROR", Kirchhoff::NgspiceRunStatus::EXITED_WITH_ERROR)
         .value("TIMED_OUT", Kirchhoff::NgspiceRunStatus::TIMED_OUT)
-        .value("NO_DATA", Kirchhoff::NgspiceRunStatus::NO_DATA);
+        .value("NO_DATA", Kirchhoff::NgspiceRunStatus::NO_DATA)
+        .value("STATE_RESET_FAILED", Kirchhoff::NgspiceRunStatus::STATE_RESET_FAILED);
 
     // A run that stops short raises NgspiceRunError (a RuntimeError) carrying .status and .console.
     static py::object ngspiceRunError =

@@ -83,6 +83,7 @@ const char* to_string(NgspiceRunStatus status) {
         case NgspiceRunStatus::EXITED_WITH_ERROR: return "EXITED_WITH_ERROR";
         case NgspiceRunStatus::TIMED_OUT: return "TIMED_OUT";
         case NgspiceRunStatus::NO_DATA: return "NO_DATA";
+        case NgspiceRunStatus::STATE_RESET_FAILED: return "STATE_RESET_FAILED";
     }
     throw std::logic_error("to_string(NgspiceRunStatus): unknown status " + std::to_string(static_cast<int>(status)));
 }
@@ -326,16 +327,38 @@ std::string set_command(const std::string& name, const std::string& value) {
 // later ngSpice_Init does not clear what earlier decks set, so it must not re-take the snapshot).
 std::optional<VariableSet> g_baselineVariables;
 
+// Put the interpreter's variables back to the baseline, then read them again and require that they ARE the
+// baseline (ABT #3532): a `set`/`unset` that ngspice silently refused would otherwise let one deck's
+// settings reach the next. The check costs one more `set` only on a run that had something to put back.
+// Throws NgspiceRunError(STATE_RESET_FAILED) naming the variables that differ; nothing is simulated.
 void restore_baseline_variables() {
     const VariableSet now = current_variables();
+    bool changed = false;
     for (const auto& [name, value] : now)
-        if (!g_baselineVariables->count(name))
+        if (!g_baselineVariables->count(name)) {
             ngSpice_Command(const_cast<char*>(("unset " + name).c_str()));
+            changed = true;
+        }
     for (const auto& [name, value] : *g_baselineVariables) {
         auto it = now.find(name);
-        if (it == now.end() || it->second != value)
+        if (it == now.end() || it->second != value) {
             ngSpice_Command(const_cast<char*>(set_command(name, value).c_str()));
+            changed = true;
+        }
     }
+    if (!changed) return;
+    const VariableSet after = current_variables();
+    std::string differing;
+    for (const auto& [name, value] : after) {
+        auto it = g_baselineVariables->find(name);
+        if (it == g_baselineVariables->end() || it->second != value) differing += (differing.empty() ? "" : ", ") + name;
+    }
+    for (const auto& [name, value] : *g_baselineVariables)
+        if (!after.count(name)) differing += (differing.empty() ? "" : ", ") + name;
+    if (!differing.empty())
+        throw NgspiceRunError(NgspiceRunStatus::STATE_RESET_FAILED,
+                              "libngspice: could not restore the interpreter variables to their start-up state: " + differing,
+                              std::string());
 }
 
 // Make `cap` the run in progress, initialising libngspice first if it is not (yet, or any more), and put the
@@ -374,7 +397,12 @@ void begin_run(const std::shared_ptr<Capture>& cap) {
         ngSpice_Command(const_cast<char*>("set no_mem_check"));
         if (!g_baselineVariables) g_baselineVariables = current_variables();
     }
-    restore_baseline_variables();
+    try {
+        restore_baseline_variables();
+    } catch (...) {
+        g_runCapture = nullptr;     // no run is in progress: the deck was never loaded
+        throw;
+    }
 }
 
 // Release everything a run left inside libngspice. `remcirc` frees the circuit but NOT the plot the run

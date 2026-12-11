@@ -11,6 +11,9 @@
 #include "Kirchhoff.hpp"
 #include "NgspiceRunner.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <regex>
@@ -270,6 +273,77 @@ TEST_CASE("an option-setting deck does not change the next in-process run", "[ng
         CHECK(shunted == Catch::Approx(2.076).margin(0.005));
         CHECK(again == first);
     }
+}
+
+// ABT #3532: the frontend state a deck leaves behind (cshunt_value and every other option-carrying variable)
+// must not reach the next deck. Deck B is an RC step whose waveform every option below moves clearly (cshunt adds
+// a capacitor to every node, rshunt a resistor, a hot .temp changes R). B is run first (fresh state), then
+// deck A (which sets the options), then B again: B's whole waveform must be identical sample by sample, and A must
+// have acted on its own run (so the comparison is not vacuous).
+TEST_CASE("a deck's options never reach the next deck in the same process", "[ngspice][options][state-reset]") {
+    if (!Kirchhoff::ngspice_in_process_available()) SKIP("built without libngspice");
+
+    const std::string body =
+        "V1 in 0 PULSE(0 1 0 1n 1n 1 2)\n"
+        "R1 in out 1k tc1=0.01\n"
+        "C1 out 0 1n\n";
+    const std::string tran = ".tran 10n 5u\n.end\n";
+    const std::string deckB = body + tran;
+
+    auto run = [](const std::string& deck) {
+        auto r = Kirchhoff::run_ngspice_in_process(deck);
+        REQUIRE(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+        REQUIRE(r.vectors.count("out") == 1);
+        REQUIRE(r.time.size() > 100);
+        return r;
+    };
+    auto same_waveform = [](const Kirchhoff::NgspiceRunResult& x, const Kirchhoff::NgspiceRunResult& y) {
+        REQUIRE(x.time.size() == y.time.size());
+        double worst = 0.0;
+        for (size_t i = 0; i < x.time.size(); ++i) {
+            worst = std::max(worst, std::abs(x.time[i] - y.time[i]));
+            worst = std::max(worst, std::abs(x.vectors.at("out")[i] - y.vectors.at("out")[i]));
+        }
+        return worst;
+    };
+    auto settled_mean = [](const Kirchhoff::NgspiceRunResult& r) { return *r.average("out", 3e-6, 5e-6); };
+
+    auto check = [&](const std::string& options, const std::string& extraCards) {
+        const auto before = run(deckB);
+        const auto a = run(body + extraCards + options + "\n" + tran);
+        const auto after = run(deckB);
+        // A acted on its own deck: its out node is far from B's.
+        CHECK(std::abs(settled_mean(a) - settled_mean(before)) > 0.01);
+        // B after A is B alone, bit for bit.
+        CHECK(same_waveform(before, after) == 0.0);
+        // and B alone is the analytic RC step: tau = R C = 1 us.
+        CHECK(settled_mean(before) == Catch::Approx(0.9785).margin(0.005));
+    };
+
+    SECTION("cshunt and reltol (the ticket's case)") { check(".options cshunt=1e-9 reltol=0.2", ""); }
+    SECTION("rshunt, gmin, abstol, method") { check(".options rshunt=2k gmin=1e-6 abstol=1e-6 method=gear", ""); }
+    SECTION(".temp") { check(".temp 127", ""); }
+    SECTION("cshunt then a deck with the option removed, three times in a row") {
+        const auto before = run(deckB);
+        for (int i = 0; i < 3; ++i) {
+            run(body + ".options cshunt=1e-9\n" + tran);
+            CHECK(same_waveform(before, run(deckB)) == 0.0);
+        }
+    }
+}
+
+// Hidden (run by name): the per-call cost of a run of a trivial deck, in-process over many calls. Compare a build
+// with and without the per-run variable reset (ABT #3532) to get the reset's cost.
+TEST_CASE("per-call cost of an in-process run", "[.state-reset-timing]") {
+    if (!Kirchhoff::ngspice_in_process_available()) SKIP("built without libngspice");
+    const std::string deck = "V1 in 0 DC 1\nR1 in out 1k\nC1 out 0 1n\n.tran 100n 1u\n.end\n";
+    for (int i = 0; i < 50; ++i) Kirchhoff::run_ngspice_in_process(deck);   // warm up
+    const int n = 2000;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; ++i) Kirchhoff::run_ngspice_in_process(deck);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / n;
+    std::printf("TIMING per run_ngspice_in_process call: %.4f ms (%d calls)\n", ms, n);
+    SUCCEED();
 }
 
 #if defined(__GLIBC__)

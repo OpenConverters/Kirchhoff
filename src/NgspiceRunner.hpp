@@ -54,6 +54,8 @@ enum class NgspiceRunStatus : int {
     EXITED_WITH_ERROR = 5,   // ngspice left its command loop with a non-zero status
     TIMED_OUT = 6,           // the run did not finish within the caller's time limit and was halted
     NO_DATA = 7,             // the run reported no error but produced no samples (in-process runs only)
+    STATE_RESET_FAILED = 8,  // the interpreter's variables could not be put back to their start-up state before the
+                             // run (ABT #3532); nothing was simulated, because a deck would have inherited an earlier one's
 };
 
 KH_RUNNER_API const char* to_string(NgspiceRunStatus status);
