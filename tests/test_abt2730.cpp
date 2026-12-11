@@ -885,3 +885,56 @@ TEST_CASE("A family refusal raised while lowering a TAS component names that com
         CHECK_FALSE(a.at("data").contains("stage"));
     }
 }
+
+// ABT #3049 (census 2026-12-11, PMP10624 / PMP10698, LM5175 RT/SYNC): a resistor-programmed oscillator reads only the
+// resistor on its pin. The two capacitors the vendor also puts there (a sync coupling capacitor and a noise filter) are
+// not in the frequency law, so they are not timing components: R_T is still the one resistor, no AmbiguousTimingComponent.
+TEST_CASE("A resistor-programmed pin's capacitors are not timing components", "[abt2730][abt3049][rtcaps]") {
+    json t = crossstage_rt_deck();
+    for (auto& s : t["topology"]["stages"]) {
+        if (s["name"] != "ctl") continue;
+        auto& c = s["circuit"];
+        c["components"].push_back(comp("Csync", capacitor_seed(100e-12)));
+        c["components"].push_back(comp("Cflt", capacitor_seed(100e-12)));
+        for (auto& n : c["connections"]) {
+            if (n["name"] == "fa") {
+                n["endpoints"].push_back({{"component", "Csync"}, {"pin", "1"}});
+                n["endpoints"].push_back({{"component", "Cflt"}, {"pin", "1"}});
+            }
+            if (n["name"] == "gnd") {
+                n["endpoints"].push_back({{"component", "Csync"}, {"pin", "2"}});
+                n["endpoints"].push_back({{"component", "Cflt"}, {"pin", "2"}});
+            }
+        }
+    }
+    const auto& v = only_derived(assemble(t));
+    REQUIRE(v.timingResistor);
+    CHECK(v.timingResistor->component == "RT");
+    REQUIRE(v.switchingFrequency);
+    CHECK(*v.switchingFrequency == Approx(300e3).epsilon(1e-12));
+}
+
+// ABT #3049 (census 2026-12-11, PMP21278: three Nidec CJS-1201TA slide switches, PEAS 'switch'): a PEAS family the
+// assembler has no lowering for is the typed refusal UnsupportedFamily, naming the discriminator and located on the
+// component, never an untyped runtime_error.
+TEST_CASE("A PEAS family without a lowering is UnsupportedFamily, located on the component", "[abt2730][abt3049][family]") {
+    json t = crossstage_rt_deck();
+    for (auto& s : t["topology"]["stages"]) {
+        if (s["name"] != "ctl") continue;
+        auto& c = s["circuit"];
+        c["components"].push_back(comp("S2", json{{"switch", {{"manufacturerInfo", {{"name", "Nidec Components"}}}}}}));
+        for (auto& n : c["connections"])
+            if (n["name"] == "gnd") {
+                n["endpoints"].push_back({{"component", "S2"}, {"pin", "1"}});
+                n["endpoints"].push_back({{"component", "S2"}, {"pin", "2"}});
+            }
+    }
+    const auto e = assembler_error(t);
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::UnsupportedFamily);
+    CHECK(e.fields() == std::vector<std::string>{"switch"});
+    CHECK(location_of<Kirchhoff::AssemblerError>([&] { assemble(t); }) == StageRef{"ctl", "S2"});
+    const json env = api_envelope(t, R"({"origin":"REQUIREMENTS"})");
+    INFO(env.dump());
+    CHECK(env.at("code") == "ASSEMBLER_REFUSAL");
+    CHECK(env.at("data").at("component") == "S2");
+}

@@ -77,9 +77,13 @@ enum class AssemblerErrorReason {
     ModeSelectLevelUnknown,      // the part's electrical.modeSelect.pin sits on a net that is neither the controller's
                                  // ground nor one of its vin / vcc pins, so its level cannot be told;
                                  // fields() = {"stage.ref.pin"}
-    PowerGoodNetLoaded           // a four-switch buck-boost's open-drain power-good pin drives a net that holds more than
+    PowerGoodNetLoaded,          // a four-switch buck-boost's open-drain power-good pin drives a net that holds more than
                                  // pull-up resistors (the flag is not modelled, so nothing may read it); fields() =
                                  // {"stage.ref.<PGOOD pin>"}  (ABT #3543)
+    // ABT #3049: a design with several outputs solves a converter IC's timing law at the output the IC regulates, the
+    // output terminal its feedback pin reaches through resistors. fields() = {"stage.ref.<FB pin>", reached outputs...}
+    RegulatedOutputNotFound,     // the feedback pin reaches no output terminal
+    RegulatedOutputAmbiguous     // it reaches more than one
 };
 
 class AssemblerError : public std::runtime_error {

@@ -474,9 +474,20 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
     }
     if (data.contains("timeBase"))      return timebase_to_leaf(data);       // TDAS time base
     if (data.contains("behavioral"))    return behavioral_to_leaf(data, ctx.ref);  // PEAS-native behavioral
-    throw std::runtime_error("TasAssembler: component data has no PEAS discriminator "
-                             "(resistor/varistor/thermistor/protection/capacitor/semiconductor/magnetic/analog/"
-                             "controller/timeBase/behavioral)");
+    // No family the assembler lowers. fields() names the document's own keys (its PEAS discriminator when it has
+    // one, e.g. "switch" for an EMAS mechanical switch, whose contact position no record states), so a caller can
+    // tell which family it met; the location (stage, component) is attached by lowering_of. ABT #3049.
+    std::vector<std::string> keys;
+    if (data.is_object())
+        for (const auto& [k, v] : data.items())
+            if (k != "inputs" && k != "outputs" && k != "schemaVersion") keys.push_back(k);
+    std::string listed;
+    for (const auto& k : keys) listed += (listed.empty() ? "" : ", ") + k;
+    throw AssemblerError(AssemblerErrorReason::UnsupportedFamily, keys,
+                         "TasAssembler: component '" + ctx.ref + "' is a PEAS '" +
+                             (listed.empty() ? std::string("(no discriminator)") : listed) +
+                             "', a family the assembler has no lowering for (it lowers resistor/varistor/thermistor/"
+                             "protection/capacitor/semiconductor/magnetic/analog/controller/timeBase/behavioral)");
 }
 
 double op_input_voltage(const json& inputs) {
@@ -499,7 +510,19 @@ std::string emit_load_card(const std::string& node, const json& inputs, size_t o
     bool hasCurrent = false, hasPower = false;
     double current = 0, power = 0;
     if (inputs.contains("operatingPoints") && !inputs.at("operatingPoints").empty()) {
-        const json& opOut = inputs.at("operatingPoints").at(0).at("outputs").at(outputIndex);
+        // The operating point's load for this output: joined by name when there are several (the schema name-joins
+        // operatingPoints[].outputs to the requirement rails), else the one entry.
+        const json& opOuts = inputs.at("operatingPoints").at(0).at("outputs");
+        const json* opOutP = nullptr;
+        if (dr.at("outputs").size() == 1) opOutP = &opOuts.at(0);
+        else {
+            const std::string want = dr.at("outputs").at(outputIndex).value("name", "");
+            for (const auto& o : opOuts) if (o.value("name", "") == want) opOutP = &o;
+            if (!opOutP)
+                throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.operatingPoints[0].outputs[" + want + "]"},
+                                     "TasAssembler: operating point 0 states no load for output '" + want + "'");
+        }
+        const json& opOut = *opOutP;
         loadType = opOut.value("loadType", "resistive");
         if (opOut.contains("voltage")) vout = opOut.at("voltage").get<double>();
         if (opOut.contains("current")) { current = opOut.at("current").get<double>(); hasCurrent = true; }
@@ -708,6 +731,8 @@ public:
             const std::string g = "G:" + ic.at("name").get<std::string>();
             if (ic.at("kind").get<std::string>() == "externalPort" && contains_ci(ic.at("name").get<std::string>(), "gnd"))
                 unite(g, "0");
+            if (ic.at("kind").get<std::string>() == "externalPort" && ic.value("direction", "") == "output")
+                outputPorts_.push_back(ic.at("name").get<std::string>());
             for (const auto& ep : ic.at("endpoints"))
                 unite(g, "P:" + ep.at("stage").get<std::string>() + "/" + ep.at("port").get<std::string>());
         }
@@ -737,6 +762,18 @@ public:
             if (stage.contains("inputPort") && powerRoles.count(stage.value("role", "")))
                 powerInputs_.push_back("P:" + stage.at("name").get<std::string>() + "/" +
                                        stage.at("inputPort").at("port").get<std::string>());
+    }
+    // The converter output terminals (externalPort, direction output) on this deck net, by connection name.
+    std::vector<std::string> outputs_on(const std::string& net) const {
+        std::vector<std::string> out;
+        for (const auto& n : outputPorts_) if (find("G:" + n) == net) out.push_back(n);
+        return out;
+    }
+    // Is this deck net any externalPort's?
+    bool is_external(const std::string& net) const {
+        for (const auto& [k, root] : parent_)
+            if (k.rfind("G:", 0) == 0 && find(k) == net) return true;
+        return false;
     }
     // Is this deck net a power-stage input port?
     bool is_power_input(const std::string& net) const {
@@ -781,6 +818,7 @@ private:
     std::map<std::tuple<std::string, std::string, std::string>, std::string> pinKey_;
     std::map<std::string, std::vector<Terminal>> onNet_;
     std::vector<std::string> powerInputs_;
+    std::vector<std::string> outputPorts_;
 };
 
 // Does this pin of a semiconductor carry the switch current (drain / source, collector / emitter)? A package pin
@@ -1024,13 +1062,18 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                          "programming pin '" + t.pin + "' of controller '" + cname + "'");
                 slot = v;
             };
-            if (nd.is_object() && nd.contains("resistor")) {
+            // Only the family the programming reads is a timing component: a resistor-programmed pin's capacitors
+            // (a sync coupling or a noise filter, LM5175 RT/SYNC) and a capacitor-programmed pin's resistors are not
+            // in the frequency law. ABT #3049.
+            const bool readsR = t.programming == "resistor" || t.programming == "resistorCapacitor";
+            const bool readsC = t.programming == "capacitor" || t.programming == "resistorCapacitor";
+            if (readsR && nd.is_object() && nd.contains("resistor")) {
                 set_once(t.resistance, lowering_of(term.stage, term.component, [&] {
                              return passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance");
                          }), "R_T");
                 t.resistor = term.component;
                 t.resistorStage = term.stage;
-            } else if (nd.is_object() && nd.contains("capacitor")) {
+            } else if (readsC && nd.is_object() && nd.contains("capacitor")) {
                 set_once(t.capacitance, lowering_of(term.stage, term.component, [&] {
                              return capacitor_capacitance(nd, nf, term.component);
                          }), "C_T");
@@ -1110,21 +1153,75 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         return t;
     };
-    // The converter's one output voltage (designRequirements.outputs[0].voltage, resolved), which a converter IC's
-    // timing law is solved at for its steady-state frequency. More or fewer than one output: MissingField.
-    auto deck_output_voltage = [&]() -> double {
+    // The output voltage a converter IC's timing law is solved at for its steady-state frequency: the converter's one
+    // output (designRequirements.outputs[0].voltage, resolved), or, when the design states several outputs (a Fly-Buck's
+    // primary and isolated rails, ABT #3049), the one the controller regulates: the output terminal its feedback pin
+    // reaches through resistors (its divider). The walk stops at node 0, at every externalPort net and at the
+    // controller's other pins. No output: RegulatedOutputNotFound; several: RegulatedOutputAmbiguous. No outputs
+    // stated at all: MissingField. The output is joined to designRequirements.outputs[] by name.
+    auto deck_output_voltage = [&](const std::string& sname, const std::string& cname, const json& data) -> double {
         const json& dr = tasDoc.at("inputs").at("designRequirements");
-        if (!dr.contains("outputs") || !dr.at("outputs").is_array() || dr.at("outputs").size() != 1)
+        if (!dr.contains("outputs") || !dr.at("outputs").is_array() || dr.at("outputs").empty())
             throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs"},
                                  "TasAssembler: the steady-state frequency of a converter IC's timing law is solved at "
-                                 "the converter's output voltage, and the design states other than one output");
-        return PEAS::resolve_dimensional_values(dr.at("outputs").at(0).at("voltage"));
+                                 "the converter's output voltage, and the design states no output");
+        if (dr.at("outputs").size() == 1) return PEAS::resolve_dimensional_values(dr.at("outputs").at(0).at("voltage"));
+        const std::optional<std::string> fixedSense = CTAS::fixed_output_sense_pin(data);
+        const std::vector<std::string> fbPins =
+            fixedSense ? std::vector<std::string>{*fixedSense} : controller_pins_of(data, "feedback");
+        std::string fbPin, fbNet;
+        for (const auto& p : fbPins) {
+            const std::string n = deckNets.net_of(sname, cname, p);
+            if (!n.empty()) { fbPin = p; fbNet = n; break; }
+        }
+        if (fbNet.empty()) {
+            std::vector<std::string> f;
+            for (const auto& p : fbPins) f.push_back(sname + "." + cname + "." + p);
+            if (f.empty()) f.push_back("manufacturerInfo.datasheetInfo.pins");
+            throw AssemblerError(AssemblerErrorReason::MissingField, f,
+                                 "TasAssembler: the design states several outputs, and controller '" + cname +
+                                 "' wires no feedback pin to tell which one it regulates");
+        }
+        const std::map<std::string, std::string> ownPins = deckNets.pins_of(sname, cname);
+        std::set<std::string> seen{fbNet}, reached;
+        std::vector<std::string> todo{fbNet};
+        while (!todo.empty()) {
+            const std::string net = todo.back();
+            todo.pop_back();
+            for (const auto& o : deckNets.outputs_on(net)) reached.insert(o);
+            if (net == "0" || deckNets.is_external(net)) continue;
+            bool otherPin = false;
+            for (const auto& [p, n] : ownPins) if (n == net && p != fbPin) otherPin = true;
+            if (otherPin && net != fbNet) continue;
+            for (const auto& t : deckNets.terminals_on(net)) {
+                if (t.stage == sname && t.component == cname) continue;
+                const json& d = *deckData.at({t.stage, t.component});
+                if (!d.is_object() || !d.contains("resistor")) continue;
+                for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component))
+                    if (rp != t.pin && seen.insert(rn).second) todo.push_back(rn);
+            }
+        }
+        if (reached.size() != 1) {
+            std::vector<std::string> f{sname + "." + cname + "." + fbPin};
+            f.insert(f.end(), reached.begin(), reached.end());
+            throw AssemblerError(reached.empty() ? AssemblerErrorReason::RegulatedOutputNotFound
+                                                 : AssemblerErrorReason::RegulatedOutputAmbiguous, f,
+                                 "TasAssembler: the feedback pin '" + fbPin + "' of controller '" + cname + "' reaches " +
+                                 std::to_string(reached.size()) + " output terminals through resistors; the timing law "
+                                 "is solved at the one output it regulates");
+        }
+        for (const auto& o : dr.at("outputs"))
+            if (o.value("name", "") == *reached.begin()) return PEAS::resolve_dimensional_values(o.at("voltage"));
+        throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs[" + *reached.begin() + "]"},
+                             "TasAssembler: controller '" + cname + "' regulates the output terminal '" + *reached.begin() +
+                             "', which no designRequirements.outputs[] entry names");
     };
     // The steady-state frequency of a converter IC's timing law at the deck's input / output voltages (ruling 20).
-    auto part_law_frequency = [&](const json& brick, const std::string& cname, const json& data,
-                                  CTAS::CtasContext c) -> std::optional<double> {
+    auto part_law_frequency = [&](const json& brick, const std::string& sname, const std::string& cname,
+                                  const json& data, CTAS::CtasContext c) -> std::optional<double> {
         if (const auto lt = law_timing(brick, cname, data)) c.lawProgrammingResistance = lt->resistance;
-        return CTAS::steady_state_switching_frequency(data, c, op_input_voltage(tasDoc.at("inputs")), deck_output_voltage());
+        return CTAS::steady_state_switching_frequency(data, c, op_input_voltage(tasDoc.at("inputs")),
+                                                      deck_output_voltage(sname, cname, data));
     };
     // The clocks of the design's controllers (ABT #3539, ruling 20 of ABT #3049: the clock is derived from the
     // circuit's R_T / C_T before any part that needs f_SW is lowered, whatever the order of the stages). Every
@@ -1183,7 +1280,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 // A converter IC's variable-frequency timing law (ABT #3541): its steady-state frequency at the
                 // deck's voltages is its clock (ruling 20).
                 if (!f && ctl.contains("behavioral") && has_part_law(data))
-                    f = part_law_frequency(stage.at("circuit"), cname, data, CTAS::CtasContext{});
+                    f = part_law_frequency(stage.at("circuit"), sname, cname, data, CTAS::CtasContext{});
                 if (f) out.clocks[*f].push_back(at);
                 else out.clockless.push_back(at);
             }
@@ -2156,7 +2253,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             }
             // A converter IC's timing law: its steady-state frequency at the deck's voltages (ruling 20).
             if (behaviouralController && !derived->switchingFrequency && has_part_law(data)) {
-                derived->switchingFrequency = part_law_frequency(brick, cname, data, ctx.ctas);
+                derived->switchingFrequency = part_law_frequency(brick, sname, cname, data, ctx.ctas);
                 if (derived->switchingFrequency) controllerFrequencies.insert(*derived->switchingFrequency);
             }
             if (derived && report) report->derivedControllerValues.push_back(*derived);
@@ -2404,8 +2501,22 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (outputIdx >= nOutputs)
                 throw std::runtime_error("TasAssembler: more output external ports than declared outputs[] ("
                                          + std::to_string(nOutputs) + ")");
-            if (outputIdx == 0) outputNode = node;   // primary output drives the vout meas
-            os << emit_load_card(node, tasDoc.at("inputs"), outputIdx);
+            // Several outputs: the terminal is joined to its outputs[] entry (and operating-point load) BY NAME, as the
+            // TAS schema name-joins rails; the external ports are visited in name order, which need not be the
+            // declared order (PMP20330 V5 / V3V3, ABT #3049). The load element takes the outputs[] index, so Rload<i>
+            // is outputs[i]. One output: the one terminal is that output, whatever its name.
+            size_t k = 0;
+            if (nOutputs > 1) {
+                const json& outs = dreq.at("outputs");
+                k = nOutputs;
+                for (size_t i = 0; i < nOutputs; ++i) if (outs.at(i).value("name", "") == g) k = i;
+                if (k == nOutputs)
+                    throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs[" + g + "]"},
+                                         "TasAssembler: the design states several outputs, and none is named after the "
+                                         "output terminal '" + g + "'");
+            }
+            if (k == 0) outputNode = node;   // primary output (outputs[0]) drives the vout meas
+            os << emit_load_card(node, tasDoc.at("inputs"), k);
             ++outputIdx;
         }
     }

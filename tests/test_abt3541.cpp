@@ -18,6 +18,8 @@
 #include <catch2/catch_approx.hpp>
 
 #include <chrono>
+#include <map>
+#include <regex>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -536,4 +538,90 @@ TEST_CASE("LM5017 constant-on-time buck: the assembler's refusals", "[abt3541][c
         CHECK(e.reason() == R::VendorModelValueNotStored);
         CHECK(e.missing() == std::vector<std::string>{"pins[BST]#bootstrapRechargeDiode"});
     }
+}
+
+// ABT #3049 (census 2026-12-11: PMP10733 / PMP15006 / PMP20330 / PMP30165 / TIDA-00688, Fly-Buck LM5160 / LM5017 with two or
+// three outputs): the timing law is solved at the output the IC regulates, the output terminal its feedback divider reaches,
+// joined to designRequirements.outputs[] by name, whatever the outputs' order. Deck: cot_deck plus an auxiliary 3 V output
+// "Vaux" (a resistor to ground, not on the divider), listed FIRST.
+namespace {
+json two_output_cot_deck() {
+    json t = cot_deck(lm5017());
+    cot_comps(t).push_back(jcomp("Raux", resistor_seed(100.0)));
+    cot_conns(t).push_back(jnet("aux", {{"Raux", "1"}}, "AUX"));
+    for (auto& c : cot_conns(t)) if (c["name"] == "gnd") c["endpoints"].push_back({{"component", "Raux"}, {"pin", "2"}});
+    t["topology"]["stages"][0]["circuit"]["ports"].push_back(json{{"name", "AUX"}});
+    t["topology"]["interStageConnections"] = json::array({ext("Vin", "input", "VIN"), ext("Vaux", "output", "AUX"),
+                                                          ext("Vout", "output", "VOUT"), ext("GND", "bidirectional", "GND")});
+    json& dr = t["inputs"]["designRequirements"];
+    dr["outputs"] = json::array({json{{"name", "Vaux"}, {"voltage", json{{"nominal", 3.0}}}, {"regulation", "unregulated"}},
+                                 json{{"name", "Vout"}, {"voltage", json{{"nominal", 5.0}}}, {"regulation", "voltage"}}});
+    t["inputs"]["operatingPoints"][0]["outputs"] = json::array({json{{"name", "Vaux"}, {"current", 0.01}},
+                                                                json{{"name", "Vout"}, {"current", 0.5}}});
+    return t;
+}
+}  // namespace
+
+TEST_CASE("Several outputs: the timing law is solved at the output the feedback divider regulates", "[abt3541][abt3049][cot]") {
+    using A = Kirchhoff::AssemblerErrorReason;
+    {
+        const auto rep = assemble(two_output_cot_deck());
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        REQUIRE(rep.derivedControllerValues.front().switchingFrequency);
+        CHECK(*rep.derivedControllerValues.front().switchingFrequency == Approx(5.0 / (1e-10 * 166.7e3)));   // Vout, not Vaux
+    }
+    // A second divider resistor from FB to the auxiliary output: the IC senses both, no single regulated output.
+    {
+        json t = two_output_cot_deck();
+        cot_comps(t).push_back(jcomp("Rx", resistor_seed(1e6)));
+        for (auto& c : cot_conns(t)) {
+            if (c["name"] == "fb") c["endpoints"].push_back({{"component", "Rx"}, {"pin", "1"}});
+            if (c["name"] == "aux") c["endpoints"].push_back({{"component", "Rx"}, {"pin", "2"}});
+        }
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == A::RegulatedOutputAmbiguous);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB", "Vaux", "Vout"});
+    }
+    // The divider's top moved off the output onto an internal net (to ground through Rpull): no output terminal.
+    {
+        json t = two_output_cot_deck();
+        cot_comps(t).push_back(jcomp("Rpull", resistor_seed(10e3)));
+        for (auto& c : cot_conns(t)) {
+            if (c["name"] == "vout")
+                c["endpoints"] = json::array({{{"component", "L1"}, {"pin", "primary_end"}}, {{"component", "Resr"}, {"pin", "1"}},
+                                              {{"port", "VOUT"}}});
+            if (c["name"] == "gnd") c["endpoints"].push_back({{"component", "Rpull"}, {"pin", "2"}});
+        }
+        cot_conns(t).push_back(jnet("top", {{"Rtop", "1"}, {"Rpull", "1"}}));
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == A::RegulatedOutputNotFound);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB"});
+    }
+}
+
+// ABT #3049 (PMP20330 declares V5 then V3V3; its output terminals sort V3V3 first): with several outputs, each output
+// terminal's load is sized from the outputs[] entry and operating-point load OF ITS NAME, and Rload<i> is outputs[i]
+// (orp reads Rload<i> as outputs[i]). Deck: two_output_cot_deck with the outputs declared Vout, Vaux (name order: Vaux,
+// Vout) and the operating point listing them in the other order.
+TEST_CASE("Several outputs: each terminal's load is its own output's, joined by name", "[abt3541][abt3049][loads]") {
+    json t = two_output_cot_deck();
+    json& outs = t["inputs"]["designRequirements"]["outputs"];
+    outs = json::array({outs[1], outs[0]});                       // Vout (5 V), Vaux (3 V)
+    std::string d;
+    assemble(t, &d);
+    INFO(d);
+    // Vaux: 3 V at 10 mA -> 300 ohm, element Rload1 (outputs[1]); Vout: 5 V at 0.5 A -> 10 ohm, element Rload.
+    const std::regex rl(R"(^(Rload\d*) (\S+) 0 (\S+)$)", std::regex::multiline);
+    std::map<std::string, std::pair<std::string, double>> loads;
+    for (auto it = std::sregex_iterator(d.begin(), d.end(), rl); it != std::sregex_iterator(); ++it)
+        loads[(*it)[1]] = {(*it)[2], std::stod((*it)[3])};
+    REQUIRE(loads.size() == 2);
+    CHECK(loads.at("Rload").second == Approx(10.0));
+    CHECK(loads.at("Rload1").second == Approx(300.0));
+    CHECK(loads.at("Rload").first != loads.at("Rload1").first);
+    // An output terminal no outputs[] entry names: MissingField, never a guess by position.
+    outs[1]["name"] = "Vaux2";
+    const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+    CHECK(e.fields() == std::vector<std::string>{"inputs.designRequirements.outputs[Vaux]"});
 }

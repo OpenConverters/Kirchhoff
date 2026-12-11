@@ -72,7 +72,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(StimulusReferenceNotFound) X(InvalidStimulus) X(UnsupportedStimulus) X(InitialConditionNodeNotFound) \
     X(AmbiguousSwitchingFrequency) \
     X(ModeSelectLevelUnknown) \
-    X(PowerGoodNetLoaded)
+    X(PowerGoodNetLoaded) \
+    X(RegulatedOutputNotFound) X(RegulatedOutputAmbiguous)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \
