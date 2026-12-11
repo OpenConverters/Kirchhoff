@@ -6,6 +6,7 @@
 //               TPS40200's voltage amplifier and LM3478's transconductance amplifier (gm, source / sink clamps)
 //   [vmpart]    TPS40200's printed f_SW law at its R / C and its VDD/10 feed-forward ramp, simulated
 //   [drivelevels] the gate follows the part's pins through gateDrive.outputLevels (CTAS 404684e)
+//   [shortduty] one gate rise per period with the on-time shorter than the clock pulse, at a 20 ns step
 //   [abt3539]   R_T on the programming pin found across an interStageConnections wire; every family refusal raised
 //               while lowering a TAS component names it (Located<E>: component / stage, and the api's data fields);
 //               the clock of a controller without a behavioral law is derived before a part needing f_SW is lowered
@@ -29,6 +30,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <fstream>
 #include <string>
@@ -304,6 +306,48 @@ TEST_CASE("High-side shunt: accepted onto the power stage's input port, refused 
     const auto e = assembler_error(highside_deck(true));
     CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::CurrentSenseShuntNotOnPowerInput);
     CHECK(e.fields() == std::vector<std::string>{"ctl.U1.ISEN", "pwr.Rs"});
+}
+
+// ---------------------------------------------------------------------------------------------- short duty
+
+// Guard: the edge-set PWM latch sets once per clock period also when the on-time is shorter than the 5 % clock
+// pulse, at a coarse step. The deck is the [lowside] one at internalGain 2 (the reset trips as soon as Q1 conducts,
+// so the duty is far below the clock pulse), simulated at maximumTimeStep 2e-8. The four-switch leaf (ABT #3543)
+// double-fired here because its clock is a behavioral smooth step that one step can jump; this leaf's clock is a
+// PULSE source whose edges ngspice breakpoints, so Arm (set while the clock is low) never meets clk ~ 1 in a step.
+// A clock rebuilt without breakpoints would fail this test.
+TEST_CASE("LM3478 part form, duty below the clock pulse at a 20 ns step: one gate rise per period",
+          "[abt2730][shortduty]") {
+    json tas = lowside_deck(lm3478_part(2.0), {10.0});
+    tas["simulation"]["analyses"][0]["maximumTimeStep"] = 2e-8;
+    std::string d;
+    const auto& v = only_derived(assemble(tas, &d));
+    REQUIRE(v.switchingFrequency);
+    const double f = *v.switchingFrequency;
+    const auto t_start = std::chrono::steady_clock::now();
+    const auto r = Kirchhoff::run_ngspice_in_process(d);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    INFO(d << "\nngspice: " << r.error);
+    REQUIRE(r.success);
+    const auto it = r.vectors.find("gate");
+    REQUIRE(it != r.vectors.end());
+    const std::vector<double>& g = it->second;
+    REQUIRE(g.size() == r.time.size());
+    const double t0 = 5e-5, t1 = 2e-4, threshold = 3.6;   // half the 7.2 V high level
+    int rises = 0;
+    double above = 0.0;
+    for (size_t i = 1; i < r.time.size(); ++i) {
+        if (r.time[i - 1] < t0 || r.time[i] > t1) continue;
+        if (g[i - 1] <= threshold && g[i] > threshold) ++rises;
+        if (0.5 * (g[i - 1] + g[i]) > threshold) above += r.time[i] - r.time[i - 1];
+    }
+    const double periods = (t1 - t0) * f;
+    const double duty = above / (t1 - t0);
+    INFO("f_SW " << f << " Hz, " << periods << " periods, gate rises " << rises << ", duty " << duty << ", "
+         << r.time.size() << " points, ngspice " << seconds << " s");
+    CHECK(duty < 0.05);                                 // the premise: the on-time is shorter than the clock pulse
+    CHECK(duty > 0.0);
+    CHECK(std::abs(rises - periods) <= 1.0);
 }
 
 // ---------------------------------------------------------------------------------------------- refusals
