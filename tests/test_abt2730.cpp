@@ -12,6 +12,8 @@
 //               the clock of a controller without a behavioral law is derived before a part needing f_SW is lowered
 //   [sync]      a controller with no R_T takes its clock from another controller's sync output, delayed by the driving
 //               record's phaseShift (Alf 2026-12-12, rulings 35 and 40 of ABT #3049)
+//   [slaveamp]  a slave whose FB is tied above the printed errorAmplifier.disable threshold has its amplifier left out and
+//               reads the master's COMP (ABT #3049, ruling 49)
 //   [polynomialRC] TPS40210's printed R_T(f_SW, C_T) solved for f_SW at the circuit's R_T / C_T (ABT #3049, ruling 43)
 //
 // Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
@@ -1310,6 +1312,211 @@ TEST_CASE("A synchronised slave with its feedback pin tied to its supply is refu
         CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::SlaveErrorAmplifierNotModelled);
         CHECK(e.fields() == std::vector<std::string>{"ctl2.U2.FB"});
     }
+}
+
+// ABT #3049, ruling 49: a record that states electrical.errorAmplifier.disable {pin, aboveVoltage} has its amplifier left
+// out of the deck when the circuit ties that pin to a supply above the printed maximum; COMP is then the modulator's input,
+// driven by the master. LM25122-Q1 (SNVSAF0B p.6): FB, 2.7 V typ / 3.4 V max, no minimum printed.
+namespace {
+// TEST INPUT: LM3478 has no slave mode; it is given LM25122-Q1's printed threshold.
+json slave_part(double internalGain = 2.0) {
+    json d = sync_part(180.0);
+    d["controller"]["behavioral"]["currentSense"]["internalGain"] = internalGain;
+    electrical(d)["errorAmplifier"]["disable"] = {{"pin", "FB"}, {"aboveVoltage", {{"nominal", 2.7}, {"maximum", 3.4}}}};
+    return d;
+}
+void drop_pin(json& n, const std::string& component, const std::string& pin) {
+    json eps = json::array();
+    for (const auto& ep : n["endpoints"])
+        if (ep.value("component", "") != component || ep.value("pin", "") != pin) eps.push_back(ep);
+    n["endpoints"] = eps;
+}
+// The master U1 regulates through its own amplifier: FB on the divider Ra / Rb 10 kohm from the 12 V input (a fixed
+// point, no loop), COMP -> Rc to GND. The slave U2: FB on its 12 V supply, COMP on the master's COMP net through a wire.
+// Both current-sense pins get a 2.2 nF filter capacitor: with R_f 1 kohm, V(ISEN) rises and decays with 2.2 us inside
+// the 3.33 us period, so the on-time depends on V(COMP).
+json master_slave_deck(double ra, double rc, const json& slave = slave_part(10.0)) {
+    json t = sync_deck({{slave_part(10.0), true, {}}, {slave, false, {{0, Coupling::Direct}}}});
+    for (const size_t i : {size_t(0), size_t(1)}) {
+        json& c = stage_of(t, "ctl" + suffix(i))["circuit"];
+        const std::string u = "U" + std::to_string(i + 1);
+        drop_pin(net_of(c, "err"), u, "errP");
+        drop_pin(net_of(c, "gnd"), u, "errM");
+        net_of(c, i == 0 ? "err" : "vsup")["endpoints"].push_back({{"component", u}, {"pin", "FB"}});
+        json cmp = net("comp", {{u, "COMP"}}, "COMP");
+        if (i == 0) {
+            for (auto& x : c["components"]) {
+                if (x["name"] == "Ra") x["data"] = resistor_seed(ra);
+                if (x["name"] == "Rb") x["data"] = resistor_seed(10e3);
+            }
+            c["components"].push_back(comp("Rc", resistor_seed(rc)));
+            cmp["endpoints"].push_back({{"component", "Rc"}, {"pin", "1"}});
+            net_of(c, "gnd")["endpoints"].push_back({{"component", "Rc"}, {"pin", "2"}});
+        }
+        c["connections"].push_back(cmp);
+        c["ports"].push_back({{"name", "COMP"}});
+        c["components"].push_back(comp("Cf", capacitor_seed(2.2e-9)));
+        net_of(c, "isen")["endpoints"].push_back({{"component", "Cf"}, {"pin", "1"}});
+        net_of(c, "gnd")["endpoints"].push_back({{"component", "Cf"}, {"pin", "2"}});
+    }
+    t["topology"]["interStageConnections"].push_back(stage_net("comp", "wire", "", {{"ctl", "COMP"}, {"ctl2", "COMP"}}));
+    return t;
+}
+json& slave_disable(json& t) {
+    return electrical(stage_of(t, "ctl2")["circuit"]["components"][0]["data"])["errorAmplifier"]["disable"];
+}
+// The fraction of [5e-5 s, end] a node is above 3.6 V.
+double duty_of(const Kirchhoff::NgspiceRunResult& r, const std::string& node) {
+    const auto it = r.vectors.find(node);
+    REQUIRE(it != r.vectors.end());
+    double on = 0.0, all = 0.0;
+    for (size_t i = 1; i < r.time.size(); ++i) {
+        if (r.time[i - 1] < 5e-5) continue;
+        const double dt = r.time[i] - r.time[i - 1];
+        all += dt;
+        if (0.5 * (it->second[i - 1] + it->second[i]) > 3.6) on += dt;
+    }
+    return on / all;
+}
+}  // namespace
+
+TEST_CASE("Two phases simulated with the slave's amplifier switched off: the master alone drives the shared COMP, and both "
+          "gates follow it", "[abt2730][abt3049][sync][slaveamp][twophase]") {
+    // V_FB = 12 x 10k / (Ra + 10k) = 1.2 V at Ra 90 kohm; I(COMP) = 0.8 mS x (1.26 - 1.2) V = 48 uA; V(COMP) = 48 uA x Rc,
+    // inside the printed 0.56 / 2.2 V levels. The slave's FB sits at 12 V: its amplifier, if it were in the deck, would
+    // sink 140 uA and pull COMP down to the 0.56 V level.
+    std::vector<double> duty;
+    for (const double rc : {14.0e3, 16.5e3}) {
+        for (const bool reversed : {false, true}) {
+            const json t = master_slave_deck(90e3, rc);
+            std::string d;
+            const auto rep = assemble(reversed ? stages_reversed(t) : t, &d);
+            const auto master = derived_of(rep, "U1"), slave = derived_of(rep, "U2");
+            CHECK_FALSE(master.errorAmplifierDisabledBy);   // its FB is a divider, not a supply
+            CHECK(master.errorAmplifierType == "transconductance");
+            CHECK(master.feedbackPin == "FB");
+            REQUIRE(slave.errorAmplifierDisabledBy);
+            CHECK(slave.errorAmplifierDisabledBy->pin == "FB");
+            CHECK(slave.errorAmplifierDisabledBy->voltage == Approx(12.0));
+            CHECK(slave.errorAmplifierDisabledBy->threshold == Approx(3.4));
+            CHECK(slave.compensationPin == "COMP");
+            CHECK(slave.feedbackPin.empty());
+            CHECK(slave.errorAmplifierType.empty());
+            CHECK_FALSE(slave.errorAmplifierTransconductance);
+            REQUIRE(slave.synchronizedTo);
+            const json j = Kirchhoff::to_json(slave).at("errorAmplifierDisabledBy");
+            CHECK(j.at("pin") == "FB");
+            CHECK(Kirchhoff::to_json(master).at("errorAmplifierDisabledBy").is_null());
+
+            const auto r = Kirchhoff::run_ngspice_in_process(d);
+            INFO("Rc " << rc << ", reversed " << reversed << "\n" << d << "\nngspice: " << r.error);
+            REQUIRE(r.success);
+            const double vcomp = *r.average("v(comp)", 5e-5, 2e-4);
+            CHECK(vcomp == Approx(48e-6 * rc).epsilon(5e-3));
+            const double d1 = duty_of(r, "gate"), d2 = duty_of(r, "gate2");
+            INFO("COMP " << vcomp << " V, duty " << d1 << " / " << d2);
+            CHECK(d1 > 0.1);
+            CHECK(d1 < 0.8);
+            CHECK(d2 == Approx(d1).margin(0.02));   // two 20 ns steps of the 3.33 us period are 0.012
+            const auto [lo, hi] = degrees_behind(r, "gate2", 300e3);
+            CHECK(lo == Approx(180.0).margin(3.0));
+            CHECK(hi == Approx(180.0).margin(3.0));
+            if (!reversed) duty.push_back(d2);
+        }
+    }
+    CHECK(duty[1] > duty[0] + 0.05);   // a higher shared COMP lengthens the slave's on-time
+}
+
+TEST_CASE("A slave's amplifier is left out only above the printed maximum; anything else is ErrorAmplifierDisableUndetermined",
+          "[abt2730][abt3049][slaveamp][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    using F = std::vector<std::string>;
+    const std::string maxField = "manufacturerInfo.datasheetInfo.electrical.errorAmplifier.disable.aboveVoltage.maximum";
+    auto refuses = [](const json& t, R reason, const F& fields) {
+        for (const json& d : {t, stages_reversed(t)}) {
+            const auto e = assembler_error(d);
+            INFO(e.what());
+            CHECK(e.reason() == reason);
+            CHECK(e.fields() == fields);
+        }
+    };
+    const json base = master_slave_deck(90e3, 14e3);
+    {   // No printed maximum: the nominal does not stand in for it.
+        json t = base;
+        slave_disable(t)["aboveVoltage"].erase("maximum");
+        refuses(t, R::ErrorAmplifierDisableUndetermined, {"ctl2.U2.FB", maxField});
+    }
+    // At the maximum, and below it (TEST INPUT levels: the pin is at the 12 V input).
+    for (const double level : {12.0, 15.0}) {
+        json t = base;
+        slave_disable(t)["aboveVoltage"] = {{"nominal", 2.7}, {"maximum", level}};
+        refuses(t, R::ErrorAmplifierDisableUndetermined, {"ctl2.U2.FB"});
+    }
+    {   // An AC line input: the supply pin has no steady voltage.
+        json t = base;
+        t["inputs"]["designRequirements"]["inputType"] = "acSinglePhase";
+        refuses(t, R::ErrorAmplifierDisableUndetermined, {"ctl2.U2.FB"});
+    }
+    {   // COMP not wired: nothing gives the modulator its level.
+        json t = base;
+        drop_pin(net_of(stage_of(t, "ctl2")["circuit"], "comp"), "U2", "COMP");
+        refuses(t, R::MissingField, {"U2.COMP"});
+    }
+    {   // The leaf's error port wired next to FB.
+        json t = base;
+        net_of(stage_of(t, "ctl2")["circuit"], "err")["endpoints"].push_back({{"component", "U2"}, {"pin", "errP"}});
+        refuses(t, R::ConflictingPinWiring, {"U2.errP"});
+    }
+}
+
+TEST_CASE("A slave's FB on VCC is judged by the printed bias regulator", "[abt2730][abt3049][slaveamp][biasregulator]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    // TEST INPUT (round numbers): VCC, pin 10, is regulated from VIN to 7.0 / 7.5 / 8.0 V and is the gate drive's supply
+    // pin; FB sits on VCC, as PMP21112 and TIDA-01610 draw their LM25122 slaves.
+    auto vcc_deck = [](const json& biasRegulator) {
+        json part = slave_part(10.0);
+        part["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back(
+            {{"pin", "10"}, {"name", "VCC"}, {"function", "vcc"}});
+        electrical(part)["gateDrive"]["outputLevels"][0]["supplyPin"] = "VCC";
+        if (!biasRegulator.is_null()) electrical(part)["biasRegulator"] = biasRegulator;
+        json t = master_slave_deck(90e3, 14e3, part);
+        json& c = stage_of(t, "ctl2")["circuit"];
+        drop_pin(net_of(c, "vsup"), "U2", "FB");
+        c["components"].push_back(comp("Cvcc", capacitor_seed(1e-6)));
+        c["connections"].push_back(net("vcc", {{"U2", "VCC"}, {"U2", "FB"}, {"Cvcc", "1"}}));
+        net_of(c, "gnd")["endpoints"].push_back({{"component", "Cvcc"}, {"pin", "2"}});
+        return t;
+    };
+    auto undetermined = [](const json& t) {
+        const auto e = assembler_error(t);
+        INFO(e.what());
+        CHECK(e.reason() == R::ErrorAmplifierDisableUndetermined);
+        CHECK(e.fields() == std::vector<std::string>{"ctl2.U2.FB"});
+    };
+    const json reg = {{"outputPin", "VCC"}, {"inputPin", "VIN"},
+                      {"regulationVoltage", {{"minimum", 7.0}, {"nominal", 7.5}, {"maximum", 8.0}}}};
+    // Regulated: the pin is above the printed minimum, 7.0 V > 3.4 V. VIN is read by the regulator only, so its own pin
+    // is not exposed by this leaf: the refusal after the amplifier decision names VIN, not FB.
+    const auto e = assembler_error(vcc_deck(reg));
+    CHECK(e.reason() == R::PinNotExposed);
+    CHECK(e.fields() == std::vector<std::string>{"ctl2.U2.VIN"});
+
+    undetermined(vcc_deck(nullptr));   // no biasRegulator in the record
+    json x = reg;                      // dropout: 12 V is not above a 13 V regulation maximum
+    x["regulationVoltage"]["maximum"] = 13.0;
+    undetermined(vcc_deck(x));
+    x = reg;                           // 12 V - 100 ohm x 50 mA = 7 V is not above 8 V
+    x["dropoutResistance"] = 100.0;
+    x["currentLimit"] = 0.05;
+    undetermined(vcc_deck(x));
+    x.erase("currentLimit");           // a dropout resistance with no bound on the current
+    undetermined(vcc_deck(x));
+    x = reg;                           // a bound the sheet does not print
+    x["regulationVoltage"].erase("minimum");
+    undetermined(vcc_deck(x));
+    x = reg;                           // the regulated level itself is not above the threshold's maximum
+    x["regulationVoltage"] = {{"minimum", 3.0}, {"nominal", 3.3}, {"maximum", 3.6}};
+    undetermined(vcc_deck(x));
 }
 
 // ABT #3049, ruling 43: the TPS40210 prints R_T as a function of f_SW and C_T (SLUS772G Eq.14 p.16, CTAS frequencyEquation

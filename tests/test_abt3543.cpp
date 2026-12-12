@@ -419,6 +419,24 @@ TEST_CASE("LM5175 lowering refusals are typed and name their fields", "[abt3543]
         pr.extraOnGnd.push_back({"Rpg", "2"});
         CHECK_NOTHROW(assemble(fsbb_deck(pr)));
 
+        // ABT #3049: the amplifier switched off (TEST INPUT: LM5175 prints no such mode; FB above 2.7 V typ / 3.4 V max, as
+        // LM25122-Q1) by FB on VCC, which the printed regulator holds above it from 24 V. The four-switch leaf reads its
+        // own amplifier only: a typed refusal, not an amplifier that is not there.
+        json dis = lm5175();
+        el(dis)["errorAmplifier"]["disable"] = {{"pin", "FB"}, {"aboveVoltage", {{"nominal", 2.7}, {"maximum", 3.4}}}};
+        CHECK_NOTHROW(assemble(fsbb_deck(Fsbb{dis})));   // FB on its divider: the amplifier stays
+        json off = fsbb_deck(Fsbb{dis});
+        for (auto& s : off["topology"]["stages"]) {
+            if (s["name"] != "ctl") continue;
+            for (auto& n : s["circuit"]["connections"]) {
+                if (n["name"] == "fb") n["endpoints"].erase(0);
+                if (n["name"] == "vcc") n["endpoints"].push_back({{"component", "U1"}, {"pin", "FB"}});
+            }
+        }
+        const auto oe = expect_error<Kirchhoff::AssemblerError>([&] { assemble(off); });
+        CHECK(oe.reason() == AR::SlaveErrorAmplifierNotModelled);
+        CHECK(oe.fields() == std::vector<std::string>{"ctl.U1.FB"});
+
         Fsbb eq{lm5175()};
         eq.vout = 24.0;   // TEST INPUT: the declared output equals Vin
         const auto ce = expect_error<CTAS::CtasConversionError>([&] { assemble(fsbb_deck(eq)); });

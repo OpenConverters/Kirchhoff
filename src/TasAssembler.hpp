@@ -99,8 +99,14 @@ enum class AssemblerErrorReason {
     SynchronizationFrequencyUnknown, // the circuit configures the part, or the one driving it, for a sync-to-switching
                                      // ratio or a disabled sync output its record does not state; fields() = the pins /
                                      // record fields that select it
-    SlaveErrorAmplifierNotModelled   // a synchronised slave's feedback pin is tied to its supply, which disables its error
-                                     // amplifier; CTAS cannot state that. fields() = {"stage.ref.<FB pin>"}
+    SlaveErrorAmplifierNotModelled,  // a synchronised slave's feedback pin is tied to its supply, which disables its error
+                                     // amplifier, and its record does not state that (electrical.errorAmplifier.disable),
+                                     // or the scheme's leaf has no input for an outside COMP voltage. fields() =
+                                     // {"stage.ref.<FB pin>"}
+    ErrorAmplifierDisableUndetermined  // the pin that switches the amplifier off is tied to a supply, and that does not
+                                       // settle it: the supply's voltage is unknown or not above the printed maximum, or
+                                       // the record prints no maximum. fields() = {"stage.ref.<pin>"}, and the record's
+                                       // aboveVoltage.maximum when it is absent
 };
 
 class AssemblerError : public std::runtime_error {
@@ -269,6 +275,13 @@ struct ControllerSynchronization {
                                          // coupling capacitor, a noise filter): not in the deck
 };
 
+/// The pin whose supply voltage switches a controller's error amplifier off (electrical.errorAmplifier.disable, ABT #3049).
+struct ErrorAmplifierDisabled {
+    std::string pin;
+    double voltage = 0.0;    // V, the least the supply can be: a converter input, or a bias regulator's printed minimum
+    double threshold = 0.0;  // V, the printed maximum it is above
+};
+
 /// Where a rail voltage the assembler solved a timing law at comes from (Alf 2026-12-12, ruling 41).
 enum class RailVoltageSource {
     DeclaredOutput,    // designRequirements.outputs[] states it
@@ -316,6 +329,9 @@ struct DerivedControllerValues {
     std::string amplifierReferencePin;                  // the ground pin the amplifier and reference return to (agnd first)
     std::optional<double> errorAmplifierOutputHigh;     // V above its printed reference pin (outputLevels.high, resolved)
     std::optional<double> errorAmplifierOutputLow;      // V above its printed reference pin (outputLevels.low, resolved)
+    // Set: the circuit switches the amplifier off, it is not in the deck, and compensationPin is an input driven from
+    // outside (an interleaved slave sharing the master's COMP). feedbackPin and the errorAmplifier* values are then unset.
+    std::optional<ErrorAmplifierDisabled> errorAmplifierDisabledBy;
     // electrical.gateDrive.outputLevels (CTAS 404684e): "railToRail" / "belowSupply" / "regulated" ("" = the block's
     // driveHigh / driveLow), and the part pins the gate levels follow.
     std::string gateDriveLevels;

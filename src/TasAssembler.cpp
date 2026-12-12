@@ -744,6 +744,8 @@ public:
             if (ic.at("kind").get<std::string>() == "externalPort") externalPorts_.push_back(ic.at("name").get<std::string>());
             if (ic.at("kind").get<std::string>() == "externalPort" && ic.value("direction", "") == "output")
                 outputPorts_.push_back(ic.at("name").get<std::string>());
+            if (ic.at("kind").get<std::string>() == "externalPort" && ic.value("direction", "") == "input")
+                inputPorts_.push_back(ic.at("name").get<std::string>());
             for (const auto& ep : ic.at("endpoints"))
                 unite(g, "P:" + ep.at("stage").get<std::string>() + "/" + ep.at("port").get<std::string>());
         }
@@ -779,6 +781,12 @@ public:
         std::vector<std::string> out;
         for (const auto& n : outputPorts_) if (find("G:" + n) == net) out.push_back(n);
         return out;
+    }
+    // Is this deck net a converter input terminal (externalPort, direction input) other than the ground?
+    bool is_converter_input(const std::string& net) const {
+        if (net == "0") return false;
+        for (const auto& n : inputPorts_) if (find("G:" + n) == net) return true;
+        return false;
     }
     // Is this deck net any externalPort's? An inter-stage "wire" group is not: it only continues a net from one
     // stage into another (ABT #3049: PMP15006's feedback net N_C5_2 is a stage port wired to the control stage).
@@ -830,6 +838,7 @@ private:
     std::map<std::string, std::vector<Terminal>> onNet_;
     std::vector<std::string> powerInputs_;
     std::vector<std::string> outputPorts_;
+    std::vector<std::string> inputPorts_;
     std::vector<std::string> externalPorts_;
 };
 
@@ -900,6 +909,11 @@ json to_json(const DerivedControllerValues& d) {
                 {"errorAmplifierSinkCurrent", opt(d.errorAmplifierSinkCurrent)},
                 {"errorAmplifierOutputHigh", opt(d.errorAmplifierOutputHigh)},
                 {"errorAmplifierOutputLow", opt(d.errorAmplifierOutputLow)},
+                {"errorAmplifierDisabledBy",
+                 d.errorAmplifierDisabledBy ? json{{"pin", d.errorAmplifierDisabledBy->pin},
+                                                   {"voltage", d.errorAmplifierDisabledBy->voltage},
+                                                   {"threshold", d.errorAmplifierDisabledBy->threshold}}
+                                            : json(nullptr)},
                 {"referenceVoltage", opt(d.referenceVoltage)},
                 {"amplifierReferencePin", str(d.amplifierReferencePin)},
                 {"gateDriveLevels", str(d.gateDriveLevels)}, {"gateDrivePins", d.gateDrivePins},
@@ -1492,6 +1506,47 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             for (const auto& p : controller_pins_of(data, fn))
                 if (deckNets.net_of(sname, cname, p) == net) return true;
         return false;
+    };
+    // The controllers whose electrical.biasRegulator puts its output pin on a deck net.
+    struct BiasSupply { std::string stage, component; CTAS::BiasRegulatorLevels levels; };
+    auto bias_supplies_on = [&](const std::string& net) {
+        std::vector<BiasSupply> out;
+        for (const auto& t : deckNets.terminals_on(net)) {
+            const json& d = *deckData.at({t.stage, t.component});
+            if (!d.is_object() || !d.contains("controller")) continue;
+            const auto b = lowering_of(t.stage, t.component, [&] { return CTAS::bias_regulator_levels(d); });
+            if (b && b->outputPin == t.pin) out.push_back({t.stage, t.component, *b});
+        }
+        return out;
+    };
+    // The least steady voltage of a supply net above node 0, known before the converter runs (ABT #3049, a slave's
+    // FB = VCC): a DC converter input, which the deck drives at op_input_voltage; or the printed minimum of a bias
+    // regulator whose source is itself known to keep it in regulation and whose ground is node 0. nullopt otherwise: an
+    // output rail (it is not up when the part starts), a regulator in dropout, one whose auxiliary input is fed, or
+    // one whose record prints no bounds or a dropout resistance without the current limit that bounds its drop.
+    std::function<std::optional<double>(const std::string&, std::set<std::string>)> supply_voltage_floor =
+        [&](const std::string& net, std::set<std::string> seen) -> std::optional<double> {
+        if (!seen.insert(net).second) return std::nullopt;
+        const json& in = tasDoc.at("inputs");
+        if (deckNets.is_converter_input(net))
+            return in.at("designRequirements").value("inputType", "dc") == "dc" ? std::optional<double>(op_input_voltage(in))
+                                                                               : std::nullopt;
+        std::optional<double> floor;
+        for (const BiasSupply& s : bias_supplies_on(net)) {
+            const CTAS::BiasRegulatorLevels& b = s.levels;
+            const std::string source = deckNets.net_of(s.stage, s.component, b.inputPin);
+            if (source.empty() || !b.minimum || !b.maximum || (b.dropoutResistance && !b.currentLimit)) continue;
+            if (b.auxiliaryPin)   // unwired or at ground it never takes over
+                if (const std::string aux = deckNets.net_of(s.stage, s.component, *b.auxiliaryPin); !aux.empty() && aux != "0") continue;
+            bool grounded = false;
+            for (const char* fn : {"agnd", "ground", "pgnd"})
+                for (const auto& p : controller_pins_of(*deckData.at({s.stage, s.component}), fn))
+                    if (deckNets.net_of(s.stage, s.component, p) == "0") grounded = true;
+            const std::optional<double> v = grounded ? supply_voltage_floor(source, seen) : std::nullopt;
+            const double drop = b.dropoutResistance ? *b.dropoutResistance * *b.currentLimit : 0.0;
+            if (v && *v - drop > *b.maximum && (!floor || *b.minimum > *floor)) floor = b.minimum;
+        }
+        return floor;
     };
     // A synchronised part runs at the sync frequency only in the configuration its record describes. Refused
     // (SynchronizationFrequencyUnknown) when the circuit selects one whose sync-to-switching ratio the record does not
@@ -2532,6 +2587,33 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 const bool cotPart = behFb.value("controlScheme", "") == "constantOnTime" && behFb.contains("onTimeLaw");
                 const bool comparatorFb = (cotPart || !fbWired.empty())
                                           && CTAS::feedback_input(data) == CTAS::FeedbackInput::Comparator;
+                // electrical.errorAmplifier.disable (ABT #3049, ruling 49): its pin on a supply net above the printed
+                // maximum switches the amplifier off. A supply that does not settle it is refused; a pin on any other net
+                // (a feedback divider) leaves the amplifier on.
+                if (!comparatorFb && !fbWired.empty()) {
+                    const std::optional<CTAS::ErrorAmplifierDisable> off =
+                        lowering_of(sname, cname, [&] { return CTAS::error_amplifier_disable(data); });
+                    const std::string net = off && ctlPins.count(off->pin) ? ctlPins.at(off->pin) : std::string();
+                    if (!net.empty() && (pin_at_supply(sname, cname, data, off->pin) || deckNets.is_converter_input(net)
+                                         || !bias_supplies_on(net).empty())) {
+                        const std::optional<double> v =
+                            ground(GroundRole::Analog).first == "0" ? supply_voltage_floor(net, {}) : std::nullopt;
+                        if (!off->offAbove || !v || !(*v > *off->offAbove)) {
+                            std::vector<std::string> f{sname + "." + cname + "." + off->pin};
+                            if (!off->offAbove)
+                                f.push_back("manufacturerInfo.datasheetInfo.electrical.errorAmplifier.disable."
+                                            "aboveVoltage.maximum");
+                            throw AssemblerError(AssemblerErrorReason::ErrorAmplifierDisableUndetermined, f,
+                                                 "TasAssembler: controller '" + cname + "' ties its pin '" + off->pin +
+                                                 "', which switches its error amplifier off, to a supply: " +
+                                                 (!off->offAbove ? std::string("its record prints no maximum for that level")
+                                                  : !v ? std::string("the supply's voltage is not known")
+                                                       : std::to_string(*v) + " V is not above the printed maximum, " +
+                                                             std::to_string(*off->offAbove) + " V"));
+                        }
+                        derived->errorAmplifierDisabledBy = ErrorAmplifierDisabled{off->pin, *v, *off->offAbove};
+                    }
+                }
                 if (comparatorFb) {
                     // The constant-on-time part form compares FB with its reference directly (no amplifier, no COMP):
                     // FB -> fb, the analog ground -> ampRef.
@@ -2551,10 +2633,33 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     for (const auto& gp : gnd.second) pinAlias[{cname, gp}].push_back("ampRef");
                     derived->feedbackPin = fbWired;
                     derived->amplifierReferencePin = gnd.second.front();
+                } else if (derived->errorAmplifierDisabledBy) {
+                    // The amplifier is off and its output high impedance: it is left out, and the modulator reads the
+                    // COMP net, which the circuit drives (a slave shares the master's), against the analog ground.
+                    if (fourSwitch)
+                        throw AssemblerError(AssemblerErrorReason::SlaveErrorAmplifierNotModelled,
+                                             {sname + "." + cname + "." + fbWired},
+                                             "TasAssembler: controller '" + cname + "' has its error amplifier switched "
+                                             "off, and the four-switch leaf has no input for an outside COMP voltage");
+                    const std::vector<std::string> compPins = controller_pins_of(data, "compensation");
+                    if (compPins.size() != 1 || !ctlPins.count(compPins.front()))
+                        throw AssemblerError(AssemblerErrorReason::MissingField,
+                                             {compPins.size() != 1 ? std::string("manufacturerInfo.datasheetInfo.pins")
+                                                                   : cname + "." + compPins.front()},
+                                             "TasAssembler: controller '" + cname + "' has its error amplifier switched "
+                                             "off and takes its COMP voltage from the circuit, and its one pin with "
+                                             "function 'compensation' is not listed or not wired");
+                    for (const char* port : {"errP", "errM", "fb", "comp", "ampRef"}) no_direct_port(port);
+                    const auto gnd = ground(GroundRole::Analog);
+                    pinAlias[{cname, compPins.front()}].push_back("errP");
+                    for (const auto& gp : gnd.second) pinAlias[{cname, gp}].push_back("errM");
+                    consumedPins.insert({cname, fbWired});
+                    consumedPins.insert({cname, derived->errorAmplifierDisabledBy->pin});
+                    derived->compensationPin = compPins.front();
                 } else if (!fbWired.empty()) {
                     // A synchronised controller with its feedback pin tied to its own supply is a slave: its error
-                    // amplifier is disabled (LM25122 SNVSAF0B 7.4.4, Table 1) and COMP is the master's. CTAS cannot state
-                    // that, and the amplifier leaf would instead sink its full current from the shared COMP net.
+                    // amplifier is disabled (LM25122 SNVSAF0B 7.4.4, Table 1) and COMP is the master's. This record does
+                    // not state it, and the amplifier leaf would instead sink its full current from the shared COMP net.
                     if (derived->synchronizedTo && pin_at_supply(sname, cname, data, fbWired))
                         throw AssemblerError(AssemblerErrorReason::SlaveErrorAmplifierNotModelled,
                                              {sname + "." + cname + "." + fbWired},
@@ -2660,6 +2765,15 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 ctx.wiredSecondaries = wired;
             }
             json leaf = lowering_of(sname, cname, [&] { return component_to_leaf(data, compFidelity, ctx); });
+            if (derived && derived->errorAmplifierDisabledBy) {
+                std::set<std::string> ports;
+                for (const auto& p : leaf.at("ports")) ports.insert(p.at("name").get<std::string>());
+                if (!ports.count("errP") || !ports.count("errM"))
+                    throw AssemblerError(AssemblerErrorReason::SlaveErrorAmplifierNotModelled,
+                                         {sname + "." + cname + "." + derived->errorAmplifierDisabledBy->pin},
+                                         "TasAssembler: controller '" + cname + "' has its error amplifier switched off, "
+                                         "and its scheme's leaf has no input for an outside COMP voltage");
+            }
             if (behaviouralController && CTAS::uses_part_form(data)) {
                 // The clock the part's oscillator runs at in this circuit (CTAS has just lowered it).
                 derived->switchingFrequency =
