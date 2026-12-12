@@ -1155,20 +1155,65 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         return t;
     };
-    // The output voltage a converter IC's timing law is solved at for its steady-state frequency: the converter's one
-    // output (designRequirements.outputs[0].voltage, resolved), or, when the design states several outputs (a Fly-Buck's
-    // primary and isolated rails, ABT #3049), the one the controller regulates: the output terminal its feedback pin
-    // reaches through resistors (its divider). The walk stops at node 0, at every externalPort net and at the
-    // controller's other pins; an inter-stage wire only continues the net into the next stage. An output terminal on the
-    // controller's own ground net is its reference, not a regulated output, and is not counted. No output:
-    // RegulatedOutputNotFound; several: RegulatedOutputAmbiguous. No outputs stated at all: MissingField. The output is joined to designRequirements.outputs[] by name.
-    auto deck_output_voltage = [&](const std::string& sname, const std::string& cname, const json& data) -> double {
+    // The input and output voltages a converter IC's timing law is solved at for its steady-state frequency, as the IC
+    // sees them: across its own pins, relative to its ground (pins[] functions ground / agnd / pgnd).
+    //
+    // An IC whose ground is the converter's node 0 (a buck): the input is the operating point's input voltage and the
+    // output is the converter's one output (designRequirements.outputs[0].voltage, resolved), or, when the design
+    // states several outputs (a Fly-Buck's primary and isolated rails, ABT #3049), the one the controller regulates:
+    // the output terminal its feedback pin reaches through resistors (its divider). The walk stops at node 0, at every
+    // externalPort net and at the controller's other pins; an inter-stage wire only continues the net into the next
+    // stage. No output: RegulatedOutputNotFound; several: RegulatedOutputAmbiguous. No outputs stated at all:
+    // MissingField. The output is joined to designRequirements.outputs[] by name.
+    //
+    // An IC whose ground pins sit on another net G (an inverting Fly-Buck / buck-boost, ABT #3049: PMP10733's LM5160
+    // AGND / PGND on the -15 V VPRI rail, PMP30165's on its -12 V rail): the feedback divider returns to G and its other
+    // end F is node 0 or an output terminal, so the IC regulates V_F - V_G (LM5160 SNVSA03E: the FB comparator and the
+    // error amplifier compare FB with V_REF, both relative to AGND). The buck the IC runs then switches between its VIN
+    // pin and G, its output is F, and the datasheet's law reads those voltages: LM5160 Eq. 3 t_ON = 1e-10 R_ON / V_IN
+    // and Eq. 4 f_SW = V_OUT / (1e-10 R_ON), both relative to the IC's ground. So
+    //     V_in,IC = V_in - V_G,   V_out,IC = V_F - V_G
+    // with V_F = 0 at node 0, else F's stated output voltage; V_G = G's stated output voltage when G is an output
+    // terminal (PMP10733: VPRI -15 V), else read from the divider, the voltage the IC regulates G to:
+    // V_F - V_G = V_REF (R_F + R_G) / R_G (LM5160 Eq. for V_OUT; PMP30165: 2.0 V x (49.9k + 9.31k) / 9.31k = 12.72 V),
+    // which needs exactly one resistor from FB to G, one from FB to F, no other resistor on FB, and the record's
+    // electrical.referenceVoltage. Refusals: the walk reaches G but no single F, or never reaches G:
+    // RegulatedOutputNotFound / RegulatedOutputAmbiguous; G unstated and the divider not that two-resistor divider:
+    // RegulatedRailVoltageUnknown; V_out,IC <= 0 (the IC's ground rail is not below the rail it regulates):
+    // RegulatedVoltageNotPositive. Never a default.
+    struct LawVoltages { double input = 0.0, output = 0.0; };
+    auto law_voltages = [&](const std::string& sname, const std::string& cname, const json& data) -> LawVoltages {
+        const double vin = op_input_voltage(tasDoc.at("inputs"));
         const json& dr = tasDoc.at("inputs").at("designRequirements");
         if (!dr.contains("outputs") || !dr.at("outputs").is_array() || dr.at("outputs").empty())
             throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs"},
                                  "TasAssembler: the steady-state frequency of a converter IC's timing law is solved at "
                                  "the converter's output voltage, and the design states no output");
-        if (dr.at("outputs").size() == 1) return PEAS::resolve_dimensional_values(dr.at("outputs").at(0).at("voltage"));
+        const std::map<std::string, std::string> ownPins = deckNets.pins_of(sname, cname);
+        // The controller's own ground nets (pins[] functions ground / agnd / pgnd).
+        std::set<std::string> groundNets;
+        for (const char* fn : {"ground", "agnd", "pgnd"})
+            for (const auto& p : controller_pins_of(data, fn))
+                if (const auto it = ownPins.find(p); it != ownPins.end()) groundNets.insert(it->second);
+        const bool floatingGround = !groundNets.empty() && !groundNets.count("0");
+        if (floatingGround && groundNets.size() != 1) {
+            std::vector<std::string> f;
+            for (const char* fn : {"ground", "agnd", "pgnd"})
+                for (const auto& p : controller_pins_of(data, fn))
+                    if (ownPins.count(p)) f.push_back(sname + "." + cname + "." + p);
+            throw AssemblerError(AssemblerErrorReason::ControllerGroundAmbiguous, f,
+                                 "TasAssembler: the ground pins of controller '" + cname + "' sit on different nets, "
+                                 "none of them the converter's ground: the voltages its timing law reads are undefined");
+        }
+        auto declared = [&](const std::string& name) -> double {
+            for (const auto& o : dr.at("outputs"))
+                if (o.value("name", "") == name) return PEAS::resolve_dimensional_values(o.at("voltage"));
+            throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs[" + name + "]"},
+                                 "TasAssembler: controller '" + cname + "' regulates the output terminal '" + name +
+                                 "', which no designRequirements.outputs[] entry names");
+        };
+        if (!floatingGround && dr.at("outputs").size() == 1)
+            return {vin, PEAS::resolve_dimensional_values(dr.at("outputs").at(0).at("voltage"))};
         const std::optional<std::string> fixedSense = CTAS::fixed_output_sense_pin(data);
         const std::vector<std::string> fbPins =
             fixedSense ? std::vector<std::string>{*fixedSense} : controller_pins_of(data, "feedback");
@@ -1182,24 +1227,21 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             for (const auto& p : fbPins) f.push_back(sname + "." + cname + "." + p);
             if (f.empty()) f.push_back("manufacturerInfo.datasheetInfo.pins");
             throw AssemblerError(AssemblerErrorReason::MissingField, f,
-                                 "TasAssembler: the design states several outputs, and controller '" + cname +
-                                 "' wires no feedback pin to tell which one it regulates");
+                                 "TasAssembler: controller '" + cname + "' wires no feedback pin to tell which output "
+                                 "it regulates");
         }
-        const std::map<std::string, std::string> ownPins = deckNets.pins_of(sname, cname);
-        // The controller's own ground (pins[] functions ground / agnd / pgnd): a divider returning to it is the IC's
-        // reference, not an output it regulates, even when that net is an output terminal (PMP10733, an inverting
-        // Fly-Buck whose IC ground is the -15 V rail: the COT law is not modelled for it, RegulatedOutputNotFound).
-        std::set<std::string> groundNets;
-        for (const char* fn : {"ground", "agnd", "pgnd"})
-            for (const auto& p : controller_pins_of(data, fn))
-                if (const auto it = ownPins.find(p); it != ownPins.end()) groundNets.insert(it->second);
+        const std::string fbField = sname + "." + cname + "." + fbPin;
+        // A divider returning to the IC's own ground is its reference, not an output it regulates, even when that net
+        // is an output terminal: the walk neither counts nor crosses it, and records that it reached it.
         std::set<std::string> seen{fbNet}, reached;
+        bool reachedGround = false, reachedZero = false;
         std::vector<std::string> todo{fbNet};
         while (!todo.empty()) {
             const std::string net = todo.back();
             todo.pop_back();
-            if (net != fbNet && groundNets.count(net)) continue;
+            if (net != fbNet && groundNets.count(net)) { reachedGround = true; continue; }
             for (const auto& o : deckNets.outputs_on(net)) reached.insert(o);
+            if (net == "0") reachedZero = true;
             if (net == "0" || deckNets.is_external(net)) continue;
             bool otherPin = false;
             for (const auto& [p, n] : ownPins) if (n == net && p != fbPin) otherPin = true;
@@ -1212,27 +1254,92 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     if (rp != t.pin && seen.insert(rn).second) todo.push_back(rn);
             }
         }
-        if (reached.size() != 1) {
-            std::vector<std::string> f{sname + "." + cname + "." + fbPin};
-            f.insert(f.end(), reached.begin(), reached.end());
-            throw AssemblerError(reached.empty() ? AssemblerErrorReason::RegulatedOutputNotFound
-                                                 : AssemblerErrorReason::RegulatedOutputAmbiguous, f,
+        // The far end of the divider: the output terminals reached, and node 0 when the IC's ground is not node 0.
+        std::set<std::string> far = reached;
+        if (floatingGround && reachedZero) far.insert("0");
+        if (far.size() != 1 || (floatingGround && !reachedGround)) {
+            std::vector<std::string> f{fbField};
+            f.insert(f.end(), far.begin(), far.end());
+            throw AssemblerError(far.size() > 1 ? AssemblerErrorReason::RegulatedOutputAmbiguous
+                                                : AssemblerErrorReason::RegulatedOutputNotFound, f,
                                  "TasAssembler: the feedback pin '" + fbPin + "' of controller '" + cname + "' reaches " +
-                                 std::to_string(reached.size()) + " output terminals through resistors; the timing law "
-                                 "is solved at the one output it regulates");
+                                 std::to_string(far.size()) + " output terminals through resistors" +
+                                 (floatingGround ? std::string(" (and ") + (reachedGround ? "" : "not ") +
+                                                       "its own ground net)" : std::string()) +
+                                 "; the timing law is solved at the one output it regulates");
         }
-        for (const auto& o : dr.at("outputs"))
-            if (o.value("name", "") == *reached.begin()) return PEAS::resolve_dimensional_values(o.at("voltage"));
-        throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs[" + *reached.begin() + "]"},
-                             "TasAssembler: controller '" + cname + "' regulates the output terminal '" + *reached.begin() +
-                             "', which no designRequirements.outputs[] entry names");
+        if (!floatingGround) return {vin, declared(*far.begin())};
+        const std::string farName = *far.begin();
+        const double vFar = farName == "0" ? 0.0 : declared(farName);
+        const std::string gNet = *groundNets.begin();
+        const std::vector<std::string> gOutputs = deckNets.outputs_on(gNet);
+        if (gOutputs.size() > 1) {
+            std::vector<std::string> f{fbField};
+            f.insert(f.end(), gOutputs.begin(), gOutputs.end());
+            throw AssemblerError(AssemblerErrorReason::RegulatedOutputAmbiguous, f,
+                                 "TasAssembler: the ground net of controller '" + cname + "' carries several output "
+                                 "terminals");
+        }
+        double vGround = 0.0;
+        if (gOutputs.size() == 1) {
+            vGround = declared(gOutputs.front());
+        } else {
+            // G states no voltage: the one the IC regulates it to, from its two-resistor divider and V_REF.
+            std::optional<double> rG, rF;
+            bool plain = true;
+            for (const auto& t : deckNets.terminals_on(fbNet)) {
+                if (t.stage == sname && t.component == cname) continue;
+                const json& d = *deckData.at({t.stage, t.component});
+                if (!d.is_object() || !d.contains("resistor")) continue;
+                std::string other;
+                for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component)) if (rp != t.pin) other = rn;
+                const std::vector<std::string> otherOutputs = deckNets.outputs_on(other);
+                const bool toFar = farName == "0" ? other == "0"
+                                                  : std::find(otherOutputs.begin(), otherOutputs.end(), farName) !=
+                                                        otherOutputs.end();
+                std::optional<double>* slot = other == gNet ? &rG : toFar ? &rF : nullptr;
+                if (!slot || *slot) { plain = false; break; }
+                *slot = lowering_of(t.stage, t.component, [&] {
+                    return passive_atom_value(RAS::ras_to_cias(d, infer_fidelity(t.component, d, fidelity)),
+                                              "resistor", "resistance");
+                });
+                if (!*slot) { plain = false; break; }
+            }
+            const json& ctl = data.at("controller");
+            const json* el = ctl.contains("manufacturerInfo") && ctl.at("manufacturerInfo").contains("datasheetInfo") &&
+                                     ctl.at("manufacturerInfo").at("datasheetInfo").contains("electrical")
+                                 ? &ctl.at("manufacturerInfo").at("datasheetInfo").at("electrical")
+                                 : nullptr;
+            if (!plain || !rG || !rF)
+                throw AssemblerError(AssemblerErrorReason::RegulatedRailVoltageUnknown, {fbField},
+                                     "TasAssembler: the ground net of controller '" + cname + "' states no voltage, and "
+                                     "its feedback pin '" + fbPin + "' is not one resistor to that net and one to '" +
+                                     farName + "' to read the regulated voltage from");
+            if (!el || !el->contains("referenceVoltage"))
+                throw AssemblerError(AssemblerErrorReason::MissingField,
+                                     {"manufacturerInfo.datasheetInfo.electrical.referenceVoltage"},
+                                     "TasAssembler: the ground net of controller '" + cname + "' states no voltage, and "
+                                     "the record prints no reference voltage to read it from its divider");
+            const double vref = PEAS::resolve_dimensional_values(el->at("referenceVoltage"));
+            vGround = vFar - vref * (*rF + *rG) / *rG;
+        }
+        const LawVoltages v{vin - vGround, vFar - vGround};
+        if (!(v.output > 0.0)) {
+            std::vector<std::string> f{fbField};
+            f.insert(f.end(), gOutputs.begin(), gOutputs.end());
+            throw AssemblerError(AssemblerErrorReason::RegulatedVoltageNotPositive, f,
+                                 "TasAssembler: controller '" + cname + "' regulates '" + farName + "' relative to its "
+                                 "own ground net, and that net is not below it (" + std::to_string(vFar) + " V vs " +
+                                 std::to_string(vGround) + " V)");
+        }
+        return v;
     };
-    // The steady-state frequency of a converter IC's timing law at the deck's input / output voltages (ruling 20).
+    // The steady-state frequency of a converter IC's timing law at the voltages the IC sees (ruling 20).
     auto part_law_frequency = [&](const json& brick, const std::string& sname, const std::string& cname,
                                   const json& data, CTAS::CtasContext c) -> std::optional<double> {
         if (const auto lt = law_timing(brick, cname, data)) c.lawProgrammingResistance = lt->resistance;
-        return CTAS::steady_state_switching_frequency(data, c, op_input_voltage(tasDoc.at("inputs")),
-                                                      deck_output_voltage(sname, cname, data));
+        const LawVoltages v = law_voltages(sname, cname, data);
+        return CTAS::steady_state_switching_frequency(data, c, v.input, v.output);
     };
     // The clocks of the design's controllers (ABT #3539, ruling 20 of ABT #3049: the clock is derived from the
     // circuit's R_T / C_T before any part that needs f_SW is lowered, whatever the order of the stages). Every

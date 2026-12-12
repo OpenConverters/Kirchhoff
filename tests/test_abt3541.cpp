@@ -637,7 +637,10 @@ TEST_CASE("Several outputs: the feedback net continues through an inter-stage wi
         CHECK(*rep.derivedControllerValues.front().switchingFrequency == Approx(5.0 / (1e-10 * 166.7e3)));   // Vout, not Vaux
     }
     // PMP10733's shape: the IC's ground pin (RTN, function ground) sits on the output terminal the divider's top reaches.
-    // That terminal is the IC's reference (an inverting Fly-Buck), not an output it regulates: RegulatedOutputNotFound.
+    // That terminal is the IC's reference (an inverting Fly-Buck), not an output it regulates; the divider's far end
+    // (Rbot, in the control stage) is node 0, so the IC regulates V(0) - V(Vout). Vout is stated at +5 V, so the IC's
+    // ground rail is ABOVE the net it regulates: RegulatedVoltageNotPositive (Alf 2026-12-12, ABT #3049: the inverting
+    // law is implemented; this case refused RegulatedOutputNotFound before it was).
     for (auto& c : cot_conns(t)) {
         if (c["name"] == "gnd") {
             json eps = json::array();
@@ -647,8 +650,149 @@ TEST_CASE("Several outputs: the feedback net continues through an inter-stage wi
         if (c["name"] == "vout") c["endpoints"].push_back({{"component", "U1"}, {"pin", "RTN"}});
     }
     const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
-    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::RegulatedOutputNotFound);
-    CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB"});
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::RegulatedVoltageNotPositive);
+    CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB", "Vout"});
+}
+
+// ABT #3049 (census 2026-12-11c: PMP10733 / PMP30165, inverting Fly-Buck LM5160 with its AGND / PGND on the negative
+// rail): an IC whose ground is a negative rail runs a buck between its VIN pin and that rail, with the converter's
+// ground as its output. Its timing law reads V_in - V_neg and 0 - V_neg (LM5160 SNVSA03E Eq. 3 / 4, relative to the IC's
+// ground), and the divider regulates V(0) - V_neg.
+// TEST INPUT circuit: a synthetic LM5017 inverting buck-boost, one switchingCell stage. 24 V in; R_ON 166.7 kohm from VIN;
+// L 22 uH from SW to the converter's ground; C 4.7 uF + ESR 0.1 ohm from ground to the -5 V rail VNEG, which carries the
+// IC's RTN; divider 30.8k (ground -> FB) / 10k (FB -> VNEG): V(0) - V_neg = 1.225 x 4.08 = 4.998 V. 0.3 A load. The
+// output ripple of a buck-boost falls while the switch is on, so the comparator is fed the inductor ripple the way
+// PMP10733 does it: Rr 20k / Cr 10 nF across the inductor, Cac 1 nF from their junction to FB.
+// The IC sees V_in 29 V and V_out 5 V: t_on = 1e-10 x 166.7k / 29 = 574.8 ns, f = 5 / (1e-10 x 166.7k) = 299.9 kHz.
+namespace {
+json inverting_cot_deck() {
+    const json comps = json::array({jcomp("U1", lm5017()), jcomp("RON", resistor_seed(166.7e3)), jcomp("L1", inductor_seed(22e-6)),
+                                    jcomp("Cout", capacitor_seed(4.7e-6)), jcomp("Resr", resistor_seed(0.1)),
+                                    jcomp("Rtop", resistor_seed(30.8e3)), jcomp("Rbot", resistor_seed(10e3)),
+                                    jcomp("Rr", resistor_seed(20e3)), jcomp("Cr", capacitor_seed(10e-9)),
+                                    jcomp("Cac", capacitor_seed(1e-9))});
+    const json conns = json::array({jnet("vin", {{"U1", "VIN"}, {"RON", "1"}}, "VIN"), jnet("ron", {{"U1", "RON"}, {"RON", "2"}}),
+                                    jnet("sw", {{"U1", "SW"}, {"L1", "primary_start"}, {"Rr", "1"}}),
+                                    jnet("gnd", {{"L1", "primary_end"}, {"Cout", "2"}, {"Rtop", "1"}, {"Cr", "2"}}, "GND"),
+                                    jnet("rr", {{"Rr", "2"}, {"Cr", "1"}, {"Cac", "1"}}),
+                                    jnet("cesr", {{"Resr", "2"}, {"Cout", "1"}}),
+                                    jnet("fb", {{"U1", "FB"}, {"Rtop", "2"}, {"Rbot", "1"}, {"Cac", "2"}}),
+                                    jnet("vneg", {{"U1", "RTN"}, {"Resr", "1"}, {"Rbot", "2"}}, "VNEG")});
+    json tas;
+    json& dr = tas["inputs"]["designRequirements"];
+    dr["efficiency"] = 0.9;
+    dr["inputType"] = "dc";
+    dr["inputVoltage"] = json{{"nominal", 24.0}};
+    dr["outputs"] = json::array({json{{"name", "Vneg"}, {"voltage", json{{"nominal", -5.0}}}, {"regulation", "voltage"}}});
+    tas["inputs"]["operatingPoints"] = json::array({json{{"name", "op"}, {"inputVoltage", 24.0}, {"ambientTemperature", 25.0},
+                                                         {"outputs", json::array({json{{"name", "Vneg"}, {"current", 0.3}}})}}});
+    json ports = json::array({json{{"name", "VIN"}}, json{{"name", "VNEG"}}, json{{"name", "GND"}}});
+    json pwr{{"name", "pwr"}, {"role", "switchingCell"},
+             {"circuit", {{"name", "pwr-brick"}, {"ports", ports}, {"components", comps}, {"connections", conns}}},
+             {"inputPort", {{"port", "VIN"}, {"type", "dcBus"}}}, {"outputPort", {{"port", "VNEG"}, {"type", "dcOutput"}}}};
+    tas["topology"]["stages"] = json::array({pwr});
+    tas["topology"]["interStageConnections"] = json::array({ext("Vin", "input", "VIN"), ext("Vneg", "output", "VNEG"),
+                                                            ext("GND", "bidirectional", "GND")});
+    tas["simulation"]["analyses"] = json::array({json{{"type", "transient"}, {"stopTime", 4e-4}, {"maximumTimeStep", 2e-8}}});
+    return tas;
+}
+}  // namespace
+
+TEST_CASE("Inverting constant-on-time: the law reads the voltages relative to the IC's ground rail", "[abt3541][abt3049][cot]") {
+    using A = Kirchhoff::AssemblerErrorReason;
+    const double fWant = 5.0 / (1e-10 * 166.7e3);
+    // The rail is a stated output (PMP10733's VPRI): V_neg = -5 V, the IC regulates 0 - (-5 V); simulated.
+    {
+        std::string d;
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto rep = assemble(inverting_cot_deck(), &d);
+        const auto t1 = std::chrono::steady_clock::now();
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& v = rep.derivedControllerValues.front();
+        CHECK(v.amplifierReferencePin == "RTN");
+        REQUIRE(v.switchingFrequency);
+        CHECK(*v.switchingFrequency == Approx(fWant));
+        const auto r = Kirchhoff::run_ngspice_in_process(d);
+        const auto t2 = std::chrono::steady_clock::now();
+        INFO(d << "\nngspice: " << r.error);
+        REQUIRE(r.success);
+        const double tA = 3e-4, tB = 4e-4;
+        const double vneg = *r.average("v(vneg)", tA, tB);
+        // On-time and period from the switch node's crossings of the midpoint between V_neg and V_in.
+        const std::vector<double>& sw = raw_vector(r, "xpwr.sw");
+        std::vector<double> rise, fall;
+        const double mid = (24.0 - 5.0) / 2.0;
+        for (size_t i = 1; i < r.time.size(); ++i) {
+            if (r.time[i] < tA) continue;
+            const double a = sw[i - 1] - mid, b = sw[i] - mid;
+            const double tc = r.time[i - 1] + (r.time[i] - r.time[i - 1]) * a / (a - b);
+            if (a < 0 && b >= 0) rise.push_back(tc);
+            if (a >= 0 && b < 0 && !rise.empty()) fall.push_back(tc);
+        }
+        REQUIRE(rise.size() > 10);
+        REQUIRE(fall.size() > 10);
+        double ton = 0.0;
+        for (size_t i = 0; i < fall.size(); ++i) ton += fall[i] - rise[i];
+        ton /= static_cast<double>(fall.size());
+        const double f = static_cast<double>(rise.size() - 1) / (rise.back() - rise.front());
+        std::cout << "[abt3049][inverting] V_neg " << vneg << " V, t_on " << ton * 1e9 << " ns, f " << f / 1e3
+                  << " kHz; assemble " << std::chrono::duration<double, std::milli>(t1 - t0).count() << " ms, ngspice "
+                  << std::chrono::duration<double, std::milli>(t2 - t1).count() << " ms (" << r.time.size() << " points)\n";
+        INFO("V_neg " << vneg << " t_on " << ton << " f " << f);
+        // Regulated at V_ref through the divider. The comparator regulates the VALLEY of FB, and the injected ripple
+        // (about 0.1 V at FB) lifts its average about half of that above V_ref: 1.27 V, V_neg -5.18 V (+3.6 %).
+        CHECK(vneg == Approx(-1.225 * (1.0 + 30.8 / 10.0)).epsilon(0.05));
+        CHECK(ton == Approx(1e-10 * 166.7e3 / 29.0).epsilon(0.05));            // t_on = k R_ON / (V_in - V_neg)
+        CHECK(f == Approx(fWant).epsilon(0.10));
+    }
+    // The rail is not an output terminal (PMP30165's -12 V): its voltage is the one the divider regulates it to,
+    // V_neg = 0 - V_ref (R_top + R_bot) / R_bot = -4.998 V. The design's output is an auxiliary rail (TEST INPUT).
+    auto unstated_rail = [] {
+        json t = inverting_cot_deck();
+        cot_comps(t).push_back(jcomp("Raux", resistor_seed(100.0)));
+        cot_conns(t).push_back(jnet("aux", {{"Raux", "1"}}, "AUX"));
+        for (auto& c : cot_conns(t)) if (c["name"] == "gnd") c["endpoints"].push_back({{"component", "Raux"}, {"pin", "2"}});
+        t["topology"]["stages"][0]["circuit"]["ports"].push_back(json{{"name", "AUX"}});
+        t["topology"]["interStageConnections"] = json::array({ext("Vin", "input", "VIN"), ext("Vneg", "bidirectional", "VNEG"),
+                                                              ext("Vaux", "output", "AUX"), ext("GND", "bidirectional", "GND")});
+        t["inputs"]["designRequirements"]["outputs"] =
+            json::array({json{{"name", "Vaux"}, {"voltage", json{{"nominal", 3.0}}}, {"regulation", "unregulated"}}});
+        t["inputs"]["operatingPoints"][0]["outputs"] = json::array({json{{"name", "Vaux"}, {"current", 0.01}}});
+        return t;
+    };
+    {
+        const auto rep = assemble(unstated_rail());
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        REQUIRE(rep.derivedControllerValues.front().switchingFrequency);
+        CHECK(*rep.derivedControllerValues.front().switchingFrequency ==
+              Approx(1.225 * (1.0 + 30.8 / 10.0) / (1e-10 * 166.7e3)));
+    }
+    // A second resistor from FB to ground: no single two-resistor divider to read the rail's voltage from.
+    {
+        json t = unstated_rail();
+        cot_comps(t).push_back(jcomp("Rx", resistor_seed(1e6)));
+        for (auto& c : cot_conns(t)) {
+            if (c["name"] == "fb") c["endpoints"].push_back({{"component", "Rx"}, {"pin", "1"}});
+            if (c["name"] == "gnd") c["endpoints"].push_back({{"component", "Rx"}, {"pin", "2"}});
+        }
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == A::RegulatedRailVoltageUnknown);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB"});
+    }
+    // The divider's top lifted off ground onto an open net: it regulates nothing the design names.
+    {
+        json t = unstated_rail();
+        for (auto& c : cot_conns(t))
+            if (c["name"] == "gnd") {
+                json eps = json::array();
+                for (const auto& ep : c["endpoints"]) if (ep.value("component", "") != "Rtop") eps.push_back(ep);
+                c["endpoints"] = eps;
+            }
+        cot_conns(t).push_back(jnet("top", {{"Rtop", "1"}}));
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == A::RegulatedOutputNotFound);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB"});
+    }
 }
 
 // ABT #3049 (PMP20330 declares V5 then V3V3; its output terminals sort V3V3 first): with several outputs, each output

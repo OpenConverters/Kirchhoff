@@ -73,7 +73,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(AmbiguousSwitchingFrequency) \
     X(ModeSelectLevelUnknown) \
     X(PowerGoodNetLoaded) \
-    X(RegulatedOutputNotFound) X(RegulatedOutputAmbiguous)
+    X(RegulatedOutputNotFound) X(RegulatedOutputAmbiguous) X(RegulatedRailVoltageUnknown) \
+    X(RegulatedVoltageNotPositive)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \

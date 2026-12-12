@@ -83,7 +83,13 @@ enum class AssemblerErrorReason {
     // ABT #3049: a design with several outputs solves a converter IC's timing law at the output the IC regulates, the
     // output terminal its feedback pin reaches through resistors. fields() = {"stage.ref.<FB pin>", reached outputs...}
     RegulatedOutputNotFound,     // the feedback pin reaches no output terminal
-    RegulatedOutputAmbiguous     // it reaches more than one
+    RegulatedOutputAmbiguous,    // it reaches more than one
+    // ABT #3049: an IC whose ground pins sit on a rail other than node 0 (an inverting Fly-Buck / buck-boost) regulates
+    // the divider's far end relative to that rail, and its timing law reads the voltages relative to it.
+    RegulatedRailVoltageUnknown, // the rail states no output voltage and the divider is not one resistor from FB to the
+                                 // rail and one to the far end, to read it from V_REF; fields() = {"stage.ref.<FB pin>"}
+    RegulatedVoltageNotPositive  // the IC's ground rail is not below the net it regulates; fields() =
+                                 // {"stage.ref.<FB pin>", the output terminal on the IC's ground net, if any}
 };
 
 class AssemblerError : public std::runtime_error {
