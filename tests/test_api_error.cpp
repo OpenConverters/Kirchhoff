@@ -107,6 +107,12 @@ TEST_CASE("The reason the SAS diode-card fit added is named", "[api-error][refus
     CHECK(std::string(kapi::reason_name(SAS::SasErrorReason::DiodeCardFitNotPhysical)) == "DiodeCardFitNotPhysical");
 }
 
+TEST_CASE("The reasons the CTAS polynomialRC oscillator equation added are named", "[api-error][refusal][abt3049]") {
+    using C = CTAS::CtasConversionReason;
+    CHECK(std::string(kapi::reason_name(C::NoFrequencySolution)) == "NoFrequencySolution");
+    CHECK(std::string(kapi::reason_name(C::AmbiguousFrequencySolution)) == "AmbiguousFrequencySolution");
+}
+
 TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and request, MAS DATASHEET) are named",
           "[api-error][refusal]") {
     // SAS 115c826 + dadb580 (JunctionTemperatureNotStated), CAS 28017bd, MAS bb8391e (Alf 2026-12-08).

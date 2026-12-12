@@ -12,6 +12,7 @@
 //               the clock of a controller without a behavioral law is derived before a part needing f_SW is lowered
 //   [sync]      a controller with no R_T takes its clock from another controller's sync output, delayed by the driving
 //               record's phaseShift (Alf 2026-12-12, rulings 35 and 40 of ABT #3049)
+//   [polynomialRC] TPS40210's printed R_T(f_SW, C_T) solved for f_SW at the circuit's R_T / C_T (ABT #3049, ruling 43)
 //
 // Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
 // LM3478 R_T curve and part-form block; the pins[] tables, LM3478's errorAmplifier and referenceVoltage (copied from
@@ -39,6 +40,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using nlohmann::json;
@@ -1307,5 +1309,55 @@ TEST_CASE("A synchronised slave with its feedback pin tied to its supply is refu
         INFO(e.what());
         CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::SlaveErrorAmplifierNotModelled);
         CHECK(e.fields() == std::vector<std::string>{"ctl2.U2.FB"});
+    }
+}
+
+// ABT #3049, ruling 43: the TPS40210 prints R_T as a function of f_SW and C_T (SLUS772G Eq.14 p.16, CTAS frequencyEquation
+// form polynomialRC). The assembler reads both timing components from the RC pin's net and CTAS solves the law for f_SW.
+// Record: deps/CTAS/examples/tps40210-current-mode-boost.json. Deck (TEST INPUT): the low-side deck of the LM3478 cases
+// with the TPS40210 in its control stage, R_T to the 12 V input and C_T to GND as the sheet draws them, BP (the gate
+// drive's high rail) tied to the 12 V input. VDD, which the lowered leaf does not read, is not wired.
+namespace {
+json tps40210_deck(double rt, double ct) {
+    const json u1 = psma_file("CTAS/examples/tps40210-current-mode-boost.json");
+    const json cc = json::array({comp("U1", u1), comp("Ra", resistor_seed(61e3)), comp("Rb", resistor_seed(1e3)),
+                                 comp("RT", resistor_seed(rt)), comp("CT", capacitor_seed(ct)), comp("Rf", resistor_seed(1e3))});
+    const json cn = json::array({net("vsup", {{"Ra", "1"}, {"RT", "1"}, {"U1", "BP"}}, "VSUP"),
+                                 net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                                 net("gnd", {{"Rb", "2"}, {"CT", "2"}, {"U1", "errM"}, {"U1", "GND"}}, "GND"),
+                                 net("rc", {{"U1", "RC"}, {"RT", "2"}, {"CT", "1"}}), net("gate", {{"U1", "GDRV"}}, "GATE"),
+                                 net("isns", {{"U1", "ISNS"}, {"Rf", "1"}}), net("csf", {{"Rf", "2"}}, "CS")});
+    return deck(12.0, lowside_pwr_comps({0.1}), lowside_pwr_conns(1), {"VIN", "VOUT", "GND", "GATE", "CS"},
+                cc, cn, {"VSUP", "GND", "GATE", "CS"}, {{"CS", "CS"}});
+}
+}  // namespace
+
+TEST_CASE("TPS40210: f_SW is the solution of the printed R_T(f_SW, C_T) at the circuit's R_T and C_T",
+          "[abt2730][abt3049][polynomialRC]") {
+    using Reason = CTAS::CtasConversionReason;
+    // The sheet's own design, 8.2.1.2.12 p.31: 600 kHz with 100 pF and 261 kohm.
+    const auto v = only_derived(assemble(tps40210_deck(261e3, 100e-12)));
+    REQUIRE(v.switchingFrequency);
+    CHECK(*v.switchingFrequency == Approx(600e3).epsilon(1e-3));
+    REQUIRE(v.timingResistor);
+    CHECK(v.timingResistor->component == "RT");
+    REQUIRE(v.timingCapacitor);
+    CHECK(v.timingCapacitor->component == "CT");
+    CHECK(v.timingCapacitor->value == Approx(100e-12));
+    // C_T is in the law: 220 pF and 221 kohm (TIDA-01412, "fswitch = 350 kHz") against the printed equation in its units.
+    const double f = *only_derived(assemble(tps40210_deck(221e3, 220e-12))).switchingFrequency / 1e3;   // kHz
+    CHECK(1.0 / (5.8e-8 * f * 220 + 8e-10 * f * f + 1.4e-7 * f - 1.5e-4 + 1.7e-6 * 220 - 4e-9 * 220 * 220) ==
+          Approx(221.0).epsilon(1e-9));   // kohm
+    // Typed refusals, located at the controller and coded in the api's envelope.
+    const std::vector<std::tuple<double, double, Reason, std::string>> refused{
+        {10e3, 100e-12, Reason::OutOfCurveRange, "OutOfCurveRange"},              // 8.5 MHz, above the printed 1 MHz
+        {1e9, 200e-12, Reason::NoFrequencySolution, "NoFrequencySolution"}};      // no f > 0 solves the equation
+    for (const auto& [rt, ct, reason, name] : refused) {
+        const json t = tps40210_deck(rt, ct);
+        CHECK(expect_error<CTAS::CtasConversionError>([&] { assemble(t); }).reason() == reason);
+        CHECK(location_of<CTAS::CtasConversionError>([&] { assemble(t); }) == StageRef{"ctl", "U1"});
+        const json c = api_envelope(t, R"({"origin":"REQUIREMENTS"})");
+        CHECK(c.at("code") == "CONTROLLER_CONVERSION_REFUSAL");
+        CHECK(c.at("data").at("reason") == name);
     }
 }
