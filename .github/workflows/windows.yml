@@ -58,5 +58,6 @@ jobs:
 
     - name: Run the in-process ngspice tests
       run: |
-        $env:PATH = "$(Resolve-Path (Join-Path 'runtime' (Join-Path 'lib' 'kirchhoff')));$env:PATH"
+        $ng = (Get-ChildItem -Recurse build/_deps -Filter libngspice-0.dll | Where-Object { $_.DirectoryName -like '*install*bin' }).DirectoryName
+        $env:PATH = "$ng;$env:PATH"
         build\test_ngspice_runner.exe "[ngspice]"

@@ -71,17 +71,35 @@ TEST_CASE("in-process libngspice runner reads back a simple RC deck", "[ngspice]
 #ifndef KH_BUNDLED_NGSPICE_LIBRARY
 #error "a native ENABLE_NGSPICE build must define KH_BUNDLED_NGSPICE_LIBRARY (CMakeLists.txt, test_ngspice_runner)"
 #endif
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <filesystem>
 #include <ngspice/sharedspice.h>
 
 // ABT #3011: the native build links Kirchhoff's own ngspice (cmake/BundledNgspice.cmake), never the system
 // libngspice. The library that actually provides ngSpice_Init at run time must be that file.
 TEST_CASE("the in-process runner resolves Kirchhoff's bundled libngspice", "[ngspice][runner][bundled]") {
+#if defined(_WIN32)
+    HMODULE module = nullptr;
+    REQUIRE(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(&ngSpice_Init), &module) != 0);
+    std::wstring loaded(32768, L'\0');
+    const DWORD length = GetModuleFileNameW(module, loaded.data(), static_cast<DWORD>(loaded.size()));
+    REQUIRE(length > 0);
+    REQUIRE(length < loaded.size());
+    loaded.resize(length);
+#else
     Dl_info info{};
     REQUIRE(dladdr(reinterpret_cast<void*>(&ngSpice_Init), &info) != 0);
     REQUIRE(info.dli_fname != nullptr);
-    CHECK(std::filesystem::canonical(info.dli_fname).string() ==
+    const std::string loaded = info.dli_fname;
+#endif
+    CHECK(std::filesystem::canonical(loaded).string() ==
           std::filesystem::canonical(KH_BUNDLED_NGSPICE_LIBRARY).string());
 }
 #endif
