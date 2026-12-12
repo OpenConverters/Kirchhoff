@@ -1,0 +1,62 @@
+name: Windows
+
+# Kirchhoff on Windows (MSVC): libKirchhoffApi and the bundled ngspice build, and the in-process runner's tests pass.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The TAS submodule carries gigabytes of component catalogues in Git LFS; none is read here.
+  GIT_LFS_SKIP_SMUDGE: 1
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Fetch the submodules (their SSH urls over https), and MKF main
+      shell: bash
+      run: |
+        git config --global url."https://github.com/".insteadOf "git@github.com:"
+        git submodule update --init --depth 1 deps/PEAS deps/RAS deps/CAS deps/SAS deps/MAS deps/CIAS deps/TAS deps/AAS deps/CONAS deps/CTAS deps/Kelvin
+        git clone --depth 1 https://github.com/OpenMagnetics/MKF.git "$RUNNER_TEMP/MKF"
+
+    - name: MinGW-w64 for the bundled ngspice
+      shell: cmd
+      run: C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed make patch mingw-w64-x86_64-gcc"
+
+    - uses: ilammy/msvc-dev-cmd@v1
+
+    - name: Install Ninja and quicktype
+      run: |
+        choco install ninja -y
+        npm install -g quicktype@23.2.6
+
+    - name: Configure
+      run: >
+        cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl
+        -DKIRCHHOFF_BUILD_SHARED_API=ON -DKIRCHHOFF_BUILD_PYBIND=OFF -DENABLE_NGSPICE=ON
+        "-DMKF_DIR=$env:RUNNER_TEMP/MKF"
+
+    - name: Build
+      run: cmake --build build --target KirchhoffApi api_consumer test_ngspice_runner
+
+    - name: Install the runtime
+      run: |
+        cmake --install build --component Kirchhoff_Runtime --prefix runtime
+        Get-ChildItem -Recurse runtime | Select-Object FullName, Length
+
+    - name: Run the in-process ngspice tests
+      run: |
+        $env:PATH = "$(Resolve-Path (Join-Path 'runtime' (Join-Path 'lib' 'kirchhoff')));$env:PATH"
+        build\test_ngspice_runner.exe "[ngspice]"

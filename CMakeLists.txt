@@ -63,10 +63,10 @@ else()
     option(ENABLE_NGSPICE "Build the in-process libngspice runner (bundled ngspice)" ON)
 endif()
 # The bundled ngspice is built with its autotools configure and linked as libngspice.so (cmake/BundledNgspice.cmake):
-# a Linux (or emscripten) build only. Elsewhere stop at configure instead of failing half-way through the build.
-if (ENABLE_NGSPICE AND NOT EMSCRIPTEN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    message(FATAL_ERROR "ENABLE_NGSPICE=ON builds Kirchhoff's bundled ngspice, which is supported on Linux (and "
-                        "emscripten) only; this target is ${CMAKE_SYSTEM_NAME}. Configure with -DENABLE_NGSPICE=OFF "
+# a Linux, Windows (MSVC, with the DLL itself built by MSYS2's MinGW-w64) or emscripten build. Elsewhere stop at configure instead of failing half-way through the build.
+if (ENABLE_NGSPICE AND NOT EMSCRIPTEN AND NOT WIN32 AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "ENABLE_NGSPICE=ON builds Kirchhoff's bundled ngspice, which is supported on Linux, Windows "
+                        "and emscripten only; this target is ${CMAKE_SYSTEM_NAME}. Configure with -DENABLE_NGSPICE=OFF "
                         "(the in-process runner then throws \"built without libngspice\").")
 endif()
 if (DEFINED NGSPICE_LIB OR DEFINED NGSPICE_INCLUDE_DIR)
@@ -143,6 +143,10 @@ target_link_libraries(kirchhoff_usage INTERFACE RAS CAS SAS AAS CTAS MAS_kirchho
 # the math constants, instead of sprinkling fragile per-file `#define _USE_MATH_DEFINES` that must precede
 # every include of <cmath>.
 target_compile_definitions(kirchhoff_usage INTERFACE _USE_MATH_DEFINES)
+if (MSVC)
+    # /bigobj: the generated types' templates pass the default section limit of an object file. /utf-8: the sources are.
+    target_compile_options(kirchhoff_usage INTERFACE /bigobj /utf-8)
+endif()
 # Compile Kirchhoff's OWN sources with -Wall -Wextra (dep headers are SYSTEM above, so this flags only our
 # code). The vendored MKF WaveformProcessor is not ours to clean — suppress its warnings with a trailing -w.
 if (NOT MSVC)
@@ -274,7 +278,9 @@ if (KIRCHHOFF_BUILD_SHARED_API AND NOT EMSCRIPTEN)
     # uses THIS runner instead of carrying its own (ABT #3015: one runner, one run lock per process).
     add_library(KirchhoffApi SHARED src/KirchhoffApi.cpp $<TARGET_OBJECTS:kirchhoff_ngspice_runner_objs>)
     target_compile_definitions(KirchhoffApi PRIVATE KIRCHHOFF_API_EXPORTS)
-    target_compile_options(KirchhoffApi PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+    if (NOT MSVC)   # a DLL exports only what is marked __declspec(dllexport)
+        target_compile_options(KirchhoffApi PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+    endif()
     # Pull the ENTIRE static core (+ its deps) into the .so so nothing dangles, but keep it all hidden.
     # The linker spellings differ per platform:
     #   * GNU ld / lld (Linux): --whole-archive/--no-whole-archive, and --exclude-libs,ALL to localize every
@@ -291,6 +297,11 @@ if (KIRCHHOFF_BUILD_SHARED_API AND NOT EMSCRIPTEN)
             "LINKER:-force_load,$<TARGET_FILE:kirchhoff_core>"
             "LINKER:-exported_symbols_list,${KIRCHHOFF_EXPORTS_LIST}")
         set_property(TARGET KirchhoffApi APPEND PROPERTY LINK_DEPENDS "${KIRCHHOFF_EXPORTS_LIST}")
+    elseif (MSVC)
+        # Nothing to hide: only the KH_API functions are exported, and the linker takes from the static core
+        # whatever they reach.
+        target_link_libraries(KirchhoffApi PRIVATE
+            kirchhoff_core RAS CAS SAS AAS CTAS MAS_kirchhoff CIAS nlohmann_json::nlohmann_json)
     else()
         target_link_libraries(KirchhoffApi PRIVATE
             -Wl,--whole-archive kirchhoff_core -Wl,--no-whole-archive
@@ -308,7 +319,7 @@ endif()
 
 # PyKirchhoff's link (see the pybind block above for why the runner comes from libKirchhoffApi).
 if (TARGET PyKirchhoff)
-    if (TARGET KirchhoffApi AND ENABLE_NGSPICE AND NOT APPLE)
+    if (TARGET KirchhoffApi AND ENABLE_NGSPICE AND NOT APPLE AND NOT WIN32)
         target_link_libraries(PyKirchhoff PRIVATE KirchhoffApi kirchhoff_core)
     else()
         target_link_libraries(PyKirchhoff PRIVATE kirchhoff)
@@ -352,7 +363,10 @@ if (NOT EMSCRIPTEN)
     if (_kh_runtime_targets)
         set_target_properties(${_kh_runtime_targets} PROPERTIES INSTALL_RPATH "$ORIGIN")
         install(TARGETS ${_kh_runtime_targets}
-                LIBRARY DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}" COMPONENT Kirchhoff_Runtime)
+                LIBRARY DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}" COMPONENT Kirchhoff_Runtime
+                # Windows: the DLL and its import library, side by side.
+                RUNTIME DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}" COMPONENT Kirchhoff_Runtime
+                ARCHIVE DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}" COMPONENT Kirchhoff_Runtime)
     endif()
     set(KIRCHHOFF_INSTALL_INCLUDE_DIR "${CMAKE_INSTALL_INCLUDEDIR}/kirchhoff" CACHE STRING
         "Install directory (relative to the prefix) of KirchhoffApi.hpp and the bundled ngspice's headers (ngspice/)")
@@ -362,10 +376,15 @@ if (NOT EMSCRIPTEN)
         install(FILES src/KirchhoffApi.hpp DESTINATION "${KIRCHHOFF_INSTALL_INCLUDE_DIR}" COMPONENT Kirchhoff_Runtime)
     endif()
     if (ENABLE_NGSPICE)
-        install(FILES "${KH_NGSPICE_LIBRARY_FILE}" DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}"
-                RENAME "libngspice.so.0" COMPONENT Kirchhoff_Runtime
-                PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
-                            WORLD_READ WORLD_EXECUTE)
+        if (WIN32)
+            install(FILES "${KH_NGSPICE_LIBRARY_FILE}" "${KH_NGSPICE_IMPORT_LIBRARY}"
+                    DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}" COMPONENT Kirchhoff_Runtime)
+        else()
+            install(FILES "${KH_NGSPICE_LIBRARY_FILE}" DESTINATION "${KIRCHHOFF_INSTALL_RUNTIME_DIR}"
+                    RENAME "libngspice.so.0" COMPONENT Kirchhoff_Runtime
+                    PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE
+                                WORLD_READ WORLD_EXECUTE)
+        endif()
         # The bundled ngspice's API headers (ngspice/sharedspice.h), so a consumer (MKF_tests, Faraday) compiles
         # against the SAME ngspice it links from the runtime directory: -I<p>/${CMAKE_INSTALL_INCLUDEDIR}/kirchhoff,
         # #include <ngspice/sharedspice.h>, link <p>/${CMAKE_INSTALL_LIBDIR}/kirchhoff/libngspice.so.0.

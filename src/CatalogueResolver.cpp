@@ -1,11 +1,11 @@
 #include "CatalogueResolver.hpp"
 
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <optional>
 #include <set>
-#include <sys/stat.h>
 
 namespace Kirchhoff {
 
@@ -95,8 +95,8 @@ bool parse_uri(const std::string& uri, ParsedUri& out) {
 }
 
 bool file_exists(const std::string& p) {
-    struct stat st{};
-    return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    std::error_code ec;   // not there, or not reachable: false, as for anything that is no regular file
+    return std::filesystem::is_regular_file(p, ec);
 }
 
 // Every string value of a `"<key>":` occurrence in one NDJSON line (a cheap pre-filter; the exact match

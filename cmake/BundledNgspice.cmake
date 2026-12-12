@@ -31,11 +31,12 @@ set(KH_NGSPICE_URL
 
 file(GLOB KH_NGSPICE_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/patches/ngspice/*.patch")
 list(SORT KH_NGSPICE_PATCHES)
-if (EMSCRIPTEN)
-    # WASM only: build the XSPICE simulator core but not the code-model libraries (icm, built by running the
+if (EMSCRIPTEN OR WIN32)
+    # WASM and Windows: build the XSPICE simulator core but not the code-model libraries (icm, built by running the
     # host tool cmpp, which emscripten compiles to JavaScript) nor the Verilog/VHDL co-simulation shims. Both
     # are dlopen()ed plug-ins, which a statically linked WebAssembly module cannot load; Kirchhoff decks use no
-    # XSPICE A-devices (TasAssembler refuses them).
+    # XSPICE A-devices (TasAssembler refuses them). On Windows they would be DLLs of their own that nothing loads
+    # (the runner calls ngSpice_nospinit).
     file(GLOB KH_NGSPICE_WASM_PATCHES "${CMAKE_CURRENT_SOURCE_DIR}/patches/ngspice-wasm/*.patch")
     list(SORT KH_NGSPICE_WASM_PATCHES)
     if (NOT KH_NGSPICE_WASM_PATCHES)
@@ -53,6 +54,11 @@ set(_kh_ng_feature_args --with-ngshared --disable-debug --enable-klu --enable-xs
 set(_kh_ng_key "${KH_NGSPICE_VERSION};${_kh_ng_feature_args}")
 if (EMSCRIPTEN)
     string(APPEND _kh_ng_key "wasm")
+elseif (WIN32)
+    set(_kh_ng_win_script "${CMAKE_CURRENT_LIST_DIR}/build_ngspice_windows.sh")
+    file(SHA256 "${_kh_ng_win_script}" _h)
+    string(APPEND _kh_ng_key "windows${_h}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kh_ng_win_script}")
 endif()
 foreach(_p IN LISTS KH_NGSPICE_PATCHES)
     file(SHA256 "${_p}" _h)
@@ -71,13 +77,36 @@ if (EMSCRIPTEN)
     # libtool under emconfigure installs the --with-ngshared library as a relocatable WebAssembly object
     # under the shared-library name; it is linked statically into kirchhoff.js.
     set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_LIBRARY_FILE}")
+elseif (WIN32)
+    # MinGW builds the DLL; its plain C API is called from MSVC through an import library that MSVC's own lib.exe
+    # makes from the DLL's export list.
+    set(KH_NGSPICE_LIBRARY_FILE "${KH_NGSPICE_INSTALL_DIR}/bin/libngspice-0.dll")
+    set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_LIBRARY_FILE}")
+    set(KH_NGSPICE_IMPORT_LIBRARY "${KH_NGSPICE_INSTALL_DIR}/lib/ngspice.lib")
 else()
     set(KH_NGSPICE_LIBRARY "${KH_NGSPICE_INSTALL_DIR}/lib/libngspice.so")
 endif()
 
+if (WIN32)
+    if (NOT MSVC)
+        message(FATAL_ERROR "Kirchhoff on Windows is built with MSVC (the bundled ngspice itself with MSYS2's MinGW-w64)")
+    endif()
+    set(KH_MSYS2_ROOT "C:/msys64" CACHE PATH "MSYS2 with the packages make, patch and mingw-w64-x86_64-gcc")
+    set(_kh_ng_bash "${KH_MSYS2_ROOT}/usr/bin/bash.exe")
+    set(_kh_ng_patch "${KH_MSYS2_ROOT}/usr/bin/patch.exe")
+    foreach(_tool "${_kh_ng_bash}" "${_kh_ng_patch}" "${KH_MSYS2_ROOT}/usr/bin/make.exe" "${KH_MSYS2_ROOT}/mingw64/bin/gcc.exe")
+        if (NOT EXISTS "${_tool}")
+            message(FATAL_ERROR "the bundled ngspice needs MSYS2: ${_tool} does not exist. Install MSYS2, run "
+                                "'pacman -S --needed make patch mingw-w64-x86_64-gcc' in it, and pass -DKH_MSYS2_ROOT=<its folder> "
+                                "if it is not in C:/msys64.")
+        endif()
+    endforeach()
+else()
+    set(_kh_ng_patch patch)
+endif()
 set(_kh_ng_patch_cmd "")
 foreach(_p IN LISTS KH_NGSPICE_PATCHES)
-    list(APPEND _kh_ng_patch_cmd COMMAND patch -p1 --forward --fuzz=0 -i "${_p}")
+    list(APPEND _kh_ng_patch_cmd COMMAND "${_kh_ng_patch}" -p1 --forward --fuzz=0 -i "${_p}")
 endforeach()
 if (_kh_ng_patch_cmd)
     list(REMOVE_AT _kh_ng_patch_cmd 0)   # ExternalProject wants the first command without the COMMAND keyword
@@ -104,6 +133,19 @@ if (EMSCRIPTEN)
 else()
     set(_kh_ng_configure <SOURCE_DIR>/configure ${_kh_ng_configure_args})
 endif()
+set(_kh_ng_build ${_kh_ng_make})
+set(_kh_ng_install ${_kh_ng_make} install)
+set(_kh_ng_byproducts "${KH_NGSPICE_LIBRARY}")
+if (WIN32)
+    # One script configures, builds and installs, in a MINGW64 login shell (MSYS2's PATH, no Windows PATH).
+    set(_kh_ng_configure "")
+    set(_kh_ng_build ${CMAKE_COMMAND} -E env MSYSTEM=MINGW64 CHERE_INVOKING=1 MSYS2_PATH_TYPE=strict
+                     "${_kh_ng_bash}" -l "${_kh_ng_win_script}" <SOURCE_DIR> <BINARY_DIR> ${KH_NGSPICE_INSTALL_DIR}
+                     ${KH_NGSPICE_JOBS} ${_kh_ng_feature_args})
+    set(_kh_ng_install "${CMAKE_AR}" /nologo /machine:x64 /name:libngspice-0.dll "/def:<BINARY_DIR>/src/ngspice.def"
+                       "/out:${KH_NGSPICE_IMPORT_LIBRARY}")
+    list(APPEND _kh_ng_byproducts "${KH_NGSPICE_IMPORT_LIBRARY}")
+endif()
 
 ExternalProject_Add(ngspice_bundled
     URL "${KH_NGSPICE_URL}"
@@ -117,9 +159,9 @@ ExternalProject_Add(ngspice_bundled
     PREFIX "${KH_NGSPICE_PREFIX}"
     PATCH_COMMAND ${_kh_ng_patch_cmd}
     CONFIGURE_COMMAND ${_kh_ng_configure}
-    BUILD_COMMAND ${_kh_ng_make}
-    INSTALL_COMMAND ${_kh_ng_make} install
-    BUILD_BYPRODUCTS "${KH_NGSPICE_LIBRARY}")
+    BUILD_COMMAND ${_kh_ng_build}
+    INSTALL_COMMAND ${_kh_ng_install}
+    BUILD_BYPRODUCTS ${_kh_ng_byproducts})
 
 # The configure result must really carry KLU, XSPICE and the shared-library API and no fftw3, and the library must be
 # installed where the targets link it; otherwise stop here.
@@ -133,6 +175,12 @@ if (EMSCRIPTEN)
     add_library(kh_ngspice STATIC IMPORTED GLOBAL)
     set_target_properties(kh_ngspice PROPERTIES
         IMPORTED_LOCATION "${KH_NGSPICE_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${KH_NGSPICE_INSTALL_DIR}/include")
+elseif (WIN32)
+    add_library(kh_ngspice SHARED IMPORTED GLOBAL)
+    set_target_properties(kh_ngspice PROPERTIES
+        IMPORTED_LOCATION "${KH_NGSPICE_LIBRARY}"
+        IMPORTED_IMPLIB "${KH_NGSPICE_IMPORT_LIBRARY}"
         INTERFACE_INCLUDE_DIRECTORIES "${KH_NGSPICE_INSTALL_DIR}/include")
 else()
     add_library(kh_ngspice SHARED IMPORTED GLOBAL)

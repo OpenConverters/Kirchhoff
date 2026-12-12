@@ -1,0 +1,3 @@
+# Read by bash and patch, which do not accept CRLF: never converted on checkout.
+*.sh    text eol=lf
+*.patch text eol=lf
