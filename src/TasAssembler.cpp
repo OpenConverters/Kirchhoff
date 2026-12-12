@@ -1,4 +1,5 @@
 #include "TasAssembler.hpp"
+#include "ApiError.hpp"         // api::reason_name(CAS::EsrSource)
 #include "RasConverter.hpp"
 #include "CasConverter.hpp"
 #include "SasConverter.hpp"
@@ -443,12 +444,14 @@ decltype(auto) lowering_of(const std::string& stage, const std::string& componen
 
 // What a family lowering needs from the circuit around the component, beyond its own data.
 struct LeafContext {
+    std::string stage;                          // the TAS stage holding the component
     std::string ref;                            // the component's name in its brick
     std::optional<size_t> wiredSecondaries;     // magnetics: highest secondary{i} with a wired pin (0: none)
     std::optional<double> ambientTemperature;   // operatingPoints[0].ambientTemperature, degC (thermistors)
     MAS::LeakageOf leakageOf;                   // CMC leakage from the caller's provider (empty: none given)
     LoweringConditions lowering;                // what SAS / CAS requests state (LoweringRequests.hpp)
     CTAS::CtasContext ctas;                     // controllers: R_T / C_T found on the oscillator programming pin
+    AssemblyReport* report = nullptr;           // where the lowering reports what it read (null: not asked for)
 };
 
 // Dispatch a PEAS component to its family to_cias generator (decision 5: the orchestrator expands).
@@ -463,7 +466,14 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
     if (data.contains("varistor"))      return RAS::ras_to_cias(data, f, "varistor");
     if (data.contains("thermistor"))    return RAS::ras_to_cias(data, f, "thermistor", ctx.ambientTemperature);
     if (data.contains("protection"))    return protection_to_leaf(data, f, ctx.ref);
-    if (data.contains("capacitor"))     return CAS::cas_to_cias(data, f, cas_request(ctx.lowering, ctx.ref));
+    if (data.contains("capacitor")) {
+        const CAS::CasLoweringRequest request = cas_request(ctx.lowering, ctx.ref);
+        CAS::CasLowering low = CAS::cas_lower(data, f, request);
+        if (ctx.report && low.esr && low.esrSource)   // DATASHEET only: an ideal capacitor has no ESR
+            ctx.report->capacitorEsr.push_back(CapacitorEsr{ctx.stage, ctx.ref, *low.esr, *low.esrSource,
+                                                            low.esrFrequency, request.switchingFrequency()});
+        return std::move(low.leaf);
+    }
     if (data.contains("semiconductor")) return SAS::sas_to_cias(data, f, sas_request(ctx.lowering));
     if (data.contains("magnetic"))      return MAS::mas_to_cias(data, f, "transformer", ctx.wiredSecondaries, ctx.leakageOf);
     if (data.contains("analog"))        return AAS::aas_to_cias(data, f);    // AAS analog block
@@ -906,6 +916,14 @@ json to_json(const DerivedControllerValues& d) {
                 {"groundRail", d.groundRail ? json{{"net", d.groundRail->net}, {"voltage", d.groundRail->voltage},
                                                     {"source", to_string(d.groundRail->source)}}
                                              : json(nullptr)}};
+}
+
+json to_json(const CapacitorEsr& c) {
+    const char* source = api::reason_name(c.source);
+    if (!source) throw std::logic_error("to_json(CapacitorEsr): unknown CAS::EsrSource enumerator");
+    return json{{"stage", c.stage}, {"component", c.component}, {"esr", c.esr}, {"source", source},
+                {"esrFrequency", c.esrFrequency ? json(*c.esrFrequency) : json(nullptr)},
+                {"switchingFrequency", c.switchingFrequency}};
 }
 
 const char* to_string(InitialConditionDropReason reason) {
@@ -2013,7 +2031,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 }
             }
             LeafContext ctx;
+            ctx.stage = sname;
             ctx.ref = cname;
+            ctx.report = report;
             ctx.ambientTemperature = ambient;
             ctx.leakageOf = leakageOf;
             ctx.lowering = lowering_conditions(cname);

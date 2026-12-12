@@ -89,6 +89,10 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // And "droppedInitialConditions": [{node, field, voltage, reason}] -- each node voltage the assembler's .ic rule did
 // not state (reason is a Kirchhoff::InitialConditionDropReason name, today only "NoMatrixDiagonal": the node owns no
 // diagonal matrix entry, which the KLU solver needs for an .ic).
+// And "capacitorEsr": [{stage, component, esr, source, esrFrequency, switchingFrequency}] -- the ESR each DATASHEET
+// capacitor was lowered with; source is the CAS::EsrSource name: "ESR_POINTS" (the maker's curve at the switching
+// frequency), "ESR_FROM_DF" (the maker's dissipation factor at esrFrequency, because the part has no curve or its
+// curve does not reach the switching frequency), "SCALAR_ESR", "STORED_MODEL_PARAMS". esrFrequency null: not stated.
 // A failure is reported as "Exception: ..." like generate_ngspice_circuit; a family's typed refusal carries code
 // *_REFUSAL with data {reason, fields} (ApiError.hpp).
 KH_API std::string assemble_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,

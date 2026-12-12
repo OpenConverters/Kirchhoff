@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "CasConverter.hpp"   // CAS::EsrSource
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -354,10 +355,30 @@ struct DroppedInitialCondition {
     InitialConditionDropReason reason;
 };
 
+/**
+ * @brief The series ESR a DATASHEET capacitor was lowered with, and where CAS read it (ABT #3049, ruling 42).
+ *
+ * One entry per capacitor lowered from its datasheet (an ideal capacitor has no ESR and no entry). ESR_POINTS holds at
+ * the switching frequency; ESR_FROM_DF is the maker's dissipation factor at its own test frequency (esrFrequency):
+ * the part states no esrPoints, or its curve does not reach the switching frequency. A catalogue dissipation factor
+ * is usually a maximum, so that ESR is an upper-side estimate. Callers switch on `source`.
+ */
+struct CapacitorEsr {
+    std::string stage;                    // the TAS stage name
+    std::string component;                // the component ref inside the stage's brick
+    double esr = 0.0;                     // ohm, the resistor of the deck
+    CAS::EsrSource source;
+    std::optional<double> esrFrequency;   // Hz the ESR holds at (none: the record states no frequency for it)
+    double switchingFrequency = 0.0;      // Hz, the frequency the lowering asked for
+};
+// source as its CAS::EsrSource enumerator name (PyKirchhoff.EsrSource).
+nlohmann::json to_json(const CapacitorEsr& c);
+
 struct AssemblyReport {
     std::vector<BomOnlyController> bomOnlyControllers;
     std::vector<DerivedControllerValues> derivedControllerValues;
     std::vector<DroppedInitialCondition> droppedInitialConditions;   // ngspice decks only (the LTspice dialect keeps all)
+    std::vector<CapacitorEsr> capacitorEsr;
 };
 
 // The derived values as JSON (null for an absent optional), for the api and the bindings.

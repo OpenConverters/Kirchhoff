@@ -102,6 +102,15 @@ TEST_CASE("The reasons the PSMA lowerings added (CAS, SAS, RAS, CIAS typed refus
     CHECK(S(kapi::reason_name(C::BreakpointsNotMonotonic)) == "BreakpointsNotMonotonic");
 }
 
+TEST_CASE("Every CAS ESR source has its enumerator's name (the capacitorEsr label)", "[api-error][esrdf]") {
+    using ES = CAS::EsrSource;
+    using P = std::pair<ES, std::string>;
+    const std::vector<P> expected = {P{ES::STORED_MODEL_PARAMS, "STORED_MODEL_PARAMS"}, P{ES::ESR_POINTS, "ESR_POINTS"},
+                                     P{ES::ESR_FROM_DF, "ESR_FROM_DF"}, P{ES::SCALAR_ESR, "SCALAR_ESR"}};
+    CHECK(kapi::reason_values(static_cast<ES*>(nullptr)).size() == expected.size());
+    for (const auto& [source, name] : expected) CHECK(std::string(kapi::reason_name(source)) == name);
+}
+
 TEST_CASE("The reason the SAS diode-card fit added is named", "[api-error][refusal]") {
     // SAS 2b0ede6 (decision 10, 2026-12-08 evening): the fitted SPICE diode card misses the curve.
     CHECK(std::string(kapi::reason_name(SAS::SasErrorReason::DiodeCardFitNotPhysical)) == "DiodeCardFitNotPhysical");

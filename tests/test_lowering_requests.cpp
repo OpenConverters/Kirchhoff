@@ -2,6 +2,8 @@
 //
 //   [cas] a bound capacitor's ESR is read at the converter's own switching frequency (TAS designRequirements.
 //         switchingFrequency, else the pwm stimulus'); stated nowhere -> AssemblerError MissingField.
+//   [esrdf] outside the part's ESR curve the ESR comes from its dissipation factor at its test frequency and is
+//         labelled ESR_FROM_DF (AssemblyReport::capacitorEsr, api "capacitorEsr"); without both it is refused.
 //   [sas] a bound semiconductor is lowered at the analysis junction temperature the CALLER states
 //         (AssemblyOptions::junctionTemperature, no default); none stated -> SAS refuses it,
 //         SasErrorReason::JunctionTemperatureNotStated, never lowered at an assumed temperature. Kirchhoff asks for
@@ -106,6 +108,11 @@ std::optional<double> resistor_value(const std::string& deck, const std::string&
     return std::nullopt;
 }
 
+void api_ok(const std::string& out) {
+    INFO(out.substr(0, 400));
+    CHECK(out.rfind(Kirchhoff::api::kErrorPrefix, 0) != 0);
+}
+
 const PEAS::Fidelity kRequirements(PEAS::Fidelity::Origin::REQUIREMENTS);
 const PEAS::Fidelity kDatasheet(PEAS::Fidelity::Origin::DATASHEET);
 
@@ -141,6 +148,69 @@ TEST_CASE("A bound capacitor's ESR is read at the converter's switching frequenc
     const auto esr2 = resistor_value(deck2, "RCout_Resr");
     REQUIRE(esr2.has_value());
     CHECK(*esr2 == Approx(*at250.esr).epsilon(1e-6));
+}
+
+TEST_CASE("Outside the part's esrPoints a bound capacitor takes the ESR of its dissipation factor, labelled "
+          "ESR_FROM_DF in the report and the api (381EL102M180K042)", "[lowering-request][cas][esrdf]") {
+    // Ruling 42 (Alf 2026-12-12, ABT #3049). Cornell Dubilier 381EL102M180K042: esrPoints 120 Hz .. 20 kHz,
+    // dissipationFactor 0.13 at 120 Hz, C 1 mF -> 0.13 / (2 pi 120 1e-3) = 0.17241785501621998 ohm (python).
+    const json cap = record("capacitors", "381EL102M180K042");
+    json tas = Kirchhoff::build_buck_tas(Kirchhoff::design_buck(buck_spec(250e3)));
+    component_data(tas, "Cout") = cap;
+    std::string stage;
+    for (const auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").is_object())
+            for (const auto& c : st.at("circuit").at("components"))
+                if (c.at("name") == "Cout") stage = st.at("name");
+    const double expected = 0.17241785501621998;
+
+    Kirchhoff::AssemblyReport report;
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, kRequirements, Kirchhoff::AssemblyOptions{}, report);
+    const auto esr = resistor_value(deck, "RCout_Resr");
+    REQUIRE(esr.has_value());
+    CHECK(*esr == Approx(expected).epsilon(1e-6));
+    // Cout is the only DATASHEET capacitor: the ideal ones have no ESR and no entry.
+    REQUIRE(report.capacitorEsr.size() == 1);
+    const Kirchhoff::CapacitorEsr& r = report.capacitorEsr.front();
+    CHECK(r.stage == stage);
+    CHECK(r.component == "Cout");
+    CHECK(r.source == CAS::EsrSource::ESR_FROM_DF);
+    CHECK(r.esr == Approx(expected).epsilon(1e-12));
+    CHECK(r.esrFrequency == std::optional<double>(120.0));
+    CHECK(r.switchingFrequency == Approx(250e3).epsilon(1e-12));
+
+    const std::string req = R"({"origin":"REQUIREMENTS"})";
+    auto assembled = [&](const json& t) {
+        return Kirchhoff::api::assemble_ngspice_circuit(t.dump(), req, "", Kirchhoff::api::LeakageProviderJson());
+    };
+    const std::string out = assembled(tas);
+    api_ok(out);
+    const json entries = json::parse(out).at("capacitorEsr");
+    REQUIRE(entries.size() == 1);
+    CHECK(entries.at(0) == Kirchhoff::to_json(r));
+    CHECK(entries.at(0).at("source") == "ESR_FROM_DF");
+    CHECK(entries.at(0).at("esrFrequency") == 120.0);
+
+    // A part whose curve reaches 250 kHz is labelled as read off its curve.
+    json onCurve = tas;
+    component_data(onCurve, "Cout") = record("capacitors", "EEHZA1H220P");
+    Kirchhoff::tas_to_ngspice(onCurve, kRequirements, Kirchhoff::AssemblyOptions{}, report);
+    REQUIRE(report.capacitorEsr.size() == 1);
+    CHECK(report.capacitorEsr.front().source == CAS::EsrSource::ESR_POINTS);
+    CHECK(report.capacitorEsr.front().esrFrequency == std::optional<double>(report.capacitorEsr.front().switchingFrequency));
+
+    // TEST INPUTS: the record without its DF, and without the frequency the DF holds at: refused, located on Cout.
+    for (const char* key : {"dissipationFactor", "dissipationFactorFrequency"}) {
+        INFO("without " << key);
+        json t = tas;
+        component_data(t, "Cout").at("capacitor").at("manufacturerInfo").at("datasheetInfo").at("electrical").erase(key);
+        const std::string refused = assembled(t);
+        REQUIRE(refused.rfind(Kirchhoff::api::kErrorPrefix, 0) == 0);
+        const json e = json::parse(refused.substr(std::string(Kirchhoff::api::kErrorPrefix).size())).at("error");
+        CHECK(e.at("code") == "CAPACITOR_CONVERSION_REFUSAL");
+        CHECK(e.at("data").at("reason") == "EsrFrequencyOutsideCurve");
+        CHECK(e.at("data").at("component") == "Cout");
+    }
 }
 
 TEST_CASE("A capacitor lowering with no switching frequency stated anywhere is refused, MissingField",
@@ -300,11 +370,6 @@ void api_refused_without_tj(const std::string& out) {
     const json e = json::parse(out.substr(std::string(Kirchhoff::api::kErrorPrefix).size())).at("error");
     CHECK(e.at("code") == "SEMICONDUCTOR_CONVERSION_REFUSAL");
     CHECK(e.at("data").at("reason") == "JunctionTemperatureNotStated");
-}
-
-void api_ok(const std::string& out) {
-    INFO(out.substr(0, 400));
-    CHECK(out.rfind(Kirchhoff::api::kErrorPrefix, 0) != 0);
 }
 
 }  // namespace

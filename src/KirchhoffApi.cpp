@@ -598,6 +598,13 @@ json derived_controller_values_json(const Kirchhoff::AssemblyReport& report) {
     return list;
 }
 
+// The ESR each DATASHEET capacitor was lowered with and its CAS::EsrSource (ABT #3049).
+json capacitor_esr_json(const Kirchhoff::AssemblyReport& report) {
+    json list = json::array();
+    for (const auto& c : report.capacitorEsr) list.push_back(Kirchhoff::to_json(c));
+    return list;
+}
+
 Kirchhoff::AssemblyOptions assembly_options(const std::string& catalogueDir, const LeakageProviderJson& provider,
                                             std::optional<double> junctionTemperature) {
     Kirchhoff::AssemblyOptions o;
@@ -638,7 +645,8 @@ std::string assemble_ngspice_circuit(const std::string& tas, const std::string& 
                                                                       junctionTemperature), report);
         return json{{"deck", std::move(deck)}, {"bomOnlyControllers", bom_only_controllers_json(report)},
                     {"derivedControllerValues", derived_controller_values_json(report)},
-                    {"droppedInitialConditions", dropped_initial_conditions_json(report)}}.dump();
+                    {"droppedInitialConditions", dropped_initial_conditions_json(report)},
+                    {"capacitorEsr", capacitor_esr_json(report)}}.dump();
     });
 }
 
@@ -687,6 +695,7 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         out["bomOnlyControllers"] = bom_only_controllers_json(report);
         out["derivedControllerValues"] = derived_controller_values_json(report);
         out["droppedInitialConditions"] = dropped_initial_conditions_json(report);
+        out["capacitorEsr"] = capacitor_esr_json(report);
         if (r.success && !r.time.empty()) {
             out["tStart"] = r.time.front();
             out["tEnd"] = r.time.back();

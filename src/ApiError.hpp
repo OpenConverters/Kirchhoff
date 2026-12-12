@@ -84,6 +84,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(NoFrequencySolution) X(AmbiguousFrequencySolution)
 #define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported) X(EsrMissing) X(InvalidValue) \
     X(EsrFrequencyOutsideCurve) X(InvalidRequest)
+// Where CAS read a DATASHEET capacitor's ESR: not a refusal, the label of AssemblyReport::capacitorEsr (ABT #3049).
+#define KH_CAS_ESR_SOURCES(X) X(STORED_MODEL_PARAMS) X(ESR_POINTS) X(ESR_FROM_DF) X(SCALAR_ESR)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
     X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \
     X(CossCurveStartsAbove1V) X(CossCurveInvalid) X(BodyDiodeCurveMissing) X(BodyDiodeCurveInvalid) X(DiodeCurveMissing) \
@@ -122,6 +124,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 KH_DEFINE_REASON_TABLE(Kirchhoff::AssemblerErrorReason, KH_ASSEMBLER_REASONS)
 KH_DEFINE_REASON_TABLE(CTAS::CtasConversionReason, KH_CTAS_REASONS)
 KH_DEFINE_REASON_TABLE(CAS::CasErrorReason, KH_CAS_REASONS)
+KH_DEFINE_REASON_TABLE(CAS::EsrSource, KH_CAS_ESR_SOURCES)
 KH_DEFINE_REASON_TABLE(SAS::SasErrorReason, KH_SAS_REASONS)
 KH_DEFINE_REASON_TABLE(RAS::RasErrorReason, KH_RAS_REASONS)
 KH_DEFINE_REASON_TABLE(MAS::MasErrorReason, KH_MAS_REASONS)
