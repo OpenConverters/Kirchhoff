@@ -138,7 +138,7 @@ set(_kh_ng_install ${_kh_ng_make} install)
 set(_kh_ng_byproducts "${KH_NGSPICE_LIBRARY}")
 if (WIN32)
     # One script configures, builds and installs, in a MINGW64 login shell (MSYS2's PATH, no Windows PATH).
-    set(_kh_ng_configure "")
+    set(_kh_ng_configure ${CMAKE_COMMAND} -E true)   # not empty: an unset command means CMake's own default
     set(_kh_ng_build ${CMAKE_COMMAND} -E env MSYSTEM=MINGW64 CHERE_INVOKING=1 MSYS2_PATH_TYPE=strict
                      "${_kh_ng_bash}" -l "${_kh_ng_win_script}" <SOURCE_DIR> <BINARY_DIR> ${KH_NGSPICE_INSTALL_DIR}
                      ${KH_NGSPICE_JOBS} ${_kh_ng_feature_args})

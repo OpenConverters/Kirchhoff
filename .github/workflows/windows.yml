@@ -49,7 +49,7 @@ jobs:
         "-DMKF_DIR=$env:RUNNER_TEMP/MKF"
 
     - name: Build
-      run: cmake --build build --target KirchhoffApi api_consumer test_ngspice_runner
+      run: cmake --build build --target KirchhoffApi api_consumer test_ngspice_runner -- -k 0
 
     - name: Install the runtime
       run: |

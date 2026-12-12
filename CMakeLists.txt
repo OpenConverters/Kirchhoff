@@ -5,6 +5,11 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+else()
+    # For every target, the converter libraries of deps/ included: M_PI (off by default in MSVC's <cmath>), UTF-8
+    # sources, and object files with more sections than the default limit (the generated types' templates).
+    add_compile_definitions(_USE_MATH_DEFINES)
+    add_compile_options(/utf-8 /bigobj)
 endif()
 
 # Emscripten disables C++ exception CATCHING by default (throws still abort). libKirchhoff's guarded()
@@ -143,10 +148,6 @@ target_link_libraries(kirchhoff_usage INTERFACE RAS CAS SAS AAS CTAS MAS_kirchho
 # the math constants, instead of sprinkling fragile per-file `#define _USE_MATH_DEFINES` that must precede
 # every include of <cmath>.
 target_compile_definitions(kirchhoff_usage INTERFACE _USE_MATH_DEFINES)
-if (MSVC)
-    # /bigobj: the generated types' templates pass the default section limit of an object file. /utf-8: the sources are.
-    target_compile_options(kirchhoff_usage INTERFACE /bigobj /utf-8)
-endif()
 # Compile Kirchhoff's OWN sources with -Wall -Wextra (dep headers are SYSTEM above, so this flags only our
 # code). The vendored MKF WaveformProcessor is not ours to clean — suppress its warnings with a trailing -w.
 if (NOT MSVC)
