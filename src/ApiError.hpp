@@ -95,7 +95,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(CossCurveStartsAbove1V) X(CossCurveInvalid) X(BodyDiodeCurveMissing) X(BodyDiodeCurveInvalid) X(DiodeCurveMissing) \
     X(DiodeCurveInvalid) X(DiodeFitNotPhysical) X(DiodeCardFitNotPhysical) X(CurveFamilyTemperatureNotStated) X(CurveFamilyMembersAmbiguous) \
     X(CurveFamilyTemperatureOutsideRange) X(CurveFamilyMembersDoNotOverlap) X(FitRangeNotCovered) \
-    X(PiecewiseLinearDiodeNotAvailable) X(InvalidRequest) X(JunctionTemperatureNotStated)
+    X(PiecewiseLinearDiodeNotAvailable) X(InvalidRequest) X(JunctionTemperatureNotStated) X(InvalidValue) \
+    X(CossModelNotStated) X(CossCapacitanceNotPositive)
 #define KH_RAS_REASONS(X) X(MissingField) X(SeedNotRealizable) X(NotRisingCharacteristic) X(AmbientRequired) \
     X(UnsupportedTechnology) X(PerElementElectricalNotLowerable) X(OriginNotSupported)
 #define KH_MAS_REASONS(X) X(MissingField) X(WindingMismatch) X(AmbiguousConfiguration) X(LeakageUnavailable) \

@@ -127,11 +127,11 @@ TEST_CASE("realize_tas derives real-conduction semiconductor models from require
     CHECK(*deckRefusal == SAS::SasErrorReason::CossCurveMissing);
     // each derived part on its own: Q1 has no Coss curve, D1 no forward curve
     const auto q1Refusal = refusal([&] {
-        (void)SAS::sas_lower(q1.at("data"), datasheet, SAS::SasLoweringRequest::spice_diode_card(25.0), "Q1"); });
+        (void)SAS::sas_lower(q1.at("data"), datasheet, SAS::SasLoweringRequest::spice_diode_card(25.0, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE), "Q1"); });
     REQUIRE(q1Refusal.has_value());
     CHECK(*q1Refusal == SAS::SasErrorReason::CossCurveMissing);
     const auto d1Refusal = refusal([&] {
-        (void)SAS::sas_lower(d1.at("data"), datasheet, SAS::SasLoweringRequest::spice_diode_card(25.0), "D1"); });
+        (void)SAS::sas_lower(d1.at("data"), datasheet, SAS::SasLoweringRequest::spice_diode_card(25.0, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE), "D1"); });
     REQUIRE(d1Refusal.has_value());
     CHECK(*d1Refusal == SAS::SasErrorReason::DiodeCurveMissing);
 }

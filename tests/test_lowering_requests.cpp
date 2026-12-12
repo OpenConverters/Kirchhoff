@@ -234,7 +234,7 @@ TEST_CASE("A bound semiconductor is refused when the caller states no junction t
     const json diode = record("diodes", "1N5404");
     // The part lowers once a junction temperature is stated: the refusal below is the missing temperature, not
     // the part.
-    const SAS::SasLowering low = SAS::sas_lower(diode, kDatasheet, SAS::SasLoweringRequest::spice_diode_card(25.0));
+    const SAS::SasLowering low = SAS::sas_lower(diode, kDatasheet, SAS::SasLoweringRequest::spice_diode_card(25.0, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE));
     REQUIRE(low.leaf.at("components").size() >= 1);
 
     const Kirchhoff::BuckDesign d = Kirchhoff::design_buck(buck_spec(250e3));
@@ -297,6 +297,9 @@ TEST_CASE("An ideal lowering with no junction temperature stated works", "[lower
     const Kirchhoff::LoweringConditions none;
     CHECK_FALSE(Kirchhoff::sas_request(none).junctionTemperature().has_value());
     CHECK(Kirchhoff::sas_request(none).diodeModel() == SAS::DiodeModel::SPICE_DIODE_CARD);
+    // Every Kirchhoff lowering states the Coss model: the continuous piecewiseLinearCapacitance (continuous Coss, D6).
+    CHECK(Kirchhoff::sas_request(none).cossModel() ==
+          std::optional<SAS::CossModel>(SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE));
     for (const auto& s : seeds) {
         INFO(s.dump());
         CHECK_NOTHROW(SAS::sas_to_cias(s, kRequirements, Kirchhoff::sas_request(none)));
@@ -306,6 +309,8 @@ TEST_CASE("An ideal lowering with no junction temperature stated works", "[lower
     Kirchhoff::LoweringConditions stated;
     stated.junctionTemperature = 100.0;
     CHECK(Kirchhoff::sas_request(stated).junctionTemperature() == 100.0);
+    CHECK(Kirchhoff::sas_request(stated).cossModel() ==
+          std::optional<SAS::CossModel>(SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE));
 }
 
 TEST_CASE("A capacitor whose capacitance alone is read is not lowered: a DATASHEET part without ESR still yields it",

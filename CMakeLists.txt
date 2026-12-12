@@ -469,6 +469,11 @@ target_link_libraries(test_cias_pwlcharge PRIVATE kirchhoff Catch2::Catch2WithMa
 # CIAS charge/flux natures and the datasheet L(I) flux table, simulated in-process against ODE references.
 add_executable(test_cias_natures tests/test_cias_natures.cpp)
 target_link_libraries(test_cias_natures PRIVATE kirchhoff Catch2::Catch2WithMain)
+# CIAS piecewiseLinearCapacitance (continuous Coss) on real TAS MOSFETs lowered through SAS, in-process libngspice
+# (FAILS without KH_TAS_CATALOGUE_DIR, never skips).
+add_executable(test_cias_pwlcap tests/test_cias_pwlcap.cpp)
+target_link_libraries(test_cias_pwlcap PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_cias_pwlcap PRIVATE KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")
 
 add_executable(test_analytical tests/test_analytical.cpp)
 target_link_libraries(test_analytical PRIVATE kirchhoff Catch2::Catch2WithMain)
@@ -593,7 +598,7 @@ endif()
 if (NOT MSVC)
     foreach(_kh_warn_target
             test_advanced test_analytical test_control_stage test_converter_analytical test_diagnostics
-            test_extract test_ic_rule test_klu_refinement test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_no_init_files test_cias_pwlcharge test_cias_natures test_nrmse_gate
+            test_extract test_ic_rule test_klu_refinement test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_no_init_files test_cias_pwlcharge test_cias_natures test_cias_pwlcap test_nrmse_gate
             test_pfc test_pfc_conduction test_ptp test_real_fidelity test_real_magnetic test_requirements
             test_resonant_validation test_settings test_vienna test_waveform_compare
             flyback_demo tas_flyback_demo boost_demo psfb_demo ahb_demo acf_demo fsbb_demo pshb_demo

@@ -134,7 +134,8 @@ TEST_CASE("The reasons the CTAS polynomialRC oscillator equation added are named
 
 TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and request, MAS DATASHEET) are named",
           "[api-error][refusal]") {
-    // SAS 115c826 + dadb580 (JunctionTemperatureNotStated), CAS 28017bd, MAS bb8391e (Alf 2026-12-08).
+    // SAS 115c826 + dadb580 (JunctionTemperatureNotStated) + 3f5f30f (InvalidValue) + aca0f6e (CossModelNotStated,
+    // CossCapacitanceNotPositive), CAS 28017bd, MAS bb8391e (Alf 2026-12-08).
     using S = std::string;
     using SR = SAS::SasErrorReason;
     for (const auto& [r, n] : std::vector<std::pair<SR, S>>{
@@ -149,7 +150,10 @@ TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and req
              {SR::FitRangeNotCovered, "FitRangeNotCovered"},
              {SR::PiecewiseLinearDiodeNotAvailable, "PiecewiseLinearDiodeNotAvailable"},
              {SR::InvalidRequest, "InvalidRequest"},
-             {SR::JunctionTemperatureNotStated, "JunctionTemperatureNotStated"}}) {
+             {SR::JunctionTemperatureNotStated, "JunctionTemperatureNotStated"},
+             {SR::InvalidValue, "InvalidValue"},
+             {SR::CossModelNotStated, "CossModelNotStated"},
+             {SR::CossCapacitanceNotPositive, "CossCapacitanceNotPositive"}}) {
         INFO(n);
         CHECK(S(kapi::reason_name(r)) == n);
     }
@@ -167,7 +171,7 @@ TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and req
 
 TEST_CASE("Request refusals reach the api as their family code: SAS / CAS InvalidRequest, SAS "
           "JunctionTemperatureNotStated", "[api-error][refusal]") {
-    const json s = envelope_thrown([] { SAS::SasLoweringRequest::spice_diode_card(std::nan("")); });
+    const json s = envelope_thrown([] { SAS::SasLoweringRequest::spice_diode_card(std::nan(""), SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE); });
     CHECK(s.at("code") == "SEMICONDUCTOR_CONVERSION_REFUSAL");
     CHECK(s.at("data").at("reason") == "InvalidRequest");
     const json c = envelope_thrown([] { CAS::CasLoweringRequest::at_switching_frequency(-1.0); });
@@ -199,7 +203,7 @@ TEST_CASE("A lowering refused for its origin reaches the api as the family's cod
 
     json mosfet;
     mosfet["semiconductor"]["mosfet"] = json::object();
-    const json s = envelope_thrown([&] { SAS::sas_to_cias(mosfet, mkf, SAS::SasLoweringRequest::spice_diode_card(25.0)); });
+    const json s = envelope_thrown([&] { SAS::sas_to_cias(mosfet, mkf, SAS::SasLoweringRequest::spice_diode_card(25.0, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE)); });
     CHECK(s.at("code") == "SEMICONDUCTOR_CONVERSION_REFUSAL");
     CHECK(s.at("data").at("reason") == "OriginNotSupported");
 

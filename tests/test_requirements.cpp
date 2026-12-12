@@ -914,7 +914,7 @@ TEST_CASE("rectifier drop: the design's Vf is the bound part's fitted card at Io
 
     // The card the deck's diode is built from: SAS DATASHEET lowering, SPICE_DIODE_CARD at the deck's Tj.
     const SAS::SasLowering deckLow = SAS::sas_lower(parts.diode, PEAS::Fidelity(PEAS::Fidelity::Origin::DATASHEET),
-                                                    SAS::SasLoweringRequest::spice_diode_card(kRealDeckTj), "Dr1");
+                                                    SAS::SasLoweringRequest::spice_diode_card(kRealDeckTj, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE), "Dr1");
     REQUIRE(deckLow.diodeCard.has_value());
     const SAS::DiodeCardFit& c = *deckLow.diodeCard;
     const double deckVf = c.cardEmissionCoefficient * SAS::IDEAL_DIODE_VT * std::log1p(Io / c.saturationCurrent)

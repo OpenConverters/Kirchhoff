@@ -44,9 +44,12 @@ struct LoweringConditions {
 };
 
 // The SAS request: SPICE diode cards at the stated junction temperature, or none stated (SAS refuses a DATASHEET
-// lowering then; an ideal lowering does not read it).
+// lowering then; an ideal lowering does not read it). A DATASHEET MOSFET's Coss curve is lowered as the PEAS
+// piecewiseLinearCapacitance atom (C linear between the measured points, Q quadratic per segment; CIAS emits two
+// exact pwl tables on ngspice, the closed uramp sum on LTspice): the Coss model Kirchhoff simulates with (Alf,
+// continuous Coss, D6).
 inline SAS::SasLoweringRequest sas_request(const LoweringConditions& c) {
-    return SAS::SasLoweringRequest::spice_diode_card(c.junctionTemperature);
+    return SAS::SasLoweringRequest::spice_diode_card(c.junctionTemperature, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE);
 }
 
 // The CAS request for the part `ref`: the operating switching frequency, whatever the origin.
