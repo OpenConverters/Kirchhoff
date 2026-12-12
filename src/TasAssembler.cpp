@@ -508,6 +508,31 @@ double op_input_voltage(const json& inputs) {
 
 double num_or_nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
 
+// Which designRequirements.outputs[] entry an output terminal is (ABT #3586). Two spellings, never mixed in one design:
+//   - the terminal carries the entry's own name (the TAS name-join; orp's designs, PMP20330 V5 / V3V3);
+//   - Kirchhoff's own builders number their terminals: "Vout" is outputs[0], "Vout<n>" is outputs[n-1], whatever the spec
+//     calls its outputs ("out" / "aux"). Read only when NO terminal carries an entry's name and the terminals are exactly
+//     Vout, Vout2 .. Vout<N>; the number states the entry, so nothing is taken from the order the terminals are visited in.
+// nullopt: neither spelling applies.
+std::optional<size_t> output_index_of_terminal(const std::string& terminal, const std::set<std::string>& terminals,
+                                               const json& outs) {
+    const size_t n = outs.size();
+    bool named = false;
+    for (size_t i = 0; i < n; ++i) {
+        const std::string name = outs.at(i).value("name", "");
+        if (name == terminal) return i;
+        named = named || terminals.count(name);
+    }
+    if (named || terminals.size() != n) return std::nullopt;
+    std::optional<size_t> index;
+    for (size_t i = 0; i < n; ++i) {
+        const std::string numbered = i == 0 ? "Vout" : "Vout" + std::to_string(i + 1);
+        if (!terminals.count(numbered)) return std::nullopt;
+        if (numbered == terminal) index = i;
+    }
+    return index;
+}
+
 // The load is NOT a converter component — it is the boundary condition the converter drives,
 // the dual of the input source. Synthesize the matching ngspice element from the per-operating-point
 // output condition (TAS inputs.operatingPoints[k].outputs[i]): magnitude = current|power, behaviour =
@@ -525,7 +550,10 @@ std::string emit_load_card(const std::string& node, const json& inputs, size_t o
         // operatingPoints[].outputs to the requirement rails), else the one entry.
         const json& opOuts = inputs.at("operatingPoints").at(0).at("outputs");
         const json* opOutP = nullptr;
+        // Entries that carry no name at all have nothing to join by: they are then the outputs[] in their own order.
+        const bool unnamed = std::none_of(opOuts.begin(), opOuts.end(), [](const json& o) { return o.contains("name"); });
         if (dr.at("outputs").size() == 1) opOutP = &opOuts.at(0);
+        else if (unnamed && opOuts.size() == dr.at("outputs").size()) opOutP = &opOuts.at(outputIndex);
         else {
             const std::string want = dr.at("outputs").at(outputIndex).value("name", "");
             for (const auto& o : opOuts) if (o.value("name", "") == want) opOutP = &o;
@@ -3056,6 +3084,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     std::vector<std::string> acInputNodes;   // collected for a single floating AC source (acSinglePhase)
     size_t outputIdx = 0;                     // enumerates output external ports -> outputs[] index
     const size_t nOutputs = dreq.at("outputs").size();
+    std::set<std::string> outputTerminals;
+    for (const auto& [g, kind] : groupKind)
+        if (kind == "externalPort" && groupDir[g] == "output" && group_node(g) != "0") outputTerminals.insert(g);
     for (const auto& [g, kind] : groupKind) {
         if (kind != "externalPort") continue;
         const std::string node = group_node(g);
@@ -3078,13 +3109,12 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             // is outputs[i]. One output: the one terminal is that output, whatever its name.
             size_t k = 0;
             if (nOutputs > 1) {
-                const json& outs = dreq.at("outputs");
-                k = nOutputs;
-                for (size_t i = 0; i < nOutputs; ++i) if (outs.at(i).value("name", "") == g) k = i;
-                if (k == nOutputs)
+                const std::optional<size_t> joined = output_index_of_terminal(g, outputTerminals, dreq.at("outputs"));
+                if (joined) k = *joined;
+                else
                     throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.outputs[" + g + "]"},
                                          "TasAssembler: the design states several outputs, and none is named after the "
-                                         "output terminal '" + g + "'");
+                                         "output terminal '" + g + "' (nor are the terminals numbered Vout, Vout2, ...)");
             }
             if (k == 0) outputNode = node;   // primary output (outputs[0]) drives the vout meas
             std::vector<UnloadedOutput> unloaded;

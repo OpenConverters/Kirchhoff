@@ -52,6 +52,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -1583,6 +1584,32 @@ TEST_CASE("Forward multi-output: two isolated secondaries each regulate (ABT #86
     // transformer = primary + demag + 2 secondaries -> 3 secondary-side windings.
     CHECK(transformer_secondary_windings(tas, "forwardCell", "T1") == 3);
     check_dual_rails(measure_multi_output(tas, 100000.0, {"Vout", "Vout2"}, "forward_multi"));
+}
+
+// ABT #3586: the builders number the output terminals (Vout = outputs[0], Vout2 = outputs[1]) whatever the spec calls its
+// outputs. Each load is sized from the entry its terminal's number states: 5 V / 25 W -> 1 ohm, 12 V / 12 W -> 12 ohm.
+TEST_CASE("Multi-output builder: numbered terminals take their own output's load (ABT #3586)", "[equivalence][forward][multi][abt3586]") {
+    const json tas = Kirchhoff::build_forward_tas(Kirchhoff::design_forward(two_output_forward_spec()));
+    const PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, ideal);
+    std::map<std::string, std::pair<std::string, double>> loads;
+    const std::regex rl(R"(^(Rload\d*) (\S+) 0 (\S+)$)", std::regex::multiline);
+    for (auto it = std::sregex_iterator(deck.begin(), deck.end(), rl); it != std::sregex_iterator(); ++it)
+        loads[(*it)[1]] = {(*it)[2], std::stod((*it)[3])};
+    REQUIRE(loads.size() == 2);
+    CHECK(loads.at("Rload") == std::pair<std::string, double>{"Vout", 1.0});
+    CHECK(loads.at("Rload1") == std::pair<std::string, double>{"Vout2", 12.0});
+    // One terminal carries an entry's own name ("Vout2" is outputs[0]): the numbering is not read, "Vout" names nothing.
+    json mixed = tas;
+    mixed["inputs"]["designRequirements"]["outputs"][0]["name"] = "Vout2";
+    bool refused = false;
+    try { Kirchhoff::tas_to_ngspice(mixed, ideal); }
+    catch (const Kirchhoff::AssemblerError& e) {
+        refused = true;
+        CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"inputs.designRequirements.outputs[Vout]"});
+    }
+    CHECK(refused);
 }
 
 TEST_CASE("Two-switch forward multi-output: two isolated secondaries each regulate (ABT #86)",
