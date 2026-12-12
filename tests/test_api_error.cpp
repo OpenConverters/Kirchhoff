@@ -116,6 +116,15 @@ TEST_CASE("The reason the SAS diode-card fit added is named", "[api-error][refus
     CHECK(std::string(kapi::reason_name(SAS::SasErrorReason::DiodeCardFitNotPhysical)) == "DiodeCardFitNotPhysical");
 }
 
+TEST_CASE("Every CTAS frequency range status has its enumerator's name (the frequencyRangeStatus label)",
+          "[api-error][abt3049][frequencyAccuracy]") {
+    using FS = CTAS::FrequencyRangeStatus;
+    using P = std::pair<FS, std::string>;
+    const std::vector<P> expected = {P{FS::Within, "Within"}, P{FS::OutsideRecommendedRange, "OutsideRecommendedRange"}};
+    CHECK(kapi::reason_values(static_cast<FS*>(nullptr)).size() == expected.size());
+    for (const auto& [status, name] : expected) CHECK(std::string(kapi::reason_name(status)) == name);
+}
+
 TEST_CASE("The reasons the CTAS polynomialRC oscillator equation added are named", "[api-error][refusal][abt3049]") {
     using C = CTAS::CtasConversionReason;
     CHECK(std::string(kapi::reason_name(C::NoFrequencySolution)) == "NoFrequencySolution");

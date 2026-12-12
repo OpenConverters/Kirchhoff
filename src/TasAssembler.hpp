@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 #include "CasConverter.hpp"   // CAS::EsrSource
+#include "CtasConverter.hpp"  // CTAS::FrequencyRangeStatus
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -256,6 +257,9 @@ struct BomOnlyController {
     std::string component;             // the component ref inside the stage's brick
     BomOnlyReason reason;
     std::vector<std::string> missing;  // document paths that would make it lowerable, e.g. "controller.behavioral"
+    // As DerivedControllerValues::frequencyRangeStatus, when this controller's clock was read for the parts that depend
+    // on it (a capacitor's ESR, a synchronised controller); unset otherwise.
+    std::optional<CTAS::FrequencyRangeStatus> frequencyRangeStatus;
 };
 
 /**
@@ -304,6 +308,10 @@ struct DerivedControllerValues {
     std::string stage;                                  // the controller's stage
     std::string component;                              // the controller's ref
     std::optional<double> switchingFrequency;           // Hz, the clock the lowered leaf runs at (none: no clock)
+    // Where that clock, computed from the timing R / C, lies in the sheet's range. OutsideRecommendedRange: outside it by
+    // less than the part's own printed frequency tolerance (ABT #3049, ruling 50). Unset: no clock, or one not computed
+    // from a timing R / C (fixed, synchronised, stated by a behavioural block).
+    std::optional<CTAS::FrequencyRangeStatus> frequencyRangeStatus;
     std::string oscillatorProgramming;                  // electrical.oscillator.programming ("" when not read)
     std::optional<CircuitComponentValue> timingResistor;
     std::optional<CircuitComponentValue> timingCapacitor;
@@ -411,8 +419,11 @@ struct AssemblyReport {
     std::vector<UnloadedOutput> unloadedOutputs;
 };
 
-// The derived values as JSON (null for an absent optional), for the api and the bindings.
+// The derived values as JSON (null for an absent optional), for the api and the bindings. An enum is its enumerator's name
+// (frequencyRangeStatus: PyKirchhoff.FrequencyRangeStatus).
 nlohmann::json to_json(const DerivedControllerValues& d);
+// frequencyRangeStatus only when set: an entry whose clock was not read has no such key.
+nlohmann::json to_json(const BomOnlyController& b);
 
 // The same assembly, also filling `report` (cleared first) with what was left out of the deck.
 std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,

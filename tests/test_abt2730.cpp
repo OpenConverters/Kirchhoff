@@ -759,6 +759,82 @@ json api_envelope(const json& t, const std::string& fidelity) {
 }
 }  // namespace
 
+// Ruling 50 of ABT #3049 (CTAS electrical.oscillator.frequencyAccuracy): a clock outside the equation's validRange by less
+// than the part's own printed frequency tolerance runs the deck, labelled. The LM3478 part with the LM3481's oscillator
+// (SNVS346I: Eq.16 f = 2.2e10 / (RFA + 5740), 100 kHz to 1 MHz, 406 / 475 / 550 kHz at RFA = 40 kohm) and PMP20183's
+// RFA = 215 kohm: 99.66 kHz.
+TEST_CASE("A clock outside the sheet's range by less than its printed tolerance runs the deck and is labelled",
+          "[abt3049][frequencyAccuracy]") {
+    using FS = CTAS::FrequencyRangeStatus;
+    const double f = 2.2e10 / (215e3 + 5740.0);
+    auto part = [](bool accuracy) {
+        json u = lm3478_part(1.0);
+        json& osc = electrical(u)["oscillator"];
+        osc = {{"programming", "resistor"}, {"programmingPin", "FA/SD"},
+               {"frequencyEquation", {{"form", "inverseROffset"}, {"k", 2.2e10}, {"r0", 5740.0},
+                                      {"validRange", {{"minimum", 100e3}, {"maximum", 1e6}}}}}};
+        if (accuracy)
+            osc["frequencyAccuracy"] = {{"frequency", {{"minimum", 406e3}, {"nominal", 475e3}, {"maximum", 550e3}}},
+                                        {"conditions", {{"timingResistance", 40e3}}}};
+        return u;
+    };
+    auto at = [](const json& u, double rt) {
+        json t = lowside_deck(u, {10.0});
+        t["topology"]["stages"][1]["circuit"]["components"][3]["data"] = resistor_seed(rt);
+        return t;
+    };
+    std::string d;
+    const auto v = only_derived(assemble(at(part(true), 215e3), &d));
+    REQUIRE(v.switchingFrequency);
+    CHECK(*v.switchingFrequency == Approx(f).epsilon(1e-12));
+    REQUIRE(v.frequencyRangeStatus);
+    CHECK(*v.frequencyRangeStatus == FS::OutsideRecommendedRange);
+    CHECK(Kirchhoff::to_json(v).at("frequencyRangeStatus") == "OutsideRecommendedRange");
+    // 12 V x 1 / 62 = 194 mV against 10 V/A: the deck runs at that clock, one gate rise per period.
+    const auto run = Kirchhoff::run_ngspice_in_process(d);
+    INFO(d << "\nngspice: " << run.error);
+    REQUIRE(run.success);
+    // The same label through the JSON api.
+    const json api = json::parse(
+        Kirchhoff::api::assemble_ngspice_circuit(at(part(true), 215e3).dump(), R"({"origin":"REQUIREMENTS"})", "", {}, 25.0));
+    CHECK(api.at("derivedControllerValues").at(0).at("frequencyRangeStatus") == "OutsideRecommendedRange");
+
+    // Inside the range: Within, with or without the field. No R_T clock (a behavioural block): no status.
+    for (const bool accuracy : {true, false})
+        CHECK(*only_derived(assemble(at(part(accuracy), 40e3))).frequencyRangeStatus == FS::Within);
+    // Too far below (300 kohm: 72 kHz), or no printed tolerance: refused, as before.
+    for (const json& t : {at(part(true), 300e3), at(part(false), 215e3)}) {
+        const json e = api_envelope(t, R"({"origin":"REQUIREMENTS"})");
+        CHECK(e.at("code") == "CONTROLLER_CONVERSION_REFUSAL");
+        CHECK(e.at("data").at("reason") == "OutOfCurveRange");
+    }
+
+    // A second controller without a law, in its own control stage, is left out of the deck, but its clock is read for
+    // Cout's ESR: its BOM-only entry carries the label.
+    json t = at(part(true), 215e3);
+    json u2 = part(true);
+    u2["controller"].erase("behavioral");
+    json& stages = t["topology"]["stages"];
+    json& pwr = stages[0]["circuit"];
+    pwr["components"].push_back(comp("Cout", capacitor_seed(1e-9)));
+    for (auto& c : pwr["connections"]) {
+        if (c["name"] == "vout") c["endpoints"].push_back(json{{"component", "Cout"}, {"pin", "1"}});
+        if (c["name"] == "gnd") c["endpoints"].push_back(json{{"component", "Cout"}, {"pin", "2"}});
+    }
+    stages.push_back(json{{"name", "ctl2"}, {"role", "control"},
+                          {"circuit", brick("ctl2", {"GND"}, json::array({comp("U2", u2), comp("RT2", resistor_seed(215e3))}),
+                                            json::array({net("fa2", {{"U2", "FA/SD"}, {"RT2", "1"}}),
+                                                         net("gnd", {{"U2", "AGND"}, {"U2", "PGND"}, {"RT2", "2"}}, "GND")}))}});
+    for (auto& c : t["topology"]["interStageConnections"])
+        if (c["name"] == "GND") c["endpoints"].push_back(json{{"stage", "ctl2"}, {"port", "GND"}});
+    const auto r = assemble(t);
+    REQUIRE(r.bomOnlyControllers.size() == 1);
+    CHECK(r.bomOnlyControllers[0].component == "U2");
+    REQUIRE(r.bomOnlyControllers[0].frequencyRangeStatus);
+    CHECK(*r.bomOnlyControllers[0].frequencyRangeStatus == FS::OutsideRecommendedRange);
+    CHECK(Kirchhoff::to_json(r.bomOnlyControllers[0]).at("frequencyRangeStatus") == "OutsideRecommendedRange");
+}
+
 TEST_CASE("R_T on the oscillator programming pin is found across an interStageConnections wire",
           "[abt2730][abt3539][crossstage]") {
     std::string d;

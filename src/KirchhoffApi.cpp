@@ -577,8 +577,7 @@ namespace {
 json bom_only_controllers_json(const Kirchhoff::AssemblyReport& report) {
     json list = json::array();
     for (const auto& b : report.bomOnlyControllers)
-        list.push_back(json{{"stage", b.stage}, {"component", b.component},
-                            {"reason", Kirchhoff::to_string(b.reason)}, {"missing", b.missing}});
+        list.push_back(Kirchhoff::to_json(b));
     return list;
 }
 

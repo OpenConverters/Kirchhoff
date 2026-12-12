@@ -126,6 +126,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         };
         bind_reasons("AssemblerErrorReason", static_cast<Kirchhoff::AssemblerErrorReason*>(nullptr));
         bind_reasons("CtasConversionReason", static_cast<CTAS::CtasConversionReason*>(nullptr));
+        bind_reasons("FrequencyRangeStatus", static_cast<CTAS::FrequencyRangeStatus*>(nullptr));   // derivedControllerValues[]
         bind_reasons("CasErrorReason", static_cast<CAS::CasErrorReason*>(nullptr));
         bind_reasons("EsrSource", static_cast<CAS::EsrSource*>(nullptr));   // assemble_ngspice()['capacitorEsr'][].source
         bind_reasons("SasErrorReason", static_cast<SAS::SasErrorReason*>(nullptr));
@@ -243,8 +244,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
               std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o, report);
               json list = json::array();
               for (const auto& b : report.bomOnlyControllers)
-                  list.push_back(json{{"stage", b.stage}, {"component", b.component},
-                                      {"reason", Kirchhoff::to_string(b.reason)}, {"missing", b.missing}});
+                  list.push_back(Kirchhoff::to_json(b));
               json derived = json::array();
               for (const auto& d : report.derivedControllerValues) derived.push_back(Kirchhoff::to_json(d));
               json dropped = json::array();
@@ -270,6 +270,9 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "Kirchhoff BomOnlyReason name ('MissingBehavioralModel'). simulate_ngspice returns the same list.\n"
           "'derivedControllerValues': per rendered behavioural controller, the values read from the circuit\n"
           "(switchingFrequency, timing R/C, current-sense shunt(s) and R_i, a voltage-mode part's ramp).\n"
+          "frequencyRangeStatus, in both lists, is a FrequencyRangeStatus name: 'OutsideRecommendedRange' when the clock the\n"
+          "timing R/C give lies outside the sheet's range by less than its own printed frequency tolerance.\n"
+          "A bomOnlyControllers entry has it only when that controller's clock was read.\n"
           "'droppedInitialConditions': [{'node', 'field', 'voltage', 'reason'}], each node voltage the .ic rule\n"
           "did not state; reason is the Kirchhoff InitialConditionDropReason name ('NoMatrixDiagonal').\n"
           "'capacitorEsr': [{'stage', 'component', 'esr', 'source', 'esrFrequency', 'switchingFrequency'}], the ESR\n"

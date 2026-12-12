@@ -889,6 +889,13 @@ PEAS::Fidelity component_fidelity(const std::string& ref, const json& data, cons
     return infer_fidelity(ref, data, base);
 }
 
+static json range_status_json(const std::optional<CTAS::FrequencyRangeStatus>& s) {
+    if (!s) return json(nullptr);
+    const char* name = api::reason_name(*s);
+    if (!name) throw std::logic_error("range_status_json: unknown CTAS::FrequencyRangeStatus enumerator");
+    return json(name);
+}
+
 static std::string to_lower(std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
 
 json to_json(const DerivedControllerValues& d) {
@@ -904,6 +911,7 @@ json to_json(const DerivedControllerValues& d) {
     auto str = [](const std::string& x) { return x.empty() ? json(nullptr) : json(x); };
     return json{{"stage", d.stage}, {"component", d.component},
                 {"switchingFrequency", opt(d.switchingFrequency)},
+                {"frequencyRangeStatus", range_status_json(d.frequencyRangeStatus)},
                 {"oscillatorProgramming", str(d.oscillatorProgramming)},
                 {"timingResistor", comp(d.timingResistor)}, {"timingCapacitor", comp(d.timingCapacitor)},
                 {"currentSensePin", str(d.currentSensePin)}, {"internalGain", opt(d.internalGain)},
@@ -942,6 +950,12 @@ json to_json(const DerivedControllerValues& d) {
                 {"groundRail", d.groundRail ? json{{"net", d.groundRail->net}, {"voltage", d.groundRail->voltage},
                                                     {"source", to_string(d.groundRail->source)}}
                                              : json(nullptr)}};
+}
+
+json to_json(const BomOnlyController& b) {
+    json j{{"stage", b.stage}, {"component", b.component}, {"reason", to_string(b.reason)}, {"missing", b.missing}};
+    if (b.frequencyRangeStatus) j["frequencyRangeStatus"] = range_status_json(b.frequencyRangeStatus);
+    return j;
 }
 
 json to_json(const CapacitorEsr& c) {
@@ -1614,6 +1628,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // read through sync outputs, to refuse a loop (SynchronizationLoop).
     std::function<std::optional<ControllerClock>(const std::string&, const std::string&, std::vector<std::string>&)>
         controller_clock;
+    // (stage, ref) of every controller whose clock was computed from its R_T / C_T -> where it lies in the sheet's range.
+    std::map<std::pair<std::string, std::string>, CTAS::FrequencyRangeStatus> clockRangeStatus;
     // The CtasContext of a controller's oscillator: the R_T / C_T on its programming pin, or the clock of the controller
     // whose sync output drives it (CtasContext::synchronizedFrequency). That controller has no clock, or a variable-
     // frequency law whose steady-state frequency no fixed clock can follow: SynchronizationSourceClockless.
@@ -1662,17 +1678,22 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         const json& data = *deckData.at({sname, cname});
         const json& ctl = data.at("controller");
         std::optional<double> f;
+        auto take = [&](const std::optional<CTAS::ClockFrequency>& c) {
+            if (!c) return;
+            f = c->frequency;
+            if (c->rangeStatus) clockRangeStatus[{sname, cname}] = *c->rangeStatus;
+        };
         CTAS::CtasContext timing;
         if (ctl.contains("behavioral")) {
             if (CTAS::uses_part_form(data)) {
                 if (const auto t = oscillator_timing(sname, cname, data)) oscillator_context(sname, cname, *t, timing, chain);
-                f = lowering_of(sname, cname, [&] { return CTAS::lowered_switching_frequency(data, timing); });
+                take(lowering_of(sname, cname, [&] { return CTAS::lowered_clock(data, timing); }));
             } else if (ctl.at("behavioral").contains("switchingFrequency")) {
                 f = PEAS::resolve_dimensional_values(ctl.at("behavioral").at("switchingFrequency"));
             }
         } else if (ctl.contains("manufacturerInfo")) {
             if (const auto t = oscillator_timing(sname, cname, data, false)) oscillator_context(sname, cname, *t, timing, chain);
-            f = lowering_of(sname, cname, [&] { return CTAS::oscillator_frequency(data, timing); });
+            take(lowering_of(sname, cname, [&] { return CTAS::oscillator_clock(data, timing); }));
         }
         // A converter IC's variable-frequency timing law (ABT #3541): its steady-state frequency at the deck's voltages
         // is its clock (ruling 20). A behavioural block with no clock has none.
@@ -2788,8 +2809,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             }
             if (behaviouralController && CTAS::uses_part_form(data)) {
                 // The clock the part's oscillator runs at in this circuit (CTAS has just lowered it).
-                derived->switchingFrequency =
-                    lowering_of(sname, cname, [&] { return CTAS::lowered_switching_frequency(data, ctx.ctas); });
+                if (const auto clock = lowering_of(sname, cname, [&] { return CTAS::lowered_clock(data, ctx.ctas); })) {
+                    derived->switchingFrequency = clock->frequency;
+                    derived->frequencyRangeStatus = clock->rangeStatus;
+                }
                 if (derived->switchingFrequency) controllerFrequencies.insert(*derived->switchingFrequency);
                 derived->currentSenseGain =
                     lowering_of(sname, cname, [&] { return CTAS::current_sense_gain(data, ctx.ctas); });
@@ -3304,6 +3327,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         os << ".endc\n.end\n";
     }
+    if (report)
+        for (auto& b : report->bomOnlyControllers)
+            if (const auto it = clockRangeStatus.find({b.stage, b.component}); it != clockRangeStatus.end())
+                b.frequencyRangeStatus = it->second;
     return os.str();
 }
 
