@@ -88,8 +88,18 @@ enum class AssemblerErrorReason {
     // the divider's far end relative to that rail, and its timing law reads the voltages relative to it.
     RegulatedRailVoltageUnknown, // the rail states no output voltage and the divider is not one resistor from FB to the
                                  // rail and one to the far end, to read it from V_REF; fields() = {"stage.ref.<FB pin>"}
-    RegulatedVoltageNotPositive  // the IC's ground rail is not below the net it regulates; fields() =
+    RegulatedVoltageNotPositive, // the IC's ground rail is not below the net it regulates; fields() =
                                  // {"stage.ref.<FB pin>", the output terminal on the IC's ground net, if any}
+    // ABT #3049: a controller with no R_T / C_T on its oscillator programming pin takes its clock from the controller whose
+    // sync output (pins[] function syncOut) drives the pin, directly or through one series resistor / capacitor.
+    SynchronizationSourceAmbiguous,  // several sync outputs drive it; fields() = {"stage.ref.<pin>", each driving pin}
+    SynchronizationLoop,             // the controllers clock each other; fields() = {"stage.ref" around the loop}
+    SynchronizationSourceClockless,  // the driving controller has no fixed clock; fields() = {the driven pin, the driving pin}
+    SynchronizationFrequencyUnknown, // the circuit configures the part, or the one driving it, for a sync-to-switching
+                                     // ratio or a disabled sync output its record does not state; fields() = the pins /
+                                     // record fields that select it
+    SlaveErrorAmplifierNotModelled   // a synchronised slave's feedback pin is tied to its supply, which disables its error
+                                     // amplifier; CTAS cannot state that. fields() = {"stage.ref.<FB pin>"}
 };
 
 class AssemblerError : public std::runtime_error {
@@ -250,6 +260,26 @@ struct CircuitComponentValue {
     double value = 0.0;       // ohm (resistor) or farad (capacitor), as its family converter resolves it
 };
 
+/// The controller a synchronised controller takes its clock from (ABT #3049).
+struct ControllerSynchronization {
+    std::string stage, component, pin;   // the driving controller and its sync output
+    double phaseDelay = 0.0;             // degrees [0, 360): this controller's clock behind the undelayed clock
+    std::vector<std::string> leftOut;    // "stage.ref" of the resistors / capacitors that only carry the sync signal (a
+                                         // coupling capacitor, a noise filter): not in the deck
+};
+
+/// Where a rail voltage the assembler solved a timing law at comes from (Alf 2026-12-12, ruling 41).
+enum class RailVoltageSource {
+    DeclaredOutput,    // designRequirements.outputs[] states it
+    FeedbackDivider    // derived: V_REF and the controller's two-resistor feedback divider
+};
+const char* to_string(RailVoltageSource source);
+struct DerivedRailVoltage {
+    std::string net;        // the deck net
+    double voltage = 0.0;   // V, relative to the converter's ground
+    RailVoltageSource source = RailVoltageSource::DeclaredOutput;
+};
+
 struct DerivedControllerValues {
     std::string stage;                                  // the controller's stage
     std::string component;                              // the controller's ref
@@ -298,6 +328,9 @@ struct DerivedControllerValues {
     std::string modeOverload;                           // "hiccup" / "cycleByCycle" / "ambiguous" (not simulated)
     std::optional<CircuitComponentValue> ditherCapacitor;  // C_DITH on electrical.frequencyDither.pin
     bool ditherDisabled = false;                        // the dither pin tied to the analog ground
+    std::optional<ControllerSynchronization> synchronizedTo;  // its clock comes from another controller's sync output
+    // The controller's ground rail when it is not the converter's ground (an inverting constant-on-time IC).
+    std::optional<DerivedRailVoltage> groundRail;
 };
 
 /**

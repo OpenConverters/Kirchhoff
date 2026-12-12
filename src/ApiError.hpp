@@ -74,7 +74,9 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(ModeSelectLevelUnknown) \
     X(PowerGoodNetLoaded) \
     X(RegulatedOutputNotFound) X(RegulatedOutputAmbiguous) X(RegulatedRailVoltageUnknown) \
-    X(RegulatedVoltageNotPositive)
+    X(RegulatedVoltageNotPositive) \
+    X(SynchronizationSourceAmbiguous) X(SynchronizationLoop) X(SynchronizationSourceClockless) \
+    X(SynchronizationFrequencyUnknown) X(SlaveErrorAmplifierNotModelled)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \

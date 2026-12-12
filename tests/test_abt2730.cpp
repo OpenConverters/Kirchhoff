@@ -10,6 +10,8 @@
 //   [abt3539]   R_T on the programming pin found across an interStageConnections wire; every family refusal raised
 //               while lowering a TAS component names it (Located<E>: component / stage, and the api's data fields);
 //               the clock of a controller without a behavioral law is derived before a part needing f_SW is lowered
+//   [sync]      a controller with no R_T takes its clock from another controller's sync output, delayed by the driving
+//               record's phaseShift (Alf 2026-12-12, rulings 35 and 40 of ABT #3049)
 //
 // Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
 // LM3478 R_T curve and part-form block; the pins[] tables, LM3478's errorAmplifier and referenceVoltage (copied from
@@ -30,9 +32,12 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -937,4 +942,370 @@ TEST_CASE("A PEAS family without a lowering is UnsupportedFamily, located on the
     INFO(env.dump());
     CHECK(env.at("code") == "ASSEMBLER_REFUSAL");
     CHECK(env.at("data").at("component") == "S2");
+}
+
+// ---------------------------------------------------------------------------------------------- ABT #3049, sync input
+
+// Rulings 35 / 40 (Alf 2026-12-12): a controller whose oscillator programming pin has no R_T takes its clock from the
+// controller whose SYNCOUT drives the pin (PMP21112, TIDA-01610: LM25122 U1.SYNCOUT -> U2.SYNCIN/RT), delayed by the
+// driving record's electrical.synchronization.phaseShift.
+// Deck: the low-side LM3478 deck of [lowside] once per controller. Controller i (U<i+1>) sits in its own control stage
+// (ctl, ctl2, ctl3) and switches its own channel Q / R_D 1 kohm / R_s 10 ohm in the one power stage, gate nets gate, gate2,
+// gate3. internalGain 2 resets the latch every cycle (as in [shortduty]), so each gate rise is one clock edge.
+// TEST INPUT: LM3478 has no sync output; a pin 9 SYNCOUT (function syncOut) and electrical.synchronization are added.
+namespace {
+json sync_part(std::optional<double> phaseShift, const std::string& role = "") {
+    json d = lm3478_part(2.0);
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back(
+        {{"pin", "9"}, {"name", "SYNCOUT"}, {"function", "syncOut"}});   // TEST INPUT
+    if (phaseShift) electrical(d)["synchronization"]["phaseShift"] = *phaseShift;
+    if (!role.empty()) electrical(d)["synchronization"]["role"] = role;
+    return d;
+}
+enum class Coupling { Direct, Capacitor, Resistor };
+struct SyncUnit {
+    json part;
+    bool rt = false;                                     // R_T 40 kohm (300 kHz) on its FA/SD pin
+    std::vector<std::pair<size_t, Coupling>> drivers;    // the units whose SYNCOUT drives its FA/SD pin, and how
+};
+std::string suffix(size_t i) { return i == 0 ? "" : std::to_string(i + 1); }
+json& stage_of(json& t, const std::string& name) {
+    for (auto& s : t["topology"]["stages"]) if (s["name"] == name) return s;
+    throw std::logic_error("no stage " + name);
+}
+json& net_of(json& circuit, const std::string& name) {
+    for (auto& c : circuit["connections"]) if (c["name"] == name) return c;
+    throw std::logic_error("no net " + name);
+}
+json sync_deck(const std::vector<SyncUnit>& units) {
+    json pc = json::array(), pn = json::array(), vin = net("vin", {}, "VIN"), gnd = net("gnd", {}, "GND");
+    std::vector<std::string> pwrPorts{"VIN", "VOUT", "GND"};
+    std::set<size_t> driving;
+    for (const auto& u : units) for (const auto& [d, how] : u.drivers) driving.insert(d);
+    std::vector<json> brickOf;
+    for (size_t i = 0; i < units.size(); ++i) {
+        const std::string n = suffix(i), q = "Q" + std::to_string(i + 1), rd = "RD" + std::to_string(i + 1),
+                          rs = "Rs" + std::to_string(i + 1), u = "U" + std::to_string(i + 1);
+        pc.push_back(comp(q, mosfet_seed()));
+        pc.push_back(comp(rd, resistor_seed(1e3)));
+        pc.push_back(comp(rs, resistor_seed(10.0)));
+        vin["endpoints"].push_back({{"component", rd}, {"pin", "1"}});
+        gnd["endpoints"].push_back({{"component", rs}, {"pin", "2"}});
+        pn.push_back(net("drain" + n, {{rd, "2"}, {q, "drain"}}, i == 0 ? "VOUT" : ""));
+        pn.push_back(net("src" + n, {{q, "source"}, {rs, "1"}}, "CS" + n));
+        pn.push_back(net("g" + n, {{q, "gate"}}, "GATE" + n));
+        pwrPorts.push_back("CS" + n);
+        pwrPorts.push_back("GATE" + n);
+
+        json cc = json::array({comp(u, units[i].part), comp("Ra", resistor_seed(61e3)), comp("Rb", resistor_seed(1e3)),
+                               comp("Rf", resistor_seed(1e3))});
+        json fa = net("fa", {{u, "FA/SD"}});
+        json cgnd = net("gnd", {{"Rb", "2"}, {u, "errM"}, {u, "AGND"}, {u, "PGND"}}, "GND");
+        json cn = json::array({net("vsup", {{"Ra", "1"}, {u, "VIN"}}, "VSUP"),
+                               net("err", {{"Ra", "2"}, {"Rb", "1"}, {u, "errP"}}), net("gate", {{u, "DR"}}, "GATE"),
+                               net("isen", {{u, "ISEN"}, {"Rf", "1"}}), net("csf", {{"Rf", "2"}}, "CS")});
+        std::vector<std::string> ports{"VSUP", "GND", "GATE", "CS"};
+        if (units[i].rt) {
+            cc.push_back(comp("RT", resistor_seed(40e3)));
+            fa["endpoints"].push_back({{"component", "RT"}, {"pin", "1"}});
+            cgnd["endpoints"].push_back({{"component", "RT"}, {"pin", "2"}});
+        }
+        for (const auto& [d, how] : units[i].drivers) {
+            const std::string port = "SIN" + std::to_string(d + 1);
+            ports.push_back(port);
+            if (how == Coupling::Direct) {
+                fa["endpoints"].push_back({{"port", port}});
+                continue;
+            }
+            const std::string cpl = "Xs" + std::to_string(d + 1);
+            cc.push_back(comp(cpl, how == Coupling::Capacitor ? capacitor_seed(100e-12) : resistor_seed(1e3)));
+            fa["endpoints"].push_back({{"component", cpl}, {"pin", "1"}});
+            cn.push_back(net("sin" + std::to_string(d + 1), {{cpl, "2"}}, port));
+        }
+        if (driving.count(i)) {
+            cn.push_back(net("sout", {{u, "SYNCOUT"}}, "SOUT"));
+            ports.push_back("SOUT");
+        }
+        cn.push_back(fa);
+        cn.push_back(cgnd);
+        brickOf.push_back(brick("ctl" + n, ports, cc, cn));
+    }
+    pn.push_back(vin);
+    pn.push_back(gnd);
+    json t = deck(12.0, pc, pn, pwrPorts, json::array(), json::array(), {}, {{"CS", "CS"}});
+    stage_of(t, "ctl")["circuit"] = brickOf[0];
+    json& isc = t["topology"]["interStageConnections"];
+    for (size_t i = 1; i < units.size(); ++i) {
+        const std::string n = suffix(i), st = "ctl" + n;
+        t["topology"]["stages"].push_back(json{{"name", st}, {"role", "control"}, {"circuit", brickOf[i]}});
+        for (auto& c : isc) {
+            if (c["name"] == "Vin") c["endpoints"].push_back({{"stage", st}, {"port", "VSUP"}});
+            if (c["name"] == "GND") c["endpoints"].push_back({{"stage", st}, {"port", "GND"}});
+        }
+        isc.push_back(stage_net("gate" + n, "wire", "", {{"pwr", "GATE" + n}, {st, "GATE"}}));
+        isc.push_back(stage_net("w_CS" + n, "wire", "", {{"pwr", "CS" + n}, {st, "CS"}}));
+    }
+    for (const size_t d : driving) {
+        std::vector<std::pair<std::string, std::string>> eps{{"ctl" + suffix(d), "SOUT"}};
+        for (size_t i = 0; i < units.size(); ++i)
+            for (const auto& drv : units[i].drivers)
+                if (drv.first == d) eps.push_back({"ctl" + suffix(i), "SIN" + std::to_string(d + 1)});
+        isc.push_back(stage_net("sync" + std::to_string(d + 1), "wire", "", eps));
+    }
+    t["simulation"]["analyses"][0]["maximumTimeStep"] = 2e-8;
+    return t;
+}
+// U1 on its own R_T, its SYNCOUT driving U2.
+json two_phase_deck(std::optional<double> shift, Coupling how = Coupling::Direct) {
+    return sync_deck({{sync_part(shift), true, {}}, {sync_part(180.0), false, {{0, how}}}});
+}
+json stages_reversed(json t) {
+    std::reverse(t["topology"]["stages"].begin(), t["topology"]["stages"].end());
+    return t;
+}
+Kirchhoff::DerivedControllerValues derived_of(const Kirchhoff::AssemblyReport& r, const std::string& component) {
+    for (const auto& v : r.derivedControllerValues) if (v.component == component) return v;
+    FAIL("no derived values of " << component);
+    throw std::logic_error("unreachable");
+}
+// Rising crossings of 3.6 V (half the 7.2 V high level) after t0.
+std::vector<double> gate_rises(const Kirchhoff::NgspiceRunResult& r, const std::string& node, double t0) {
+    const auto it = r.vectors.find(node);
+    REQUIRE(it != r.vectors.end());
+    const std::vector<double>& g = it->second;
+    std::vector<double> out;
+    for (size_t i = 1; i < r.time.size(); ++i)
+        if (r.time[i - 1] >= t0 && g[i - 1] <= 3.6 && g[i] > 3.6)
+            out.push_back(r.time[i - 1] + (r.time[i] - r.time[i - 1]) * (3.6 - g[i - 1]) / (g[i] - g[i - 1]));
+    return out;
+}
+// How many degrees each rise of `node` follows the last rise of "gate", {min, max} over the run, at frequency f.
+std::pair<double, double> degrees_behind(const Kirchhoff::NgspiceRunResult& r, const std::string& node, double f) {
+    const std::vector<double> a = gate_rises(r, "gate", 5e-5), b = gate_rises(r, node, 5e-5 + 1.0 / f);
+    REQUIRE(a.size() > 30);
+    REQUIRE(b.size() > 30);
+    double lo = 1e9, hi = -1e9;
+    for (const double t : b) {
+        const auto next = std::upper_bound(a.begin(), a.end(), t);
+        REQUIRE(next != a.begin());
+        const double deg = (t - *(next - 1)) * f * 360.0;
+        lo = std::min(lo, deg);
+        hi = std::max(hi, deg);
+    }
+    return {lo, hi};
+}
+}  // namespace
+
+TEST_CASE("A controller without R_T takes its clock from the sync output that drives its pin, in either stage order",
+          "[abt2730][abt3049][sync]") {
+    for (const Coupling how : {Coupling::Direct, Coupling::Capacitor, Coupling::Resistor}) {
+        for (const bool reversed : {false, true}) {
+            INFO("coupling " << static_cast<int>(how) << ", stages reversed " << reversed);
+            const json t = two_phase_deck(180.0, how);
+            const auto rep = assemble(reversed ? stages_reversed(t) : t);
+            REQUIRE(rep.derivedControllerValues.size() == 2);
+            const auto u1 = derived_of(rep, "U1"), u2 = derived_of(rep, "U2");
+            CHECK_FALSE(u1.synchronizedTo);
+            CHECK(u1.timingResistor->component == "RT");
+            REQUIRE(u2.synchronizedTo);
+            CHECK(u2.synchronizedTo->stage == "ctl");
+            CHECK(u2.synchronizedTo->component == "U1");
+            CHECK(u2.synchronizedTo->pin == "SYNCOUT");
+            CHECK(u2.synchronizedTo->phaseDelay == Approx(180.0));
+            CHECK_FALSE(u2.timingResistor);   // the coupling resistor is not R_T (1 kohm is off the curve)
+            REQUIRE(u2.switchingFrequency);
+            CHECK(*u2.switchingFrequency == *u1.switchingFrequency);
+            CHECK(*u2.switchingFrequency == Approx(300e3).epsilon(1e-12));
+            CHECK(Kirchhoff::to_json(u2).at("synchronizedTo") ==
+                  json{{"stage", "ctl"}, {"component", "U1"}, {"pin", "SYNCOUT"}, {"phaseDelay", 180.0},
+                       {"leftOut", how == Coupling::Direct ? json::array() : json::array({"ctl2.Xs1"})}});
+            CHECK(Kirchhoff::to_json(u1).at("synchronizedTo").is_null());
+        }
+    }
+}
+
+TEST_CASE("Phase delays add along a chain of sync outputs, modulo one cycle", "[abt2730][abt3049][sync]") {
+    // U1 -> U2 -> U3, each output 250 degrees behind its own cycle: U2 at 250, U3 at 500 - 360 = 140.
+    const json t = sync_deck({{sync_part(250.0), true, {}},
+                              {sync_part(250.0), false, {{0, Coupling::Direct}}},
+                              {sync_part(250.0), false, {{1, Coupling::Direct}}}});
+    for (const json& d : {t, stages_reversed(t)}) {
+        const auto rep = assemble(d);
+        CHECK(derived_of(rep, "U2").synchronizedTo->phaseDelay == Approx(250.0));
+        CHECK(derived_of(rep, "U3").synchronizedTo->phaseDelay == Approx(140.0));
+        CHECK(derived_of(rep, "U3").synchronizedTo->component == "U2");
+        CHECK(*derived_of(rep, "U3").switchingFrequency == Approx(300e3).epsilon(1e-12));
+    }
+}
+
+TEST_CASE("Two phases simulated: the synchronised gate rises phaseShift degrees after the driving one",
+          "[abt2730][abt3049][sync][twophase]") {
+    // 90 degrees tells a delay from an advance (270); 180 does not. Direct drive, both stage orders at 90 degrees.
+    struct Run { double shift; bool reversed; Coupling how; };
+    for (const Run& run : {Run{180.0, false, Coupling::Direct}, Run{90.0, false, Coupling::Direct},
+                           Run{90.0, true, Coupling::Direct}, Run{90.0, false, Coupling::Capacitor}}) {
+        json t = two_phase_deck(run.shift, run.how);
+        if (run.how == Coupling::Capacitor) {
+            json& c = stage_of(t, "ctl2")["circuit"];
+            c["components"].push_back(comp("Cflt", capacitor_seed(100e-12)));
+            net_of(c, "fa")["endpoints"].push_back({{"component", "Cflt"}, {"pin", "1"}});
+            net_of(c, "gnd")["endpoints"].push_back({{"component", "Cflt"}, {"pin", "2"}});
+        }
+        std::string d;
+        assemble(run.reversed ? stages_reversed(t) : t, &d);
+        const auto r = Kirchhoff::run_ngspice_in_process(d);
+        INFO("shift " << run.shift << ", coupling " << static_cast<int>(run.how) << "\n" << d << "\nngspice: " << r.error);
+        // The pins at both ends of a coupling capacitor are consumed: left in the deck it would hang on a node with no DC
+        // path (singular matrix), so it is not instantiated. Nor is the noise capacitor from the pin to ground.
+        REQUIRE(r.success);
+        const auto [lo, hi] = degrees_behind(r, "gate2", 300e3);
+        INFO("gate2 rises " << lo << " .. " << hi << " degrees after gate");
+        CHECK(lo == Approx(run.shift).margin(3.0));   // a 20 ns step is 2.2 degrees
+        CHECK(hi == Approx(run.shift).margin(3.0));
+    }
+}
+
+TEST_CASE("Sync input refusals are typed and name the pins", "[abt2730][abt3049][sync][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    using F = std::vector<std::string>;
+    auto refuses = [](const json& t, R reason, const F& fields) {
+        for (const json& d : {t, stages_reversed(t)}) {
+            const auto e = assembler_error(d);
+            INFO(e.what());
+            CHECK(e.reason() == reason);
+            CHECK(e.fields() == fields);
+        }
+    };
+    // Two sync outputs coupled into one pin.
+    refuses(sync_deck({{sync_part(180.0), true, {}}, {sync_part(180.0), true, {}},
+                       {sync_part(180.0), false, {{0, Coupling::Resistor}, {1, Coupling::Resistor}}}}),
+            R::SynchronizationSourceAmbiguous, {"ctl3.U3.FA/SD", "ctl.U1.SYNCOUT", "ctl2.U2.SYNCOUT"});
+    // No sync output on the net: no clock is invented.
+    refuses(sync_deck({{sync_part(180.0), true, {}}, {sync_part(180.0), false, {}}}),
+            R::ProgrammingComponentNotFound, {"U2.FA/SD"});
+    {   // The wire is there, but the pin driving it is not a sync output.
+        json t = two_phase_deck(180.0);
+        for (auto& p : stage_of(t, "ctl")["circuit"]["components"][0]["data"]["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"])
+            if (p["name"] == "SYNCOUT") p["function"] = "other";
+        for (const json& d : {t, stages_reversed(t)}) {
+            const auto e = assembler_error(d);
+            // Whichever control stage is rendered first refuses: U1's pin has no model, or U2 has no clock.
+            const bool first = d["topology"]["stages"][0]["name"] == "ctl2";
+            CHECK(e.reason() == (first ? R::ProgrammingComponentNotFound : R::PinNotExposed));
+        }
+    }
+    // U1 and U2 clock each other. The loop is named from the controller rendered first.
+    {
+        const json t = sync_deck({{sync_part(180.0), false, {{1, Coupling::Direct}}}, {sync_part(180.0), false, {{0, Coupling::Direct}}}});
+        const auto e = assembler_error(t);
+        CHECK(e.reason() == R::SynchronizationLoop);
+        CHECK(e.fields() == F{"ctl.U1", "ctl2.U2", "ctl.U1"});
+        const auto b = assembler_error(stages_reversed(t));
+        CHECK(b.reason() == R::SynchronizationLoop);
+        CHECK(b.fields() == F{"ctl2.U2", "ctl.U1", "ctl2.U2"});
+    }
+    // The driving controller has no clock: a BOM-only part whose record states no oscillator.
+    {
+        json u1 = sync_part(180.0);
+        u1["controller"].erase("behavioral");
+        electrical(u1).erase("oscillator");
+        refuses(sync_deck({{u1, false, {}}, {sync_part(180.0), false, {{0, Coupling::Direct}}}}),
+                R::SynchronizationSourceClockless, {"ctl2.U2.FA/SD", "ctl.U1.SYNCOUT"});
+    }
+    // R_T on the pin as well: the controller keeps its own clock and the driving pin stays unmodelled.
+    refuses(sync_deck({{sync_part(180.0), true, {}}, {sync_part(180.0), true, {{0, Coupling::Capacitor}}}}),
+            R::PinNotExposed, {"ctl.U1.SYNCOUT"});
+    // The sync net also reaches a net the deck simulates (through Cx, the driven gate): the deck would leave it
+    // undriven, so the driving pin is refused.
+    {
+        json t = two_phase_deck(180.0);
+        json& c = stage_of(t, "ctl2")["circuit"];
+        c["components"].push_back(comp("Cx", capacitor_seed(1e-9)));
+        net_of(c, "fa")["endpoints"].push_back({{"component", "Cx"}, {"pin", "1"}});
+        net_of(c, "gate")["endpoints"].push_back({{"component", "Cx"}, {"pin", "2"}});
+        refuses(t, R::PinNotExposed, {"ctl.U1.SYNCOUT"});
+    }
+}
+
+TEST_CASE("A sync output whose record states no phaseShift is refused, located on the driving controller",
+          "[abt2730][abt3049][sync][refusal]") {
+    const json t = two_phase_deck(std::nullopt);
+    for (const json& d : {t, stages_reversed(t)}) {
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(d); });
+        CHECK(e.reason() == CTAS::CtasConversionReason::MissingDatasheetField);
+        CHECK(e.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.electrical.synchronization.phaseShift"});
+        CHECK(location_of<CTAS::CtasConversionError>([&] { assemble(d); }) == StageRef{"ctl", "U1"});
+    }
+}
+
+TEST_CASE("A sync configuration whose frequency ratio or sync output the record does not state is refused",
+          "[abt2730][abt3049][sync][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    using F = std::vector<std::string>;
+    auto refuses = [](const json& t, const F& fields) {
+        for (const json& d : {t, stages_reversed(t)}) {
+            const auto e = assembler_error(d);
+            INFO(e.what());
+            CHECK(e.reason() == R::SynchronizationFrequencyUnknown);
+            CHECK(e.fields() == fields);
+        }
+    };
+    // frequencyMultiplier 2, on either part.
+    for (const size_t i : {size_t(0), size_t(1)}) {
+        json part = sync_part(180.0);
+        electrical(part)["synchronization"]["frequencyMultiplier"] = 2.0;
+        refuses(sync_deck({{i == 0 ? part : sync_part(180.0), true, {}}, {i == 1 ? part : sync_part(180.0), false, {{0, Coupling::Direct}}}}),
+                {"ctl" + suffix(i) + ".U" + std::to_string(i + 1) + ".electrical.synchronization.frequencyMultiplier"});
+    }
+    // A modeSelect strap (TEST INPUT: pin 10 OPT, as LM25122's) off ground that the record does not describe, on either
+    // part: LM25122 SNVSAF0B Table 1, OPT = VCC halves Slave2's frequency and disables Master2's SYNCOUT.
+    auto with_opt = [](json t, size_t i) {
+        json& c = stage_of(t, "ctl" + suffix(i))["circuit"];
+        c["components"][0]["data"]["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back(
+            {{"pin", "10"}, {"name", "OPT"}, {"function", "modeSelect"}});
+        net_of(c, "vsup")["endpoints"].push_back({{"component", "U" + std::to_string(i + 1)}, {"pin", "OPT"}});
+        return t;
+    };
+    {   // On the driving part: rendered first, its off-ground strap is already refused as an unmodelled pin.
+        const json t = with_opt(two_phase_deck(180.0), 0);
+        const auto a = assembler_error(t);
+        CHECK(a.reason() == R::PinNotExposed);
+        CHECK(a.fields() == F{"ctl.U1.OPT"});
+        const auto b = assembler_error(stages_reversed(t));
+        CHECK(b.reason() == R::SynchronizationFrequencyUnknown);
+        CHECK(b.fields() == F{"ctl.U1.OPT"});
+    }
+    refuses(with_opt(two_phase_deck(180.0), 1), {"ctl2.U2.OPT"});
+    // A masterSlave part that regulates its own feedback (Table 1, Master1: f_SYNC / 2).
+    {
+        json t = sync_deck({{sync_part(180.0), true, {}}, {sync_part(180.0, "masterSlave"), false, {{0, Coupling::Direct}}}});
+        net_of(stage_of(t, "ctl2")["circuit"], "err")["endpoints"].push_back({{"component", "U2"}, {"pin", "FB"}});
+        refuses(t, {"ctl2.U2.FB"});
+    }
+    // A masterSlave part that is itself synchronised drives a third one (Table 1, Slave1: SYNCOUT disabled).
+    refuses(sync_deck({{sync_part(180.0), true, {}},
+                       {sync_part(180.0, "masterSlave"), false, {{0, Coupling::Direct}}},
+                       {sync_part(180.0), false, {{1, Coupling::Direct}}}}),
+            {"ctl2.U2.SYNCOUT"});
+}
+
+TEST_CASE("A synchronised slave with its feedback pin tied to its supply is refused: its amplifier is disabled",
+          "[abt2730][abt3049][sync][refusal]") {
+    // PMP21112 / TIDA-01610 U2: FB = VCC, COMP shared with the master. TEST INPUT: LM3478's FB on its VIN.
+    json t = two_phase_deck(180.0);
+    json& c = stage_of(t, "ctl2")["circuit"];
+    net_of(c, "vsup")["endpoints"].push_back({{"component", "U2"}, {"pin", "FB"}});
+    auto drop = [](json& n, const std::string& pin) {
+        json eps = json::array();
+        for (const auto& ep : n["endpoints"]) if (ep.value("pin", "") != pin) eps.push_back(ep);
+        n["endpoints"] = eps;
+    };
+    drop(net_of(c, "err"), "errP");
+    drop(net_of(c, "gnd"), "errM");
+    for (const json& d : {t, stages_reversed(t)}) {
+        const auto e = assembler_error(d);
+        INFO(e.what());
+        CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::SlaveErrorAmplifierNotModelled);
+        CHECK(e.fields() == std::vector<std::string>{"ctl2.U2.FB"});
+    }
 }

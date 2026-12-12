@@ -896,7 +896,16 @@ json to_json(const DerivedControllerValues& d) {
                 {"slopeCapacitor", comp(d.slopeCapacitor)}, {"modeStrapResistor", comp(d.modeStrapResistor)},
                 {"modeStrapTie", str(d.modeStrapTie)}, {"modeStrapVoltage", opt(d.modeStrapVoltage)},
                 {"modeLightLoad", str(d.modeLightLoad)}, {"modeOverload", str(d.modeOverload)},
-                {"ditherCapacitor", comp(d.ditherCapacitor)}, {"ditherDisabled", d.ditherDisabled}};
+                {"ditherCapacitor", comp(d.ditherCapacitor)}, {"ditherDisabled", d.ditherDisabled},
+                {"synchronizedTo", d.synchronizedTo ? json{{"stage", d.synchronizedTo->stage},
+                                                            {"component", d.synchronizedTo->component},
+                                                            {"pin", d.synchronizedTo->pin},
+                                                            {"phaseDelay", d.synchronizedTo->phaseDelay},
+                                                            {"leftOut", d.synchronizedTo->leftOut}}
+                                                     : json(nullptr)},
+                {"groundRail", d.groundRail ? json{{"net", d.groundRail->net}, {"voltage", d.groundRail->voltage},
+                                                    {"source", to_string(d.groundRail->source)}}
+                                             : json(nullptr)}};
 }
 
 const char* to_string(InitialConditionDropReason reason) {
@@ -904,6 +913,14 @@ const char* to_string(InitialConditionDropReason reason) {
         case InitialConditionDropReason::NoMatrixDiagonal: return "NoMatrixDiagonal";
     }
     throw std::logic_error("to_string(InitialConditionDropReason): unknown enumerator");
+}
+
+const char* to_string(RailVoltageSource source) {
+    switch (source) {
+        case RailVoltageSource::DeclaredOutput: return "DeclaredOutput";
+        case RailVoltageSource::FeedbackDivider: return "FeedbackDivider";
+    }
+    throw std::logic_error("to_string(RailVoltageSource): unknown enumerator");
 }
 
 const char* to_string(BomOnlyReason reason) {
@@ -1023,6 +1040,41 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         std::optional<double> resistance, capacitance; // R_T [ohm], C_T [F]
         std::string resistor, capacitor;               // their refs in their bricks
         std::string resistorStage, capacitorStage;     // the stages holding them
+        // Another controller's sync output that drives the pin instead (ABT #3049): the part runs at that controller's
+        // clock. Empty when the pin carries its own R_T / C_T.
+        std::string syncStage, syncController, syncPin;
+    };
+    // Does any controller of the design have a wired sync output?
+    const bool hasSyncOutput = std::any_of(deckData.begin(), deckData.end(), [&](const auto& e) {
+        const json& d = *e.second;
+        if (!d.is_object() || !d.contains("controller") || !d.at("controller").is_object()) return false;
+        for (const auto& p : controller_pins_of(d, "syncOut"))
+            if (!deckNets.net_of(e.first.first, e.first.second, p).empty()) return true;
+        return false;
+    });
+    // The sync outputs (pins[] function syncOut) of the other controllers on one deck net. Node 0 carries none.
+    auto sync_outputs_on = [&](const std::string& sname, const std::string& cname, const std::string& net) {
+        std::vector<DeckNets::Terminal> out;
+        if (net.empty() || net == "0") return out;
+        for (const auto& t : deckNets.terminals_on(net)) {
+            if (t.stage == sname && t.component == cname) continue;
+            const json& d = *deckData.at({t.stage, t.component});
+            if (!d.is_object() || !d.contains("controller") || !d.at("controller").is_object()) continue;
+            for (const auto& sp : controller_pins_of(d, "syncOut"))
+                if (sp == t.pin) out.push_back(t);
+        }
+        return out;
+    };
+    // The sync outputs at the far end of a resistor / capacitor terminal: non-empty when that component couples another
+    // controller's sync output into the net the terminal sits on.
+    auto sync_outputs_across = [&](const std::string& sname, const std::string& cname, const DeckNets::Terminal& t) {
+        std::vector<DeckNets::Terminal> out;
+        const json& d = *deckData.at({t.stage, t.component});
+        if (!d.is_object() || !(d.contains("resistor") || d.contains("capacitor"))) return out;
+        for (const auto& [p, n] : deckNets.pins_of(t.stage, t.component))
+            if (p != t.pin)
+                for (const auto& o : sync_outputs_on(sname, cname, n)) out.push_back(o);
+        return out;
     };
     // requireBehavioral: only a controller with a behavioral law (the one the deck renders); false also reads the
     // oscillator of a catalogue controller without one, whose clock is still the design's switching frequency (ABT
@@ -1051,6 +1103,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + t.pin},
                                  "TasAssembler: the oscillator programming pin '" + t.pin + "' of "
                                  "controller '" + cname + "' is not wired in its brick");
+        std::vector<DeckNets::Terminal> syncDrivers = sync_outputs_on(sname, cname, pnet);
         for (const auto& term : deckNets.terminals_on(pnet)) {
             if (term.stage == sname && term.component == cname) continue;
             const json& nd = *deckData.at({term.stage, term.component});
@@ -1069,6 +1122,12 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             // in the frequency law. ABT #3049.
             const bool readsR = t.programming == "resistor" || t.programming == "resistorCapacitor";
             const bool readsC = t.programming == "capacitor" || t.programming == "resistorCapacitor";
+            // A component in series with another controller's sync output couples the sync signal (LM25122 SNVSAF0B
+            // 7.3.11, Figures 23 / 24): it is not R_T / C_T.
+            if (const auto across = sync_outputs_across(sname, cname, term); !across.empty()) {
+                syncDrivers.insert(syncDrivers.end(), across.begin(), across.end());
+                continue;
+            }
             if (readsR && nd.is_object() && nd.contains("resistor")) {
                 set_once(t.resistance, lowering_of(term.stage, term.component, [&] {
                              return passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance");
@@ -1085,6 +1144,25 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         const bool needR = t.programming == "resistor" || t.programming == "resistorCapacitor";
         const bool needC = t.programming == "capacitor" || t.programming == "resistorCapacitor";
+        // No timing component of its own, and another controller's sync output drives the pin: the part takes that clock
+        // (ABT #3049; PMP21112 / TIDA-01610: LM25122 U1.SYNCOUT -> U2.SYNCIN/RT). With R_T / C_T present the sync
+        // output is not consumed and the driving pin stays PinNotExposed; a partial set refuses below.
+        if (!t.resistance && !t.capacitance && !syncDrivers.empty()) {
+            std::set<std::string> distinct;
+            for (const auto& d : syncDrivers) distinct.insert(d.stage + "." + d.component + "." + d.pin);
+            if (distinct.size() > 1) {
+                std::vector<std::string> f{sname + "." + cname + "." + t.pin};
+                f.insert(f.end(), distinct.begin(), distinct.end());
+                throw AssemblerError(AssemblerErrorReason::SynchronizationSourceAmbiguous, f,
+                                     "TasAssembler: the oscillator programming pin '" + t.pin + "' of controller '" +
+                                     cname + "' has no timing component and is driven by " +
+                                     std::to_string(distinct.size()) + " sync outputs");
+            }
+            t.syncStage = syncDrivers.front().stage;
+            t.syncController = syncDrivers.front().component;
+            t.syncPin = syncDrivers.front().pin;
+            return t;
+        }
         if ((needR && !t.resistance) || (needC && !t.capacitance))
             throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, {cname + "." + t.pin},
                                  "TasAssembler: controller '" + cname + "' is " + t.programming + "-programmed and "
@@ -1181,7 +1259,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // RegulatedOutputNotFound / RegulatedOutputAmbiguous; G unstated and the divider not that two-resistor divider:
     // RegulatedRailVoltageUnknown; V_out,IC <= 0 (the IC's ground rail is not below the rail it regulates):
     // RegulatedVoltageNotPositive. Never a default.
-    struct LawVoltages { double input = 0.0, output = 0.0; };
+    struct LawVoltages {
+        double input = 0.0, output = 0.0;
+        std::optional<DerivedRailVoltage> groundRail;   // the IC's ground rail, when it is not node 0
+    };
     auto law_voltages = [&](const std::string& sname, const std::string& cname, const json& data) -> LawVoltages {
         const double vin = op_input_voltage(tasDoc.at("inputs"));
         const json& dr = tasDoc.at("inputs").at("designRequirements");
@@ -1213,7 +1294,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                  "', which no designRequirements.outputs[] entry names");
         };
         if (!floatingGround && dr.at("outputs").size() == 1)
-            return {vin, PEAS::resolve_dimensional_values(dr.at("outputs").at(0).at("voltage"))};
+            return {vin, PEAS::resolve_dimensional_values(dr.at("outputs").at(0).at("voltage")), std::nullopt};
         const std::optional<std::string> fixedSense = CTAS::fixed_output_sense_pin(data);
         const std::vector<std::string> fbPins =
             fixedSense ? std::vector<std::string>{*fixedSense} : controller_pins_of(data, "feedback");
@@ -1268,7 +1349,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                                        "its own ground net)" : std::string()) +
                                  "; the timing law is solved at the one output it regulates");
         }
-        if (!floatingGround) return {vin, declared(*far.begin())};
+        if (!floatingGround) return {vin, declared(*far.begin()), std::nullopt};
         const std::string farName = *far.begin();
         const double vFar = farName == "0" ? 0.0 : declared(farName);
         const std::string gNet = *groundNets.begin();
@@ -1323,7 +1404,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             const double vref = PEAS::resolve_dimensional_values(el->at("referenceVoltage"));
             vGround = vFar - vref * (*rF + *rG) / *rG;
         }
-        const LawVoltages v{vin - vGround, vFar - vGround};
+        const LawVoltages v{vin - vGround, vFar - vGround,
+                            DerivedRailVoltage{gNet, vGround, gOutputs.empty() ? RailVoltageSource::FeedbackDivider
+                                                                               : RailVoltageSource::DeclaredOutput}};
         if (!(v.output > 0.0)) {
             std::vector<std::string> f{fbField};
             f.insert(f.end(), gOutputs.begin(), gOutputs.end());
@@ -1357,6 +1440,163 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         std::map<double, std::vector<std::string>> clocks;   // frequency [Hz] -> "stage.ref" of the controllers at it
         std::vector<std::string> clockless;
     };
+    std::map<std::string, const json*> stageByName;
+    for (const auto& stage : stages) stageByName[stage.at("name").get<std::string>()] = &stage;
+    // One controller's clock: its frequency, and how many degrees later than t = 0 its cycle starts (0 for a controller
+    // that runs on its own oscillator).
+    // fixed: false for a variable-frequency timing law, whose frequency is its steady state at the deck's voltages only.
+    struct ControllerClock { double frequency = 0.0, phaseDelay = 0.0; bool fixed = true; };
+    // Is a controller's pin at its own ground: on a ground net of the part, or joined to one by resistors only?
+    auto pin_at_ground = [&](const std::string& sname, const std::string& cname, const json& data, const std::string& pin) {
+        const std::map<std::string, std::string> pins = deckNets.pins_of(sname, cname);
+        std::set<std::string> grounds{"0"};
+        for (const char* fn : {"ground", "agnd", "pgnd"})
+            for (const auto& g : controller_pins_of(data, fn))
+                if (const auto it = pins.find(g); it != pins.end()) grounds.insert(it->second);
+        const auto it = pins.find(pin);
+        if (it == pins.end()) return false;   // open: no stated level
+        if (grounds.count(it->second)) return true;
+        bool joined = false;
+        for (const auto& t : deckNets.terminals_on(it->second)) {
+            if (t.stage == sname && t.component == cname && t.pin == pin) continue;
+            const json& d = *deckData.at({t.stage, t.component});
+            if (!d.is_object() || !d.contains("resistor")) return false;
+            for (const auto& [p, n] : deckNets.pins_of(t.stage, t.component))
+                if (p != t.pin) { if (!grounds.count(n)) return false; joined = true; }
+        }
+        return joined;
+    };
+    // Is a controller's pin on the net of one of its own vin / vcc pins?
+    auto pin_at_supply = [&](const std::string& sname, const std::string& cname, const json& data, const std::string& pin) {
+        const std::string net = deckNets.net_of(sname, cname, pin);
+        if (net.empty()) return false;
+        for (const char* fn : {"vin", "vcc"})
+            for (const auto& p : controller_pins_of(data, fn))
+                if (deckNets.net_of(sname, cname, p) == net) return true;
+        return false;
+    };
+    // A synchronised part runs at the sync frequency only in the configuration its record describes. Refused
+    // (SynchronizationFrequencyUnknown) when the circuit selects one whose sync-to-switching ratio the record does not
+    // state: LM25122 Table 1 runs at f_SYNC in Slave1 (FB = VCC, OPT = GND) and at f_SYNC / 2 in Slave2 (OPT = VCC) and in
+    // Master1 (FB regulating). The unstated straps are a pins[] modeSelect pin off ground that no electrical.modeSelect /
+    // modeStrap block describes, and a masterSlave part that regulates its own feedback. The driving part's straps are
+    // read the same way: in Master2 (OPT = VCC) its SYNCOUT is disabled; and so is the SYNCOUT of Slave1, so a masterSlave
+    // part that is itself synchronised is not known to clock another. A stated frequencyMultiplier other than 1, on
+    // either part, is not modelled and refuses too.
+    auto check_sync_ratio = [&](const std::string& sname, const std::string& cname, const OscillatorTiming& t) {
+        std::vector<std::string> why;
+        const json& data = *deckData.at({sname, cname});
+        const std::string at = sname + "." + cname;
+        auto multiplied = [&](const std::string& st, const std::string& co) {
+            const json& c = deckData.at({st, co})->at("controller");
+            const json::json_pointer p("/manufacturerInfo/datasheetInfo/electrical/synchronization/frequencyMultiplier");
+            if (c.contains(p) && c.at(p).get<double>() != 1.0)
+                why.push_back(st + "." + co + ".electrical.synchronization.frequencyMultiplier");
+        };
+        multiplied(sname, cname);
+        multiplied(t.syncStage, t.syncController);
+        auto unstated_straps = [&](const std::string& st, const std::string& co) {
+            const json& part = *deckData.at({st, co});
+            const json& c = part.at("controller");
+            std::set<std::string> described;
+            for (const char* k : {"modeSelect", "modeStrap"}) {
+                const json::json_pointer p(std::string("/manufacturerInfo/datasheetInfo/electrical/") + k + "/pin");
+                if (c.contains(p)) described.insert(c.at(p).get<std::string>());
+            }
+            for (const auto& p : controller_pins_of(part, "modeSelect"))
+                if (!described.count(p) && !pin_at_ground(st, co, part, p)) why.push_back(st + "." + co + "." + p);
+        };
+        auto master_slave = [&](const json& part) {
+            const json::json_pointer p("/controller/manufacturerInfo/datasheetInfo/electrical/synchronization/role");
+            return part.contains(p) && part.at(p).get<std::string>() == "masterSlave";
+        };
+        unstated_straps(sname, cname);
+        unstated_straps(t.syncStage, t.syncController);
+        const json& driver = *deckData.at({t.syncStage, t.syncController});
+        if (master_slave(driver))
+            if (const auto dt = oscillator_timing(t.syncStage, t.syncController, driver, false); dt && !dt->syncController.empty())
+                why.push_back(t.syncStage + "." + t.syncController + "." + t.syncPin);
+        if (master_slave(data))
+            for (const auto& p : controller_pins_of(data, "feedback"))
+                if (!deckNets.net_of(sname, cname, p).empty() && !pin_at_supply(sname, cname, data, p))
+                    why.push_back(at + "." + p);
+        if (!why.empty())
+            throw AssemblerError(AssemblerErrorReason::SynchronizationFrequencyUnknown, why,
+                                 "TasAssembler: controller '" + cname + "' is synchronised in a configuration whose ratio "
+                                 "of sync to switching frequency its record does not state");
+    };
+    // The clock of one controller (see controller_clocks); nullopt: none. chain: the controllers whose clock is being
+    // read through sync outputs, to refuse a loop (SynchronizationLoop).
+    std::function<std::optional<ControllerClock>(const std::string&, const std::string&, std::vector<std::string>&)>
+        controller_clock;
+    // The CtasContext of a controller's oscillator: the R_T / C_T on its programming pin, or the clock of the controller
+    // whose sync output drives it (CtasContext::synchronizedFrequency). That controller has no clock, or a variable-
+    // frequency law whose steady-state frequency no fixed clock can follow: SynchronizationSourceClockless.
+    // The clock is delayed by the driving record's electrical.synchronization.phaseShift, on top of the driving
+    // controller's own delay (a daisy chain); a record that does not state it: CTAS MissingDatasheetField, located on
+    // the driving controller. Never an assumed phase.
+    auto oscillator_context = [&](const std::string& sname, const std::string& cname, const OscillatorTiming& t, CTAS::CtasContext& c,
+                                  std::vector<std::string>& chain) {
+        if (t.syncController.empty()) {
+            c.timingResistance = t.resistance;
+            c.timingCapacitance = t.capacitance;
+            return;
+        }
+        check_sync_ratio(sname, cname, t);
+        const std::optional<ControllerClock> f = controller_clock(t.syncStage, t.syncController, chain);
+        if (!f || !f->fixed)
+            throw AssemblerError(AssemblerErrorReason::SynchronizationSourceClockless,
+                                 {sname + "." + cname + "." + t.pin, t.syncStage + "." + t.syncController + "." + t.syncPin},
+                                 "TasAssembler: controller '" + cname + "' takes its clock from the sync output '" +
+                                 t.syncPin + "' of '" + t.syncController + "', which has no fixed clock");
+        const double shift = lowering_of(t.syncStage, t.syncController, [&]() -> double {
+            const json& driver = deckData.at({t.syncStage, t.syncController})->at("controller");
+            const json::json_pointer p("/manufacturerInfo/datasheetInfo/electrical/synchronization/phaseShift");
+            if (!driver.contains(p))
+                throw CTAS::CtasConversionError(CTAS::CtasConversionReason::MissingDatasheetField,
+                                                {"manufacturerInfo.datasheetInfo.electrical.synchronization.phaseShift"},
+                                                "the sync output '" + t.syncPin + "' clocks controller '" + cname +
+                                                "', and the record does not state its phase shift");
+            return driver.at(p).get<double>();
+        });
+        c.synchronizedFrequency = f->frequency;
+        double delay = std::fmod(f->phaseDelay + shift, 360.0);   // a phase: modulo one cycle, in [0, 360)
+        if (delay < 0.0) delay += 360.0;
+        c.clockPhaseDelay = delay;
+    };
+    controller_clock = [&](const std::string& sname, const std::string& cname,
+                           std::vector<std::string>& chain) -> std::optional<ControllerClock> {
+        const std::string at = sname + "." + cname;
+        if (std::find(chain.begin(), chain.end(), at) != chain.end()) {
+            std::vector<std::string> f = chain;
+            f.push_back(at);
+            throw AssemblerError(AssemblerErrorReason::SynchronizationLoop, f,
+                                 "TasAssembler: the controllers' sync outputs and inputs form a loop: no clock");
+        }
+        chain.push_back(at);
+        const json& data = *deckData.at({sname, cname});
+        const json& ctl = data.at("controller");
+        std::optional<double> f;
+        CTAS::CtasContext timing;
+        if (ctl.contains("behavioral")) {
+            if (CTAS::uses_part_form(data)) {
+                if (const auto t = oscillator_timing(sname, cname, data)) oscillator_context(sname, cname, *t, timing, chain);
+                f = lowering_of(sname, cname, [&] { return CTAS::lowered_switching_frequency(data, timing); });
+            } else if (ctl.at("behavioral").contains("switchingFrequency")) {
+                f = PEAS::resolve_dimensional_values(ctl.at("behavioral").at("switchingFrequency"));
+            }
+        } else if (ctl.contains("manufacturerInfo")) {
+            if (const auto t = oscillator_timing(sname, cname, data, false)) oscillator_context(sname, cname, *t, timing, chain);
+            f = lowering_of(sname, cname, [&] { return CTAS::oscillator_frequency(data, timing); });
+        }
+        // A converter IC's variable-frequency timing law (ABT #3541): its steady-state frequency at the deck's voltages
+        // is its clock (ruling 20). A behavioural block with no clock has none.
+        const bool variable = !f && ctl.contains("behavioral") && ctl.contains("manufacturerInfo") && has_part_law(data);
+        if (variable) f = part_law_frequency(stageByName.at(sname)->at("circuit"), sname, cname, data, CTAS::CtasContext{});
+        chain.pop_back();
+        if (!f) return std::nullopt;
+        return ControllerClock{*f, timing.clockPhaseDelay.value_or(0.0), !variable};   // unset: its own oscillator, t = 0
+    };
     std::optional<ControllerClocks> controllerClocks;
     auto controller_clocks = [&]() -> const ControllerClocks& {
         if (controllerClocks) return *controllerClocks;
@@ -1369,42 +1609,66 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
                     || controller_lowered_from_record(data))
                     continue;
-                const std::string cname = comp.at("name").get<std::string>();
-                const std::string at = sname + "." + cname;
                 const json& ctl = data.at("controller");
-                std::optional<double> f;
-                if (ctl.contains("behavioral")) {
-                    if (CTAS::uses_part_form(data)) {
-                        CTAS::CtasContext timing;
-                        if (const auto t = oscillator_timing(sname, cname, data)) {
-                            timing.timingResistance = t->resistance;
-                            timing.timingCapacitance = t->capacitance;
-                        }
-                        f = lowering_of(sname, cname, [&] { return CTAS::lowered_switching_frequency(data, timing); });
-                    } else if (ctl.at("behavioral").contains("switchingFrequency")) {
-                        f = PEAS::resolve_dimensional_values(ctl.at("behavioral").at("switchingFrequency"));
-                    }
-                    if (!f && !ctl.contains("manufacturerInfo")) continue;   // a behavioural block with no clock
-                } else if (ctl.contains("manufacturerInfo")) {
-                    CTAS::CtasContext timing;
-                    if (const auto t = oscillator_timing(sname, cname, data, false)) {
-                        timing.timingResistance = t->resistance;
-                        timing.timingCapacitance = t->capacitance;
-                    }
-                    f = lowering_of(sname, cname, [&] { return CTAS::oscillator_frequency(data, timing); });
-                } else {
-                    continue;   // a controller seed: no part, no clock
-                }
-                // A converter IC's variable-frequency timing law (ABT #3541): its steady-state frequency at the
-                // deck's voltages is its clock (ruling 20).
-                if (!f && ctl.contains("behavioral") && has_part_law(data))
-                    f = part_law_frequency(stage.at("circuit"), sname, cname, data, CTAS::CtasContext{});
-                if (f) out.clocks[*f].push_back(at);
-                else out.clockless.push_back(at);
+                if (!ctl.contains("behavioral") && !ctl.contains("manufacturerInfo")) continue;   // a seed: no clock
+                const std::string cname = comp.at("name").get<std::string>();
+                std::vector<std::string> chain;
+                const std::optional<ControllerClock> f = controller_clock(sname, cname, chain);
+                if (!f && ctl.contains("behavioral") && !ctl.contains("manufacturerInfo"))
+                    continue;   // a behavioural block with no clock
+                if (f) out.clocks[f->frequency].push_back(sname + "." + cname);
+                else out.clockless.push_back(sname + "." + cname);
             }
         }
         controllerClocks = out;
         return *controllerClocks;
+    };
+    // The sync outputs some rendered controller takes its clock from, as {stage, component, pin}: each is the clock that
+    // controller's leaf runs at, not a wire of the deck. Read from the whole design, so it does not depend on the order
+    // the stages are rendered in. Computed once.
+    // The deck drives none of the nets such a signal runs on (the output's and the driven pins'), so they must carry
+    // nothing else: only those pins, and resistors / capacitors between these nets or from them to node 0 (a coupling
+    // capacitor, a noise filter). Those parts are left out of the deck: a capacitor there would hang on a node without a
+    // DC path (singular matrix). When anything else sits on the nets the output is not consumed, and the driving pin is
+    // refused as PinNotExposed.
+    struct SyncWiring {
+        std::set<std::tuple<std::string, std::string, std::string>> outputs;
+        std::map<std::pair<std::string, std::string>, std::vector<std::string>> parts;   // driven controller -> "stage.ref"
+        std::set<std::pair<std::string, std::string>> leftOut;                            // (stage, ref)
+    };
+    std::optional<SyncWiring> syncWiring;
+    auto sync_wiring = [&]() -> const SyncWiring& {
+        if (syncWiring) return *syncWiring;
+        SyncWiring w;
+        using Pin = std::tuple<std::string, std::string, std::string>;
+        std::map<Pin, std::vector<Pin>> driven;   // sync output -> the programming pins it clocks
+        for (const auto& [at, d] : deckData)
+            if (const auto t = oscillator_timing(at.first, at.second, *d); t && !t->syncController.empty())
+                driven[{t->syncStage, t->syncController, t->syncPin}].push_back({at.first, at.second, t->pin});
+        for (const auto& [out, pins] : driven) {
+            std::set<Pin> signal(pins.begin(), pins.end());
+            signal.insert(out);
+            std::set<std::string> nets;
+            for (const auto& [st, co, pin] : signal) nets.insert(deckNets.net_of(st, co, pin));
+            bool closed = true;
+            std::set<std::pair<std::string, std::string>> parts;
+            for (const auto& n : nets)
+                for (const auto& t : deckNets.terminals_on(n)) {
+                    if (signal.count({t.stage, t.component, t.pin})) continue;
+                    const json& d = *deckData.at({t.stage, t.component});
+                    if (!d.is_object() || !(d.contains("resistor") || d.contains("capacitor"))) { closed = false; continue; }
+                    for (const auto& [p, far] : deckNets.pins_of(t.stage, t.component))
+                        if (far != "0" && !nets.count(far)) closed = false;
+                    parts.insert({t.stage, t.component});
+                }
+            if (!closed) continue;
+            w.outputs.insert(out);
+            w.leftOut.insert(parts.begin(), parts.end());
+            for (const auto& [st, co, pin] : pins)
+                for (const auto& [ps, pc] : parts) w.parts[{st, co}].push_back(ps + "." + pc);
+        }
+        syncWiring = std::move(w);
+        return *syncWiring;
     };
 
     // The converter's switching frequency: the stated design-wide switching frequency, else the pwm stimuli's
@@ -1700,7 +1964,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             return false;
         };
 
-        std::set<std::string> strippedNumericalAids;   // snubbers + redundant body diodes dropped for a real brick
+        std::set<std::string> strippedNumericalAids;   // snubbers + redundant body diodes dropped for a real brick,
+                                                       // and the parts of a consumed sync signal
         // Controllers that stay BOM-only in a rendered control stage while a pwm stimulus drives the gate (the
         // stage was rendered for a record-lowered shunt regulator / gate driver it also holds).
         std::set<std::string> bomOnly;
@@ -1725,6 +1990,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             }
             if (stripSnubbers && is_numerical_snubber(comp.at("data"))) { strippedNumericalAids.insert(cname); continue; }
             if (isRedundantBodyDiode(cname, comp.at("data"))) { strippedNumericalAids.insert(cname); continue; }
+            // A resistor / capacitor that only carries a consumed sync signal (sync_wiring).
+            if (hasSyncOutput && sync_wiring().leftOut.count({sname, cname})) { strippedNumericalAids.insert(cname); continue; }
             const json& data = comp.at("data");
             const PEAS::Fidelity compFidelity = infer_fidelity(cname, data, fidelity);
             // Hoist a real magnetic's MKF subcircuit to the deck top level (once per reference); the
@@ -1764,8 +2031,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (const auto timing = oscillator_timing(sname, cname, data)) {
                 consumedPins.insert({cname, timing->pin});
                 derived->oscillatorProgramming = timing->programming;
-                ctx.ctas.timingResistance = timing->resistance;
-                ctx.ctas.timingCapacitance = timing->capacitance;
+                std::vector<std::string> chain{sname + "." + cname};
+                oscillator_context(sname, cname, *timing, ctx.ctas, chain);
+                if (!timing->syncController.empty())
+                    derived->synchronizedTo = ControllerSynchronization{
+                        timing->syncStage, timing->syncController, timing->syncPin, *ctx.ctas.clockPhaseDelay,
+                        [&] { const auto& p = sync_wiring().parts; const auto it = p.find({sname, cname});
+                              return it == p.end() ? std::vector<std::string>{} : it->second; }()};
                 if (timing->resistance)
                     derived->timingResistor =
                         CircuitComponentValue{timing->resistorStage, timing->resistor, *timing->resistance};
@@ -1791,6 +2063,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 // ruling 2, self-heating not modelled); the wired pins tell CTAS which bootstrap / VCC pins are used.
                 ctx.ctas.junctionTemperature = ambient;
                 for (const auto& [pin, net] : ctlPins) ctx.ctas.wiredPins.push_back(pin);
+                for (const auto& sp : controller_pins_of(data, "syncOut"))
+                    if (ctlPins.count(sp) && sync_wiring().outputs.count({sname, cname, sp})) consumedPins.insert({cname, sp});
             }
             enum class GroundRole { Analog, Power };
             // The ground pins of one role (analog: agnd, else ground, else pgnd; power: pgnd, else ground, else agnd),
@@ -2258,6 +2532,15 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     derived->feedbackPin = fbWired;
                     derived->amplifierReferencePin = gnd.second.front();
                 } else if (!fbWired.empty()) {
+                    // A synchronised controller with its feedback pin tied to its own supply is a slave: its error
+                    // amplifier is disabled (LM25122 SNVSAF0B 7.4.4, Table 1) and COMP is the master's. CTAS cannot state
+                    // that, and the amplifier leaf would instead sink its full current from the shared COMP net.
+                    if (derived->synchronizedTo && pin_at_supply(sname, cname, data, fbWired))
+                        throw AssemblerError(AssemblerErrorReason::SlaveErrorAmplifierNotModelled,
+                                             {sname + "." + cname + "." + fbWired},
+                                             "TasAssembler: controller '" + cname + "' is a synchronised slave (its feedback "
+                                             "pin '" + fbWired + "' is tied to its supply); its record does not state that "
+                                             "this disables its error amplifier");
                     const std::vector<std::string> compPins = controller_pins_of(data, "compensation");
                     if (compPins.size() != 1)
                         throw AssemblerError(AssemblerErrorReason::MissingField, {"manufacturerInfo.datasheetInfo.pins"},
@@ -2372,6 +2655,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             // A converter IC's timing law: its steady-state frequency at the deck's voltages (ruling 20).
             if (behaviouralController && !derived->switchingFrequency && has_part_law(data)) {
                 derived->switchingFrequency = part_law_frequency(brick, sname, cname, data, ctx.ctas);
+                derived->groundRail = law_voltages(sname, cname, data).groundRail;
                 if (derived->switchingFrequency) controllerFrequencies.insert(*derived->switchingFrequency);
             }
             if (derived && report) report->derivedControllerValues.push_back(*derived);
@@ -2438,7 +2722,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             for (const auto& ep : conn.at("endpoints")) {
                 if (ep.contains("component")) {
                     const std::string cn = ep.at("component").get<std::string>();
-                    if (strippedNumericalAids.count(cn)) continue;   // endpoint of a stripped snubber / body diode
+                    if (strippedNumericalAids.count(cn)) continue;   // endpoint of a component left out of the deck
                     if (bomOnly.count(cn)) continue;                 // a BOM-only controller is not instantiated
                     const std::string rawPin = ep.at("pin").get<std::string>();
                     std::string pn = rawPin;

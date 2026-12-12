@@ -712,6 +712,10 @@ TEST_CASE("Inverting constant-on-time: the law reads the voltages relative to th
         CHECK(v.amplifierReferencePin == "RTN");
         REQUIRE(v.switchingFrequency);
         CHECK(*v.switchingFrequency == Approx(fWant));
+        REQUIRE(v.groundRail);                                    // ruling 41: where the rail's voltage comes from
+        CHECK(v.groundRail->source == Kirchhoff::RailVoltageSource::DeclaredOutput);
+        CHECK(v.groundRail->voltage == Approx(-5.0).epsilon(1e-12));
+        CHECK_FALSE(v.groundRail->net.empty());
         const auto r = Kirchhoff::run_ngspice_in_process(d);
         const auto t2 = std::chrono::steady_clock::now();
         INFO(d << "\nngspice: " << r.error);
@@ -763,6 +767,11 @@ TEST_CASE("Inverting constant-on-time: the law reads the voltages relative to th
     {
         const auto rep = assemble(unstated_rail());
         REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& g = rep.derivedControllerValues.front().groundRail;
+        REQUIRE(g);
+        CHECK(g->source == Kirchhoff::RailVoltageSource::FeedbackDivider);
+        CHECK(g->voltage == Approx(-4.998).epsilon(1e-9));        // -1.225 V x 40.8 / 10
+        CHECK(Kirchhoff::to_json(rep.derivedControllerValues.front()).at("groundRail").at("source") == "FeedbackDivider");
         REQUIRE(rep.derivedControllerValues.front().switchingFrequency);
         CHECK(*rep.derivedControllerValues.front().switchingFrequency ==
               Approx(1.225 * (1.0 + 30.8 / 10.0) / (1e-10 * 166.7e3)));
@@ -820,4 +829,24 @@ TEST_CASE("Several outputs: each terminal's load is its own output's, joined by 
     const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
     CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
     CHECK(e.fields() == std::vector<std::string>{"inputs.designRequirements.outputs[Vaux]"});
+}
+
+// ABT #3049, sync input (the rest is in test_abt2730.cpp [sync]): a constant-on-time IC has no fixed clock. Its steady-state
+// frequency is an average at the deck's voltages, so a controller clocked by its sync output would drift out of phase.
+// TEST INPUT: LM5017 has no sync output; pin 9 SYNCOUT is added, and a second controller (the LM3478 fixture with a
+// resistor-programmed oscillator on FA/SD and no R_T) is driven by it.
+TEST_CASE("A variable-frequency controller's sync output clocks no other controller", "[abt3541][abt3049][cot][sync]") {
+    json u1 = lm5017();
+    u1["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back({{"pin", "9"}, {"name", "SYNCOUT"}, {"function", "syncOut"}});
+    electrical(u1)["synchronization"]["phaseShift"] = 180.0;
+    json u2 = psma_file("CTAS/tests/fixtures/lm3478.json");
+    electrical(u2)["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"},
+                                    {"frequencyCurve", {{"xData", {10e3, 100e3}}, {"yData", {1e6, 120e3}}}}};
+    u2["controller"]["behavioral"] = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}, {"internalGain", 1.0}}}};
+    json t = cot_deck(u1);
+    cot_comps(t).push_back(jcomp("U2", u2));
+    cot_conns(t).push_back(jnet("sync", {{"U1", "SYNCOUT"}, {"U2", "FA/SD"}}));
+    const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::SynchronizationSourceClockless);
+    CHECK(e.fields() == std::vector<std::string>{"pwr.U2.FA/SD", "pwr.U1.SYNCOUT"});
 }
