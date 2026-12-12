@@ -389,12 +389,20 @@ struct CapacitorEsr {
 };
 // source as its CAS::EsrSource enumerator name (PyKirchhoff.EsrSource).
 nlohmann::json to_json(const CapacitorEsr& c);
+/// An output terminal whose operating point states a load current of exactly 0 A: the deck has no load element for it
+/// (TAS inputs.json, ABT #3049). `node` is its deck node, so a caller can still read the rail's voltage.
+struct UnloadedOutput {
+    std::string name;     // designRequirements.outputs[].name ("" when the entry states none)
+    size_t index = 0;     // its position in designRequirements.outputs[] (the <i> a load element would carry)
+    std::string node;
+};
 
 struct AssemblyReport {
     std::vector<BomOnlyController> bomOnlyControllers;
     std::vector<DerivedControllerValues> derivedControllerValues;
     std::vector<DroppedInitialCondition> droppedInitialConditions;   // ngspice decks only (the LTspice dialect keeps all)
     std::vector<CapacitorEsr> capacitorEsr;
+    std::vector<UnloadedOutput> unloadedOutputs;
 };
 
 // The derived values as JSON (null for an absent optional), for the api and the bindings.

@@ -512,7 +512,8 @@ double num_or_nominal(const json& j) { return PEAS::resolve_dimensional_values(j
 // the dual of the input source. Synthesize the matching ngspice element from the per-operating-point
 // output condition (TAS inputs.operatingPoints[k].outputs[i]): magnitude = current|power, behaviour =
 // loadType (default 'resistive'). Vout = the OP voltage setpoint or the designRequirements nominal.
-std::string emit_load_card(const std::string& node, const json& inputs, size_t outputIndex) {
+std::string emit_load_card(const std::string& node, const json& inputs, size_t outputIndex,
+                           std::vector<UnloadedOutput>& unloaded) {
     const json& dr = inputs.at("designRequirements");
     double vout = num_or_nominal(dr.at("outputs").at(outputIndex).at("voltage"));
 
@@ -541,6 +542,13 @@ std::string emit_load_card(const std::string& node, const json& inputs, size_t o
     if (!hasCurrent && !hasPower)
         throw std::runtime_error("TasAssembler: output " + std::to_string(outputIndex) +
                                  " has neither current nor power to size the load");
+    // Exactly 0 A means the rail has no load (TAS inputs.json, ABT #3049): no element, for every loadType (the sizes
+    // below divide by the load). A 0 W load is not a spelling of it and is still refused.
+    if (hasCurrent && current == 0) {
+        const std::string name = dr.at("outputs").at(outputIndex).value("name", "");
+        unloaded.push_back(UnloadedOutput{name, outputIndex, node});
+        return "* no load on output " + (name.empty() ? std::to_string(outputIndex) : name) + " (0 A)\n";
+    }
     // Fill in the missing magnitude from Vout (schema guarantees exactly one of current/power).
     // Vout may be NEGATIVE (an inverting rail: cuk, or a flyback secondary wired in reverse - ABT
     // #904). Power is a magnitude, so derive it from |Vout|; the load current keeps Vout's sign,
@@ -3052,7 +3060,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                          "output terminal '" + g + "'");
             }
             if (k == 0) outputNode = node;   // primary output (outputs[0]) drives the vout meas
-            os << emit_load_card(node, tasDoc.at("inputs"), k);
+            std::vector<UnloadedOutput> unloaded;
+            os << emit_load_card(node, tasDoc.at("inputs"), k, unloaded);
+            if (report) report->unloadedOutputs.insert(report->unloadedOutputs.end(), unloaded.begin(), unloaded.end());
             ++outputIdx;
         }
     }

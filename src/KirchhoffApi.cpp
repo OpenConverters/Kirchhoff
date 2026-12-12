@@ -591,6 +591,13 @@ json dropped_initial_conditions_json(const Kirchhoff::AssemblyReport& report) {
     return list;
 }
 
+// The output terminals left without a load element because their operating point states 0 A (ABT #3049).
+json unloaded_outputs_json(const Kirchhoff::AssemblyReport& report) {
+    json list = json::array();
+    for (const auto& u : report.unloadedOutputs) list.push_back(json{{"output", u.name}, {"outputIndex", u.index}, {"node", u.node}});
+    return list;
+}
+
 // The design values read from the circuit for each rendered behavioural controller (ABT #2730).
 json derived_controller_values_json(const Kirchhoff::AssemblyReport& report) {
     json list = json::array();
@@ -646,7 +653,8 @@ std::string assemble_ngspice_circuit(const std::string& tas, const std::string& 
         return json{{"deck", std::move(deck)}, {"bomOnlyControllers", bom_only_controllers_json(report)},
                     {"derivedControllerValues", derived_controller_values_json(report)},
                     {"droppedInitialConditions", dropped_initial_conditions_json(report)},
-                    {"capacitorEsr", capacitor_esr_json(report)}}.dump();
+                    {"capacitorEsr", capacitor_esr_json(report)},
+                    {"unloadedOutputs", unloaded_outputs_json(report)}}.dump();
     });
 }
 
@@ -696,6 +704,7 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         out["derivedControllerValues"] = derived_controller_values_json(report);
         out["droppedInitialConditions"] = dropped_initial_conditions_json(report);
         out["capacitorEsr"] = capacitor_esr_json(report);
+        out["unloadedOutputs"] = unloaded_outputs_json(report);
         if (r.success && !r.time.empty()) {
             out["tStart"] = r.time.front();
             out["tEnd"] = r.time.back();

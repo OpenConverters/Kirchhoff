@@ -831,6 +831,35 @@ TEST_CASE("Several outputs: each terminal's load is its own output's, joined by 
     CHECK(e.fields() == std::vector<std::string>{"inputs.designRequirements.outputs[Vaux]"});
 }
 
+// ABT #3049 (PMP20330's internal primary rail is stated at 0 A): an operating-point load current of exactly 0 is "no load".
+// The deck gets no load element for that rail, whatever its loadType; the other rail keeps its own.
+TEST_CASE("A 0 A rail gets no load element", "[abt3541][abt3049][loads]") {
+    const std::regex load(R"(^([RIB]load\d*) )", std::regex::multiline);
+    for (const char* type : {"resistive", "constantCurrent", "constantPower"}) {
+        json t = two_output_cot_deck();
+        for (auto& o : t["inputs"]["operatingPoints"][0]["outputs"])
+            if (o.at("name") == "Vaux") { o.erase("power"); o["current"] = 0.0; o["loadType"] = type; }
+        std::string d;
+        const auto rep = assemble(t, &d);
+        INFO(type << "\n" << d);
+        REQUIRE(rep.unloadedOutputs.size() == 1);
+        CHECK(rep.unloadedOutputs.front().name == "Vaux");
+        CHECK(rep.unloadedOutputs.front().index == 0);
+        CHECK(d.find(" " + rep.unloadedOutputs.front().node + " ") != std::string::npos);
+        std::vector<std::string> loads;
+        for (auto it = std::sregex_iterator(d.begin(), d.end(), load); it != std::sregex_iterator(); ++it) loads.push_back((*it)[1]);
+        CHECK(loads.size() == 1);                                 // Vout's only
+        CHECK(d.find("* no load on output Vaux (0 A)") != std::string::npos);
+        CHECK(d.find("inf") == std::string::npos);
+        CHECK(d.find("nan") == std::string::npos);
+    }
+    // 0 W is not a spelling of no load: still refused.
+    json t = two_output_cot_deck();
+    for (auto& o : t["inputs"]["operatingPoints"][0]["outputs"])
+        if (o.at("name") == "Vaux") { o.erase("current"); o["power"] = 0.0; }
+    CHECK_THROWS(assemble(t));
+}
+
 // ABT #3049, sync input (the rest is in test_abt2730.cpp [sync]): a constant-on-time IC has no fixed clock. Its steady-state
 // frequency is an average at the deck's voltages, so a controller clocked by its sync output would drift out of phase.
 // TEST INPUT: LM5017 has no sync output; pin 9 SYNCOUT is added, and a second controller (the LM3478 fixture with a

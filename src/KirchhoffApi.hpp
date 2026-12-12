@@ -93,6 +93,8 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // capacitor was lowered with; source is the CAS::EsrSource name: "ESR_POINTS" (the maker's curve at the switching
 // frequency), "ESR_FROM_DF" (the maker's dissipation factor at esrFrequency, because the part has no curve or its
 // curve does not reach the switching frequency), "SCALAR_ESR", "STORED_MODEL_PARAMS". esrFrequency null: not stated.
+// And "unloadedOutputs": [{output, outputIndex, node}] -- each output whose operating point states a load current of 0 A:
+// it has no load element, and node is where its voltage is read.
 // A failure is reported as "Exception: ..." like generate_ngspice_circuit; a family's typed refusal carries code
 // *_REFUSAL with data {reason, fields} (ApiError.hpp).
 KH_API std::string assemble_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson,

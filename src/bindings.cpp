@@ -253,10 +253,13 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                                          {"reason", Kirchhoff::to_string(d.reason)}});
               json esr = json::array();
               for (const auto& c : report.capacitorEsr) esr.push_back(Kirchhoff::to_json(c));
+              json unloaded = json::array();
+              for (const auto& u : report.unloadedOutputs)
+                  unloaded.push_back(json{{"output", u.name}, {"outputIndex", u.index}, {"node", u.node}});
               return json{{"deck", std::move(deck)}, {"bomOnlyControllers", std::move(list)},
                           {"derivedControllerValues", std::move(derived)},
                           {"droppedInitialConditions", std::move(dropped)},
-                          {"capacitorEsr", std::move(esr)}};
+                          {"capacitorEsr", std::move(esr)}, {"unloadedOutputs", std::move(unloaded)}};
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
@@ -271,7 +274,9 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "did not state; reason is the Kirchhoff InitialConditionDropReason name ('NoMatrixDiagonal').\n"
           "'capacitorEsr': [{'stage', 'component', 'esr', 'source', 'esrFrequency', 'switchingFrequency'}], the ESR\n"
           "each DATASHEET capacitor was lowered with; source is an EsrSource name (ESR_FROM_DF: the maker's\n"
-          "dissipation factor at esrFrequency, not a value at the switching frequency).");
+          "dissipation factor at esrFrequency, not a value at the switching frequency).\n"
+          "'unloadedOutputs': [{'output', 'outputIndex', 'node'}], each output whose operating point states 0 A: no\n"
+          "load element; node is where its voltage is read.");
 
     py::enum_<Kirchhoff::NgspiceRunStatus>(m, "NgspiceRunStatus",
                                            "How an ngspice run ended (decide on this, never on the console text).")
