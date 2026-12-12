@@ -317,6 +317,75 @@ TEST_CASE("High-side shunt: accepted onto the power stage's input port, refused 
     CHECK(e.fields() == std::vector<std::string>{"ctl.U1.ISEN", "pwr.Rs"});
 }
 
+// ---------------------------------------------------------------------------------------------- sense pair
+
+// A boost front end sensed the way PMP21274 (LM5122) draws it: input rail -> Rs -> L1 -> switch, each pin of the sense pair
+// on the shunt through its own filter resistor, and a bias transistor (Qb) pulling an offset out of the negative pin's
+// node. The part is the LM3478 record with a pin of function currentSenseNegative added. `swapped`: the pair wired the
+// other way round.
+json sense_pair_deck(bool swapped) {
+    json part = lm3478_part();
+    part["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back(
+        json{{"name", "CSN"}, {"function", "currentSenseNegative"}});
+    const json inductor{{"magnetic", json::object()},
+                        {"inputs", {{"designRequirements", {{"magnetizingInductance", {{"nominal", 10e-6}}},
+                                                            {"turnsRatios", json::array()}}}}}};
+    const json pc = json::array({comp("Rs", resistor_seed(0.01)), comp("L1", inductor), comp("Q1", mosfet_seed()),
+                                 comp("R2", resistor_seed(1e3)), comp("Rfn", resistor_seed(100.0)),
+                                 comp("Qb", mosfet_seed()), comp("Rb2", resistor_seed(1e5))});
+    const json pn = json::array({net("vin", {{"Rs", "1"}}, "VIN"),
+                                 net("nsh", {{"Rs", "2"}, {"L1", "primary_start"}, {"Rfn", "1"}}),
+                                 net("sw", {{"L1", "primary_end"}, {"Q1", "drain"}, {"R2", "1"}}, "VOUT"),
+                                 net("gnd", {{"Q1", "source"}, {"R2", "2"}, {"Rb2", "2"}, {"Qb", "gate"}}, "GND"),
+                                 net("g", {{"Q1", "gate"}}, "GATE"), net("csn", {{"Rfn", "2"}, {"Qb", "drain"}}, "CSN"),
+                                 net("qbs", {{"Qb", "source"}, {"Rb2", "1"}})});
+    const std::string pos = swapped ? "CSN" : "ISEN", neg = swapped ? "ISEN" : "CSN";
+    const json cn = json::array({net("vsup", {{"Ra", "1"}, {"U1", "VIN"}, {"Rf", "2"}}, "VSUP"),
+                                 net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                                 net("gnd", {{"Rb", "2"}, {"RT", "2"}, {"U1", "errM"}, {"U1", "AGND"}, {"U1", "PGND"}}, "GND"),
+                                 net("fa", {{"U1", "FA/SD"}, {"RT", "1"}}), net("gate", {{"U1", "DR"}}, "GATE"),
+                                 net("csp", {{"U1", pos}, {"Rf", "1"}}), net("csn", {{"U1", neg}}, "CSN")});
+    return deck(12.0, pc, pn, {"VIN", "VOUT", "GND", "GATE", "CSN"}, lm3478_ctl_comps(part, 61e3, 1e3), cn,
+                {"VSUP", "GND", "GATE", "CSN"}, {{"CSN", "CSN"}});
+}
+
+TEST_CASE("A sense pair reads the shunt between its two pins, also one in series with the inductor",
+          "[abt2730][abt3049][sensepair]") {
+    const auto& v = only_derived(assemble(sense_pair_deck(false)));
+    CHECK(v.currentSensePin == "ISEN");
+    CHECK(v.shuntReferencePin == "CSN");
+    CHECK(v.shuntPlacement == "highSide");
+    REQUIRE(v.shunts.size() == 1);
+    CHECK(v.shunts.front().component == "Rs");
+    CHECK(*v.shuntResistance == Approx(0.01));
+    REQUIRE(v.senseFilterResistors.size() == 2);
+    CHECK(v.senseFilterResistors.at(0).component == "Rf");
+    CHECK(v.senseFilterResistors.at(1).component == "Rfn");
+}
+
+TEST_CASE("A sense pair wired against the current is refused", "[abt2730][abt3049][sensepair]") {
+    const auto e = assembler_error(sense_pair_deck(true));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::CurrentSenseShuntNotFound);
+    CHECK(e.fields() == std::vector<std::string>{"U1.ISEN", "U1.CSN"});
+}
+
+TEST_CASE("A capacitor's '+' / '-' pins are its terminals 1 / 2", "[abt2730][abt3049][polarpins]") {
+    auto with_cap = [](const std::string& p, const std::string& n) {
+        json t = highside_deck(false);
+        json& b = t["topology"]["stages"][0]["circuit"];
+        b["components"].push_back(comp("Cin", capacitor_seed(1e-6)));
+        for (auto& c : b["connections"]) {
+            if (c.at("name") == "vin") c["endpoints"].push_back(json{{"component", "Cin"}, {"pin", p}});
+            if (c.at("name") == "gnd") c["endpoints"].push_back(json{{"component", "Cin"}, {"pin", n}});
+        }
+        std::string d;
+        assemble(t, &d);
+        return d;
+    };
+    CHECK(with_cap("+", "-") == with_cap("1", "2"));
+    CHECK(with_cap("+", "-") != with_cap("2", "1"));
+}
+
 // ---------------------------------------------------------------------------------------------- short duty
 
 // Guard: the edge-set PWM latch sets once per clock period also when the on-time is shorter than the 5 % clock

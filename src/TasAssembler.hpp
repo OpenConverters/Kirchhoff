@@ -319,6 +319,8 @@ struct DerivedControllerValues {
     std::optional<double> internalGain;                 // behavioral.currentSense.internalGain, V/V
     // "lowSide": the shunt runs from the switch-current net to the controller's ground, sensed as V(CS, ground);
     // "highSide": from a rail wired to another controller pin to the switch-current net, sensed as V(rail pin, CS).
+    // A part with a sense pair (a wired pin of function currentSenseNegative) reads V(CS, that pin) in either placement,
+    // and shuntReferencePin is that pin (ABT #3049).
     std::string shuntPlacement;
     std::string shuntReferencePin;                      // the controller pin on the shunt's far side (ground / rail)
     std::vector<CircuitComponentValue> shunts;          // every resistor of the shunt (several = in parallel)

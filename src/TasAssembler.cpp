@@ -890,6 +890,89 @@ bool is_switch_current_terminal(const json& data, const std::string& pin) {
     return port == "drain" || port == "source" || port == "collector" || port == "emitter";
 }
 
+// The shunt a controller's sense pair reads (ABT #3049): the resistors between one pair of nets, the far one a power-stage
+// input port (high side: the current flows far -> near, Alf 2026-12-02) or the controller's ground (low side: near ->
+// far), the near one carrying the sensed current on into a winding or a switch. The positive pin reaches the upstream
+// net and the negative pin the downstream one through series filter resistors, without going through the shunt itself,
+// through another rail or through node 0; a pair wired the other way round reads -R I and is not a match. Every pair of
+// nets that qualifies is returned: the caller wants exactly one.
+struct DifferentialShunt {
+    std::vector<DeckNets::Terminal> shunts;   // all in parallel, far-net terminal
+    std::vector<DeckNets::Terminal> filter;   // the series resistors from each pin to the shunt
+    bool lowSide = false;
+};
+std::vector<DifferentialShunt> differential_shunts(
+    const DeckNets& nets, const std::string& positive, const std::string& negative, const std::optional<std::string>& ground,
+    const std::function<const json&(const DeckNets::Terminal&)>& dataOf,
+    const std::function<bool(const DeckNets::Terminal&)>& isSwitchTerminal) {
+    // The resistors on a net: {terminal here, net at the other end}.
+    auto resistors_on = [&](const std::string& net) {
+        std::vector<std::pair<DeckNets::Terminal, std::string>> out;
+        for (const auto& t : nets.terminals_on(net)) {
+            const json& d = dataOf(t);
+            if (!d.is_object() || !d.contains("resistor")) continue;
+            std::string other;
+            for (const auto& [pin, n] : nets.pins_of(t.stage, t.component))
+                if (pin != t.pin) other = n;
+            if (!other.empty() && other != net) out.emplace_back(t, other);
+        }
+        return out;
+    };
+    auto is_rail = [&](const std::string& net) { return net == "0" || (ground && net == *ground) || nets.is_power_input(net); };
+    struct Hop { std::string from; DeckNets::Terminal via; };
+    // Every net the pin reaches without crossing the resistors between netA and netB, and the hop that reached it.
+    auto reach = [&](const std::string& start, const std::string& netA, const std::string& netB) {
+        std::map<std::string, std::optional<Hop>> seen{{start, std::nullopt}};
+        std::vector<std::string> queue{start};
+        for (size_t i = 0; i < queue.size(); ++i) {
+            const std::string net = queue[i];
+            if (is_rail(net)) continue;
+            for (const auto& [t, other] : resistors_on(net)) {
+                if ((net == netA && other == netB) || (net == netB && other == netA) || seen.count(other)) continue;
+                seen[other] = Hop{net, t};
+                queue.push_back(other);
+            }
+        }
+        return seen;
+    };
+    auto carries_the_current = [&](const std::string& net) {
+        for (const auto& t : nets.terminals_on(net)) {
+            const json& d = dataOf(t);
+            if (d.is_string())
+                throw AssemblerError(AssemblerErrorReason::CatalogueDirectoryRequired, {},
+                                     "TasAssembler: component '" + t.stage + "." + t.component +
+                                     "' names a catalogue part by URI; pass the catalogue directory");
+            if (d.is_object() && d.contains("magnetic")) return true;
+            if (isSwitchTerminal(t)) return true;
+        }
+        return false;
+    };
+    std::set<std::string> nearNets;
+    for (const auto& pin : {positive, negative})
+        for (const auto& [net, hop] : reach(pin, "", ""))
+            if (!is_rail(net)) nearNets.insert(net);
+    std::vector<DifferentialShunt> out;
+    for (const auto& near : nearNets) {
+        if (!carries_the_current(near)) continue;
+        std::map<std::string, std::vector<DeckNets::Terminal>> byFar;
+        for (const auto& [t, other] : resistors_on(near))
+            if (is_rail(other)) byFar[other].push_back(t);
+        for (const auto& [far, shunts] : byFar) {
+            const bool highSide = nets.is_power_input(far);
+            const auto p = reach(positive, near, far), n = reach(negative, near, far);
+            const std::string &pEnd = highSide ? far : near, &nEnd = highSide ? near : far;
+            if (!p.count(pEnd) || !n.count(nEnd)) continue;
+            DifferentialShunt s;
+            s.shunts = shunts;
+            s.lowSide = !highSide;
+            for (const auto& [seen, end] : {std::pair{&p, pEnd}, std::pair{&n, nEnd}})
+                for (std::string at = end; seen->at(at); at = seen->at(at)->from) s.filter.push_back(seen->at(at)->via);
+            out.push_back(std::move(s));
+        }
+    }
+    return out;
+}
+
 // The datasheet names of a controller's pins of one function (datasheetInfo.pins[].function).
 std::vector<std::string> controller_pins_of(const json& data, const std::string& function) {
     std::vector<std::string> out;
@@ -2391,7 +2474,61 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                              "TasAssembler: resistor '" + st + "." + ref + "' has no single resistance");
                     return *v;
                 };
-                if (CTAS::uses_current_sense(data)) {   // the external shunt form (ABT #3541: not the internal sense)
+                // ABT #3049: a part with a sense PAIR (its record gives another wired pin the function currentSenseNegative)
+                // senses the shunt between the two pins, wherever the shunt's current goes next (LM5122: input rail ->
+                // shunt -> inductor). The single-ended search below wants the shunt on the switch's own net.
+                std::vector<std::string> senseReturns;
+                if (CTAS::uses_current_sense(data))
+                    for (const auto& p : controller_pins_of(data, "currentSenseNegative"))
+                        if (ctlPins.count(p) && p != beh.at("currentSense").value("pin", "")) senseReturns.push_back(p);
+                if (senseReturns.size() == 1) {
+                    const std::string csPin = beh.at("currentSense").value("pin", ""), csReturn = senseReturns.front();
+                    if (!ctlPins.count(csPin))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + csPin},
+                                             "TasAssembler: the current-sense pin '" + csPin + "' of controller '" +
+                                             cname + "' is not wired");
+                    no_direct_port("isenseP");
+                    no_direct_port("isenseM");
+                    std::optional<std::string> gndNet;
+                    if (!groundSet.empty()) gndNet = ground(GroundRole::Power).first;
+                    const std::vector<DifferentialShunt> found = differential_shunts(
+                        deckNets, ctlPins.at(csPin), ctlPins.at(csReturn), gndNet,
+                        [&](const DeckNets::Terminal& t) -> const json& { return *deckData.at({t.stage, t.component}); },
+                        [&](const DeckNets::Terminal& t) {
+                            return lowering_of(t.stage, t.component, [&] {
+                                return is_switch_current_terminal(*deckData.at({t.stage, t.component}), t.pin); });
+                        });
+                    if (found.size() != 1)
+                        throw AssemblerError(found.empty() ? AssemblerErrorReason::CurrentSenseShuntNotFound
+                                                           : AssemblerErrorReason::CurrentSenseShuntAmbiguous,
+                                             {cname + "." + csPin, cname + "." + csReturn},
+                                             "TasAssembler: the current-sense pair '" + csPin + "' / '" + csReturn +
+                                             "' of controller '" + cname + "' senses " + std::to_string(found.size()) +
+                                             " shunts between a power-stage input (or its ground) and a winding or switch");
+                    const DifferentialShunt& ds = found.front();
+                    double g = 0.0;
+                    for (const auto& t : ds.shunts) {
+                        const double r = resistor_value(t.stage, t.component);
+                        if (!(r > 0.0))
+                            throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
+                                                 "TasAssembler: shunt '" + t.stage + "." + t.component + "' is not > 0 ohm");
+                        derived->shunts.push_back(CircuitComponentValue{t.stage, t.component, r});
+                        g += 1.0 / r;
+                    }
+                    ctx.ctas.currentSenseResistance = 1.0 / g;   // parallel shunts combine
+                    derived->shuntResistance = ctx.ctas.currentSenseResistance;
+                    for (const auto& t : ds.filter)
+                        derived->senseFilterResistors.push_back(
+                            CircuitComponentValue{t.stage, t.component, resistor_value(t.stage, t.component)});
+                    derived->currentSensePin = csPin;
+                    derived->shuntReferencePin = csReturn;
+                    derived->shuntPlacement = ds.lowSide ? "lowSide" : "highSide";
+                    const json& cs = beh.at("currentSense");
+                    if (cs.contains("internalGain") && cs.at("internalGain").is_number())
+                        derived->internalGain = cs.at("internalGain").get<double>();
+                    pinAlias[{cname, csPin}].push_back("isenseP");
+                    pinAlias[{cname, csReturn}].push_back("isenseM");
+                } else if (CTAS::uses_current_sense(data)) {   // the external shunt form (ABT #3541: not the internal sense)
                     const json& cs = beh.at("currentSense");
                     if (!cs.is_object() || !cs.contains("pin") || !cs.at("pin").is_string())
                         throw AssemblerError(AssemblerErrorReason::MissingField, {"behavioral.currentSense.pin"},
@@ -2944,6 +3081,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         // PinoutInconsistent when it cannot).
                         if (cd.is_object() && cd.contains("semiconductor"))
                             pn = lowering_of(sname, cn, [&] { return SAS::leaf_port_for_pin(cd, pn); });
+                        // A polarised capacitor's terminals named by polarity: its leaf (C, ESR, ESL in series) is the same
+                        // either way round, so "+" is its terminal 1 and "-" its terminal 2 (ABT #3049).
+                        if (cd.is_object() && cd.contains("capacitor") && (pn == "+" || pn == "-")) pn = pn == "+" ? "1" : "2";
                     }
                     if (cit == portToAtomPin.end() || !cit->second.count(pn))
                         throw AssemblerError(AssemblerErrorReason::PinNotExposed, {sname + "." + cn + "." + rawPin},
