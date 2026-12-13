@@ -416,6 +416,8 @@ AcfFlybackSteadyState solve_active_clamp_flyback(const AcfFlybackCircuit& ci, do
     return out;
 }
 
+// MAS convention for a flyback output: the rectifier current, positive INTO the secondary's dotted terminal, so
+// i_m = i_p + i_s/n.
 MAS::OperatingPoint active_clamp_flyback_operating_point(const AcfFlybackSteadyState& s, double switchingFrequency) {
     using WP = OpenMagnetics::WaveformProcessor;
     auto wave = [&](const std::vector<double>& data) {

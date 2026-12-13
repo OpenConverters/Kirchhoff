@@ -24,14 +24,18 @@ namespace analytical {
 // waveform construction, harmonics, and processed stresses come from OpenMagnetics::WaveformProcessor.
 using WP = OpenMagnetics::WaveformProcessor;
 
-// --- MAS excitation convention (2026-09-24) -------------------------------------------------------------
+// --- MAS excitation convention (2026-12-13) -------------------------------------------------------------
 // Every multi-winding solver below emits its operating point in ONE convention:
 //   * reference winding r = the first "primary" winding (always excitation 0 here);
 //   * VOLTAGES in the common dot reference: v_k(t) = N_k dPhi/dt for one shared core flux, so every winding
 //     voltage is in phase with the reference (positive together while the flux rises);
 //   * CURRENTS: primary-side windings (incl. a demagnetisation/reset winding) PASSIVE (positive INTO the
-//     dotted terminal); every other winding SOURCE (positive OUT of the dotted terminal);
-//   * hence i_m(t) = (sum_primary N_k i_k(t) - sum_other N_k i_k(t)) / N_r and v_r(t) = L_m di_m/dt.
+//     dotted terminal); every other winding SOURCE (positive OUT of the dotted terminal), except the FLYBACK
+//     OUTPUTS: a winding off the primary side that takes its energy from the field (flyback, active-clamp
+//     flyback, isolated buck, isolated buck-boost) carries a positive current INTO its dotted terminal, so its
+//     rectifier current is positive (MAS docs/inputs.md, "Sign convention of the excitations");
+//   * hence i_m(t) = sum_k c_k N_k i_k(t) / N_r, c = +1 for primary-side windings and flyback outputs, -1 for the
+//     others, and v_r(t) = L_m di_m/dt; i_m is continuous when the current passes to a flyback output.
 // A winding modelled in its own "positive while conducting" reference is moved to the dot reference by
 // negating BOTH its voltage and its current; a winding modelled with the wrong current convention by
 // negating its current only. Guarded by tests/test_winding_convention.cpp ([convention]).
@@ -839,6 +843,16 @@ MAS::OperatingPoint analytical_flyback(double inputVoltage,
                 voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
             }
             currentWaveform = WP::create_waveform(Lbl::FLYBACK_SECONDARY, secondaryCurrentPeaktoPeak, switchingFrequency, dutyCycle, secondaryCurrentOffset, deadTime);
+            // ABT #3618: the t = 0 edge reads "before the step", as the primary's FLYBACK_PRIMARY shape does (0 before it
+            // starts conducting). The secondary is still conducting there, at the offset its ramp ends at. The
+            // library shape starts after the step, so both windings read 0 and the magnetizing current vanished for one
+            // sample of the resampled waveforms.
+            auto data = currentWaveform.get_data();
+            auto time = currentWaveform.get_time().value();
+            data.insert(data.begin(), secondaryCurrentOffset);
+            time.insert(time.begin(), 0.0);
+            currentWaveform.set_data(data);
+            currentWaveform.set_time(time);
         } else {
             // DCM/boundary secondary voltage in the dot/start−end convention (ABT #101, matching the
             // ngspice extraction): +Vin/N_i while the switch conducts, −(Vout_i+Vd) while the
@@ -874,11 +888,11 @@ MAS::OperatingPoint analytical_flyback(double inputVoltage,
             const double secondaryDeadTime = std::max(0.0, period - tOn - secondaryConductionTime);
             currentWaveform = WP::create_waveform(Lbl::FLYBACK_SECONDARY_WITH_DEADTIME, secondaryPeakCurrent, switchingFrequency, dutyCycle, 0.0, secondaryDeadTime);
         }
-        // MAS convention (dot-reference voltage, SOURCE current on a secondary): the rectifier conducts while
-        // the dot-reference secondary voltage is NEGATIVE (the flux falls), so the delivered current flows
-        // INTO the dotted terminal — negative in the source convention. The shapes above are the physical
-        // conduction magnitudes; negate them so N_p i_p - N_s i_s is the continuous magnetizing ampere-turns.
-        currentWaveform = negated_waveform(currentWaveform);
+        // MAS convention for a flyback output: the rectifier conducts while the dot-reference secondary voltage
+        // is NEGATIVE (the flux falls), so the delivered current flows INTO the dotted terminal, and that is its
+        // POSITIVE direction: N_p i_p + N_s i_s is the continuous magnetizing ampere-turns. The shapes above are
+        // already that current. The label stays CUSTOM (as since 2026-09-24), so consumers read the samples.
+        currentWaveform.set_ancillary_label(Lbl::CUSTOM);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Secondary " + std::to_string(i)));
     }
@@ -1800,7 +1814,7 @@ MAS::OperatingPoint analytical_isolated_buck_with_dead_times(double inputVoltage
         const double n = turnsRatios[k];
         const double vOn = (Vin - Vpri) / n, vOff = -(Vpri / n - diodeVoltageDrop);
         const auto vDead = [&](bool neg) { return neg ? (Vin + vf - Vpri) / n : -((Vpri + vf) / n - diodeVoltageDrop); };
-        std::vector<double> t{0.0, tcStart, tcStart, tcEnd}, i{0.0, 0.0, -secS[k], -secE[k]};
+        std::vector<double> t{0.0, tcStart, tcStart, tcEnd}, i{0.0, 0.0, secS[k], secE[k]};   // into the dot (flyback output)
         if (tcEnd < period) {
             t.insert(t.end(), {tcEnd, period});
             i.insert(i.end(), {0.0, 0.0});
@@ -1887,7 +1901,7 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
     MAS::OperatingPoint operatingPoint;
     // Primary (= the buck inductor winding, PASSIVE): the magnetizing current during t_on (the secondaries
     // block), then the magnetizing current MINUS the ACTUAL reflected secondary current at each instant of
-    // the off-time, so i_m = i_p + Σ|i_s,k|/N_k is the continuous triangle ImMin -> ImMax -> ImMin (the old
+    // the off-time, so i_m = i_p + Σ i_s,k/N_k is the continuous triangle ImMin -> ImMax -> ImMin (the old
     // constant off-time shift broke the flux continuity at t_on and T). Its average is the primary load.
     {
         MAS::Waveform currentWaveform;
@@ -1902,15 +1916,15 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
     }
     // Secondaries (one coupled flyback winding per isolated output), in the MAS convention: DOT-reference
     // voltage (+(Vin-Vpri)/N_k while the flux rises during t_on, -(Vpri/N_k - Vd) while the rectifier
-    // conducts) and SOURCE current — the rectifier conducts while that voltage is negative, so the
-    // delivered current is NEGATIVE (it flows into the dotted terminal).
+    // conducts) and, as a flyback output, a current positive INTO the dotted terminal: the rectifier
+    // conducts while that voltage is negative, so the delivered current is POSITIVE.
     for (size_t k = 0; k < nSec; ++k) {
         const double turnsRatio = turnsRatios[k];
         double secondaryVoltageOn = (inputVoltage - primaryOutputVoltage) / turnsRatio;
         double secondaryVoltageOff = -(primaryOutputVoltage / turnsRatio - diodeVoltageDrop);
 
         MAS::Waveform currentWaveform;
-        currentWaveform.set_data(std::vector<double>{0, 0, -secondaryOffStart[k], -secondaryOffEnd[k]});
+        currentWaveform.set_data(std::vector<double>{0, 0, secondaryOffStart[k], secondaryOffEnd[k]});
         currentWaveform.set_time(std::vector<double>{0, tOn, tOn, period});
         currentWaveform.set_ancillary_label(Lbl::CUSTOM);
         MAS::Waveform voltageWaveform;
@@ -2011,9 +2025,9 @@ MAS::OperatingPoint analytical_isolated_buck_boost(double inputVoltage, double p
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Primary"));
     }
     // Secondaries (one isolated flyback rail per output), MAS convention: DOT-reference voltage (+Vin/N_k
-    // during t_on, -((Vpri + Vd)/N_k - Vd) while the rectifier conducts) and SOURCE current — the rectifier
-    // conducts while that voltage is negative, so the delivered current share_k·N_k·i_m is NEGATIVE. It FALLS
-    // in magnitude with the magnetizing current during the off-time (the old shape rose).
+    // during t_on, -((Vpri + Vd)/N_k - Vd) while the rectifier conducts) and, as a flyback output, a current
+    // positive INTO the dotted terminal: the rectifier conducts while that voltage is negative, so the delivered
+    // current share_k·N_k·i_m is POSITIVE. It FALLS with the magnetizing current during the off-time.
     for (size_t i = 0; i < turnsRatios.size(); ++i) {
         const double turnsRatio = turnsRatios[i];
         const double scale = share[i] * turnsRatio;
@@ -2021,7 +2035,7 @@ MAS::OperatingPoint analytical_isolated_buck_boost(double inputVoltage, double p
         double secondaryVoltageOff = -((primaryOutputVoltage + diodeVoltageDrop) / turnsRatio - diodeVoltageDrop);
 
         MAS::Waveform currentWaveform;
-        currentWaveform.set_data(std::vector<double>{0.0, 0.0, -scale * magnetizingMax, -scale * magnetizingMin});
+        currentWaveform.set_data(std::vector<double>{0.0, 0.0, scale * magnetizingMax, scale * magnetizingMin});
         currentWaveform.set_time(std::vector<double>{0.0, tOn, tOn, period});
         currentWaveform.set_ancillary_label(Lbl::CUSTOM);
         MAS::Waveform voltageWaveform;

@@ -409,7 +409,7 @@ TEST_CASE("Isolated buck model with a dead time against none: the freewheel volt
         CHECK_THAT(waveform_at(v, tOn + 0.5 * td), WithinAbs(-(Vpri + Vf), 1e-12));
         CHECK_THAT(waveform_at(v, 0.5 * (tOn + td + T - td)), WithinAbs(-Vpri, 1e-12));
         // The primary winding carries the primary rail's current on average and the secondary the isolated rail's
-        // (source convention: -Isec), whatever the dead times do. The samples are 128 per period, so the mean of a
+        // (+Isec, into the dot: MAS 2026-12-13), whatever the dead times do. The samples are 128 per period, so the mean of a
         // waveform with jumps is good to its jumps times half a sample.
         const auto mean_and_bound = [&](const MAS::Waveform& w) {
             const auto& d = w.get_data();
@@ -426,7 +426,7 @@ TEST_CASE("Isolated buck model with a dead time against none: the freewheel volt
         const auto [iSecMean, iSecBound] = mean_and_bound(is);
         const auto [vMean, vBound] = mean_and_bound(v);
         CHECK_THAT(iPriMean, WithinAbs(Ipri, iPriBound));
-        CHECK_THAT(iSecMean, WithinAbs(-Isec, iSecBound));
+        CHECK_THAT(iSecMean, WithinAbs(Isec, iSecBound));
         // Volt-second balance on the primary over the period (efficiency 1).
         CHECK_THAT(vMean, WithinAbs(0.0, vBound));
         if (!negativeBeforeOn) {
@@ -510,7 +510,7 @@ TEST_CASE("Isolated buck dead time below efficiency 1: the current that reaches 
         CHECK(x > 0.0);
         CHECK(x <= td);
         // The model's waveforms: the period averages the magnetizing current, so the primary winding carries the
-        // primary rail's 0.02 A and the secondary the isolated rail's 0.1 A (source convention -0.1 A), whatever the
+        // primary rail's 0.02 A and the secondary the isolated rail's +0.1 A (into the dot, MAS 2026-12-13), whatever the
         // dead times do. The samples are 128 per period, so the mean of a waveform with jumps is good to its jumps
         // times half a sample (as in the model test above).
         const MAS::OperatingPoint op =
@@ -533,7 +533,7 @@ TEST_CASE("Isolated buck dead time below efficiency 1: the current that reaches 
         const auto [iSecMean, iSecBound] =
             mean_and_bound(op.get_excitations_per_winding().at(1).get_current()->get_waveform().value());
         CHECK_THAT(iPriMean, WithinAbs(0.02, iPriBound));
-        CHECK_THAT(iSecMean, WithinAbs(-0.1, iSecBound));
+        CHECK_THAT(iSecMean, WithinAbs(0.1, iSecBound));
     }
 }
 

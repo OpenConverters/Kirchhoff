@@ -128,11 +128,10 @@ TEST_CASE("analytical_flyback CCM: primary=input current, secondary=load current
     const double D = n * vout / (n * vout + vin);                   // 0.3333
     // Primary winding conducts only during D: <i_pri> = reflected input current = Iout*Vout/Vin.
     CHECK(*processed_current(op, 0).get_average() == Catch::Approx(iout * vout / vin).margin(0.05));   // 0.5 A
-    // Secondary winding integrates to the load current. MAS excitation convention (2026-09-24): the secondary
-    // current is SOURCE-referenced to the dotted terminal and a flyback rectifier conducts while the dot-
-    // reference secondary voltage is negative, so the delivered current is NEGATIVE (was +2 A before the
-    // convention; the magnitude is unchanged).
-    CHECK(*processed_current(op, 1).get_average() == Catch::Approx(-iout).margin(0.1));                // -2 A
+    // Secondary winding integrates to the load current. MAS excitation convention (2026-12-13): a flyback output's
+    // current is positive INTO its dotted terminal, the way its rectifier conducts (-2 A under the 2026-09-24 text;
+    // the magnitude is unchanged).
+    CHECK(*processed_current(op, 1).get_average() == Catch::Approx(iout).margin(0.1));                 // +2 A
     // Inductor volt-second balance on both windings.
     CHECK(voltage_average(op, 0) == Catch::Approx(0.0).margin(0.5));
     (void)D;
@@ -143,8 +142,8 @@ TEST_CASE("analytical_flyback DCM preserves load current", "[analytical][solver]
     // Small Lp -> DCM (Lp=10 uH < Lcrit).
     MAS::OperatingPoint op = analytical_flyback(48, {12}, {2}, {2}, 100000, 10e-6);
     REQUIRE(op.get_excitations_per_winding().size() == 2);
-    // |secondary avg| = Iout; negative in the MAS source convention (see the CCM case above).
-    CHECK(*processed_current(op, 1).get_average() == Catch::Approx(-2.0).margin(0.15));
+    // Secondary avg = +Iout, into the dot (see the CCM case above).
+    CHECK(*processed_current(op, 1).get_average() == Catch::Approx(2.0).margin(0.15));
 }
 
 TEST_CASE("analytical_flyback rejects mismatched vector sizes", "[analytical][solver][flyback]") {
@@ -375,9 +374,8 @@ TEST_CASE("analytical_isolated_buck: primary avg=Ipri, secondary avg=Isec", "[an
     MAS::OperatingPoint op = analytical_isolated_buck(12, 3.3, 1.0, 5.0, 0.5, 100000, 22e-6, 0.5);
     REQUIRE(op.get_excitations_per_winding().size() == 2);   // Primary + Secondary 0
     CHECK(*processed_current(op, 0).get_average() == Catch::Approx(1.0).margin(0.05));   // Ipri (KCL)
-    // Isec, negative in the MAS source convention (the rectifier conducts while the dot-reference secondary
-    // voltage is negative; was +0.5 before the 2026-09-24 convention).
-    CHECK(*processed_current(op, 1).get_average() == Catch::Approx(-0.5).margin(0.05));
+    // +Isec: a flyback-type output's current is positive into its dotted terminal (MAS, 2026-12-13).
+    CHECK(*processed_current(op, 1).get_average() == Catch::Approx(0.5).margin(0.05));
     CHECK(voltage_average(op, 0) == Catch::Approx(0.0).margin(0.3));
 }
 
@@ -394,8 +392,8 @@ TEST_CASE("analytical_isolated_buck_boost: magnetizing avg = (Ipri+Isec/n)/(1-D)
     // emitted the magnetizing triangle itself as the primary current, 2.833 A, and a secondary that rose
     // during the off-time — ampere-turns not conserved.)
     CHECK(*processed_current(op, 0).get_average() == Catch::Approx(D * magAvg + 1.0).margin(0.05));
-    // Secondary average = Isec, negative in the MAS source convention.
-    CHECK(*processed_current(op, 1).get_average() == Catch::Approx(-0.5).margin(0.05));
+    // Secondary average = +Isec, into the dot (MAS, 2026-12-13).
+    CHECK(*processed_current(op, 1).get_average() == Catch::Approx(0.5).margin(0.05));
     CHECK(voltage_average(op, 0) == Catch::Approx(0.0).margin(0.3));
 }
 

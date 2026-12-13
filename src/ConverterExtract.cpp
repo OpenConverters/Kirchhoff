@@ -656,8 +656,8 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
     // not there and rejected every core at saturation. Express each simulated signal in the analytical
     // convention: the sign of its correlation with the analytical waveform over the same cycle. A signal
     // too uncorrelated to tell is an error. The analytical models emit the MAS excitation convention
-    // (voltages in the dot reference, primary-side currents passive, others source; guarded by
-    // [convention]), so the oriented simulation is in that convention too, whichever way round a builder
+    // (voltages in the dot reference, primary-side currents passive, others source except the flyback outputs,
+    // positive into the dot; guarded by [convention]), so the oriented simulation is in that convention too, whichever way round a builder
     // wired a winding.
     const std::vector<MAS::OperatingPointExcitation> analyticalExcs = excs;
     // +1 keeps the simulated signal as the deck reports it, -1 negates it.

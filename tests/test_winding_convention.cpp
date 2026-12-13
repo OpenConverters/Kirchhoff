@@ -1,12 +1,14 @@
-// Guard test for the MAS excitation convention (2026-09-24) on every multi-winding converter model.
+// Guard test for the MAS excitation convention (2026-12-13) on every multi-winding converter model.
 //
 // The convention every analytical operating point must satisfy:
 //   * Reference winding r = the first winding with isolationSide "primary" (index 0 in every solver here).
 //   * VOLTAGES in the common dot reference: v_k(t) = N_k dPhi/dt for ONE shared core flux, so every winding
 //     voltage is in phase with the reference winding (positive together while the flux rises).
 //   * CURRENTS: primary-side windings (incl. a demagnetisation/reset winding) PASSIVE (positive = into the
-//     dotted terminal); every other winding SOURCE (positive = out of the dotted terminal).
-//   * Hence i_m(t) = (sum_primary N_k i_k(t) - sum_other N_k i_k(t)) / N_r and v_r(t) = L_m di_m/dt.
+//     dotted terminal); every other winding SOURCE (positive = out of the dotted terminal), except FLYBACK
+//     OUTPUTS (flyback, active-clamp flyback, isolated buck, isolated buck-boost): positive INTO the dotted terminal.
+//   * Hence i_m(t) = sum_k c_k N_k i_k(t) / N_r, c = +1 for primary-side windings and flyback outputs, -1 for the
+//     others, and v_r(t) = L_m di_m/dt.
 //
 // For each topology the test builds a representative design with a pinned L_m and pinned turns ratios and
 // checks on the EMITTED operating point:
@@ -60,9 +62,10 @@ enum class Metric { MEAN, RECTIFIED, POWER };
 
 struct WindingSpec {
     double turnsToReference;   // N_k / N_r
-    bool primarySide;          // isolationSide "primary" (passive current) vs other (source current)
+    bool primarySide;          // isolationSide "primary" (passive current) vs other (source current, unless flybackOutput)
     int output;                // index into CaseSpec::outputs, or -1 when the winding feeds no checked output
     Metric metric;
+    bool flybackOutput = false;   // off the primary side but fed from the field: positive INTO the dot (c = +1)
 };
 
 struct OutputSpec {
@@ -164,7 +167,7 @@ CaseResult evaluate(const CaseSpec& c) {
 
     std::vector<double> im(kSamples, 0.0);
     for (size_t k = 0; k < exc.size(); ++k) {
-        const double sgn = c.windings[k].primarySide ? 1.0 : -1.0;
+        const double sgn = (c.windings[k].primarySide || c.windings[k].flybackOutput) ? 1.0 : -1.0;
         for (int j = 0; j < kSamples; ++j) im[j] += sgn * c.windings[k].turnsToReference * i[k][j];
     }
     const std::complex<double> Im1 = fundamental(im);
@@ -223,7 +226,7 @@ TEST_CASE("convention: flyback (CCM and DCM)", "[convention]") {
         c.frequency = 100e3;
         c.magnetizingInductance = L;
         c.op = AN::analytical_flyback(48.0, {12.0}, {2.0}, {2.0}, c.frequency, L, 0.0, 1.0);
-        c.windings = {{1.0, true, -1, Metric::MEAN}, {0.5, false, 0, Metric::MEAN}};
+        c.windings = {{1.0, true, -1, Metric::MEAN}, {0.5, false, 0, Metric::MEAN, true}};
         c.outputs = {{12.0, 2.0}};
         check(c);
     }
@@ -235,7 +238,7 @@ TEST_CASE("convention: flyback, two outputs", "[convention]") {
     c.frequency = 100e3;
     c.magnetizingInductance = 200e-6;
     c.op = AN::analytical_flyback(48.0, {12.0, 5.0}, {2.0, 1.0}, {2.0, 4.8}, c.frequency, 200e-6, 0.0, 1.0);
-    c.windings = {{1.0, true, -1, Metric::MEAN}, {0.5, false, 0, Metric::MEAN}, {1.0 / 4.8, false, 1, Metric::MEAN}};
+    c.windings = {{1.0, true, -1, Metric::MEAN}, {0.5, false, 0, Metric::MEAN, true}, {1.0 / 4.8, false, 1, Metric::MEAN, true}};
     c.outputs = {{12.0, 2.0}, {5.0, 1.0}};
     check(c);
 }
@@ -248,7 +251,7 @@ TEST_CASE("convention: isolated buck, non-unity turns ratio and two secondaries"
     c.op = AN::analytical_isolated_buck(48.0, 12.0, 0.5, std::vector<double>{6.0, 24.0},
                                         std::vector<double>{1.0, 0.25}, std::vector<double>{2.0, 0.5},
                                         c.frequency, 47e-6, 0.0, 1.0);
-    c.windings = {{1.0, true, 0, Metric::MEAN}, {0.5, false, 1, Metric::MEAN}, {2.0, false, 2, Metric::MEAN}};
+    c.windings = {{1.0, true, 0, Metric::MEAN}, {0.5, false, 1, Metric::MEAN, true}, {2.0, false, 2, Metric::MEAN, true}};
     c.outputs = {{12.0, 0.5}, {6.0, 1.0}, {24.0, 0.25}};
     check(c);
 }
@@ -305,7 +308,7 @@ TEST_CASE("convention: isolated buck (fly-buck)", "[convention]") {
     c.magnetizingInductance = 47e-6;
     c.op = AN::analytical_isolated_buck(48.0, 12.0, 0.5, std::vector<double>{12.0}, std::vector<double>{0.5},
                                         std::vector<double>{1.0}, c.frequency, 47e-6, 0.0, 1.0);
-    c.windings = {{1.0, true, 0, Metric::MEAN}, {1.0, false, 1, Metric::MEAN}};
+    c.windings = {{1.0, true, 0, Metric::MEAN}, {1.0, false, 1, Metric::MEAN, true}};
     c.outputs = {{12.0, 0.5}, {12.0, 0.5}};
     check(c);
 }
@@ -319,7 +322,7 @@ TEST_CASE("convention: isolated buck-boost (fly-buck-boost)", "[convention]") {
                                               std::vector<double>{0.5, 1.0}, c.frequency, 47e-6,
                                               std::vector<double>{1.0, 2.4}, 0.0, 1.0);
     // The primary winding carries the input (switch) current as well, so only the isolated rails are checked.
-    c.windings = {{1.0, true, -1, Metric::MEAN}, {1.0, false, 0, Metric::MEAN}, {1.0 / 2.4, false, 1, Metric::MEAN}};
+    c.windings = {{1.0, true, -1, Metric::MEAN}, {1.0, false, 0, Metric::MEAN, true}, {1.0 / 2.4, false, 1, Metric::MEAN, true}};
     c.outputs = {{12.0, 0.5}, {5.0, 1.0}};
     check(c);
 }
@@ -577,8 +580,8 @@ TEST_CASE("convention: CLLC and CLLLC builders, forward and reverse power flow",
 }
 
 // The SIMULATED operating point (extract_operating_point, NGSPICE) follows the same convention: V(start) -
-// V(end) is the dot reference, and the secondary branch current is negated into the SOURCE convention. A
-// flyback secondary therefore averages -Iout, in phase with the primary voltage.
+// V(end) is the dot reference, and a flyback output's current is positive INTO the dotted terminal. A
+// flyback secondary therefore averages +Iout, its voltage in phase with the primary's.
 TEST_CASE("convention: simulated flyback operating point", "[convention][ngspice]") {
     if (!Kirchhoff::ngspice_in_process_available()) {
         FAIL("libngspice is not linked into this build; the simulated-convention guard cannot run");
@@ -605,7 +608,7 @@ TEST_CASE("convention: simulated flyback operating point", "[convention][ngspice
                 "flyback simulated", phaseDev, mean(ip), secondaryAverage);
     CHECK(phaseDev <= 15.0);
     CHECK(mean(ip) > 0.0);                                             // passive primary: input current in
-    CHECK(secondaryAverage == Catch::Approx(-2.5).epsilon(0.10));      // source secondary: -Iout
+    CHECK(secondaryAverage == Catch::Approx(2.5).epsilon(0.10));       // flyback output: +Iout, into the dot
 }
 
 // Orientation against the ngspice deck: the analytical excitations the TAS embeds must use the SAME dots as the
@@ -689,6 +692,60 @@ TEST_CASE("convention: analytical winding orientation matches the ngspice deck",
                 CHECK(cv > 0.3);
                 CHECK(ci > 0.3);
             }
+        }
+    }
+}
+
+// Flyback outputs through the builders, analytical AND simulated: every output winding delivers a POSITIVE current
+// (into its dot), and i_m = i_p + sum N_k i_k / N_p does not jump when the current passes from the primary to the
+// outputs. The stored waveforms have 128 samples per period, so a jump is measured as the largest change of i_m over
+// one sample, relative to max |i_m|; with the opposite sign on the outputs it is about 1 to 2.
+TEST_CASE("convention: flyback outputs are positive and i_m is continuous, analytical and simulated",
+          "[convention][ngspice][flybackoutput]") {
+    if (!Kirchhoff::ngspice_in_process_available()) {
+        FAIL("libngspice is not linked into this build; the simulated half cannot run");
+    }
+    struct Point { const char* topo; double vin, vout, pout, fs; bool secondRail; };
+    const std::vector<Point> points = {
+        {"flyback", 48.0, 12.0, 30.0, 100e3, false},           {"two_switch_flyback", 48.0, 12.0, 30.0, 100e3, false},
+        {"active_clamp_flyback", 200.0, 20.0, 65.0, 150e3, false}, {"isolated_buck", 48.0, 5.0, 2.5, 200e3, true},
+        {"isolated_buck_boost", 24.0, 12.0, 12.0, 100e3, true}};
+    for (const auto& p : points) {
+        const std::string out = Kirchhoff::api::design_tas(p.topo, orientation_spec(p.vin, p.vout, p.pout, p.fs,
+                                                                                     p.secondRail).dump());
+        INFO(p.topo << ": " << out.substr(0, 300));
+        REQUIRE(out.rfind("Exception", 0) != 0);
+        const nlohmann::json tas = nlohmann::json::parse(out);
+        std::vector<double> ratios;
+        for (const auto& mag : Kirchhoff::topology_waveforms(tas))
+            if (mag.name == "T1") {
+                const MAS::DesignRequirements requirements = mag.inputs.get_design_requirements();
+                for (const auto& r : requirements.get_turns_ratios()) ratios.push_back(r.get_nominal().value());
+            }
+        REQUIRE_FALSE(ratios.empty());
+        for (auto engine : {Kirchhoff::ExtractEngine::ANALYTICAL, Kirchhoff::ExtractEngine::NGSPICE}) {
+            const bool simulated = engine == Kirchhoff::ExtractEngine::NGSPICE;
+            const MAS::OperatingPoint op = Kirchhoff::extract_operating_point(tas, engine, "T1");
+            const auto& exc = op.get_excitations_per_winding();
+            REQUIRE(exc.size() == ratios.size() + 1);
+            const double T = 1.0 / exc[0].get_frequency();
+            std::vector<double> im = sample(*exc[0].get_current()->get_waveform(), T);
+            for (size_t k = 1; k < exc.size(); ++k) {
+                const auto ik = sample(*exc[k].get_current()->get_waveform(), T);
+                INFO(p.topo << (simulated ? " simulated" : " analytical") << " output winding " << k);
+                CHECK(mean(ik) > 0.0);
+                for (int j = 0; j < kSamples; ++j) im[j] += ik[j] / ratios[k - 1];
+            }
+            double step = 0.0, peak = 0.0;
+            const int stride = kSamples / 128;
+            for (int j = 0; j < kSamples; ++j) {
+                peak = std::max(peak, std::abs(im[j]));
+                step = std::max(step, std::abs(im[(j + stride) % kSamples] - im[j]));
+            }
+            std::printf("[flyback output] %-21s %-10s max step of i_m over T/128 = %6.3f of its peak %.3f A\n", p.topo,
+                        simulated ? "simulated" : "analytical", step / peak, peak);
+            INFO(p.topo << (simulated ? " simulated" : " analytical"));
+            CHECK(step / peak < 0.25);
         }
     }
 }
