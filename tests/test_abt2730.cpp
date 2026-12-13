@@ -14,6 +14,10 @@
 //               record's phaseShift (Alf 2026-12-12, rulings 35 and 40 of ABT #3049)
 //   [slaveamp]  a slave whose FB is tied above the printed errorAmplifier.disable threshold has its amplifier left out and
 //               reads the master's COMP (ABT #3049, ruling 49)
+//   [slopewiring] the slope ramp: the resistor on its programming pin, or the pin whose voltage sets it
+//   [emulated]  LM5117: the RAMP capacitor and the low-side valley sample, simulated (CTAS currentSense.rampPin)
+//   [settings]  AssemblyOptions::controllers: gate rails and vendor-model values the record does not state
+//   [modepin]   a logic mode pin tied to a level its record does not list
 //   [polynomialRC] TPS40210's printed R_T(f_SW, C_T) solved for f_SW at the circuit's R_T / C_T (ABT #3049, ruling 43)
 //
 // Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
@@ -1716,5 +1720,310 @@ TEST_CASE("TPS40210: f_SW is the solution of the printed R_T(f_SW, C_T) at the c
         const json c = api_envelope(t, R"({"origin":"REQUIREMENTS"})");
         CHECK(c.at("code") == "CONTROLLER_CONVERSION_REFUSAL");
         CHECK(c.at("data").at("reason") == name);
+    }
+}
+
+// ── What the assembler hands CTAS for a peak-current part's slope ramp, an emulated current sense, a record without gate
+// levels and a logic mode pin (CTAS 9cf19f5) ─────────────────────────────────────────────────────────────────────────────
+namespace {
+std::string assemble_with(const json& tas, const Kirchhoff::AssemblyOptions& o, Kirchhoff::AssemblyReport* rep = nullptr) {
+    Kirchhoff::AssemblyReport r;
+    const std::string d = Kirchhoff::tas_to_ngspice(tas, kReq, o, r);
+    if (rep) *rep = r;
+    return d;
+}
+Kirchhoff::AssemblerError assembler_error(const json& tas, const Kirchhoff::AssemblyOptions& o) {
+    return expect_error<Kirchhoff::AssemblerError>([&] { assemble_with(tas, o); });
+}
+CTAS::CtasConversionError ctas_error(const json& tas, const Kirchhoff::AssemblyOptions& o = {}) {
+    return expect_error<CTAS::CtasConversionError>([&] { assemble_with(tas, o); });
+}
+Kirchhoff::NgspiceRunResult run(const std::string& d) {
+    const auto r = Kirchhoff::run_ngspice_in_process(d);
+    INFO(d << "\nngspice: " << r.error);
+    REQUIRE(r.success);
+    return r;
+}
+const std::vector<double>& vector_of(const Kirchhoff::NgspiceRunResult& r, const std::string& name) {
+    const auto it = r.vectors.find(name);
+    std::string names;
+    for (const auto& [n, v] : r.vectors) names += n + " ";
+    INFO(name << " of " << names);
+    REQUIRE(it != r.vectors.end());
+    return it->second;
+}
+
+// TEST INPUT: the LM3478 with the LM5122's resistor-programmed ramp (SNVS954H p.17 Eq 5: 6e9 V ohm / s) on an added pin 9
+// SLOPE; `rs` are resistors from that pin to GND.
+json slope_resistor_deck(const std::vector<double>& rs, bool wired = true) {
+    json u = lm3478_part();
+    u["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back(
+        {{"pin", "9"}, {"name", "SLOPE"}, {"function", "slopeCompensation"}});
+    electrical(u)["slopeCompensation"] = {{"ramp", {{"kind", "programmedByResistor"}, {"k", 6e9}, {"programmingPin", "SLOPE"}}}};
+    json t = lowside_deck(u, {0.1});
+    json& c = stage_of(t, "ctl")["circuit"];
+    json n = net("slope", {});
+    if (wired) n["endpoints"].push_back({{"component", "U1"}, {"pin", "SLOPE"}});
+    for (size_t i = 0; i < rs.size(); ++i) {
+        const std::string r = "RSL" + std::to_string(i + 1);
+        c["components"].push_back(comp(r, resistor_seed(rs[i])));
+        n["endpoints"].push_back({{"component", r}, {"pin", "1"}});
+        net_of(c, "gnd")["endpoints"].push_back({{"component", r}, {"pin", "2"}});
+    }
+    if (!n["endpoints"].empty()) c["connections"].push_back(n);
+    return t;
+}
+}  // namespace
+
+TEST_CASE("The resistor on the slope pin programs the ramp the sense signal carries", "[abt2730][slopewiring]") {
+    using A = Kirchhoff::AssemblerErrorReason;
+    std::string d;
+    const auto v = only_derived(assemble(slope_resistor_deck({57.6e3}), &d));
+    REQUIRE(v.slopeRamp);
+    CHECK(v.slopeRamp->kind == CTAS::SlopeRamp::Kind::ProgrammedByResistor);
+    REQUIRE(v.slopeResistor);
+    CHECK(v.slopeResistor->stage == "ctl");
+    CHECK(v.slopeResistor->component == "RSL1");
+    CHECK(v.slopeResistor->value == Approx(57.6e3));
+    // 6e9 / 57.6 kohm for one 300 kHz period = 0.3472 V. errP is 12 V / 62 = 0.1935 V and the shunt carries 12 mA x 0.1 ohm:
+    // the gate turns off after (0.1935 - 0.0012) / 0.3472 = 0.554 of the period. Without the ramp it would never turn off.
+    const double period = 6e9 / 57.6e3 / 300e3;
+    const auto r = run(d);
+    const auto& ramp = vector_of(r, "xctl.u1__slopep");
+    CHECK(*std::max_element(ramp.begin(), ramp.end()) == Approx(period).epsilon(1e-3));
+    CHECK(duty_of(r, "gate") == Approx((12.0 / 62.0 - 12e-3 * 0.1) / period).margin(0.02));
+
+    auto refused = [&](const json& t, A reason) {
+        const auto e = assembler_error(t);
+        INFO(e.what());
+        CHECK(e.reason() == reason);
+        CHECK(e.fields() == std::vector<std::string>{"U1.SLOPE"});
+    };
+    refused(slope_resistor_deck({}), A::ProgrammingComponentNotFound);
+    refused(slope_resistor_deck({57.6e3, 57.6e3}), A::AmbiguousTimingComponent);
+    refused(slope_resistor_deck({57.6e3}, false), A::MissingField);
+}
+
+// The TPS40210 ramp is V(VDD, GND) / 20 per period (SLUS772G p.19 Eq 17). VDD sits on a 1:1 divider here (TEST INPUT), apart
+// from BP, so the ramp is 0.05 x 6 V and not 0.05 x the 12 V of BP.
+TEST_CASE("A pin-set slope ramp follows the voltage between that pin and the controller's ground", "[abt2730][slopewiring]") {
+    auto unwired = [] {
+        json t = tps40210_deck(261e3, 100e-12);
+        json& eps = net_of(stage_of(t, "ctl")["circuit"], "vsup")["endpoints"];
+        for (auto it = eps.begin(); it != eps.end();) it = it->value("pin", "") == "VDD" ? eps.erase(it) : it + 1;
+        return t;
+    };
+    json t = unwired();
+    json& c = stage_of(t, "ctl")["circuit"];
+    c["components"].push_back(comp("Rd1", resistor_seed(1e3)));
+    c["components"].push_back(comp("Rd2", resistor_seed(1e3)));
+    net_of(c, "vsup")["endpoints"].push_back({{"component", "Rd1"}, {"pin", "1"}});
+    net_of(c, "gnd")["endpoints"].push_back({{"component", "Rd2"}, {"pin", "2"}});
+    c["connections"].push_back(net("vdd", {{"U1", "VDD"}, {"Rd1", "2"}, {"Rd2", "1"}}));
+    for (const auto& [doc, vdd] : std::vector<std::pair<json, double>>{{tps40210_deck(261e3, 100e-12), 12.0}, {t, 6.0}}) {
+        INFO("V(VDD) = " << vdd);
+        std::string d;
+        const auto v = only_derived(assemble(doc, &d));
+        REQUIRE(v.slopeRamp);
+        CHECK(v.slopeRamp->kind == CTAS::SlopeRamp::Kind::PerCycleFromPin);
+        CHECK(v.slopeRamp->pin == "VDD");
+        CHECK(v.slopeRamp->gain == Approx(0.05));
+        // The comparator's input is gain x V(ISNS) + ramp; the ramp is what is left without V(ISNS).
+        const auto r = run(d);
+        const auto &sense = vector_of(r, "xctl.u1__sense"), &isns = vector_of(r, "xctl.isns");
+        double peak = 0.0;
+        for (size_t i = 0; i < sense.size(); ++i) peak = std::max(peak, sense[i] - *v.internalGain * isns[i]);
+        CHECK(peak == Approx(0.05 * vdd).epsilon(1e-3));
+        CHECK(duty_of(r, "gate") == Approx((12.0 / 62.0 - *v.internalGain * 12e-3 * 0.1) / (0.05 * vdd)).margin(0.02));
+    }
+    const auto e = assembler_error(unwired());
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+    CHECK(e.fields() == std::vector<std::string>{"U1.VDD"});
+}
+
+// Emulated peak current mode (LM5117 SNVS698F p.15 to p.17). Record: CTAS examples/lm5117-emulated-current-mode-buck.json
+// without gateDrive.outputLevels, as CTAS's own test does (the HO / LO pair is another lowering). The emptying switch is
+// the RON of TI's open LM5117 model, SNVM960: 10 mohm. TEST INPUTS, the rest: a 48 V open-loop buck at 200.4 kHz (R_T
+// 25 kohm), L 100 uH into 5 ohm, the low-side switch held off with a diode across it, its current through Rs 10 mohm
+// from CS to CSG / GND, R_RAMP 165 kohm from the switch node and C_RAMP 820 pF to GND (the sheet's example, p.27), V(COMP)
+// 2.0 V on errP, the sample's lag 1 ns; a p-channel high-side switch, so that one ground-referred gate output can drive it:
+// on at 36 V, off at 48 V.
+namespace {
+const std::string kRampSwitch = "controlLaw.currentSense#rampDischargeResistance";
+json lm5117_deck(bool rampWired = true) {
+    json u = psma_file("CTAS/examples/lm5117-emulated-current-mode-buck.json");
+    electrical(u)["gateDrive"].erase("outputLevels");
+    json diode;
+    diode["semiconductor"]["diode"] = json::object();
+    diode["inputs"]["designRequirements"] = json{{"deviceType", "diode"}};
+    json inductor;
+    inductor["magnetic"] = json::object();
+    inductor["inputs"]["designRequirements"] = json{{"magnetizingInductance", {{"nominal", 100e-6}}}, {"turnsRatios", json::array()}};
+    json q1 = mosfet_seed();
+    q1["inputs"]["designRequirements"]["channel"] = "pChannel";
+    const json pc = json::array({comp("Q1", q1), comp("Q2", mosfet_seed()), comp("D2", diode), comp("L1", inductor),
+                                 comp("Rs", resistor_seed(0.01)), comp("Rl", resistor_seed(5.0)),
+                                 comp("Rramp", resistor_seed(165e3)), comp("Cramp", capacitor_seed(820e-12))});
+    const json pn = json::array({net("vin", {{"Q1", "source"}}, "VIN"), net("g", {{"Q1", "gate"}}, "GATE"),
+                                 net("sw", {{"Q1", "drain"}, {"Q2", "drain"}, {"D2", "cathode"}, {"L1", "primary_start"}, {"Rramp", "1"}}),
+                                 net("cs", {{"Q2", "source"}, {"Q2", "gate"}, {"D2", "anode"}, {"Rs", "1"}}, "CS"),
+                                 net("vout", {{"L1", "primary_end"}, {"Rl", "1"}}, "VOUT"),
+                                 net("ramp", {{"Rramp", "2"}, {"Cramp", "1"}}, "RAMP"),
+                                 net("gnd", {{"Rs", "2"}, {"Rl", "2"}, {"Cramp", "2"}}, "GND")});
+    const json cc = json::array({comp("U1", u), comp("Ra", resistor_seed(23e3)), comp("Rb", resistor_seed(1e3)),
+                                 comp("RT", resistor_seed(25e3)), comp("Rx", resistor_seed(1e6))});
+    json ramp = net("ramp", {{"Rx", "1"}}, "RAMP");   // Rx: keeps the net's port in use when U1.RAMP is not wired
+    if (rampWired) ramp["endpoints"].push_back({{"component", "U1"}, {"pin", "RAMP"}});
+    const json cn = json::array({net("vsup", {{"Ra", "1"}}, "VSUP"), net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                                 net("gnd", {{"Rb", "2"}, {"RT", "2"}, {"Rx", "2"}, {"U1", "errM"}, {"U1", "AGND"}, {"U1", "PGND"},
+                                             {"U1", "CSG"}}, "GND"),
+                                 net("rt", {{"U1", "RT"}, {"RT", "1"}}), net("gate", {{"U1", "gate"}}, "GATE"),
+                                 net("cs", {{"U1", "CS"}}, "CS"), ramp});
+    json t = deck(48.0, pc, pn, {"VIN", "VOUT", "GND", "GATE", "CS", "RAMP"}, cc, cn, {"VSUP", "GND", "GATE", "CS", "RAMP"},
+                  {{"CS", "CS"}, {"RAMP", "RAMP"}});
+    t["simulation"]["analyses"][0]["stopTime"] = 1.5e-4;
+    t["simulation"]["analyses"][0]["maximumTimeStep"] = 1e-8;
+    return t;
+}
+Kirchhoff::AssemblyOptions lm5117_options() {
+    Kirchhoff::AssemblyOptions o;
+    o.sampleTimeConstant = 1e-9;
+    o.controllers["ctl.U1"] = {36.0, 48.0, {{kRampSwitch, 0.01}}};
+    return o;
+}
+double value_at(const Kirchhoff::NgspiceRunResult& r, const std::vector<double>& v, double t) {
+    const size_t i = static_cast<size_t>(std::lower_bound(r.time.begin(), r.time.end(), t) - r.time.begin());
+    REQUIRE(i > 0);
+    REQUIRE(i < r.time.size());
+    return v[i - 1] + (v[i] - v[i - 1]) * (t - r.time[i - 1]) / (r.time[i] - r.time[i - 1]);
+}
+}  // namespace
+
+TEST_CASE("LM5117 emulated current: the valley on the low-side shunt plus the RAMP capacitor's voltage ends the on-time",
+          "[abt2730][emulated]") {
+    Kirchhoff::AssemblyReport rep;
+    const std::string d = assemble_with(lm5117_deck(), lm5117_options(), &rep);
+    const auto v = only_derived(rep);
+    CHECK(v.emulatedRampPin == "RAMP");
+    CHECK(v.currentSensePin == "CS");
+    CHECK(v.shuntReferencePin == "CSG");
+    CHECK(v.shuntPlacement == "lowSide");
+    CHECK(*v.shuntResistance == Approx(0.01));
+    CHECK(*v.switchingFrequency == Approx(5.2e9 / (25e3 + 948.0)));
+    REQUIRE(v.slopeRamp);
+    CHECK(v.slopeRamp->kind == CTAS::SlopeRamp::Kind::None);
+    const auto r = run(d);
+    const auto &gate = vector_of(r, "gate"), &cs = vector_of(r, "w_cs"), &ramp = vector_of(r, "w_ramp");
+    size_t cycles = 0;
+    double on = -1.0;
+    for (size_t i = 1; i < r.time.size(); ++i) {
+        if (r.time[i] < 1e-4) continue;   // L / R = 20 us: settled
+        if (gate[i - 1] >= 42.0 && gate[i] < 42.0) on = r.time[i];
+        if (gate[i - 1] < 42.0 && gate[i] >= 42.0 && on > 0.0) {
+            const double valley = -value_at(r, cs, on - 30e-9), peak = value_at(r, ramp, r.time[i] - 10e-9);
+            INFO("turn-on " << on << " s, on-time " << r.time[i] - on << " s, valley drop " << valley << " V, RAMP " << peak << " V");
+            CHECK(valley > 0.01);                                       // above 1 A: the shunt does carry the inductor current
+            CHECK(10.0 * valley + peak == Approx(2.0 - 1.2).margin(0.02));   // 0.29 V / us of ramp, some 10 ns steps
+            CHECK(std::abs(value_at(r, ramp, on - 30e-9)) < 1e-3);      // emptied before turn-on
+            ++cycles;
+        }
+    }
+    CHECK(cycles >= 8);
+}
+
+TEST_CASE("LM5117 emulated current: an unwired RAMP pin, no sample lag and no vendor value are refused", "[abt2730][emulated][refusal]") {
+    using R = CTAS::CtasConversionReason;
+    const auto e = assembler_error(lm5117_deck(false), lm5117_options());
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+    CHECK(e.fields() == std::vector<std::string>{"U1.RAMP"});
+    auto o = lm5117_options();
+    o.sampleTimeConstant.reset();
+    auto c = ctas_error(lm5117_deck(), o);
+    CHECK(c.reason() == R::MissingSimulationSetting);
+    CHECK(c.missing() == std::vector<std::string>{"context.sampleTimeConstant"});
+    o = lm5117_options();
+    o.controllers["ctl.U1"].vendorModelValues.clear();
+    c = ctas_error(lm5117_deck(), o);
+    CHECK(c.reason() == R::VendorModelValueNotStored);
+    CHECK(c.missing() == std::vector<std::string>{kRampSwitch});
+}
+
+TEST_CASE("Controller settings: the gate rails of a part whose record states no output levels", "[abt2730][settings]") {
+    using R = CTAS::CtasConversionReason;
+    json u = lm3478_part();
+    electrical(u)["gateDrive"].erase("outputLevels");
+    auto vin_unwired = [](json t) {   // without outputLevels nothing in the leaf reads VIN
+        json& eps = net_of(stage_of(t, "ctl")["circuit"], "vsup")["endpoints"];
+        for (auto it = eps.begin(); it != eps.end();) it = it->value("pin", "") == "VIN" ? eps.erase(it) : it + 1;
+        return t;
+    };
+    const json t = vin_unwired(lowside_deck(u, {0.1}));
+    Kirchhoff::AssemblyOptions o;
+    o.controllers["ctl.U1"] = {9.5, 0.25, {}};   // TEST INPUT
+    const auto r = run(assemble_with(t, o));
+    const auto& gate = vector_of(r, "gate");
+    CHECK(*std::max_element(gate.begin(), gate.end()) == Approx(9.5).epsilon(1e-3));
+    CHECK(*std::min_element(gate.begin() + 1, gate.end()) == Approx(0.25).epsilon(1e-3));
+    // Not stated: refused, no default rail. Stated next to outputLevels: refused, the record decides.
+    auto c = ctas_error(t);
+    CHECK(c.reason() == R::MissingBehavioralField);
+    CHECK(c.missing() == std::vector<std::string>{"context.driveHigh"});
+    o.controllers["ctl.U1"].driveLow.reset();
+    c = ctas_error(t, o);
+    CHECK(c.reason() == R::MissingBehavioralField);
+    CHECK(c.missing() == std::vector<std::string>{"context.driveLow"});
+    o.controllers["ctl.U1"].driveLow = 0.25;
+    c = ctas_error(lowside_deck(lm3478_part(), {0.1}), o);
+    CHECK(c.reason() == R::DesignValueOnPart);
+    CHECK(c.missing() == std::vector<std::string>{"context.driveHigh", "context.driveLow"});
+}
+
+TEST_CASE("Controller settings: a controller the deck does not render, and a malformed JSON form, are refused",
+          "[abt2730][settings][refusal]") {
+    using A = Kirchhoff::AssemblerErrorReason;
+    Kirchhoff::AssemblyOptions o;
+    o.controllers["ctl.U9"] = {10.0, 0.0, {}};
+    const auto e = assembler_error(lowside_deck(lm3478_part(), {0.1}), o);
+    CHECK(e.reason() == A::InvalidAssemblyOption);
+    CHECK(e.fields() == std::vector<std::string>{"controllers.ctl.U9"});
+    const auto ok = Kirchhoff::controller_settings_from_json(
+        json::parse(R"({"ctl.U1": {"driveHigh": 60, "driveLow": 0.5, "vendorModelValues": {"k": 0.01}}})"));
+    REQUIRE(ok.size() == 1);
+    CHECK(ok.at("ctl.U1").driveHigh == 60.0);
+    CHECK(ok.at("ctl.U1").driveLow == 0.5);
+    CHECK(ok.at("ctl.U1").vendorModelValues == std::map<std::string, double>{{"k", 0.01}});
+    for (const auto& [text, field] : std::vector<std::pair<std::string, std::string>>{
+             {"[]", "controllers"},
+             {R"({"ctl.U1": 5})", "controllers.ctl.U1"},
+             {R"({"ctl.U1": {"driveHigh": "x"}})", "controllers.ctl.U1.driveHigh"},
+             {R"({"ctl.U1": {"railHigh": 1.0}})", "controllers.ctl.U1.railHigh"},
+             {R"({"ctl.U1": {"vendorModelValues": 1.0}})", "controllers.ctl.U1.vendorModelValues"},
+             {R"({"ctl.U1": {"vendorModelValues": {"k": "x"}}})", "controllers.ctl.U1.vendorModelValues.k"}}) {
+        INFO(text);
+        const auto b = expect_error<Kirchhoff::AssemblerError>([&] { Kirchhoff::controller_settings_from_json(json::parse(text)); });
+        CHECK(b.reason() == A::InvalidAssemblyOption);
+        CHECK(b.fields() == std::vector<std::string>{field});
+    }
+}
+
+// TEST INPUT: the LM3478 with a logic mode pin 10 MODE, tied to the controller's ground or its VIN. A record with one level
+// is not schema-valid; the assembler must not fill the other one in.
+TEST_CASE("A mode pin on a level the record does not list is refused", "[abt2730][modepin]") {
+    const json low = {{"logicLevel", "low"}, {"lightLoad", "forcedPwm"}}, high = {{"logicLevel", "high"}, {"lightLoad", "autoLightLoad"}};
+    auto mode_deck = [](const json& levels, const std::string& onNet) {
+        json u = lm3478_part();
+        u["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back({{"pin", "10"}, {"name", "MODE"}, {"function", "modeSelect"}});
+        electrical(u)["modePin"] = {{"pin", "MODE"}, {"levels", levels}};
+        json t = lowside_deck(u, {0.1});
+        net_of(stage_of(t, "ctl")["circuit"], onNet)["endpoints"].push_back({{"component", "U1"}, {"pin", "MODE"}});
+        return t;
+    };
+    for (const auto& [listed, its, other] : std::vector<std::tuple<json, std::string, std::string>>{{low, "gnd", "vsup"}, {high, "vsup", "gnd"}}) {
+        INFO(listed.dump());
+        CHECK_NOTHROW(assemble(mode_deck(json::array({listed}), its)));
+        const auto e = assembler_error(mode_deck(json::array({listed}), other));
+        CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.electrical.modePin.levels"});
+        CHECK_NOTHROW(assemble(mode_deck(json::array({low, high}), other)));
     }
 }
