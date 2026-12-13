@@ -704,7 +704,7 @@ TEST_CASE("MAS: a stated CMC leakageInductance is the total differential-mode in
 
 // ─── Decision round 4 item 1: a control stage whose controller cannot be lowered is skipped, BUT REPORTED ───
 // The PFC design (the deck tests/test_extract.cpp:723/751 simulate) carries a role:control stage "control" holding
-// the PFC controller-IC seed U1 (controller, no behavioral block), plus the "pfcControl" stage with the AAS analog
+// the PFC controller-IC seed U1 (controller, no control law), plus the "pfcControl" stage with the AAS analog
 // law that actually drives the switch. The seed stage is left out of the deck (as before ABT #2705) and U1 must be
 // listed in bomOnlyControllers with the typed reason; the law stage is rendered and not listed.
 TEST_CASE("Assembler: a skipped control stage reports its controllers in bomOnlyControllers (PFC U1)",
@@ -886,8 +886,8 @@ TEST_CASE("Assembler [int]: an optocoupler wired by package pins 1..4 maps them 
 
 TEST_CASE("Assembler [int]: a control stage with a TL431 is rendered; its PWM controller stays BOM-only and reported",
           "[abt2705][int][controller]") {
-    // ctl: VS -> Rk 100 ohm -> TL431 cathode, anode GND, ref on a 10k/10k divider of VS. U1 LM3478 (no behavioral
-    // block) has its VIN pin on VS. The TL431 is wired by its leaf ports (decision round 3 item 3). Rk is small enough
+    // ctl: VS -> Rk 100 ohm -> TL431 cathode, anode GND, ref on a 10k/10k divider of VS. U1 LM3478 (no control
+    // law) has its VIN pin on VS. The TL431 is wired by its leaf ports (decision round 3 item 3). Rk is small enough
     // that the cathode stays above the anode at the clamp current (~6.5 mA): CTAS's shunt law has no cathode
     // compliance, so a larger Rk would drive the cathode negative and the result would depend on node capacitance.
     const json ctlComps = json::array({comp("U4", ctas_fixture("tl431.json")), comp("U1", ctas_fixture("lm3478.json")),
@@ -969,15 +969,22 @@ TEST_CASE("Assembler [int]: a gate driver needs its vdd and gnd wired; its outpu
 namespace {
 // LM3478 record in its current-mode PART FORM (Alf 2026-12-03, ABT #2730 decision 1): peakCurrentMode with the current
 // sense on the record's ISEN pin, pins[] and the R_T oscillator curve (RFA 15k..195k -> 924.5..103.3 kHz) from LM3478's
-// TAS row (ca7dff9). LM3478's row states no behavioral.currentSense.internalGain, which the CTAS part form requires:
-// none is added. driveHigh / driveLow stay as the original fixture set them.
+// TAS row (ca7dff9). LM3478's row states no controlLaw.currentSense.internalGain, which the CTAS part form requires:
+// none is added. The slope ramp is LM3478's own (SNVS085Y: 92 mV per period p.5, K = 40 uA out of ISEN p.14 Eq 5). The drive
+// rails 10 / 0 V of the original fixture are the assembly's controller settings (lm3478_rails).
 json lm3478_test() {
     json d = ctas_fixture("lm3478.json");
     d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"}, {"frequencyCurve", {{"xLabel", "RFA [ohm]"}, {"xData", {15000.0, 30000.0, 35000.0, 40000.0, 45000.0, 60000.0, 70000.0, 80000.0, 90000.0, 110000.0, 140000.0, 160000.0, 190000.0, 195000.0}}, {"yLabel", "fSW [Hz]"}, {"yData", {924500.0, 519100.0, 449900.0, 402800.0, 363100.0, 281400.0, 247800.0, 222000.0, 201100.0, 171200.0, 140500.0, 124300.0, 105900.0, 103300.0}}, {"conditions", {{"supplyVoltage", 12}, {"temperature", 25}}}}}};
     d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"] = json::array({{{"pin", "1"}, {"name", "ISEN"}, {"function", "currentSense"}}, {{"pin", "2"}, {"name", "COMP"}, {"function", "compensation"}}, {{"pin", "3"}, {"name", "FB"}, {"function", "feedback"}}, {{"pin", "4"}, {"name", "AGND"}, {"function", "agnd"}}, {{"pin", "5"}, {"name", "PGND"}, {"function", "pgnd"}}, {{"pin", "6"}, {"name", "DR"}, {"function", "gate"}}, {{"pin", "7"}, {"name", "FA/SD"}, {"function", "frequencySet"}}, {{"pin", "8"}, {"name", "VIN"}, {"function", "vin"}}});
-    d["controller"]["behavioral"] = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}}},
-                                     {"driveHigh", 10.0}, {"driveLow", 0.0}};
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["controlLaw"] = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}}}};
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["slopeCompensation"] = {{"source", "internal"},
+        {"ramp", {{"kind", "perCycle"}, {"amplitude", 0.092}, {"pinCurrentAmplitude", 40e-6}}}};
     return d;
+}
+Kirchhoff::AssemblyOptions lm3478_rails() {
+    Kirchhoff::AssemblyOptions o;
+    o.controllers["ctl.U1"] = {10.0, 0.0, {}};
+    return o;
 }
 // ctl: U1 errP on a 1/24 divider of VSUP (12 V -> 0.5 V), errM on GND, gate on GATE (Q1), FA/SD -> the given R_Ts -> GND.
 json lm3478_ctl(const std::vector<double>& rts) {
@@ -1001,7 +1008,7 @@ TEST_CASE("Assembler [int]: two resistors on the programming pin are AmbiguousTi
     for (const auto& rts : std::vector<std::vector<double>>{{20e3, 10e3}, {40e3, 40e3}}) {
         const json ctl = lm3478_ctl(rts);
         const auto e = expect_error<Kirchhoff::AssemblerError>(
-            [&] { Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl), kReq); });
+            [&] { Kirchhoff::tas_to_ngspice(dc_deck(switch_comps(), switch_conns(), &ctl), kReq, lm3478_rails()); });
         CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::AmbiguousTimingComponent);
         CHECK(e.fields() == std::vector<std::string>{"U1.FA/SD"});
     }

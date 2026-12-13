@@ -1,4 +1,4 @@
-// ABT #3543: the four-switch buck-boost controller (CTAS behavioral.controlScheme fourSwitchBuckBoost), lowered from
+// ABT #3543: the four-switch buck-boost controller (CTAS controlLaw.controlScheme fourSwitchBuckBoost), lowered from
 // the part's record and the circuit around it.
 //
 //   [osc]        the printed f_SW equations: reciprocalLinearR (LM5175 eq.5), inverseROffset, inverseAffineR, a
@@ -52,7 +52,7 @@ json lm5175() {
     return json::parse(f);
 }
 json& el(json& d) { return d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]; }
-json& beh(json& d) { return d["controller"]["behavioral"]; }
+json& beh(json& d) { return d["controller"]["manufacturerInfo"]["datasheetInfo"]["controlLaw"]; }
 
 // TEST INPUT: the circuit values a lowering reads from around the part. R_T 100 kohm, C_SLOPE 22 pF, MODE tied to
 // VCC (ccm / cycleByCycle), DITH tied to AGND, FB wired.
@@ -313,11 +313,11 @@ TEST_CASE("LM5175 MODE strap: the voltage selects the printed level; a threshold
     {
         const auto e = expect_error<CTAS::CtasConversionError>([&] { CTAS::mode_strap_selection(d, with_r(64e3)); });
         CHECK(e.reason() == Reason::InvalidCircuitValue);   // 1.28 V: between diodeEmulation and ccm
-        CHECK(names(e, kEl + "modeStrap.levels[2].fromVoltage"));
+        CHECK(names(e, kEl + "modePin.levels[2].fromVoltage"));
     }
     {
         json d2 = d;
-        el(d2)["modeStrap"]["levels"][0]["fromVoltage"] = {{"nominal", 0.2}};   // TEST INPUT: the first level from 0.2 V
+        el(d2)["modePin"]["levels"][0]["fromVoltage"] = {{"nominal", 0.2}};   // TEST INPUT: the first level from 0.2 V
         const auto e = expect_error<CTAS::CtasConversionError>(
             [&] { CTAS::mode_strap_selection(d2, with_tie(CTAS::CtasContext::StrapTie::AnalogGround)); });
         CHECK(e.reason() == Reason::InvalidCircuitValue);

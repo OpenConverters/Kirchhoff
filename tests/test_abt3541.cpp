@@ -45,6 +45,7 @@ json psma_file(const std::string& rel) {
 }
 
 json& electrical(json& d) { return d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]; }
+json& control_law(json& d) { return d["controller"]["manufacturerInfo"]["datasheetInfo"]["controlLaw"]; }
 json& switches(json& d) { return electrical(d)["integratedPowerStage"]["switches"]; }
 
 // The LM5017 record as the CTAS example states it; with TEST INPUT offStateLeakage 1 uA at 24 V on both switches.
@@ -214,17 +215,17 @@ TEST_CASE("Constant-on-time part form: refusals of the law, the reference and th
     }
     {
         json d = lm5017();
-        d["controller"]["behavioral"].erase("feedbackReference");
+        control_law(d).erase("feedbackReference");
         CHECK(ctas_error([&] { lower(d, lm5017_ctx()); }).reason() == R::MissingBehavioralField);
-        d["controller"]["behavioral"]["feedbackReference"] = "errorAmplifierOutput";
+        control_law(d)["feedbackReference"] = "errorAmplifierOutput";
         CHECK(ctas_error([&] { CTAS::feedback_input(d); }).reason() == R::Unsupported);
     }
     {
         json d = lm5017();
-        d["controller"]["behavioral"]["rippleSource"] = "internalEmulated";
+        control_law(d)["rippleSource"] = "internalEmulated";
         const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
         CHECK(e.reason() == R::VendorModelValueNotStored);
-        CHECK(e.missing() == std::vector<std::string>{"behavioral#internalRipple"});
+        CHECK(e.missing() == std::vector<std::string>{"controlLaw#internalRipple"});
     }
     // The same law without integrated switches drives no switch it knows of.
     {
@@ -237,10 +238,10 @@ TEST_CASE("Constant-on-time part form: refusals of the law, the reference and th
     // Drive rails on a part whose switches are its own.
     {
         json d = lm5017();
-        d["controller"]["behavioral"]["driveHigh"] = 5.0;
+        control_law(d)["driveHigh"] = 5.0;
         const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
         CHECK(e.reason() == R::Unsupported);
-        CHECK(e.missing() == std::vector<std::string>{"behavioral.driveHigh"});
+        CHECK(e.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.controlLaw.driveHigh"});
     }
 }
 
@@ -265,13 +266,13 @@ TEST_CASE("Converter ICs: wired bootstrap / VCC pins and the unprinted error-to-
     // TEST INPUTS: the LM5017 record's switches under the Part 5 boost schemes.
     {
         json d = lm5017();
-        d["controller"]["behavioral"] = {{"controlScheme", "hystereticCurrentMode"}, {"currentRipple", {{"nominal", 0.3}}}};
+        control_law(d) = {{"controlScheme", "hystereticCurrentMode"}, {"currentRipple", {{"nominal", 0.3}}}};
         const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
         CHECK(e.reason() == R::VendorModelValueNotStored);
-        CHECK(e.missing() == std::vector<std::string>{"behavioral#errorToCurrentLaw"});
-        d["controller"]["behavioral"] = {{"controlScheme", "valleyCurrentConstantOnTime"}};
+        CHECK(e.missing() == std::vector<std::string>{"controlLaw#errorToCurrentLaw"});
+        control_law(d) = {{"controlScheme", "valleyCurrentConstantOnTime"}};
         CHECK(ctas_error([&] { lower(d, lm5017_ctx()); }).reason() == R::MissingBehavioralField);
-        d["controller"]["behavioral"]["onTimeLaw"] = {{"form", "outputOverInput"}, {"k", 1e-6}, {"inputPin", "VIN"}, {"outputPin", "SW"}};
+        control_law(d)["onTimeLaw"] = {{"form", "outputOverInput"}, {"k", 1e-6}, {"inputPin", "VIN"}, {"outputPin", "SW"}};
         CHECK(ctas_error([&] { lower(d, lm5017_ctx()); }).reason() == R::VendorModelValueNotStored);
     }
 }
@@ -291,7 +292,7 @@ json cofft_part() {
                               {{"pin", "3"}, {"name", "VOUT"}, {"function", "vout"}}, {{"pin", "4"}, {"name", "FSW"}, {"function", "frequencySet"}},
                               {{"pin", "5"}, {"name", "COMP"}, {"function", "compensation"}}, {{"pin", "6"}, {"name", "FB"}, {"function", "feedback"}},
                               {{"pin", "7"}, {"name", "GND"}, {"function", "ground"}}});
-    d["controller"]["behavioral"] = {{"controlScheme", "constantOffTime"},
+    control_law(d) = {{"controlScheme", "constantOffTime"},
                                      {"currentSense", {{"switch", "main"}, {"transresistance", 0.1}}},
                                      {"offTimeLaw", {{"form", "boostFrequencyResistor"}, {"k", 4.0}, {"capacitance", 24e-12},
                                                      {"delay", 86e-9}, {"programmingPin", "FSW"}, {"inputPin", "VIN"},
@@ -317,15 +318,15 @@ TEST_CASE("constantOffTime and internal-sense peakCurrentMode leaves (TEST INPUT
     // peakCurrentMode, internal sense, perCycle ramp 0.45 V at a fixed 500 kHz oscillator (TEST INPUT).
     json p = cofft_part();
     electrical(p)["oscillator"] = {{"programming", "fixed"}, {"fixedFrequency", {{"nominal", 500e3}}}};
-    p["controller"]["behavioral"] = {{"controlScheme", "peakCurrentMode"},
-                                     {"currentSense", {{"switch", "main"}, {"transresistance", 0.1}}},
-                                     {"slopeRamp", {{"kind", "perCycle"}, {"amplitude", 0.45}}}};
+    control_law(p) = {{"controlScheme", "peakCurrentMode"},
+                                     {"currentSense", {{"switch", "main"}, {"transresistance", 0.1}}}};
+    electrical(p)["slopeCompensation"]["ramp"] = {{"kind", "perCycle"}, {"amplitude", 0.45}};
     const json pl = lower(p, c);
     CHECK(port_names(pl) == std::vector<std::string>{"errP", "errM", "sw0D", "sw0S", "sw1D", "sw1S"});
     CHECK(component(pl, "Slope").at("timeBase").at("oscillator").at("behavioral").at("amplitude") == Approx(0.45));
     CHECK(component(pl, "Sense").at("behavioral").at("output").at("expression") == "(0.125)*v(d,s)*v(g,gr)+v(rampP,rampM)");
     CHECK(component(pl, "OrR").at("behavioral").at("output").at("expression") == "max(v(a,ref),v(p,ref))");
-    p["controller"]["behavioral"]["slopeRamp"] = {{"kind", "notPrinted"}};
+    electrical(p)["slopeCompensation"]["ramp"] = {{"kind", "notPrinted"}};
     CHECK(ctas_error([&] { lower(p, c); }).reason() == R::MissingDatasheetField);
     // The amplifier is compensated inside when the record lists no compensation pin.
     for (auto& pin : p["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"])
@@ -335,10 +336,10 @@ TEST_CASE("constantOffTime and internal-sense peakCurrentMode leaves (TEST INPUT
     CHECK(e.missing() == std::vector<std::string>{"electrical.errorAmplifier#internalCompensation"});
 }
 
-TEST_CASE("Light-load mode: modeSelect needs the circuit's level; auto light load needs the zero-cross limit",
+TEST_CASE("Light-load mode: modePin needs the circuit's level; auto light load needs the zero-cross limit",
           "[abt3541][ctas][refusal]") {
     json d = lm5017();
-    electrical(d)["modeSelect"] = {{"pin", "UVLO"}, {"low", "forcedPwm"}, {"high", "autoLightLoad"}};   // TEST INPUT
+    electrical(d)["modePin"] = {{"pin", "UVLO"}, {"levels", {{{"logicLevel", "low"}, {"lightLoad", "forcedPwm"}}, {{"logicLevel", "high"}, {"lightLoad", "autoLightLoad"}}}}};   // TEST INPUT
     CHECK(ctas_error([&] { lower(d, lm5017_ctx()); }).reason() == R::MissingCircuitValue);
     CTAS::CtasContext c = lm5017_ctx();
     c.lightLoadMode = CTAS::CtasContext::LightLoadMode::AutoLightLoad;
@@ -516,10 +517,10 @@ TEST_CASE("LM5017 constant-on-time buck: the assembler's refusals", "[abt3541][c
         CHECK(e.reason() == A::MissingField);
         CHECK(e.fields() == std::vector<std::string>{"U1.FB"});
     }
-    // modeSelect (TEST INPUT on UVLO) tied to the feedback divider: neither ground nor supply.
+    // modePin (TEST INPUT on UVLO) tied to the feedback divider: neither ground nor supply.
     {
         json u1 = lm5017();
-        electrical(u1)["modeSelect"] = {{"pin", "UVLO"}, {"low", "forcedPwm"}, {"high", "autoLightLoad"}};
+        electrical(u1)["modePin"] = {{"pin", "UVLO"}, {"levels", {{{"logicLevel", "low"}, {"lightLoad", "forcedPwm"}}, {{"logicLevel", "high"}, {"lightLoad", "autoLightLoad"}}}}};
         json t = cot_deck(u1);
         for (auto& c : cot_conns(t))
             if (c["name"] == "fb") c["endpoints"].push_back({{"component", "U1"}, {"pin", "UVLO"}});
@@ -871,7 +872,9 @@ TEST_CASE("A variable-frequency controller's sync output clocks no other control
     json u2 = psma_file("CTAS/tests/fixtures/lm3478.json");
     electrical(u2)["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"},
                                     {"frequencyCurve", {{"xData", {10e3, 100e3}}, {"yData", {1e6, 120e3}}}}};
-    u2["controller"]["behavioral"] = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}, {"internalGain", 1.0}}}};
+    control_law(u2) = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}, {"internalGain", 1.0}}}};
+    electrical(u2)["slopeCompensation"] = {{"source", "internal"},
+        {"ramp", {{"kind", "perCycle"}, {"amplitude", 0.092}, {"pinCurrentAmplitude", 40e-6}}}};   // LM3478's own (SNVS085Y p.5, p.14 Eq 5)
     json t = cot_deck(u1);
     cot_comps(t).push_back(jcomp("U2", u2));
     cot_conns(t).push_back(jnet("sync", {{"U1", "SYNCOUT"}, {"U2", "FA/SD"}}));

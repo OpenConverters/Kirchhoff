@@ -1,6 +1,6 @@
 // ABT #2730: a catalogue controller's design values come from the circuit around it (CTAS part form).
 //
-//   [lowside] / [highside] / [parallel]  the current-sense shunt found from behavioral.currentSense.pin
+//   [lowside] / [highside] / [parallel]  the current-sense shunt found from controlLaw.currentSense.pin
 //   [refusal]   typed AssemblerError / CtasConversionError reasons, and the api's coded envelope
 //   [erroramp]  the internal error amplifier modelled from the record (Alf 2026-12-02): FB -> fb, COMP -> comp;
 //               TPS40200's voltage amplifier and LM3478's transconductance amplifier (gm, source / sink clamps)
@@ -9,7 +9,7 @@
 //   [shortduty] one gate rise per period with the on-time shorter than the clock pulse, at a 20 ns step
 //   [abt3539]   R_T on the programming pin found across an interStageConnections wire; every family refusal raised
 //               while lowering a TAS component names it (Located<E>: component / stage, and the api's data fields);
-//               the clock of a controller without a behavioral law is derived before a part needing f_SW is lowered
+//               the clock of a controller without a control law is derived before a part needing f_SW is lowered
 //   [sync]      a controller with no R_T takes its clock from another controller's sync output, delayed by the driving
 //               record's phaseShift (Alf 2026-12-12, rulings 35 and 40 of ABT #3049)
 //   [slaveamp]  a slave whose FB is tied above the printed errorAmplifier.disable threshold has its amplifier left out and
@@ -133,13 +133,15 @@ json deck(double vin, const json& pwrComps, const json& pwrConns, const std::vec
 }
 
 json& electrical(json& d) { return d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]; }
+json& control_law(json& d) { return d["controller"]["manufacturerInfo"]["datasheetInfo"]["controlLaw"]; }
 
 // ── LM3478, part-form peakCurrentMode ───────────────────────────────────────────────────────────────
 // TEST INPUTS: R_T curve 10k/40k/100k -> 1 MHz/300 kHz/120 kHz on FA/SD; currentSense {ISEN, internalGain};
 // pins[] = the TAS row's table (AGND agnd, PGND pgnd, DR gate); errorAmplifier gm 0.8 mS, 110 uA source, 140 uA sink,
 // outputLevels 2.2 / 0.56 V from AGND and referenceVoltage 1.26 V (the TAS row 1afa4ea); gateDrive.outputLevels
 // = LM3478's TAS row (ca7dff9): regulatedCappedBySupply VIN / PGND, level 7.2 V, onLevel high, single output DR with
-// pull-up 16 ohm / pull-down 4.5 ohm (SNVS085Y: DR high = min(VIN, 7.2 V)).
+// pull-up 16 ohm / pull-down 4.5 ohm (SNVS085Y: DR high = min(VIN, 7.2 V)). slopeCompensation = LM3478's printed ramp
+// (SNVS085Y: 92 mV per period p.5, K = 40 uA out of ISEN p.14 Eq 5).
 json lm3478_part(double internalGain = 1.0, bool withPins = true) {
     json d = ctas_fixture("lm3478.json");
     electrical(d)["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"},
@@ -153,8 +155,9 @@ json lm3478_part(double internalGain = 1.0, bool withPins = true) {
         {"referencePin", "PGND"}, {"level", {{"nominal", 7.2}}}, {"onLevel", "high"},
         {"output", {{"kind", "single"}, {"pin", "DR"}, {"pullUpResistance", {{"nominal", 16.0}}},
                     {"pullDownResistance", {{"nominal", 4.5}}}}}}});
-    d["controller"]["behavioral"] = {{"controlScheme", "peakCurrentMode"},
-                                     {"currentSense", {{"pin", "ISEN"}, {"internalGain", internalGain}}}};
+    control_law(d) = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}, {"internalGain", internalGain}}}};
+    electrical(d)["slopeCompensation"] = {{"source", "internal"},
+        {"ramp", {{"kind", "perCycle"}, {"amplitude", 0.092}, {"pinCurrentAmplitude", 40e-6}}}};
     if (withPins)
         d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"] = json::array({
             {{"pin", "1"}, {"name", "ISEN"}, {"function", "currentSense"}}, {{"pin", "2"}, {"name", "COMP"}, {"function", "compensation"}},
@@ -563,7 +566,7 @@ TEST_CASE("The api reports a refusal as a coded envelope with the family's reaso
 
 namespace {
 // TPS40200 record + the TAS rows' pins[] table (475838b) and gateDrive.outputLevels belowSupply on VDD, swing 6 / 8 /
-// 10 V, onLevel low, single output GDRV (TAS ca7dff9, SLUS659G VGDRV; the fixture copy predates both). No drive rails in the behavioral block.
+// 10 V, onLevel low, single output GDRV (TAS ca7dff9, SLUS659G VGDRV; the fixture copy predates both). No drive rails.
 json tps40200_part() {
     json d = ctas_fixture("tps40200.json");
     electrical(d)["gateDrive"]["outputLevels"] = json::array({{{"kind", "belowSupply"}, {"supplyPin", "VDD"},
@@ -882,7 +885,7 @@ TEST_CASE("A clock outside the sheet's range by less than its printed tolerance 
     // Cout's ESR: its BOM-only entry carries the label.
     json t = at(part(true), 215e3);
     json u2 = part(true);
-    u2["controller"].erase("behavioral");
+    u2["controller"]["manufacturerInfo"]["datasheetInfo"].erase("controlLaw");
     json& stages = t["topology"]["stages"];
     json& pwr = stages[0]["circuit"];
     pwr["components"].push_back(comp("Cout", capacitor_seed(1e-9)));
@@ -928,18 +931,18 @@ TEST_CASE("R_T on the oscillator programming pin is found across an interStageCo
 }
 
 // Ruling 20 of ABT #3049 (ABT #3539): the controller clock is derived from the circuit's R_T BEFORE a part that needs
-// f_SW is lowered, also for a catalogue PWM controller without a behavioral law (BOM-only: its control stage is not
-// rendered). Deck: the LM3478 low-side deck with its behavioral block removed, a capacitor Cout in the power stage
+// f_SW is lowered, also for a catalogue PWM controller without a control law (BOM-only: its control stage is not
+// rendered). Deck: the LM3478 low-side deck with its control law removed, a capacitor Cout in the power stage
 // (stage order pwr, ctl: Cout is lowered before the control stage is reached), no stated switchingFrequency, no pwm
 // stimulus. The capacitor lowers at the 300 kHz of the R_T curve at 40 kohm; the deck then has no drive, the next
 // refusal is NoReferencePeriod naming the BOM-only controller. Without an oscillator: MissingField naming the design
 // field and the controller's oscillator. Two controllers at different clocks: AmbiguousSwitchingFrequency.
-TEST_CASE("The clock of a controller without a behavioral law is derived before a power-stage capacitor is lowered",
+TEST_CASE("The clock of a controller without a control law is derived before a power-stage capacitor is lowered",
           "[abt3539][lowering][clock]") {
     using R = Kirchhoff::AssemblerErrorReason;
     auto bom_only_lm3478 = [] {
         json u = lm3478_part();
-        u["controller"].erase("behavioral");
+        u["controller"]["manufacturerInfo"]["datasheetInfo"].erase("controlLaw");
         return u;
     };
     auto with_cout = [](json t) {
@@ -1356,7 +1359,7 @@ TEST_CASE("Sync input refusals are typed and name the pins", "[abt2730][abt3049]
     // The driving controller has no clock: a BOM-only part whose record states no oscillator.
     {
         json u1 = sync_part(180.0);
-        u1["controller"].erase("behavioral");
+        u1["controller"]["manufacturerInfo"]["datasheetInfo"].erase("controlLaw");
         electrical(u1).erase("oscillator");
         refuses(sync_deck({{u1, false, {}}, {sync_part(180.0), false, {{0, Coupling::Direct}}}}),
                 R::SynchronizationSourceClockless, {"ctl2.U2.FA/SD", "ctl.U1.SYNCOUT"});
@@ -1466,7 +1469,7 @@ namespace {
 // TEST INPUT: LM3478 has no slave mode; it is given LM25122-Q1's printed threshold.
 json slave_part(double internalGain = 2.0) {
     json d = sync_part(180.0);
-    d["controller"]["behavioral"]["currentSense"]["internalGain"] = internalGain;
+    control_law(d)["currentSense"]["internalGain"] = internalGain;
     electrical(d)["errorAmplifier"]["disable"] = {{"pin", "FB"}, {"aboveVoltage", {{"nominal", 2.7}, {"maximum", 3.4}}}};
     return d;
 }

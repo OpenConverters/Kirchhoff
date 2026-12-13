@@ -134,7 +134,11 @@ def lm3478_part():
         "kind": "regulatedCappedBySupply", "supplyPin": "VIN", "referencePin": "PGND", "level": {"nominal": 7.2},
         "onLevel": "high", "output": {"kind": "single", "pin": "DR", "pullUpResistance": {"nominal": 16.0},
                                       "pullDownResistance": {"nominal": 4.5}}}]
-    d["controller"]["behavioral"] = {"controlScheme": "peakCurrentMode", "currentSense": {"pin": "ISEN", "internalGain": 1.0}}
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["controlLaw"] = {
+        "controlScheme": "peakCurrentMode", "currentSense": {"pin": "ISEN", "internalGain": 1.0}}
+    # LM3478's printed ramp (SNVS085Y p.5, p.14 Eq 5)
+    electrical(d)["slopeCompensation"] = {
+        "source": "internal", "ramp": {"kind": "perCycle", "amplitude": 0.092, "pinCurrentAmplitude": 40e-6}}
     d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"] = [
         {"pin": "1", "name": "ISEN", "function": "currentSense"}, {"pin": "2", "name": "COMP", "function": "compensation"},
         {"pin": "3", "name": "FB", "function": "feedback"}, {"pin": "4", "name": "AGND", "function": "agnd"},
