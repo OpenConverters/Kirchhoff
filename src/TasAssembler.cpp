@@ -700,19 +700,45 @@ std::optional<std::string> controller_category(const json& data) {
     return di.at("function").at("category").get<std::string>();
 }
 
-// A bound controller with no behavioral law that CTAS lowers from its record (ABT #2705: the shunt regulator and
+// The control law a controller states (CTAS docs/schema.md): manufacturerInfo.datasheetInfo.controlLaw of a catalogue part,
+// the ideal controller.behavioral block of a controller without manufacturerInfo. nullptr: none. An ideal block on a part
+// is not its law: CTAS refuses the part (DesignValueOnPart).
+const json* controller_law(const json& data) {
+    if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()) return nullptr;
+    const json& c = data.at("controller");
+    if (!c.contains("manufacturerInfo")) return c.contains("behavioral") ? &c.at("behavioral") : nullptr;
+    const json& m = c.at("manufacturerInfo");
+    if (!m.is_object() || !m.contains("datasheetInfo") || !m.at("datasheetInfo").contains("controlLaw")) return nullptr;
+    return &m.at("datasheetInfo").at("controlLaw");
+}
+
+// Where a controller without a law would state it.
+std::string controller_law_path(const json& data) {
+    return data.at("controller").contains("manufacturerInfo") ? "controller.manufacturerInfo.datasheetInfo.controlLaw"
+                                                              : "controller.behavioral";
+}
+
+// The deck renders a controller that states a law. An ideal block on a part counts as one, so that the part reaches CTAS
+// and is refused there instead of being left out as BOM-only.
+bool states_control_law(const json& data) {
+    return controller_law(data)
+           || (data.is_object() && data.contains("controller") && data.at("controller").is_object()
+               && data.at("controller").contains("behavioral"));
+}
+
+// A bound controller with no control law that CTAS lowers from its record (ABT #2705: the shunt regulator and
 // the gate driver; every other category throws MissingBehavioralModel in CTAS).
 bool controller_lowered_from_record(const json& data) {
-    if (!data.is_object() || !data.contains("controller") || data.at("controller").contains("behavioral")) return false;
+    if (!data.is_object() || !data.contains("controller") || states_control_law(data)) return false;
     const auto cat = controller_category(data);
     return cat && (*cat == "shuntRegulator" || *cat == "gateDriver");
 }
 
-// A controller that is sourced for the BOM only while a pwm stimulus drives the gate: no behavioral law and no
+// A controller that is sourced for the BOM only while a pwm stimulus drives the gate: no control law and no
 // record lowering (a PWM controller IC, or a controller seed).
 bool controller_is_bom_only(const json& data) {
     return data.is_object() && data.contains("controller") && data.at("controller").is_object()
-           && !data.at("controller").contains("behavioral") && !controller_lowered_from_record(data);
+           && !states_control_law(data) && !controller_lowered_from_record(data);
 }
 
 bool stage_has_record_lowered_controller(const json& stage) {
@@ -750,13 +776,11 @@ bool stage_has_analog_control_law(const json& stage) {
         const json& data = c.at("data");
         if (data.contains("analog"))
             return true;   // a raw AAS analog block (comparator/integrator/multiplier/summer) -> render
-        // A CTAS controller carrying its BEHAVIOURAL law (controller.behavioral, lowered by ctas_to_cias into AAS
+        // A CTAS controller carrying its control law (controller_law, lowered by ctas_to_cias into AAS
         // blocks) is a gate driver too: the CLLC/CLLLC current-sensed synchronous rectifier, whose comparators
         // commutate the receiving bridge on the sign of its tank current (ABT #1525). A controller-IC seed
-        // (controller + designRequirements, no behavioral) stays BOM-only.
-        if (data.contains("controller") && data.at("controller").is_object() &&
-            data.at("controller").contains("behavioral"))
-            return true;
+        // (controller + designRequirements, no law) stays BOM-only.
+        if (states_control_law(data)) return true;
     }
     return false;
 }
@@ -988,7 +1012,9 @@ std::vector<std::string> controller_pins_of(const json& data, const std::string&
 // or constantOffTime's offTimeLaw. Its steady-state frequency (CTAS steady_state_switching_frequency) is the clock the
 // deck is sized at (Alf 2026-12-10 ruling 20).
 bool has_part_law(const json& data) {
-    const json& b = data.at("controller").at("behavioral");
+    const json* law = controller_law(data);
+    if (!law) return false;
+    const json& b = *law;
     const std::string scheme = b.value("controlScheme", "");
     return (scheme == "constantOnTime" && b.contains("onTimeLaw")) || (scheme == "constantOffTime" && b.contains("offTimeLaw"));
 }
@@ -1005,6 +1031,52 @@ static json range_status_json(const std::optional<CTAS::FrequencyRangeStatus>& s
     const char* name = api::reason_name(*s);
     if (!name) throw std::logic_error("range_status_json: unknown CTAS::FrequencyRangeStatus enumerator");
     return json(name);
+}
+
+// The printed slope ramp, with the fields its kind has (SI: V, A, V/V, V/s, V ohm / s).
+static json slope_ramp_json(const CTAS::SlopeRamp& r) {
+    const char* name = api::reason_name(r.kind);
+    if (!name) throw std::logic_error("slope_ramp_json: unknown CTAS::SlopeRamp::Kind enumerator");
+    json j{{"kind", name}};
+    switch (r.kind) {
+    case CTAS::SlopeRamp::Kind::None: break;
+    case CTAS::SlopeRamp::Kind::PerCycle:
+        j["amplitude"] = r.amplitude;
+        if (r.pinCurrentAmplitude) j["pinCurrentAmplitude"] = *r.pinCurrentAmplitude;
+        break;
+    case CTAS::SlopeRamp::Kind::PerCycleFromPin: j["pin"] = r.pin; j["gain"] = r.gain; break;
+    case CTAS::SlopeRamp::Kind::Slope: j["rate"] = r.rate; break;
+    case CTAS::SlopeRamp::Kind::ProgrammedByResistor: j["pin"] = r.pin; j["k"] = r.k; break;
+    }
+    return j;
+}
+
+std::map<std::string, ControllerSettings> controller_settings_from_json(const json& j) {
+    auto bad = [](const std::string& field) {
+        return AssemblerError(AssemblerErrorReason::InvalidAssemblyOption, {field},
+                              "TasAssembler: the controller setting '" + field + "' is not one of driveHigh, driveLow, "
+                              "vendorModelValues, or has a value of another type");
+    };
+    if (!j.is_object()) throw bad("controllers");
+    std::map<std::string, ControllerSettings> out;
+    for (const auto& [ref, settings] : j.items()) {
+        const std::string at = "controllers." + ref;
+        if (!settings.is_object()) throw bad(at);
+        ControllerSettings& c = out[ref];
+        for (const auto& [k, v] : settings.items()) {
+            if (k == "vendorModelValues" && v.is_object()) {
+                for (const auto& [key, value] : v.items()) {
+                    if (!value.is_number()) throw bad(at + ".vendorModelValues." + key);
+                    c.vendorModelValues[key] = value.get<double>();
+                }
+            } else if ((k == "driveHigh" || k == "driveLow") && v.is_number()) {
+                (k == "driveHigh" ? c.driveHigh : c.driveLow) = v.get<double>();
+            } else {
+                throw bad(at + "." + k);
+            }
+        }
+    }
+    return out;
 }
 
 static std::string to_lower(std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
@@ -1032,6 +1104,8 @@ json to_json(const DerivedControllerValues& d) {
                 {"currentSenseGain", opt(d.currentSenseGain)},
                 {"rampKind", str(d.rampKind)}, {"rampAmplitude", opt(d.rampAmplitude)},
                 {"rampFractionOfInput", opt(d.rampFractionOfInput)}, {"rampInputPin", str(d.rampInputPin)},
+                {"slopeRamp", d.slopeRamp ? slope_ramp_json(*d.slopeRamp) : json(nullptr)},
+                {"slopeResistor", comp(d.slopeResistor)}, {"emulatedRampPin", str(d.emulatedRampPin)},
                 {"feedbackPin", str(d.feedbackPin)}, {"compensationPin", str(d.compensationPin)},
                 {"errorAmplifierType", str(d.errorAmplifierType)},
                 {"errorAmplifierGain", opt(d.errorAmplifierGain)}, {"errorAmplifierPole", opt(d.errorAmplifierPole)},
@@ -1102,9 +1176,13 @@ const char* to_string(BomOnlyReason reason) {
 // junctionTemperature: the caller's analysis junction temperature (AssemblyOptions); unset = not stated, and SAS
 // refuses every DATASHEET semiconductor then (no default).
 static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fidelity,
-                                CIAS::SpiceDialect dialect, std::optional<double> junctionTemperature,
-                                DeviceCurrents deviceCurrents,
-                                const LeakageProvider& leakageProvider = {}, AssemblyReport* report = nullptr) {
+                                CIAS::SpiceDialect dialect, const AssemblyOptions& options,
+                                AssemblyReport* report = nullptr) {
+    const std::optional<double> junctionTemperature = options.junctionTemperature;
+    const DeviceCurrents deviceCurrents = options.deviceCurrents;
+    const LeakageProvider& leakageProvider = options.leakageProvider;
+    std::set<std::string> unusedControllerSettings;   // keys of options.controllers no rendered part has read
+    for (const auto& [ref, settings] : options.controllers) unusedControllerSettings.insert(ref);
     // Every controller left out of the deck is recorded (ABT #2705 round 4: skip, but report it).
     // "stage.ref" of every controller left out of the deck (named by NoReferencePeriod when nothing else clocks it).
     std::vector<std::string> leftOutControllers;
@@ -1116,7 +1194,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (!report) continue;
             report->bomOnlyControllers.push_back(BomOnlyController{
                 stageName, c.at("name").get<std::string>(), BomOnlyReason::MissingBehavioralModel,
-                {"controller.behavioral"}});
+                {controller_law_path(c.at("data"))}});
         }
     };
     const bool lt = (dialect == CIAS::SpiceDialect::Ltspice);
@@ -1170,7 +1248,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     std::set<std::string> seenMagRefs;
     // (stage,component,pin) -> the stage port it is exposed on (for the stimulus to reach it).
     std::map<std::tuple<std::string, std::string, std::string>, std::string> pinPort;
-    // Switching frequencies of the controllers rendered into the deck (controller.behavioral.switchingFrequency, which
+    // Switching frequencies of the controllers rendered into the deck (an ideal block's switchingFrequency, which
     // CTAS has checked against the part's oscillator): the deck's timescale when no pwm stimulus sets one.
     std::set<double> controllerFrequencies;
     bool deckHasRealComponent = false;   // any real part (DATASHEET semi OR MKF_MODEL magnetic) -> gets rshunt
@@ -1245,13 +1323,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 for (const auto& o : sync_outputs_on(sname, cname, n)) out.push_back(o);
         return out;
     };
-    // requireBehavioral: only a controller with a behavioral law (the one the deck renders); false also reads the
+    // requireLaw: only a controller with a control law (the one the deck renders); false also reads the
     // oscillator of a catalogue controller without one, whose clock is still the design's switching frequency (ABT
     // #3539, ruling 20 of ABT #3049).
     auto oscillator_timing = [&](const std::string& sname, const std::string& cname, const json& data,
-                                 bool requireBehavioral = true) -> std::optional<OscillatorTiming> {
+                                 bool requireLaw = true) -> std::optional<OscillatorTiming> {
         if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
-            || (requireBehavioral && !data.at("controller").contains("behavioral"))
+            || (requireLaw && !controller_law(data))
             || !data.at("controller").contains("manufacturerInfo")
             || !data.at("controller").at("manufacturerInfo").contains("datasheetInfo"))
             return std::nullopt;
@@ -1344,9 +1422,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // t_ON = k R / V_IN assumes R is fed from V_IN). nullopt when the law reads no resistor. Never a default value.
     struct LawTiming { std::string pin, resistor; double resistance = 0.0; };
     auto law_timing = [&](const json& brick, const std::string& cname, const json& data) -> std::optional<LawTiming> {
-        if (!data.is_object() || !data.contains("controller") || !data.at("controller").is_object()
-            || !data.at("controller").contains("behavioral"))
-            return std::nullopt;
+        if (!controller_law(data)) return std::nullopt;
         const std::optional<CTAS::LawProgramming> lp = CTAS::law_programming(data);
         if (!lp) return std::nullopt;
         std::map<std::pair<std::string, std::string>, std::string> pinNet;   // (component, pin) -> net
@@ -1597,9 +1673,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // circuit's R_T / C_T before any part that needs f_SW is lowered, whatever the order of the stages). Every
     // controller of every stage counts, rendered or BOM-only: a capacitor's ESR is read at the frequency the real
     // converter switches at, which is its controller's clock whether or not the deck models the controller.
-    //   * behavioral part form: CTAS lowered_switching_frequency at its R_T / C_T; behavioural form: its
-    //     behavioral.switchingFrequency;
-    //   * a catalogue controller without a behavioral law: its datasheet oscillator (CTAS oscillator_frequency) at the
+    //   * a part's control law: CTAS lowered_switching_frequency at its R_T / C_T; an ideal block: its
+    //     switchingFrequency;
+    //   * a catalogue controller without a control law: its datasheet oscillator (CTAS oscillator_frequency) at the
     //     R_T / C_T on its programming pin;
     //   * a controller CTAS lowers from its record (shunt regulator, gate driver) and a seed have no clock.
     // A controller whose clock cannot be read (programming component missing, out of curve, ...) refuses with its
@@ -1688,8 +1764,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // A synchronised part runs at the sync frequency only in the configuration its record describes. Refused
     // (SynchronizationFrequencyUnknown) when the circuit selects one whose sync-to-switching ratio the record does not
     // state: LM25122 Table 1 runs at f_SYNC in Slave1 (FB = VCC, OPT = GND) and at f_SYNC / 2 in Slave2 (OPT = VCC) and in
-    // Master1 (FB regulating). The unstated straps are a pins[] modeSelect pin off ground that no electrical.modeSelect /
-    // modeStrap block describes, and a masterSlave part that regulates its own feedback. The driving part's straps are
+    // Master1 (FB regulating). The unstated straps are a pins[] modeSelect pin off ground that electrical.modePin does not
+    // describe, and a masterSlave part that regulates its own feedback. The driving part's straps are
     // read the same way: in Master2 (OPT = VCC) its SYNCOUT is disabled; and so is the SYNCOUT of Slave1, so a masterSlave
     // part that is itself synchronised is not known to clock another. A stated frequencyMultiplier other than 1, on
     // either part, is not modelled and refuses too.
@@ -1708,13 +1784,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         auto unstated_straps = [&](const std::string& st, const std::string& co) {
             const json& part = *deckData.at({st, co});
             const json& c = part.at("controller");
-            std::set<std::string> described;
-            for (const char* k : {"modeSelect", "modeStrap"}) {
-                const json::json_pointer p(std::string("/manufacturerInfo/datasheetInfo/electrical/") + k + "/pin");
-                if (c.contains(p)) described.insert(c.at(p).get<std::string>());
-            }
+            const json::json_pointer mp("/manufacturerInfo/datasheetInfo/electrical/modePin/pin");
+            const std::string described = c.contains(mp) ? c.at(mp).get<std::string>() : std::string();
             for (const auto& p : controller_pins_of(part, "modeSelect"))
-                if (!described.count(p) && !pin_at_ground(st, co, part, p)) why.push_back(st + "." + co + "." + p);
+                if (p != described && !pin_at_ground(st, co, part, p)) why.push_back(st + "." + co + "." + p);
         };
         auto master_slave = [&](const json& part) {
             const json::json_pointer p("/controller/manufacturerInfo/datasheetInfo/electrical/synchronization/role");
@@ -1795,12 +1868,12 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (c->rangeStatus) clockRangeStatus[{sname, cname}] = *c->rangeStatus;
         };
         CTAS::CtasContext timing;
-        if (ctl.contains("behavioral")) {
-            if (CTAS::uses_part_form(data)) {
+        if (states_control_law(data)) {
+            if (lowering_of(sname, cname, [&] { return CTAS::uses_part_form(data); })) {
                 if (const auto t = oscillator_timing(sname, cname, data)) oscillator_context(sname, cname, *t, timing, chain);
                 take(lowering_of(sname, cname, [&] { return CTAS::lowered_clock(data, timing); }));
-            } else if (ctl.at("behavioral").contains("switchingFrequency")) {
-                f = PEAS::resolve_dimensional_values(ctl.at("behavioral").at("switchingFrequency"));
+            } else if (controller_law(data)->contains("switchingFrequency")) {
+                f = PEAS::resolve_dimensional_values(controller_law(data)->at("switchingFrequency"));
             }
         } else if (ctl.contains("manufacturerInfo")) {
             if (const auto t = oscillator_timing(sname, cname, data, false)) oscillator_context(sname, cname, *t, timing, chain);
@@ -1808,7 +1881,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         // A converter IC's variable-frequency timing law (ABT #3541): its steady-state frequency at the deck's voltages
         // is its clock (ruling 20). A behavioural block with no clock has none.
-        const bool variable = !f && ctl.contains("behavioral") && ctl.contains("manufacturerInfo") && has_part_law(data);
+        const bool variable = !f && ctl.contains("manufacturerInfo") && has_part_law(data);
         if (variable) f = part_law_frequency(stageByName.at(sname)->at("circuit"), sname, cname, data, CTAS::CtasContext{});
         chain.pop_back();
         if (!f) return std::nullopt;
@@ -1827,7 +1900,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     || controller_lowered_from_record(data))
                     continue;
                 const json& ctl = data.at("controller");
-                if (!ctl.contains("behavioral") && !ctl.contains("manufacturerInfo")) continue;   // a seed: no clock
+                if (!states_control_law(data) && !ctl.contains("manufacturerInfo")) continue;   // a seed: no clock
                 const std::string cname = comp.at("name").get<std::string>();
                 std::vector<std::string> chain;
                 const std::optional<ControllerClock> f = controller_clock(sname, cname, chain);
@@ -2202,7 +2275,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 leftOutControllers.push_back(sname + "." + cname);
                 if (report)
                     report->bomOnlyControllers.push_back(BomOnlyController{
-                        sname, cname, BomOnlyReason::MissingBehavioralModel, {"controller.behavioral"}});
+                        sname, cname, BomOnlyReason::MissingBehavioralModel, {controller_law_path(comp.at("data"))}});
                 continue;
             }
             if (stripSnubbers && is_numerical_snubber(comp.at("data"))) { strippedNumericalAids.insert(cname); continue; }
@@ -2238,11 +2311,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             ctx.lowering = lowering_conditions(cname);
             // Oscillator programming (CTAS electrical.oscillator): the resistor / capacitor on the part's
             // programmingPin are the circuit's R_T / C_T, each valued by its own family converter. Read only for a
-            // controller with a behavioral law: one without is BOM-only or refused by CTAS, and no clock is built.
+            // controller with a control law: one without is BOM-only or refused by CTAS, and no clock is built.
             std::optional<DerivedControllerValues> derived;
-            const bool behaviouralController = data.is_object() && data.contains("controller")
-                && data.at("controller").is_object() && data.at("controller").contains("behavioral");
+            const bool behaviouralController = states_control_law(data);
+            bool partForm = false;   // CTAS part form: f_SW / R_i / ramp from the circuit
             if (behaviouralController) {
+                // Also refuses an ideal block on a part (DesignValueOnPart), before anything below reads its law.
+                partForm = lowering_of(sname, cname, [&] { return CTAS::uses_part_form(data); });
                 derived = DerivedControllerValues{};
                 derived->stage = sname;
                 derived->component = cname;
@@ -2278,6 +2353,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             groundSet.insert(pinsAgnd.begin(), pinsAgnd.end());
             groundSet.insert(pinsPgnd.begin(), pinsPgnd.end());
             if (catalogueController) {
+                if (const auto set = options.controllers.find(sname + "." + cname); set != options.controllers.end()) {
+                    ctx.ctas.driveHigh = set->second.driveHigh;
+                    ctx.ctas.driveLow = set->second.driveLow;
+                    ctx.ctas.vendorModelValues = set->second.vendorModelValues;
+                    unusedControllerSettings.erase(set->first);
+                }
+                ctx.ctas.sampleTimeConstant = options.sampleTimeConstant;
                 // ABT #3541: integrated-switch R_DS(on) rows are read at the operating point's ambient (Alf 2026-12-10
                 // ruling 2, self-heating not modelled); the wired pins tell CTAS which bootstrap / VCC pins are used.
                 ctx.ctas.junctionTemperature = ambient;
@@ -2325,6 +2407,46 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                          "TasAssembler: controller '" + cname + "' is wired by its datasheet pins, and "
                                          "its brick also wires the leaf port '" + port + "'");
             };
+            // A voltage the leaf reads between one of the part's pins and its analog ground.
+            auto wire_to_analog_ground = [&](const std::string& pin, const char* plus, const char* minus) {
+                no_direct_port(plus);
+                no_direct_port(minus);
+                const auto gnd = ground(GroundRole::Analog);
+                pinAlias[{cname, pin}].push_back(plus);
+                for (const auto& gp : gnd.second) pinAlias[{cname, gp}].push_back(minus);
+            };
+            // The two-terminal passives of one family on a pin's net (the controller itself excluded).
+            auto passives_on = [&](const std::string& net, const char* family) {
+                std::vector<DeckNets::Terminal> out;
+                for (const auto& t : deckNets.terminals_on(net)) {
+                    if (t.stage == sname && t.component == cname) continue;
+                    const json& d = *deckData.at({t.stage, t.component});
+                    if (d.is_object() && d.contains(family)) out.push_back(t);
+                }
+                return out;
+            };
+            // The one resistor from a programming pin to the analog ground.
+            auto resistor_to_ground = [&](const std::string& pin, const std::string& agndNet) -> CircuitComponentValue {
+                std::vector<DeckNets::Terminal> straps;
+                for (const auto& t : passives_on(ctlPins.at(pin), "resistor"))
+                    for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component))
+                        if (rp != t.pin && (rn == agndNet || rn == "0")) straps.push_back(t);
+                if (straps.size() > 1)
+                    throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + pin},
+                                         "TasAssembler: several resistors strap the pin '" + pin + "' of controller '" + cname +
+                                         "' to its analog ground");
+                if (straps.empty())
+                    throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, {cname + "." + pin},
+                                         "TasAssembler: no resistor straps the pin '" + pin + "' of controller '" + cname +
+                                         "' to its analog ground");
+                const DeckNets::Terminal& t = straps.front();
+                const std::optional<double> v = lowering_of(t.stage, t.component, [&] {
+                    return passive_value(t.component, *deckData.at({t.stage, t.component}), "resistor"); });
+                if (!v)
+                    throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
+                                         "TasAssembler: resistor '" + t.component + "' has no single resistance");
+                return CircuitComponentValue{t.stage, t.component, *v};
+            };
             // Four-switch buck-boost (CTAS fourSwitchBuckBoost, ABT #3543): every pin the leaf reads is aliased onto its
             // port, and the design values CTAS needs are found on the strap / timing pins.
             const bool fourSwitch = catalogueController && CTAS::is_four_switch_buck_boost(data);
@@ -2354,16 +2476,6 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 const std::string agndNet = ground(GroundRole::Analog).first;
                 std::string vccNet;
                 for (const auto& [pin, port] : fp.pinPorts) if (port == "vcc") vccNet = ctlPins.at(pin);
-                // The two-terminal passives of one family on a pin's net (the controller itself excluded).
-                auto passives_on = [&](const std::string& net, const char* family) {
-                    std::vector<DeckNets::Terminal> out;
-                    for (const auto& t : deckNets.terminals_on(net)) {
-                        if (t.stage == sname && t.component == cname) continue;
-                        const json& d = *deckData.at({t.stage, t.component});
-                        if (d.is_object() && d.contains(family)) out.push_back(t);
-                    }
-                    return out;
-                };
                 auto single_capacitor = [&](const std::string& pin) -> std::optional<CircuitComponentValue> {
                     const std::vector<DeckNets::Terminal> caps = passives_on(ctlPins.at(pin), "capacitor");
                     if (caps.empty()) return std::nullopt;
@@ -2395,23 +2507,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         ctx.ctas.modeStrapTie = CTAS::CtasContext::StrapTie::BiasSupply;
                         derived->modeStrapTie = "biasSupply";
                     } else {
-                        std::vector<DeckNets::Terminal> straps;
-                        for (const auto& t : passives_on(mnet, "resistor"))
-                            for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component))
-                                if (rp != t.pin && (rn == agndNet || rn == "0")) straps.push_back(t);
-                        if (straps.size() > 1)
-                            throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + fp.modePin},
-                                                 "TasAssembler: several resistors strap the mode pin '" + fp.modePin +
-                                                 "' of controller '" + cname + "' to its analog ground");
-                        if (straps.empty())
-                            throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, {cname + "." + fp.modePin},
-                                                 "TasAssembler: the mode pin '" + fp.modePin + "' of controller '" + cname +
-                                                 "' is neither tied to a rail nor strapped by a resistor to its analog ground");
-                        const double r = *passive_value(straps.front().component,
-                                                        *deckData.at({straps.front().stage, straps.front().component}),
-                                                        "resistor");
-                        ctx.ctas.modeStrapResistance = r;
-                        derived->modeStrapResistor = CircuitComponentValue{straps.front().stage, straps.front().component, r};
+                        derived->modeStrapResistor = resistor_to_ground(fp.modePin, agndNet);
+                        ctx.ctas.modeStrapResistance = derived->modeStrapResistor->value;
                     }
                     consumedPins.insert({cname, fp.modePin});
                     const CTAS::ModeStrapSelection sel = CTAS::mode_strap_selection(data, ctx.ctas);
@@ -2464,8 +2561,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 CTAS::check_four_switch_operating_point(data, ctx.ctas, op_input_voltage(in), vout);
             }
             // Part form (CTAS c633e52 / c9bf2fb): the pins the leaf reads are found in the circuit (ABT #2730).
-            if (behaviouralController && CTAS::uses_part_form(data) && !fourSwitch) {
-                const json& beh = data.at("controller").at("behavioral");
+            if (partForm && !fourSwitch) {
+                const json& beh = *controller_law(data);
                 auto resistor_value = [&](const std::string& st, const std::string& ref) -> double {
                     const json& d = *deckData.at({st, ref});
                     const std::optional<double> v = lowering_of(st, ref, [&] { return passive_value(ref, d, "resistor"); });
@@ -2531,7 +2628,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 } else if (CTAS::uses_current_sense(data)) {   // the external shunt form (ABT #3541: not the internal sense)
                     const json& cs = beh.at("currentSense");
                     if (!cs.is_object() || !cs.contains("pin") || !cs.at("pin").is_string())
-                        throw AssemblerError(AssemblerErrorReason::MissingField, {"behavioral.currentSense.pin"},
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {"manufacturerInfo.datasheetInfo.controlLaw.currentSense.pin"},
                                              "TasAssembler: controller '" + cname + "' states no currentSense pin");
                     const std::string csPin = cs.at("pin").get<std::string>();
                     auto csIt = ctlPins.find(csPin);
@@ -2664,11 +2761,34 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                             throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + ramp->inputPin},
                                                  "TasAssembler: the ramp input pin '" + ramp->inputPin + "' of controller '" +
                                                  cname + "' is not wired");
-                        no_direct_port("rampInP");
-                        no_direct_port("rampInM");
-                        const auto gnd = ground(GroundRole::Analog);   // the ramp is formed against the analog ground
-                        pinAlias[{cname, ramp->inputPin}].push_back("rampInP");
-                        for (const auto& gp : gnd.second) pinAlias[{cname, gp}].push_back("rampInM");
+                        wire_to_analog_ground(ramp->inputPin, "rampInP", "rampInM");
+                    }
+                }
+                // Emulated current (LM5117): the design's ramp capacitor sits on this pin, against the analog ground.
+                if (const std::optional<std::string> rp =
+                        lowering_of(sname, cname, [&] { return CTAS::emulated_current_ramp_pin(data); })) {
+                    if (!ctlPins.count(*rp))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + *rp},
+                                             "TasAssembler: the current-ramp pin '" + *rp + "' of controller '" + cname +
+                                             "' is not wired");
+                    wire_to_analog_ground(*rp, "rampP", "rampM");
+                    derived->emulatedRampPin = *rp;
+                }
+                // The slope ramp of a peak-current part (electrical.slopeCompensation.ramp).
+                if ((derived->slopeRamp = lowering_of(sname, cname, [&] { return CTAS::slope_ramp(data); }))) {
+                    const CTAS::SlopeRamp& sr = *derived->slopeRamp;
+                    if (sr.kind == CTAS::SlopeRamp::Kind::PerCycleFromPin
+                        || sr.kind == CTAS::SlopeRamp::Kind::ProgrammedByResistor) {
+                        if (!ctlPins.count(sr.pin))
+                            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + sr.pin},
+                                                 "TasAssembler: the slope-ramp pin '" + sr.pin + "' of controller '" + cname +
+                                                 "' is not wired");
+                    }
+                    if (sr.kind == CTAS::SlopeRamp::Kind::PerCycleFromPin) wire_to_analog_ground(sr.pin, "rampInP", "rampInM");
+                    if (sr.kind == CTAS::SlopeRamp::Kind::ProgrammedByResistor) {
+                        derived->slopeResistor = resistor_to_ground(sr.pin, ground(GroundRole::Analog).first);
+                        ctx.ctas.slopeResistance = derived->slopeResistor->value;
+                        consumedPins.insert({cname, sr.pin});
                     }
                 }
             }
@@ -2689,8 +2809,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     ctx.ctas.lawProgrammingResistance = lt->resistance;
                 }
                 const json& di = data.at("controller").at("manufacturerInfo").at("datasheetInfo");
-                if (di.contains("electrical") && di.at("electrical").contains("modeSelect")) {
-                    const json& ms = di.at("electrical").at("modeSelect");
+                // electrical.modePin, the logic form (the strapped form states the pin's sourceCurrent: four-switch, above).
+                if (di.contains("electrical") && di.at("electrical").contains("modePin")
+                    && !di.at("electrical").at("modePin").contains("sourceCurrent")) {
+                    const json& ms = di.at("electrical").at("modePin");
                     const std::string mp = ms.at("pin").get<std::string>();
                     const auto mit = ctlPins.find(mp);
                     if (mit == ctlPins.end())
@@ -2708,9 +2830,17 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                              "TasAssembler: the mode-select pin '" + mp + "' of controller '" + cname +
                                              "' sits on a net that is " + (low ? "both a ground and a supply" :
                                              "neither its ground nor a vin / vcc pin") + ", so its level cannot be told");
-                    const std::string mode = ms.at(low ? "low" : "high").get<std::string>();
-                    ctx.ctas.lightLoadMode = mode == "autoLightLoad" ? CTAS::CtasContext::LightLoadMode::AutoLightLoad
-                                                                     : CTAS::CtasContext::LightLoadMode::ForcedPwm;
+                    for (const auto& level : ms.at("levels")) {
+                        if (level.at("logicLevel").get<std::string>() != (low ? "low" : "high")) continue;
+                        const std::string mode = level.at("lightLoad").get<std::string>();
+                        if (mode == "autoLightLoad") ctx.ctas.lightLoadMode = CTAS::CtasContext::LightLoadMode::AutoLightLoad;
+                        else if (mode == "forcedPwm") ctx.ctas.lightLoadMode = CTAS::CtasContext::LightLoadMode::ForcedPwm;
+                    }
+                    if (!ctx.ctas.lightLoadMode)
+                        throw AssemblerError(AssemblerErrorReason::MissingField,
+                                             {"manufacturerInfo.datasheetInfo.electrical.modePin.levels"},
+                                             "TasAssembler: the record of controller '" + cname + "' states no light-load "
+                                             "mode for the " + (low ? "low" : "high") + " level of its mode pin '" + mp + "'");
                     consumedPins.insert({cname, mp});
                 }
                 for (const auto& tp : controller_pins_of(data, "thermalPad")) {
@@ -2728,7 +2858,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (catalogueController && !fourSwitch) {
                 static const std::set<std::string> singleGate{"voltageModePWM", "peakCurrentMode", "constantOnTime",
                                                               "pfcAverageCurrentMode", "quasiResonant"};
-                const json& beh = data.at("controller").at("behavioral");
+                const json& beh = *controller_law(data);
                 const std::optional<CTAS::GateDriveLevels> levels =
                     lowering_of(sname, cname, [&] { return CTAS::gate_drive_levels(data); });
                 // With gateDrive.outputLevels the output pin(s) are the entry's (CTAS fd30421; CTAS checks they are
@@ -2781,7 +2911,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 // A fixed-output part senses its output on electrical.fixedOutput.sensePin (ABT #3541).
                 const std::optional<std::string> fixedSense = CTAS::fixed_output_sense_pin(data);
                 if (fixedSense) fbWired = ctlPins.count(*fixedSense) ? *fixedSense : std::string();
-                const json& behFb = data.at("controller").at("behavioral");
+                const json& behFb = *controller_law(data);
                 const bool cotPart = behFb.value("controlScheme", "") == "constantOnTime" && behFb.contains("onTimeLaw");
                 const bool comparatorFb = (cotPart || !fbWired.empty())
                                           && CTAS::feedback_input(data) == CTAS::FeedbackInput::Comparator;
@@ -2972,7 +3102,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                          "TasAssembler: controller '" + cname + "' has its error amplifier switched off, "
                                          "and its scheme's leaf has no input for an outside COMP voltage");
             }
-            if (behaviouralController && CTAS::uses_part_form(data)) {
+            if (partForm) {
                 // The clock the part's oscillator runs at in this circuit (CTAS has just lowered it).
                 if (const auto clock = lowering_of(sname, cname, [&] { return CTAS::lowered_clock(data, ctx.ctas); })) {
                     derived->switchingFrequency = clock->frequency;
@@ -2981,9 +3111,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 if (derived->switchingFrequency) controllerFrequencies.insert(*derived->switchingFrequency);
                 derived->currentSenseGain =
                     lowering_of(sname, cname, [&] { return CTAS::current_sense_gain(data, ctx.ctas); });
-            } else if (behaviouralController && data.at("controller").at("behavioral").contains("switchingFrequency")) {
-                derived->switchingFrequency = PEAS::resolve_dimensional_values(
-                    data.at("controller").at("behavioral").at("switchingFrequency"));
+            } else if (behaviouralController && controller_law(data)->contains("switchingFrequency")) {
+                derived->switchingFrequency = PEAS::resolve_dimensional_values(controller_law(data)->at("switchingFrequency"));
                 controllerFrequencies.insert(*derived->switchingFrequency);
             }
             // A converter IC's timing law: its steady-state frequency at the deck's voltages (ruling 20).
@@ -3035,7 +3164,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         for (const auto& comp : brick.at("components")) {
             const std::string cn = comp.at("name").get<std::string>();
             if (bomOnly.count(cn) || controller_category(comp.at("data")) != std::optional<std::string>("gateDriver")
-                || comp.at("data").at("controller").contains("behavioral"))
+                || states_control_law(comp.at("data")))
                 continue;
             for (const char* port : {"vdd", "gnd"})
                 if (netOf(cn, port).empty())
@@ -3497,6 +3626,12 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         os << ".endc\n.end\n";
     }
+    if (!unusedControllerSettings.empty()) {
+        std::vector<std::string> f;
+        for (const auto& ref : unusedControllerSettings) f.push_back("controllers." + ref);
+        throw AssemblerError(AssemblerErrorReason::InvalidAssemblyOption, f,
+                             "TasAssembler: the controller settings name no catalogue controller this deck renders");
+    }
     if (report)
         for (auto& b : report->bomOnlyControllers)
             if (const auto it = clockRangeStatus.find({b.stage, b.component}); it != clockRangeStatus.end())
@@ -3505,7 +3640,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
-    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ngspice, std::nullopt, DeviceCurrents::SAVED);
+    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ngspice, AssemblyOptions{});
 }
 
 // The catalogue URIs are resolved in memory, for this call only (ABT #2705): the resolved document is a
@@ -3513,30 +3648,30 @@ std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
     if (catalogueDir.empty()) return tas_to_ngspice(tasDoc, fidelity);
     return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ngspice,
-                        std::nullopt, DeviceCurrents::SAVED);
+                        AssemblyOptions{});
 }
 
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const std::string& catalogueDir) {
     if (catalogueDir.empty()) return tas_to_ltspice(tasDoc, fidelity);
     return tas_to_spice(resolve_catalogue_uris(tasDoc, catalogueDir), fidelity, CIAS::SpiceDialect::Ltspice,
-                        std::nullopt, DeviceCurrents::SAVED);
+                        AssemblyOptions{});
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.junctionTemperature, options.deviceCurrents, options.leakageProvider);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options);
 }
 
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options) {
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.junctionTemperature, options.deviceCurrents, options.leakageProvider);
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options);
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options,
                            AssemblyReport& report) {
     report = AssemblyReport{};
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options.junctionTemperature, options.deviceCurrents, options.leakageProvider,
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ngspice, options,
                         &report);
 }
 
@@ -3544,14 +3679,14 @@ std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity, c
                            AssemblyReport& report) {
     report = AssemblyReport{};
     const json doc = options.catalogueDir.empty() ? tasDoc : resolve_catalogue_uris(tasDoc, options.catalogueDir);
-    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options.junctionTemperature, options.deviceCurrents, options.leakageProvider,
+    return tas_to_spice(doc, fidelity, CIAS::SpiceDialect::Ltspice, options,
                         &report);
 }
 
 // Second backend: the SAME assembled circuit rendered in the LTspice dialect. Proves the CIAS→backend
 // boundary is simulator-agnostic, not ngspice-shaped (see tests/test_ltspice_backend.cpp).
 std::string tas_to_ltspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {
-    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ltspice, std::nullopt, DeviceCurrents::SAVED);
+    return tas_to_spice(tasDoc, fidelity, CIAS::SpiceDialect::Ltspice, AssemblyOptions{});
 }
 
 } // namespace Kirchhoff

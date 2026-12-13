@@ -77,7 +77,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(RegulatedVoltageNotPositive) \
     X(SynchronizationSourceAmbiguous) X(SynchronizationLoop) X(SynchronizationSourceClockless) \
     X(SynchronizationFrequencyUnknown) X(SlaveErrorAmplifierNotModelled) \
-    X(ErrorAmplifierDisableUndetermined)
+    X(ErrorAmplifierDisableUndetermined) X(InvalidAssemblyOption)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \
@@ -89,6 +89,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_CAS_ESR_SOURCES(X) X(STORED_MODEL_PARAMS) X(ESR_POINTS) X(ESR_FROM_DF) X(SCALAR_ESR)
 // Where a controller's computed frequency lies in its sheet's range: not a refusal, the label of
 // DerivedControllerValues::frequencyRangeStatus (ABT #3049, ruling 50).
+// The slope ramp a peak-current part adds: the label of DerivedControllerValues::slopeRamp.
+#define KH_CTAS_SLOPE_RAMP_KINDS(X) X(None) X(PerCycle) X(PerCycleFromPin) X(Slope) X(ProgrammedByResistor)
 #define KH_CTAS_FREQUENCY_RANGE_STATUSES(X) X(Within) X(OutsideRecommendedRange)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
     X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \
@@ -130,6 +132,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 KH_DEFINE_REASON_TABLE(Kirchhoff::AssemblerErrorReason, KH_ASSEMBLER_REASONS)
 KH_DEFINE_REASON_TABLE(CTAS::CtasConversionReason, KH_CTAS_REASONS)
 KH_DEFINE_REASON_TABLE(CTAS::FrequencyRangeStatus, KH_CTAS_FREQUENCY_RANGE_STATUSES)
+KH_DEFINE_REASON_TABLE(CTAS::SlopeRamp::Kind, KH_CTAS_SLOPE_RAMP_KINDS)
 KH_DEFINE_REASON_TABLE(CAS::CasErrorReason, KH_CAS_REASONS)
 KH_DEFINE_REASON_TABLE(CAS::EsrSource, KH_CAS_ESR_SOURCES)
 KH_DEFINE_REASON_TABLE(SAS::SasErrorReason, KH_SAS_REASONS)

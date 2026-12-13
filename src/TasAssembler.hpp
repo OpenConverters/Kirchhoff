@@ -19,6 +19,7 @@
 
 #include <nlohmann/json.hpp>
 #include <functional>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -76,7 +77,7 @@ enum class AssemblerErrorReason {
                                  // no single frequency. fields() = {"stage.ref"} of every clocked controller
                                  // (ABT #3539, ruling 20 of ABT #3049)
     // ABT #3541 (CTAS 83ccfde: converter ICs with integrated switches)
-    ModeSelectLevelUnknown,      // the part's electrical.modeSelect.pin sits on a net that is neither the controller's
+    ModeSelectLevelUnknown,      // the part's electrical.modePin.pin sits on a net that is neither the controller's
                                  // ground nor one of its vin / vcc pins, so its level cannot be told;
                                  // fields() = {"stage.ref.pin"}
     PowerGoodNetLoaded,          // a four-switch buck-boost's open-drain power-good pin drives a net that holds more than
@@ -104,10 +105,12 @@ enum class AssemblerErrorReason {
                                      // amplifier, and its record does not state that (electrical.errorAmplifier.disable),
                                      // or the scheme's leaf has no input for an outside COMP voltage. fields() =
                                      // {"stage.ref.<FB pin>"}
-    ErrorAmplifierDisableUndetermined  // the pin that switches the amplifier off is tied to a supply, and that does not
+    ErrorAmplifierDisableUndetermined, // the pin that switches the amplifier off is tied to a supply, and that does not
                                        // settle it: the supply's voltage is unknown or not above the printed maximum, or
                                        // the record prints no maximum. fields() = {"stage.ref.<pin>"}, and the record's
                                        // aboveVoltage.maximum when it is absent
+    InvalidAssemblyOption              // AssemblyOptions::controllers names no catalogue controller the deck renders, or its
+                                       // JSON form is malformed; fields() = {"controllers.<stage>.<component>[.<key>]"}
 };
 
 class AssemblerError : public std::runtime_error {
@@ -219,6 +222,17 @@ using LeakageProvider = std::function<std::vector<double>(const nlohmann::json& 
  */
 enum class DeviceCurrents { SAVED, NOT_SAVED };
 
+// What the record of a catalogue controller does not hold and the circuit does not show. Nothing here has a default: a
+// value the lowering needs and this does not state is refused by CTAS.
+struct ControllerSettings {
+    // V: the levels the gate output swings between, for a part whose record states no electrical.gateDrive.outputLevels.
+    // With outputLevels stated, CTAS refuses them (DesignValueOnPart).
+    std::optional<double> driveHigh, driveLow;
+    // CtasContext::vendorModelValues: values read from the vendor's own simulation model for quantities the sheet does
+    // not print, under the key VendorModelValueNotStored names.
+    std::map<std::string, double> vendorModelValues;
+};
+
 struct AssemblyOptions {
     std::string catalogueDir;          // empty: no catalogue URI resolution
     LeakageProvider leakageProvider;   // empty: a CMC without stated leakage throws MAS LeakageUnavailable
@@ -228,7 +242,18 @@ struct AssemblyOptions {
     // never read it. The forms without AssemblyOptions state none.
     std::optional<double> junctionTemperature;
     DeviceCurrents deviceCurrents = DeviceCurrents::SAVED;   // what the overloads without options emit
+    // s: how fast the sample-and-hold of an emulated current sense (CTAS currentSense.rampPin, LM5117) follows its input
+    // (CtasContext::sampleTimeConstant). A setting of the simulation, NO default: unset, CTAS refuses such a part
+    // (MissingSimulationSetting). Other parts never read it.
+    std::optional<double> sampleTimeConstant;
+    // Per catalogue controller, keyed "<stage>.<component>". A key no rendered catalogue controller has is refused
+    // (InvalidAssemblyOption).
+    std::map<std::string, ControllerSettings> controllers;
 };
+
+// The JSON form: {"<stage>.<component>": {"driveHigh"?, "driveLow"?, "vendorModelValues"?: {"<CTAS key>": number}}}.
+// Anything else throws AssemblerError InvalidAssemblyOption naming the field.
+std::map<std::string, ControllerSettings> controller_settings_from_json(const nlohmann::json& j);
 
 std::string tas_to_ngspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
 std::string tas_to_ltspice(const nlohmann::json& tasDoc, const PEAS::Fidelity& fidelity, const AssemblyOptions& options);
@@ -242,13 +267,13 @@ PEAS::Fidelity component_fidelity(const std::string& ref, const nlohmann::json& 
 /**
  * @brief Why a controller was left out of the deck and kept for the BOM only (ABT #2705, Alf 2026-12-01 round 4).
  *
- * A role:control stage is skipped when none of its controllers can be lowered: no controller.behavioral block, no
- * AAS analog law, and not a shunt regulator / gate driver CTAS lowers from its record. Inside a control stage that
+ * A role:control stage is skipped when none of its controllers can be lowered: no control law (controller.behavioral of an
+ * ideal controller, manufacturerInfo.datasheetInfo.controlLaw of a part), no AAS analog law, and not a shunt regulator / gate driver CTAS lowers from its record. Inside a control stage that
  * IS rendered (it holds a law or a record-lowered controller), a law-less controller is skipped while a pwm stimulus
  * drives the gate. Each skipped controller is reported, never dropped silently. Callers switch on the enum.
  */
 enum class BomOnlyReason {
-    MissingBehavioralModel   // no behavioral block, and its category is not lowered from the record
+    MissingBehavioralModel   // no control law, and its category is not lowered from the record
 };
 const char* to_string(BomOnlyReason reason);
 
@@ -256,7 +281,8 @@ struct BomOnlyController {
     std::string stage;                 // the TAS stage name
     std::string component;             // the component ref inside the stage's brick
     BomOnlyReason reason;
-    std::vector<std::string> missing;  // document paths that would make it lowerable, e.g. "controller.behavioral"
+    std::vector<std::string> missing;  // document paths that would make it lowerable: "controller.behavioral" or
+                                       // "controller.manufacturerInfo.datasheetInfo.controlLaw"
     // As DerivedControllerValues::frequencyRangeStatus, when this controller's clock was read for the parts that depend
     // on it (a capacitor's ESR, a synchronised controller); unset otherwise.
     std::optional<CTAS::FrequencyRangeStatus> frequencyRangeStatus;
@@ -267,7 +293,7 @@ struct BomOnlyController {
  *
  * A catalogue controller (CTAS part form, c633e52) does not carry its switching frequency or current-sense gain: the
  * assembler finds the timing component on electrical.oscillator.programmingPin and the shunt that
- * behavioral.currentSense.pin senses, and CTAS turns them into f_SW (the part's own curve) and
+ * controlLaw.currentSense.pin senses, and CTAS turns them into f_SW (the part's own curve) and
  * R_i = internalGain x R_shunt. Every value used is reported here so a reader can check it against the design.
  * A behavioural controller whose law is checked against its part's oscillator is reported the same way.
  */
@@ -315,8 +341,8 @@ struct DerivedControllerValues {
     std::string oscillatorProgramming;                  // electrical.oscillator.programming ("" when not read)
     std::optional<CircuitComponentValue> timingResistor;
     std::optional<CircuitComponentValue> timingCapacitor;
-    std::string currentSensePin;                        // behavioral.currentSense.pin ("" for a behavioural block)
-    std::optional<double> internalGain;                 // behavioral.currentSense.internalGain, V/V
+    std::string currentSensePin;                        // controlLaw.currentSense.pin ("" for an ideal block)
+    std::optional<double> internalGain;                 // controlLaw.currentSense.internalGain, V/V
     // "lowSide": the shunt runs from the switch-current net to the controller's ground, sensed as V(CS, ground);
     // "highSide": from a rail wired to another controller pin to the switch-current net, sensed as V(rail pin, CS).
     // A part with a sense pair (a wired pin of function currentSenseNegative) reads V(CS, that pin) in either placement,
@@ -332,6 +358,11 @@ struct DerivedControllerValues {
     std::optional<double> rampAmplitude;                // fixed: V
     std::optional<double> rampFractionOfInput;          // inputFeedForward: ramp = fraction x V(inputPin, ground)
     std::string rampInputPin;
+    // peakCurrentMode part: the slope ramp it adds, as printed (electrical.slopeCompensation.ramp), the resistor that
+    // programs it, and the pin of an emulated current sense's ramp capacitor (controlLaw.currentSense.rampPin).
+    std::optional<CTAS::SlopeRamp> slopeRamp;
+    std::optional<CircuitComponentValue> slopeResistor;
+    std::string emulatedRampPin;
     // The part's internal error amplifier (CTAS, Alf 2026-12-02), modelled when the circuit wires its feedback pin.
     std::string feedbackPin;                            // pins[] function "feedback" ("" when not modelled)
     std::string compensationPin;                        // pins[] function "compensation"
@@ -348,13 +379,13 @@ struct DerivedControllerValues {
     // Set: the circuit switches the amplifier off, it is not in the deck, and compensationPin is an input driven from
     // outside (an interleaved slave sharing the master's COMP). feedbackPin and the errorAmplifier* values are then unset.
     std::optional<ErrorAmplifierDisabled> errorAmplifierDisabledBy;
-    // electrical.gateDrive.outputLevels (CTAS 404684e): "railToRail" / "belowSupply" / "regulated" ("" = the block's
-    // driveHigh / driveLow), and the part pins the gate levels follow.
+    // electrical.gateDrive.outputLevels (CTAS 404684e): "railToRail" / "belowSupply" / "regulated" ("" = an ideal block's
+    // driveHigh / driveLow, or a part's ControllerSettings), and the part pins the gate levels follow.
     std::string gateDriveLevels;
     std::vector<std::string> gateDrivePins;
     // Four-switch buck-boost (CTAS fourSwitchBuckBoost, ABT #3543): the circuit values its lowering reads.
-    std::optional<CircuitComponentValue> slopeCapacitor;  // C_SLOPE on behavioral.slopeCompensation.pin
-    std::optional<CircuitComponentValue> modeStrapResistor;  // R_MODE from electrical.modeStrap.pin to the analog ground
+    std::optional<CircuitComponentValue> slopeCapacitor;  // C_SLOPE on electrical.slopeCompensation.ramp.pin
+    std::optional<CircuitComponentValue> modeStrapResistor;  // R_MODE from electrical.modePin.pin to the analog ground
     std::string modeStrapTie;                           // "analogGround" / "biasSupply" ("" = resistor or not read)
     std::optional<double> modeStrapVoltage;             // V, the strap voltage the part decodes
     std::string modeLightLoad;                          // "ccm" / "diodeEmulation" ("" = not read)

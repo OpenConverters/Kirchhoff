@@ -127,6 +127,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         bind_reasons("AssemblerErrorReason", static_cast<Kirchhoff::AssemblerErrorReason*>(nullptr));
         bind_reasons("CtasConversionReason", static_cast<CTAS::CtasConversionReason*>(nullptr));
         bind_reasons("FrequencyRangeStatus", static_cast<CTAS::FrequencyRangeStatus*>(nullptr));   // derivedControllerValues[]
+        bind_reasons("SlopeRampKind", static_cast<CTAS::SlopeRamp::Kind*>(nullptr));   // derivedControllerValues[].slopeRamp.kind
         bind_reasons("CasErrorReason", static_cast<CAS::CasErrorReason*>(nullptr));
         bind_reasons("EsrSource", static_cast<CAS::EsrSource*>(nullptr));   // assemble_ngspice()['capacitorEsr'][].source
         bind_reasons("SasErrorReason", static_cast<SAS::SasErrorReason*>(nullptr));
@@ -205,7 +206,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
     // The analysis junction temperature [degC] a DATASHEET semiconductor is lowered at (AssemblyOptions). The caller
     // states it; None = not stated (no default temperature): SAS then refuses every DATASHEET semiconductor
     // (SasErrorReason JunctionTemperatureNotStated). Ideal semiconductors never read it.
-    static auto py_junction_temperature = [](const py::object& t) -> std::optional<double> {
+    static auto py_optional_number = [](const py::object& t) -> std::optional<double> {
         if (t.is_none()) return std::nullopt;
         return t.cast<double>();
     };
@@ -216,13 +217,17 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
 
     m.def("tas_to_ngspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
-                                const py::object& leakageProvider, const py::object& junctionTemperature) {
+                                const py::object& leakageProvider, const py::object& junctionTemperature,
+                                const py::object& sampleTimeConstant, const json& controllerSettings) {
               Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
-                                           py_junction_temperature(junctionTemperature)};
+                                           py_optional_number(junctionTemperature)};
+              o.sampleTimeConstant = py_optional_number(sampleTimeConstant);
+              o.controllers = Kirchhoff::controller_settings_from_json(controllerSettings);
               return Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o);
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
+          py::arg("sample_time_constant") = py::none(), py::arg("controller_settings") = json::object(),
           "Assemble any TAS topology document into a runnable ngspice deck (string).\n"
           "fidelity selects the component models, e.g. {\"origin\": \"REQUIREMENTS\"} for an\n"
           "ideal-component deck (other origins: \"DATASHEET\", \"MKF_MODEL\").\n"
@@ -233,13 +238,20 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "short-circuit value], used for a common-mode choke that states no leakage (scripts/pyom_leakage.py).\n"
           "junction_temperature: the analysis junction temperature (degC) DATASHEET semiconductors are lowered\n"
           "at. No default: None states none, and a DATASHEET semiconductor is then refused (SAS\n"
-          "JunctionTemperatureNotStated). Ideal semiconductors never read it.");
+          "JunctionTemperatureNotStated). Ideal semiconductors never read it.\n"
+          "sample_time_constant: s, how fast the sample-and-hold of an emulated current sense (LM5117) follows its\n"
+          "input. No default: None is refused for such a part (CTAS MissingSimulationSetting).\n"
+          "controller_settings: {'<stage>.<component>': {'driveHigh': V, 'driveLow': V, 'vendorModelValues':\n"
+          "{'<CTAS key>': value}}}, what neither a catalogue controller's record nor the circuit states.");
 
     m.def("assemble_ngspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
-                                const py::object& leakageProvider, const py::object& junctionTemperature) {
+                                const py::object& leakageProvider, const py::object& junctionTemperature,
+                                const py::object& sampleTimeConstant, const json& controllerSettings) {
               Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
-                                           py_junction_temperature(junctionTemperature)};
+                                           py_optional_number(junctionTemperature)};
+              o.sampleTimeConstant = py_optional_number(sampleTimeConstant);
+              o.controllers = Kirchhoff::controller_settings_from_json(controllerSettings);
               Kirchhoff::AssemblyReport report;
               std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o, report);
               json list = json::array();
@@ -263,9 +275,10 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
+          py::arg("sample_time_constant") = py::none(), py::arg("controller_settings") = json::object(),
           "tas_to_ngspice that also reports what the assembly left out of the deck:\n"
           "{'deck': str, 'bomOnlyControllers': [{'stage', 'component', 'reason', 'missing'}]}.\n"
-          "A role:control stage whose controllers cannot be lowered (no controller.behavioral, not a shunt\n"
+          "A role:control stage whose controllers cannot be lowered (no control law, not a shunt\n"
           "regulator / gate driver lowered from its record) is skipped and listed here; reason is the\n"
           "Kirchhoff BomOnlyReason name ('MissingBehavioralModel'). simulate_ngspice returns the same list.\n"
           "'derivedControllerValues': per rendered behavioural controller, the values read from the circuit\n"
@@ -464,13 +477,17 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
 
     m.def("tas_to_ltspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
-                                const py::object& leakageProvider, const py::object& junctionTemperature) {
+                                const py::object& leakageProvider, const py::object& junctionTemperature,
+                                const py::object& sampleTimeConstant, const json& controllerSettings) {
               Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
-                                           py_junction_temperature(junctionTemperature)};
+                                           py_optional_number(junctionTemperature)};
+              o.sampleTimeConstant = py_optional_number(sampleTimeConstant);
+              o.controllers = Kirchhoff::controller_settings_from_json(controllerSettings);
               return Kirchhoff::tas_to_ltspice(tas, PEAS::fidelity_from_json(fidelity), o);
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
+          py::arg("sample_time_constant") = py::none(), py::arg("controller_settings") = json::object(),
           "Same assembly rendered in the LTspice dialect (a second SPICE backend).");
 
     // --- Kelvin component sourcing (real parts from the TAS DB, via the shared selector) ---
@@ -513,7 +530,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                       return py_values(leakageProvider(json::parse(record), hz));
                   };
               return unwrap(Kirchhoff::api::simulate_ngspice(tas.dump(), fidelity.dump(), catalogueDir, lp,
-                                                             py_junction_temperature(junctionTemperature)));
+                                                             py_optional_number(junctionTemperature)));
           },
           py::arg("tas"), py::arg("fidelity") = json{{"origin", "REQUIREMENTS"}},
           py::arg("catalogue_dir") = std::string(), py::arg("leakage_provider") = py::none(),
@@ -526,7 +543,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
     m.def("component_waveforms",
           [unwrap](const json& tas, const json& fidelity, const json& window, const py::object& junctionTemperature) {
               return unwrap(Kirchhoff::api::component_waveforms(tas.dump(), fidelity.dump(), window.dump(),
-                                                                py_junction_temperature(junctionTemperature)));
+                                                                py_optional_number(junctionTemperature)));
           },
           py::arg("tas"), py::arg("fidelity") = json{{"origin", "REQUIREMENTS"}},
           py::arg("window") = json::object(), py::arg("junction_temperature") = py::none(),
@@ -545,7 +562,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                    const json& fidelity, const py::object& junctionTemperature) {
               return unwrap(Kirchhoff::api::extract_operating_point(tas.dump(), engine, magnetic,
                                                                     fidelity.dump(),
-                                                                    py_junction_temperature(junctionTemperature)));
+                                                                    py_optional_number(junctionTemperature)));
           },
           py::arg("tas"), py::arg("engine") = std::string("analytical"),
           py::arg("magnetic") = std::string(""),
