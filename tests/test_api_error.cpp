@@ -169,6 +169,20 @@ TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and req
     CHECK(S(kapi::reason_name(MR::DmImpedanceNotInductive)) == "DmImpedanceNotInductive");
 }
 
+TEST_CASE("The MAS chip-bead reasons and its DC-current label are named", "[api-error][refusal][bead]") {
+    using S = std::string;
+    using MR = MAS::MasErrorReason;
+    CHECK(S(kapi::reason_name(MR::BeadSingleImpedancePoint)) == "BeadSingleImpedancePoint");
+    CHECK(S(kapi::reason_name(MR::BeadImpedanceMagnitudeOnly)) == "BeadImpedanceMagnitudeOnly");
+    CHECK(S(kapi::reason_name(MR::BeadImpedanceCurveInvalid)) == "BeadImpedanceCurveInvalid");
+    CHECK(S(kapi::reason_name(MAS::BeadDcCurrentEffect::NO_DC_CURRENT_EFFECT)) == "NO_DC_CURRENT_EFFECT");
+    CHECK(S(kapi::reason_name(MAS::BeadCapacitorPlace::NONE)) == "NONE");
+    CHECK(S(kapi::reason_name(MAS::BeadCapacitorPlace::ACROSS_BOTH_SECTIONS)) == "ACROSS_BOTH_SECTIONS");
+    CHECK(S(kapi::reason_name(MAS::BeadCapacitorPlace::ACROSS_FIRST_SECTION)) == "ACROSS_FIRST_SECTION");
+    CHECK(S(kapi::reason_name(MAS::BeadDcResistanceSource::STATED)) == "STATED");
+    CHECK(S(kapi::reason_name(MAS::BeadDcResistanceSource::MEASURED_AT_LOWEST_FREQUENCY)) == "MEASURED_AT_LOWEST_FREQUENCY");
+}
+
 TEST_CASE("Request refusals reach the api as their family code: SAS / CAS InvalidRequest, SAS "
           "JunctionTemperatureNotStated", "[api-error][refusal]") {
     const json s = envelope_thrown([] { SAS::SasLoweringRequest::spice_diode_card(std::nan(""), SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE); });

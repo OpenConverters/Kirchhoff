@@ -133,6 +133,10 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         bind_reasons("SasErrorReason", static_cast<SAS::SasErrorReason*>(nullptr));
         bind_reasons("RasErrorReason", static_cast<RAS::RasErrorReason*>(nullptr));
         bind_reasons("MasErrorReason", static_cast<MAS::MasErrorReason*>(nullptr));
+        // ['chipBeads'][].dcCurrentEffect, .capacitorPlace, .dcResistanceSource
+        bind_reasons("BeadDcCurrentEffect", static_cast<MAS::BeadDcCurrentEffect*>(nullptr));
+        bind_reasons("BeadCapacitorPlace", static_cast<MAS::BeadCapacitorPlace*>(nullptr));
+        bind_reasons("BeadDcResistanceSource", static_cast<MAS::BeadDcResistanceSource*>(nullptr));
         bind_reasons("CiasConversionReason", static_cast<CIAS::CiasConversionReason*>(nullptr));
         bind_reasons("CatalogueUriReason", static_cast<Kirchhoff::CatalogueUriError*>(nullptr));
         bind_reasons("KirchhoffErrorCode", static_cast<Kirchhoff::KirchhoffErrorCode*>(nullptr));
@@ -265,13 +269,16 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                                          {"reason", Kirchhoff::to_string(d.reason)}});
               json esr = json::array();
               for (const auto& c : report.capacitorEsr) esr.push_back(Kirchhoff::to_json(c));
+              json beads = json::array();
+              for (const auto& b : report.chipBeads) beads.push_back(Kirchhoff::to_json(b));
               json unloaded = json::array();
               for (const auto& u : report.unloadedOutputs)
                   unloaded.push_back(json{{"output", u.name}, {"outputIndex", u.index}, {"node", u.node}});
               return json{{"deck", std::move(deck)}, {"bomOnlyControllers", std::move(list)},
                           {"derivedControllerValues", std::move(derived)},
                           {"droppedInitialConditions", std::move(dropped)},
-                          {"capacitorEsr", std::move(esr)}, {"unloadedOutputs", std::move(unloaded)}};
+                          {"capacitorEsr", std::move(esr)}, {"chipBeads", std::move(beads)},
+                          {"unloadedOutputs", std::move(unloaded)}};
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
@@ -291,6 +298,12 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "'capacitorEsr': [{'stage', 'component', 'esr', 'source', 'esrFrequency', 'switchingFrequency'}], the ESR\n"
           "each DATASHEET capacitor was lowered with; source is an EsrSource name (ESR_FROM_DF: the maker's\n"
           "dissipation factor at esrFrequency, not a value at the switching frequency).\n"
+          "'chipBeads': [{'stage', 'component', 'dcResistance', 'dcResistanceSource', 'sections': [{'inductance',\n"
+          "'resistance'}], 'capacitorPlace', 'capacitance', 'impedancePoints', 'resistanceOnlyPoints', 'frequencyMin',\n"
+          "'frequencyMax', 'impedanceFrequencyMax', 'cornersInsideCurve', 'withinTarget', 'rmsImpedanceError',\n"
+          "'maxImpedanceError', 'dcCurrentEffect'}], the model each DATASHEET chip bead was fitted with and its relative\n"
+          "|Z| error over the maker's whole curve. capacitorPlace is a BeadCapacitorPlace name (NONE: capacitance None),\n"
+          "dcResistanceSource a BeadDcResistanceSource name, dcCurrentEffect a BeadDcCurrentEffect name.\n"
           "'unloadedOutputs': [{'output', 'outputIndex', 'node'}], each output whose operating point states 0 A: no\n"
           "load element; node is where its voltage is read.");
 

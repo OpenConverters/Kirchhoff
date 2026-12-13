@@ -27,6 +27,7 @@
 #include "CasConverter.hpp"   // CAS::EsrSource
 #include "CtasConverter.hpp"  // CTAS::FrequencyRangeStatus
 #include "Fidelity.hpp"
+#include "MasConverter.hpp"   // MAS::ChipBeadModel
 
 namespace Kirchhoff {
 
@@ -436,6 +437,20 @@ struct CapacitorEsr {
 };
 // source as its CAS::EsrSource enumerator name (PyKirchhoff.EsrSource).
 nlohmann::json to_json(const CapacitorEsr& c);
+/**
+ * @brief The model a DATASHEET chip bead was lowered with and how well it follows the maker's curve (Alf, 2026-12-12).
+ *
+ * One entry per chip bead lowered from its datasheet. `model` is MAS's own report (MasConverter.hpp, ChipBeadModel):
+ * the fitted elements, the curve they were fitted to, the relative |Z| errors, whether they meet the target, and the typed
+ * labels (capacitorPlace, dcResistanceSource, dcCurrentEffect).
+ */
+struct ChipBead {
+    std::string stage;                    // the TAS stage name
+    std::string component;                // the component ref inside the stage's brick
+    MAS::ChipBeadModel model;
+};
+// The typed labels as their enumerator names (PyKirchhoff.BeadDcCurrentEffect, BeadCapacitorPlace, BeadDcResistanceSource).
+nlohmann::json to_json(const ChipBead& b);
 /// An output terminal whose operating point states a load current of exactly 0 A: the deck has no load element for it
 /// (TAS inputs.json, ABT #3049). `node` is its deck node, so a caller can still read the rail's voltage.
 struct UnloadedOutput {
@@ -449,6 +464,7 @@ struct AssemblyReport {
     std::vector<DerivedControllerValues> derivedControllerValues;
     std::vector<DroppedInitialCondition> droppedInitialConditions;   // ngspice decks only (the LTspice dialect keeps all)
     std::vector<CapacitorEsr> capacitorEsr;
+    std::vector<ChipBead> chipBeads;
     std::vector<UnloadedOutput> unloadedOutputs;
 };
 
