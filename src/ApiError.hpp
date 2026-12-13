@@ -103,7 +103,13 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(UnsupportedTechnology) X(PerElementElectricalNotLowerable) X(OriginNotSupported)
 #define KH_MAS_REASONS(X) X(MissingField) X(WindingMismatch) X(AmbiguousConfiguration) X(LeakageUnavailable) \
     X(LeakageInvalid) X(MultiLineLeakageUnmapped) X(DcResistanceCountMismatch) X(DcResistanceMissing) X(LeakageMissing) \
-    X(DmImpedanceCurveInvalid) X(DmImpedanceNotInductive)
+    X(DmImpedanceCurveInvalid) X(DmImpedanceNotInductive) X(BeadSingleImpedancePoint) X(BeadImpedanceMagnitudeOnly) \
+    X(BeadImpedanceCurveInvalid)
+// How a chip bead's model treats its DC current: not a refusal, the label of AssemblyReport::chipBeads.
+#define KH_MAS_BEAD_DC_CURRENT_EFFECTS(X) X(NO_DC_CURRENT_EFFECT)
+// Where that model's capacitor sits, and where its DC resistance comes from (also in AssemblyReport::chipBeads).
+#define KH_MAS_BEAD_CAPACITOR_PLACES(X) X(NONE) X(ACROSS_BOTH_SECTIONS) X(ACROSS_FIRST_SECTION)
+#define KH_MAS_BEAD_DC_RESISTANCE_SOURCES(X) X(STATED) X(MEASURED_AT_LOWEST_FREQUENCY)
 #define KH_CIAS_REASONS(X) X(MissingField) X(InvalidValue) X(UnknownPin) X(UnknownDiscriminator) X(UnknownNature) \
     X(UnsupportedDevice) X(UnresolvedReference) X(NetAtTwoPorts) X(UnsupportedSimulator) X(BreakpointsNotMonotonic) \
     X(VariableRangeNotStated)
@@ -138,6 +144,9 @@ KH_DEFINE_REASON_TABLE(CAS::EsrSource, KH_CAS_ESR_SOURCES)
 KH_DEFINE_REASON_TABLE(SAS::SasErrorReason, KH_SAS_REASONS)
 KH_DEFINE_REASON_TABLE(RAS::RasErrorReason, KH_RAS_REASONS)
 KH_DEFINE_REASON_TABLE(MAS::MasErrorReason, KH_MAS_REASONS)
+KH_DEFINE_REASON_TABLE(MAS::BeadDcCurrentEffect, KH_MAS_BEAD_DC_CURRENT_EFFECTS)
+KH_DEFINE_REASON_TABLE(MAS::BeadCapacitorPlace, KH_MAS_BEAD_CAPACITOR_PLACES)
+KH_DEFINE_REASON_TABLE(MAS::BeadDcResistanceSource, KH_MAS_BEAD_DC_RESISTANCE_SOURCES)
 KH_DEFINE_REASON_TABLE(CIAS::CiasConversionReason, KH_CIAS_REASONS)
 KH_DEFINE_REASON_TABLE(Kirchhoff::CatalogueUriError, KH_CATALOGUE_REASONS)
 #undef KH_DEFINE_REASON_TABLE

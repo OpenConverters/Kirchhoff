@@ -475,7 +475,12 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
         return std::move(low.leaf);
     }
     if (data.contains("semiconductor")) return SAS::sas_to_cias(data, f, sas_request(ctx.lowering));
-    if (data.contains("magnetic"))      return MAS::mas_to_cias(data, f, "transformer", ctx.wiredSecondaries, ctx.leakageOf);
+    if (data.contains("magnetic")) {
+        MAS::MasLowering low = MAS::mas_lower(data, f, "transformer", ctx.wiredSecondaries, ctx.leakageOf);
+        if (ctx.report && low.chipBead)
+            ctx.report->chipBeads.push_back(ChipBead{ctx.stage, ctx.ref, std::move(*low.chipBead)});
+        return std::move(low.leaf);
+    }
     if (data.contains("analog"))        return AAS::aas_to_cias(data, f);    // AAS analog block
     if (data.contains("controller")) {                                  // CTAS controller
         CTAS::CtasContext c = ctx.ctas;
@@ -1149,6 +1154,24 @@ json to_json(const CapacitorEsr& c) {
     return json{{"stage", c.stage}, {"component", c.component}, {"esr", c.esr}, {"source", source},
                 {"esrFrequency", c.esrFrequency ? json(*c.esrFrequency) : json(nullptr)},
                 {"switchingFrequency", c.switchingFrequency}};
+}
+
+json to_json(const ChipBead& b) {
+    const MAS::ChipBeadModel& m = b.model;
+    const char* effect = api::reason_name(m.dcCurrentEffect);
+    const char* place = api::reason_name(m.capacitorPlace);
+    const char* source = api::reason_name(m.dcResistanceSource);
+    if (!effect || !place || !source) throw std::logic_error("to_json(ChipBead): unknown MAS bead enumerator");
+    json sections = json::array();
+    for (const auto& s : m.sections) sections.push_back(json{{"inductance", s.inductance}, {"resistance", s.resistance}});
+    return json{{"stage", b.stage}, {"component", b.component}, {"dcResistance", m.dcResistance},
+                {"dcResistanceSource", source}, {"sections", std::move(sections)}, {"capacitorPlace", place},
+                {"capacitance", m.capacitance ? json(*m.capacitance) : json()}, {"impedancePoints", m.impedancePoints},
+                {"resistanceOnlyPoints", m.resistanceOnlyPoints}, {"frequencyMin", m.frequencyMin},
+                {"frequencyMax", m.frequencyMax}, {"impedanceFrequencyMax", m.impedanceFrequencyMax},
+                {"cornersInsideCurve", m.cornersInsideCurve}, {"withinTarget", m.withinTarget},
+                {"rmsImpedanceError", m.rmsImpedanceError}, {"maxImpedanceError", m.maxImpedanceError},
+                {"dcCurrentEffect", effect}};
 }
 
 const char* to_string(InitialConditionDropReason reason) {

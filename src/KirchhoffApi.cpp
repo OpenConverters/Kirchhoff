@@ -611,6 +611,13 @@ json capacitor_esr_json(const Kirchhoff::AssemblyReport& report) {
     return list;
 }
 
+// The model each DATASHEET chip bead was lowered with and its fit error (MAS::ChipBeadModel).
+json chip_beads_json(const Kirchhoff::AssemblyReport& report) {
+    json list = json::array();
+    for (const auto& b : report.chipBeads) list.push_back(Kirchhoff::to_json(b));
+    return list;
+}
+
 Kirchhoff::AssemblyOptions assembly_options(const std::string& catalogueDir, const LeakageProviderJson& provider,
                                             std::optional<double> junctionTemperature) {
     Kirchhoff::AssemblyOptions o;
@@ -652,7 +659,7 @@ std::string assemble_ngspice_circuit(const std::string& tas, const std::string& 
         return json{{"deck", std::move(deck)}, {"bomOnlyControllers", bom_only_controllers_json(report)},
                     {"derivedControllerValues", derived_controller_values_json(report)},
                     {"droppedInitialConditions", dropped_initial_conditions_json(report)},
-                    {"capacitorEsr", capacitor_esr_json(report)},
+                    {"capacitorEsr", capacitor_esr_json(report)}, {"chipBeads", chip_beads_json(report)},
                     {"unloadedOutputs", unloaded_outputs_json(report)}}.dump();
     });
 }
@@ -703,6 +710,7 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         out["derivedControllerValues"] = derived_controller_values_json(report);
         out["droppedInitialConditions"] = dropped_initial_conditions_json(report);
         out["capacitorEsr"] = capacitor_esr_json(report);
+        out["chipBeads"] = chip_beads_json(report);
         out["unloadedOutputs"] = unloaded_outputs_json(report);
         if (r.success && !r.time.empty()) {
             out["tStart"] = r.time.front();
