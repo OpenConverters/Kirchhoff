@@ -287,16 +287,18 @@ TEST_CASE("LM3478 part form, low-side shunt: f_SW from R_T, R_i = internalGain x
     CHECK(v.senseFilterResistors[0].component == "Rf");
     CHECK(*v.currentSenseGain == Approx(10.0));
     // The on-state sense voltage is 12 V x 10 / 1010 = 0.119 V at the ISEN pin (through Rf). An error of
-    // 12 x 1k / 62k = 0.194 V is never reached at internalGain 1: Q1 stays on, the gate sits at its high level
-    // min(V(VIN, PGND), 7.2 V) = min(12, 7.2) = 7.2 V (regulatedCappedBySupply; expectation was V(VIN) = 12 V under the
-    // former railToRail test input). At internalGain 2 (TEST INPUT) the comparator sees 0.238 V and resets each cycle:
+    // 12 x 1k / 62k = 0.194 V is reached at internalGain 1 by the printed slope ramp alone (Alf 2026-12-13; the gate used to
+    // stay on for lack of it): 0.092 V per cycle at the comparator plus 40 uA per cycle out of ISEN through Rf + Rs1 = 1010 ohm
+    // (0.0404 V). D = (0.1935 - 0.1188) / (0.092 + 0.0404) = 0.564, and the gate averages D times its high level
+    // min(V(VIN, PGND), 7.2 V) = 7.2 V (regulatedCappedBySupply): 4.06 V. At internalGain 2 (TEST INPUT) the comparator sees 0.238 V and resets each cycle:
     // the gate averages far below its high level (duty < 0.2).
     const double g1 = run_avg(d1, "v(gate)", 5e-5, 2e-4);
     std::string d2;
     assemble(lowside_deck(lm3478_part(2.0), {10.0}), &d2);
     const double g2 = run_avg(d2, "v(gate)", 5e-5, 2e-4);
     INFO("gate avg: internalGain 1 -> " << g1 << " V, internalGain 2 -> " << g2 << " V");
-    CHECK(g1 == Approx(7.2).epsilon(0.01));
+    const double duty = (12.0 * 1e3 / 62e3 - 12.0 * 10.0 / 1010.0) / (0.092 + 40e-6 * 1010.0);
+    CHECK(g1 == Approx(7.2 * duty).epsilon(0.01));
     CHECK(g2 / 7.2 < 0.2);
 }
 
@@ -1671,13 +1673,13 @@ TEST_CASE("A slave's FB on VCC is judged by the printed bias regulator", "[abt27
 // form polynomialRC). The assembler reads both timing components from the RC pin's net and CTAS solves the law for f_SW.
 // Record: deps/CTAS/examples/tps40210-current-mode-boost.json. Deck (TEST INPUT): the low-side deck of the LM3478 cases
 // with the TPS40210 in its control stage, R_T to the 12 V input and C_T to GND as the sheet draws them, BP (the gate
-// drive's high rail) tied to the 12 V input. VDD, which the lowered leaf does not read, is not wired.
+// drive's high rail) tied to the 12 V input. VDD, which sets the slope ramp, is on that input too (Alf 2026-12-13).
 namespace {
 json tps40210_deck(double rt, double ct) {
     const json u1 = psma_file("CTAS/examples/tps40210-current-mode-boost.json");
     const json cc = json::array({comp("U1", u1), comp("Ra", resistor_seed(61e3)), comp("Rb", resistor_seed(1e3)),
                                  comp("RT", resistor_seed(rt)), comp("CT", capacitor_seed(ct)), comp("Rf", resistor_seed(1e3))});
-    const json cn = json::array({net("vsup", {{"Ra", "1"}, {"RT", "1"}, {"U1", "BP"}}, "VSUP"),
+    const json cn = json::array({net("vsup", {{"Ra", "1"}, {"RT", "1"}, {"U1", "BP"}, {"U1", "VDD"}}, "VSUP"),
                                  net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
                                  net("gnd", {{"Rb", "2"}, {"CT", "2"}, {"U1", "errM"}, {"U1", "GND"}}, "GND"),
                                  net("rc", {{"U1", "RC"}, {"RT", "2"}, {"CT", "1"}}), net("gate", {{"U1", "GDRV"}}, "GATE"),

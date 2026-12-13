@@ -252,8 +252,8 @@ TEST_CASE("LM5175 f_SW: the printed equations at the circuit's R_T, and their va
         const auto e = expect_error<CTAS::CtasConversionError>([&] { CTAS::oscillator_frequency(d, ctx); });
         CHECK(e.reason() == Reason::InvalidCircuitValue);
     }
-    SECTION("inverseAffineR 1/f = a + b R") {
-        eq = {{"form", "inverseAffineR"}, {"a", 2.16e-8}, {"b", 8.6e-12}, {"validRange", {{"minimum", 1e5}}}};   // TEST INPUT
+    SECTION("reciprocalLinearR 1/f = a R + b") {
+        eq = {{"form", "reciprocalLinearR"}, {"a", 8.6e-12}, {"b", 2.16e-8}, {"validRange", {{"minimum", 1e5}}}};   // TEST INPUT
         CHECK(*CTAS::oscillator_frequency(d, ctx) == Approx(1.0 / (2.16e-8 + 8.6e-12 * 100e3)));   // 1.14 MHz
     }
     SECTION("a validRange with only a maximum checks only the maximum") {

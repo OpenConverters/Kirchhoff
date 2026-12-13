@@ -240,7 +240,7 @@ TEST_CASE("Constant-on-time part form: refusals of the law, the reference and th
         json d = lm5017();
         control_law(d)["driveHigh"] = 5.0;
         const auto e = ctas_error([&] { lower(d, lm5017_ctx()); });
-        CHECK(e.reason() == R::Unsupported);
+        CHECK(e.reason() == R::DesignValueOnPart);
         CHECK(e.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.controlLaw.driveHigh"});
     }
 }
