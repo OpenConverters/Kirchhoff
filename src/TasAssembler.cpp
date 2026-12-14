@@ -3163,6 +3163,20 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     consumedPins.insert({cname, fbWired});
                     consumedPins.insert({cname, derived->errorAmplifierDisabledBy->pin});
                     derived->compensationPin = compPins.front();
+                    // Its soft-start pin charges nothing and limits no reference (CTAS CtasContext::errorAmplifierDisabled);
+                    // the master's current charges the capacitor they share. The leaf has the pin only to force diode
+                    // emulation; a record without that level has nothing that reads it, and the pin draws no current.
+                    ctx.ctas.errorAmplifierDisabled = true;
+                    for (const auto& p : controller_pins_of(data, "softStart")) {
+                        if (!ctlPins.count(p)) continue;
+                        const auto ss = lowering_of(sname, cname, [&] { return CTAS::soft_start(data); });
+                        if (!ss || ss->pin != p) continue;
+                        if (!ss->diodeEmulationBelow) { consumedPins.insert({cname, p}); continue; }
+                        no_direct_port("ss");
+                        pinAlias[{cname, p}].push_back("ss");
+                        ctx.ctas.softStart = true;
+                        derived->softStartPin = p;
+                    }
                 } else if (!fbWired.empty()) {
                     // A synchronised controller with its feedback pin tied to its own supply is a slave: its error
                     // amplifier is disabled (LM25122 SNVSAF0B 7.4.4, Table 1) and COMP is the master's. This record does
