@@ -1801,11 +1801,41 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         return out;
     };
+    // The value of a two-terminal passive at its own fidelity: a resistor through its own family converter; a
+    // capacitor's capacitance read without lowering it (capacitor_capacitance: no frequency, no ESR; Alf 2026-12-08).
+    auto passive_value = [&](const std::string& ref, const json& d, const char* family) -> std::optional<double> {
+        const PEAS::Fidelity pf = infer_fidelity(ref, d, fidelity);
+        if (std::string(family) == "resistor")
+            return passive_atom_value(RAS::ras_to_cias(d, pf), "resistor", "resistance");
+        return capacitor_capacitance(d, pf, ref);
+    };
     // The least steady voltage of a supply net above node 0, known before the converter runs (ABT #3049, a slave's
     // FB = VCC): a DC converter input, which the deck drives at op_input_voltage; or the printed minimum of a bias
     // regulator whose source is itself known to keep it in regulation and whose ground is node 0. nullopt otherwise: an
     // output rail (it is not up when the part starts), a regulator in dropout, one whose auxiliary input is fed, or
     // one whose record prints no bounds or a dropout resistance without the current limit that bounds its drop.
+    // The regulator's source may also sit behind a resistor (the RC filter on an LM5122's VIN, PMP21112 R29 and C35): when
+    // nothing but capacitors and this part is on the net, the steady current through that resistor is the regulator's, at
+    // most its printed current limit, and the source loses at most limit x resistance.
+    struct FilteredSource { std::string net; double resistance; };
+    auto behind_one_resistor = [&](const std::string& net, const BiasSupply& s) -> std::optional<FilteredSource> {
+        std::optional<FilteredSource> out;
+        for (const auto& t : deckNets.terminals_on(net)) {
+            const json& d = *deckData.at({t.stage, t.component});
+            if (t.stage == s.stage && t.component == s.component && t.pin == s.levels.inputPin) continue;
+            if (!d.is_object()) return std::nullopt;
+            if (d.contains("capacitor")) continue;
+            if (!d.contains("resistor") || out) return std::nullopt;
+            const std::optional<double> ohms =
+                lowering_of(t.stage, t.component, [&] { return passive_value(t.component, d, "resistor"); });
+            if (!ohms) return std::nullopt;
+            std::string other;
+            for (const auto& [pin, pn] : deckNets.pins_of(t.stage, t.component)) if (pin != t.pin) other = pn;
+            if (other.empty() || other == net) return std::nullopt;
+            out = FilteredSource{other, *ohms};
+        }
+        return out;
+    };
     std::function<std::optional<double>(const std::string&, std::set<std::string>)> supply_voltage_floor =
         [&](const std::string& net, std::set<std::string> seen) -> std::optional<double> {
         if (!seen.insert(net).second) return std::nullopt;
@@ -1824,7 +1854,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             for (const char* fn : {"agnd", "ground", "pgnd"})
                 for (const auto& p : controller_pins_of(*deckData.at({s.stage, s.component}), fn))
                     if (deckNets.net_of(s.stage, s.component, p) == "0") grounded = true;
-            const std::optional<double> v = grounded ? supply_voltage_floor(source, seen) : std::nullopt;
+            std::optional<double> v = grounded ? supply_voltage_floor(source, seen) : std::nullopt;
+            if (grounded && !v && b.currentLimit)
+                if (const auto filter = behind_one_resistor(source, s))
+                    if (const auto feed = supply_voltage_floor(filter->net, seen)) v = *feed - filter->resistance * *b.currentLimit;
             const double drop = b.dropoutResistance ? *b.dropoutResistance * *b.currentLimit : 0.0;
             if (v && *v - drop > *b.maximum && (!floor || *b.minimum > *floor)) floor = b.minimum;
         }
@@ -2147,15 +2180,6 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 throw std::runtime_error("TasAssembler: fidelity.components override names '" + ref +
                                          "' but no component with that ref exists in the TAS");
     }
-
-    // The value of a two-terminal passive at its own fidelity: a resistor through its own family converter; a
-    // capacitor's capacitance read without lowering it (capacitor_capacitance: no frequency, no ESR; Alf 2026-12-08).
-    auto passive_value = [&](const std::string& ref, const json& d, const char* family) -> std::optional<double> {
-        const PEAS::Fidelity pf = infer_fidelity(ref, d, fidelity);
-        if (std::string(family) == "resistor")
-            return passive_atom_value(RAS::ras_to_cias(d, pf), "resistor", "resistance");
-        return capacitor_capacitance(d, pf, ref);
-    };
 
     // --- pwm stimuli: each states its drive (onLevel / offLevel, volts from `reference`) ---
     // The source runs from offLevel to onLevel between the gate's node and the reference node. A ground or

@@ -1672,6 +1672,30 @@ TEST_CASE("A slave's FB on VCC is judged by the printed bias regulator", "[abt27
         json::array({json{{"side", "input"}, {"startThreshold", 5.0}, {"stopThreshold", 4.0}}});
     CHECK_NOTHROW(assemble(accepted));
 
+    // VIN behind the RC filter PMP21112 and TIDA-01610 draw (TEST INPUT: round values). 12 V - (filter + 10 ohm) x 50 mA:
+    // 11.0 V behind 10 ohm is above 8.0 V; 7.5 V behind 80 ohm is not. A second load on the filtered net: its current, and
+    // with it the voltage behind the resistor, is not known.
+    auto filtered = [&](double ohms, bool loaded) {
+        json t = accepted;
+        json& c = stage_of(t, "ctl2")["circuit"];
+        drop_pin(net_of(c, "vsup"), "U2", "VIN");
+        c["components"].push_back(comp("Rvin", resistor_seed(ohms)));
+        c["components"].push_back(comp("Cvin", capacitor_seed(1e-6)));
+        net_of(c, "vsup")["endpoints"].push_back({{"component", "Rvin"}, {"pin", "1"}});
+        net_of(c, "gnd")["endpoints"].push_back({{"component", "Cvin"}, {"pin", "2"}});
+        json vin = net("vinf", {{"U2", "VIN"}, {"Rvin", "2"}, {"Cvin", "1"}});
+        if (loaded) {
+            c["components"].push_back(comp("Rload2", resistor_seed(1e3)));
+            vin["endpoints"].push_back({{"component", "Rload2"}, {"pin", "1"}});
+            net_of(c, "gnd")["endpoints"].push_back({{"component", "Rload2"}, {"pin", "2"}});
+        }
+        c["connections"].push_back(vin);
+        return t;
+    };
+    CHECK_NOTHROW(assemble(filtered(10.0, false)));
+    undetermined(filtered(80.0, false));
+    undetermined(filtered(10.0, true));
+
     undetermined(vcc_deck(nullptr));   // no biasRegulator in the record
     json x = reg;                      // dropout: 12 V is not above a 13 V regulation maximum
     x["regulationVoltage"]["maximum"] = 13.0;
