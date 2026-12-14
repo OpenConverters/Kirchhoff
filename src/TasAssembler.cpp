@@ -1148,6 +1148,11 @@ json to_json(const DerivedControllerValues& d) {
                             {"hysteresisCurrent", opt(d.enableInput->hysteresisCurrent)},
                             {"standbyThreshold", opt(d.enableInput->standbyThreshold)}}
                      : json(nullptr)},
+                {"disconnectSwitchGate", d.disconnectSwitchGate
+                     ? json{{"gatePin", d.disconnectSwitchGate->gatePin}, {"supplyPin", d.disconnectSwitchGate->supplyPin},
+                            {"chargeCurrent", d.disconnectSwitchGate->chargeCurrent},
+                            {"levelAboveSupply", d.disconnectSwitchGate->levelAboveSupply}}
+                     : json(nullptr)},
                 {"zeroCrossThreshold", opt(d.zeroCrossThreshold)},
                 {"unsimulatedPins", unsimulated_pins_json(d.unsimulatedPins)},
                 {"synchronousGate", d.synchronousGate
@@ -3354,6 +3359,29 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         pinAlias[{cname, pin}].push_back(port);
                     }
                     derived->zeroCrossThreshold = zc->threshold;
+                }
+            // The gate of the part's disconnect switch (CTAS disconnect_switch_gate), from the pins the record names. Its source
+            // pin is read only by functions the leaf does not simulate, so it draws nothing. Those functions are reported
+            // here, the gate pin's next to the model it does have. A record without the block leaves the pins PinNotExposed.
+            if (catalogueController && !fourSwitch)
+                if (const auto dsg = lowering_of(sname, cname, [&] { return CTAS::disconnect_switch_gate(data); })) {
+                    if (ctlPins.count(dsg->gatePin)) {
+                        for (const auto& [pin, port] : dsg->pinPorts) {
+                            if (!ctlPins.count(pin))
+                                throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
+                                                     "TasAssembler: the disconnect-switch gate of controller '" + cname +
+                                                     "' is raised above its pin '" + pin + "', which is not wired");
+                            no_direct_port(port.c_str());
+                            pinAlias[{cname, pin}].push_back(port);
+                        }
+                        ctx.ctas.disconnectSwitchGate = true;
+                        derived->disconnectSwitchGate = DisconnectSwitchGateValues{dsg->gatePin, dsg->supplyPin,
+                                                                                   dsg->chargeCurrent, dsg->levelAboveSupply};
+                    }
+                    if (ctlPins.count(dsg->sourcePin) && !pinAlias.count({cname, dsg->sourcePin}))
+                        consumedPins.insert({cname, dsg->sourcePin});
+                    for (const auto& [pin, function] : dsg->unsimulated)
+                        if (ctlPins.count(pin)) derived->unsimulatedPins.push_back({pin, function});
                 }
             // Wired pins whose function is outside normal running and is not simulated: reported, never dropped silently.
             if (catalogueController)

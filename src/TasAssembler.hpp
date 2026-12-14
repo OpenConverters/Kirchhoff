@@ -362,7 +362,16 @@ struct EnableInputValues {
     std::optional<double> standbyThreshold;             // V
 };
 
-// A wired controller pin whose function the deck does not simulate (CTAS unsimulated_pins).
+// The gate output of the part's disconnect switch, modelled in the leaf (CTAS disconnect_switch_gate): chargeCurrent up to
+// V(supplyPin) + levelAboveSupply while the part runs.
+struct DisconnectSwitchGateValues {
+    std::string gatePin, supplyPin;
+    double chargeCurrent = 0.0;      // A
+    double levelAboveSupply = 0.0;   // V
+};
+
+// A function of a wired controller pin which the deck does not simulate (CTAS unsimulated_pins, and the disconnect
+// switch's, DisconnectSwitchGate::unsimulated). A pin can have more than one.
 struct UnsimulatedPin {
     std::string pin;
     CTAS::UnsimulatedFunction function;
@@ -371,6 +380,7 @@ struct UnsimulatedPin {
 struct DerivedControllerValues {
     std::optional<InternalSupplyValues> internalSupply;
     std::optional<EnableInputValues> enableInput;
+    std::optional<DisconnectSwitchGateValues> disconnectSwitchGate;
     std::optional<double> zeroCrossThreshold;           // V, set when the rectifier runs in diode emulation
     std::vector<UnsimulatedPin> unsimulatedPins;
     std::string softStartPin;                           // the wired pin whose soft start the leaf runs (its current, its limit on the

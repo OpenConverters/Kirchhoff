@@ -93,7 +93,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 // The slope ramp a peak-current part adds: the label of DerivedControllerValues::slopeRamp.
 #define KH_CTAS_SLOPE_RAMP_KINDS(X) X(None) X(PerCycle) X(PerCycleFromPin) X(Slope) X(ProgrammedByResistor)
 // A wired pin the deck does not simulate: the label of DerivedControllerValues::unsimulatedPins.
-#define KH_CTAS_UNSIMULATED_FUNCTIONS(X) X(OverloadRestart) X(SyncOutput)
+#define KH_CTAS_UNSIMULATED_FUNCTIONS(X) X(OverloadRestart) X(SyncOutput) X(InrushCurrentLimit) \
+    X(DisconnectCircuitBreaker) X(DisconnectSwitchOnDetection)
 #define KH_CTAS_FREQUENCY_RANGE_STATUSES(X) X(Within) X(OutsideRecommendedRange)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
     X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \

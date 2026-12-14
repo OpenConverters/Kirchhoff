@@ -2530,6 +2530,105 @@ TEST_CASE("The soft-start pin is wired to the amplifier's reference: COMP stays 
     CHECK(e.fields() == std::vector<std::string>{"ctl.U1.SS"});
 }
 
+namespace {
+// own_supply_deck with the LM5121's disconnect switch (SNVS963C p.3, p.6, p.7: DG, DS, 25 uA up to VIN + 10.5 V), which the
+// LM5122 fixture does not have: Qd between Rs and L1 with its body diode Dd, 100 pF from gate to source and the freewheeling
+// diode Dw from ground. Started from VOUT = 0 V.
+json disconnect_part() {
+    json d = supplied_part();
+    for (const char* pin : {"DG", "DS"})
+        d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back(
+            {{"pin", pin}, {"name", pin}, {"function", pin == std::string("DG") ? "gate" : "source"}});
+    electrical(d)["disconnectSwitchGate"] = {{"gatePin", "DG"}, {"sourcePin", "DS"}, {"supplyPin", "VIN"},
+                                             {"chargeCurrent", {{"nominal", 25e-6}}},
+                                             {"levelAboveSupply", {{"minimum", 9.5}, {"nominal", 10.5}, {"maximum", 11.5}}}};
+    return d;
+}
+json disconnect_deck(const json& part) {
+    json t = own_supply_deck(part);
+    json &p = stage_of(t, "pwr")["circuit"], &c = stage_of(t, "ctl")["circuit"];
+    json diode;
+    diode["semiconductor"]["diode"] = json::object();
+    diode["inputs"]["designRequirements"] = json{{"deviceType", "diode"}, {"ratedReverseVoltage", 60.0},
+                                                 {"ratedForwardCurrent", 1.0}, {"maximumForwardVoltage", 0.5}};
+    p["components"].push_back(comp("Qd", mosfet_seed()));
+    for (const char* d : {"Dd", "Dw"}) p["components"].push_back(comp(d, diode));
+    p["components"].push_back(comp("Cgs", capacitor_seed(100e-12)));
+    drop_pin(net_of(p, "nsh"), "L1", "primary_start");
+    for (const json& e : {json{{"component", "Qd"}, {"pin", "drain"}}, json{{"component", "Dd"}, {"pin", "cathode"}}})
+        net_of(p, "nsh")["endpoints"].push_back(e);
+    net_of(p, "gnd")["endpoints"].push_back({{"component", "Dw"}, {"pin", "anode"}});
+    p["connections"].push_back(net("ds", {{"Qd", "source"}, {"Dd", "anode"}, {"Dw", "cathode"}, {"L1", "primary_start"}, {"Cgs", "2"}}, "DS"));
+    p["connections"].push_back(net("dg", {{"Qd", "gate"}, {"Cgs", "1"}}, "DG"));
+    for (const char* pin : {"DS", "DG"}) {
+        c["connections"].push_back(net(pin == std::string("DS") ? "ds" : "dg", {{"U1", pin}}, pin));
+        for (json* b : {&p, &c}) (*b)["ports"].push_back({{"name", pin}});
+        t["topology"]["interStageConnections"].push_back(stage_net(std::string("w_") + pin, "wire", "", {{"pwr", pin}, {"ctl", pin}}));
+    }
+    t["simulation"]["initialConditions"] = json::array({{{"node", "Vout"}, {"voltage", 0.0}}});
+    return t;
+}
+}  // namespace
+
+TEST_CASE("The disconnect switch's gate is wired from the pins the record names, and what is not simulated of it is reported",
+          "[abt2730][gatesupply][disconnectswitch]") {
+    const auto v = only_derived(assemble(disconnect_deck(disconnect_part())));
+    REQUIRE(v.disconnectSwitchGate);
+    CHECK(v.disconnectSwitchGate->gatePin == "DG");
+    CHECK(v.disconnectSwitchGate->supplyPin == "VIN");
+    CHECK(v.disconnectSwitchGate->chargeCurrent == Approx(25e-6));
+    CHECK(v.disconnectSwitchGate->levelAboveSupply == Approx(10.5));
+    const json j = Kirchhoff::to_json(v);
+    CHECK(j.at("disconnectSwitchGate").at("gatePin") == "DG");
+    CHECK(j.at("unsimulatedPins") == json::array({{{"pin", "DG"}, {"function", "InrushCurrentLimit"}},
+                                                  {{"pin", "DG"}, {"function", "DisconnectCircuitBreaker"}},
+                                                  {{"pin", "DS"}, {"function", "DisconnectSwitchOnDetection"}}}));
+    // The block on a circuit that does not wire the pin changes nothing.
+    std::string with, without;
+    const auto bare = only_derived(assemble(own_supply_deck(disconnect_part()), &with));
+    assemble(own_supply_deck(supplied_part()), &without);
+    CHECK(with == without);
+    CHECK_FALSE(bare.disconnectSwitchGate);
+    CHECK(Kirchhoff::to_json(bare).at("disconnectSwitchGate").is_null());
+    CHECK(bare.unsimulatedPins.empty());
+    // A record without the block leaves the pins without a role.
+    json part = disconnect_part();
+    electrical(part).erase("disconnectSwitchGate");
+    const auto e = assembler_error(disconnect_deck(part));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::PinNotExposed);
+    // The pin the gate is raised above is not wired.
+    part = disconnect_part();
+    part["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back({{"pin", "VX"}, {"name", "VX"}, {"function", "other"}});
+    electrical(part)["disconnectSwitchGate"]["supplyPin"] = "VX";
+    const auto u = assembler_error(disconnect_deck(part));
+    CHECK(u.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+    CHECK(u.fields() == std::vector<std::string>{"U1.VX"});
+}
+
+TEST_CASE("Disconnect switch simulated: the input is cut off until the part's supply allows it to run, then connected",
+          "[abt2730][gatesupply][disconnectswitch][simulated]") {
+    std::string d;
+    assemble(comp_raised(disconnect_deck(disconnect_part()), 7.6, 62e3, 1.1), &d);
+    const auto r = run(d);
+    const auto &vcc = vector_of(r, "xctl.vcc"), &dg = vector_of(r, "w_dg"), &ds = vector_of(r, "w_ds"), &vout = vector_of(r, "vout");
+    size_t supply = 0;
+    while (supply < vcc.size() && vcc[supply] < 4.0) ++supply;
+    REQUIRE(supply < vcc.size());
+    REQUIRE(supply > 10);
+    double gateOff = 0.0, sourceOff = 0.0;
+    for (size_t i = 0; i < supply; ++i) { gateOff = std::max(gateOff, std::abs(dg[i])); sourceOff = std::max(sourceOff, std::abs(ds[i])); }
+    CHECK(gateOff < 0.1);     // held at ground against what the gate-source capacitor couples in
+    CHECK(sourceOff < 1.0);   // not 7.6 V: the bootstrap capacitor, charged from VCC into SW, lifts it by a diode drop of D2
+    // 25 uA into the 100 pF between gate and source: 2 V in 8 us, from the diode drop below zero the gate was held at. The
+    // switch is still off (3 V), and the output has only the bootstrap capacitor's charge.
+    const double t8 = r.time[supply] + 8e-6;
+    CHECK(value_at(r, dg, t8) - value_at(r, ds, t8) - (dg[supply] - ds[supply]) == Approx(2.0).margin(0.05));
+    CHECK(value_at(r, vout, t8) < 0.1);
+    CHECK(dg.back() == Approx(7.6 + 10.5).margin(1e-2));
+    CHECK(dg.back() - ds.back() > 10.0);
+    CHECK(vout.back() > 7.0);
+}
+
 TEST_CASE("The soft-start pin of a part whose amplifier is switched off charges nothing and only forces diode emulation",
           "[abt2730][gatesupply][softstart][slavesoftstart]") {
     // LM5122 SNVS954H 7.4.4: FB on VCC (here on the 7.6 V rail, above 3.4 V) is slave mode, its 10 uA is disabled. TEST
