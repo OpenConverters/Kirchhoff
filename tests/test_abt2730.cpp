@@ -40,6 +40,7 @@
 #include <catch2/catch_approx.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -145,7 +146,10 @@ json& control_law(json& d) { return d["controller"]["manufacturerInfo"]["datashe
 // outputLevels 2.2 / 0.56 V from AGND and referenceVoltage 1.26 V (the TAS row 1afa4ea); gateDrive.outputLevels
 // = LM3478's TAS row (ca7dff9): regulatedCappedBySupply VIN / PGND, level 7.2 V, onLevel high, single output DR with
 // pull-up 16 ohm / pull-down 4.5 ohm (SNVS085Y: DR high = min(VIN, 7.2 V)). slopeCompensation = LM3478's printed ramp
-// (SNVS085Y: 92 mV per period p.5, K = 40 uA out of ISEN p.14 Eq 5).
+// (SNVS085Y: 92 mV per period p.5, K = 40 uA out of ISEN p.14 Eq 5). controlInput is NOT from the sheet, which prints neither
+// value: TI's own unencrypted model SNVMAW9, LM3478_TRANS.lib line 111, comparator = 1.08 V(COMP) - 1.48 - ramp against the
+// sense x 1, i.e. gain 1.08 and zero current at V(COMP) = 1.48 / 1.08 V.
+constexpr double kLm3478CompGain = 1.08, kLm3478CompOffset = 1.48 / 1.08;
 json lm3478_part(double internalGain = 1.0, bool withPins = true) {
     json d = ctas_fixture("lm3478.json");
     electrical(d)["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"},
@@ -162,6 +166,7 @@ json lm3478_part(double internalGain = 1.0, bool withPins = true) {
     control_law(d) = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}, {"internalGain", internalGain}}}};
     electrical(d)["slopeCompensation"] = {{"source", "internal"},
         {"ramp", {{"kind", "perCycle"}, {"amplitude", 0.092}, {"pinCurrentAmplitude", 40e-6}}}};
+    electrical(d)["controlInput"] = {{"pin", "COMP"}, {"offset", {{"nominal", kLm3478CompOffset}}}, {"gain", {{"nominal", kLm3478CompGain}}}};
     if (withPins)
         d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"] = json::array({
             {{"pin", "1"}, {"name", "ISEN"}, {"function", "currentSense"}}, {{"pin", "2"}, {"name", "COMP"}, {"function", "compensation"}},
@@ -170,6 +175,10 @@ json lm3478_part(double internalGain = 1.0, bool withPins = true) {
             {{"pin", "7"}, {"name", "FA/SD"}, {"function", "frequencySet"}}, {{"pin", "8"}, {"name", "VIN"}, {"function", "vin"}}});
     return d;
 }
+
+// Ra of the error dividers below (Rb 1 kohm, on 12 V): V(COMP) = offset + signal / gain, so that the comparator still sees
+// `signal` = 12 V x 1 / 62 = 0.1935 V, what errP was (Ra 61 kohm) before the part's COMP law was in its record.
+const double kLm3478ErrorRa = 1e3 * (12.0 / (kLm3478CompOffset + 12.0 / 62.0 / kLm3478CompGain) - 1.0);
 
 // Control stage for LM3478: errP on Ra/Rb from VSUP (the design's error, FB not wired), errM + AGND + PGND on GND,
 // R_T 40k on FA/SD, VIN on VSUP, DR on GATE, ISEN through the filter Rf 1 kohm to port CS.
@@ -198,7 +207,7 @@ json lowside_pwr_conns(size_t nShunts) {
     return json::array({net("vin", {{"R2", "1"}}, "VIN"), net("vout", {{"R2", "2"}, {"Q1", "drain"}}, "VOUT"), src, gnd,
                         net("g", {{"Q1", "gate"}}, "GATE")});
 }
-json lowside_deck(const json& u1, const std::vector<double>& shunts, double ra = 61.0e3, double rb = 1e3) {
+json lowside_deck(const json& u1, const std::vector<double>& shunts, double ra = kLm3478ErrorRa, double rb = 1e3) {
     return deck(12.0, lowside_pwr_comps(shunts), lowside_pwr_conns(shunts.size()), {"VIN", "VOUT", "GND", "GATE", "CS"},
                 lm3478_ctl_comps(u1, ra, rb), lm3478_ctl_conns(), {"VSUP", "GND", "GATE", "CS"}, {{"CS", "CS"}});
 }
@@ -218,7 +227,7 @@ json highside_deck(bool auxRail) {
     }
     std::vector<std::pair<std::string, std::string>> wires{{"CS", "CS"}};
     std::vector<std::string> ctlPorts{"VSUP", "GND", "GATE", "CS"};
-    json cc = lm3478_ctl_comps(lm3478_part(), 61e3, 1e3), cn = lm3478_ctl_conns();
+    json cc = lm3478_ctl_comps(lm3478_part(), kLm3478ErrorRa, 1e3), cn = lm3478_ctl_conns();
     if (auxRail) {   // U1.VIN on the aux rail (ctl port VAUX), Ra still on VSUP
         cn = json::array({net("vsup", {{"Ra", "1"}}, "VSUP"), net("vaux", {{"U1", "VIN"}}, "VAUX"),
                           net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
@@ -290,7 +299,7 @@ TEST_CASE("LM3478 part form, low-side shunt: f_SW from R_T, R_i = internalGain x
     REQUIRE(v.senseFilterResistors.size() == 1);
     CHECK(v.senseFilterResistors[0].component == "Rf");
     CHECK(*v.currentSenseGain == Approx(10.0));
-    // The on-state sense voltage is 12 V x 10 / 1010 = 0.119 V at the ISEN pin (through Rf). An error of
+    // The on-state sense voltage is 12 V x 10 / 1010 = 0.119 V at the ISEN pin (through Rf). An error at the comparator of
     // 12 x 1k / 62k = 0.194 V is reached at internalGain 1 by the printed slope ramp alone (Alf 2026-12-13; the gate used to
     // stay on for lack of it): 0.092 V per cycle at the comparator plus 40 uA per cycle out of ISEN through Rf + Rs1 = 1010 ohm
     // (0.0404 V). D = (0.1935 - 0.1188) / (0.092 + 0.0404) = 0.564, and the gate averages D times its high level
@@ -354,7 +363,7 @@ json sense_pair_deck(bool swapped) {
                                  net("gnd", {{"Rb", "2"}, {"RT", "2"}, {"U1", "errM"}, {"U1", "AGND"}, {"U1", "PGND"}}, "GND"),
                                  net("fa", {{"U1", "FA/SD"}, {"RT", "1"}}), net("gate", {{"U1", "DR"}}, "GATE"),
                                  net("csp", {{"U1", pos}, {"Rf", "1"}}), net("csn", {{"U1", neg}}, "CSN")});
-    return deck(12.0, pc, pn, {"VIN", "VOUT", "GND", "GATE", "CSN"}, lm3478_ctl_comps(part, 61e3, 1e3), cn,
+    return deck(12.0, pc, pn, {"VIN", "VOUT", "GND", "GATE", "CSN"}, lm3478_ctl_comps(part, kLm3478ErrorRa, 1e3), cn,
                 {"VSUP", "GND", "GATE", "CSN"}, {{"CSN", "CSN"}});
 }
 
@@ -795,7 +804,7 @@ namespace {
 // to pwr port FA, where RT (40 kohm) runs to the power ground (PMP7207's shape: TPS40200's RC net crosses
 // control -> power). `ctlRt`: a second 40 kohm resistor ALSO on FA/SD, in the control stage (to its ground).
 json crossstage_rt_deck(bool ctlRt = false) {
-    json cc = json::array({comp("U1", lm3478_part()), comp("Ra", resistor_seed(61e3)), comp("Rb", resistor_seed(1e3)),
+    json cc = json::array({comp("U1", lm3478_part()), comp("Ra", resistor_seed(kLm3478ErrorRa)), comp("Rb", resistor_seed(1e3)),
                            comp("Rf", resistor_seed(1e3))});
     json gndEps = json::array({{{"component", "Rb"}, {"pin", "2"}}, {{"component", "U1"}, {"pin", "errM"}},
                                {{"component", "U1"}, {"pin", "AGND"}}, {{"component", "U1"}, {"pin", "PGND"}}, {{"port", "GND"}}});
@@ -868,7 +877,7 @@ TEST_CASE("A clock outside the sheet's range by less than its printed tolerance 
     REQUIRE(v.frequencyRangeStatus);
     CHECK(*v.frequencyRangeStatus == FS::OutsideRecommendedRange);
     CHECK(Kirchhoff::to_json(v).at("frequencyRangeStatus") == "OutsideRecommendedRange");
-    // 12 V x 1 / 62 = 194 mV against 10 V/A: the deck runs at that clock, one gate rise per period.
+    // 12 V x 1 / 62 = 194 mV at the comparator against 10 V/A: the deck runs at that clock, one gate rise per period.
     const auto run = Kirchhoff::run_ngspice_in_process(d);
     INFO(d << "\nngspice: " << run.error);
     REQUIRE(run.success);
@@ -1155,7 +1164,7 @@ json sync_deck(const std::vector<SyncUnit>& units) {
         pwrPorts.push_back("CS" + n);
         pwrPorts.push_back("GATE" + n);
 
-        json cc = json::array({comp(u, units[i].part), comp("Ra", resistor_seed(61e3)), comp("Rb", resistor_seed(1e3)),
+        json cc = json::array({comp(u, units[i].part), comp("Ra", resistor_seed(kLm3478ErrorRa)), comp("Rb", resistor_seed(1e3)),
                                comp("Rf", resistor_seed(1e3))});
         json fa = net("fa", {{u, "FA/SD"}});
         json cgnd = net("gnd", {{"Rb", "2"}, {u, "errM"}, {u, "AGND"}, {u, "PGND"}}, "GND");
@@ -1539,8 +1548,13 @@ TEST_CASE("Two phases simulated with the slave's amplifier switched off: the mas
     // V_FB = 12 x 10k / (Ra + 10k) = 1.2 V at Ra 90 kohm; I(COMP) = 0.8 mS x (1.26 - 1.2) V = 48 uA; V(COMP) = 48 uA x Rc,
     // inside the printed 0.56 / 2.2 V levels. The slave's FB sits at 12 V: its amplifier, if it were in the deck, would
     // sink 140 uA and pull COMP down to the 0.56 V level.
+    // Rc was 14 / 16.5 kohm, V(COMP) 0.672 / 0.792 V, before the part's COMP law was in its record. The comparator sees the same
+    // signal at V(COMP) = offset + 0.672 / gain = 1.3704 + 0.6222 = 1.9926 V and 1.3704 + 0.7333 = 2.1037 V, so Rc = V(COMP) /
+    // 48 uA = 41.51 / 43.83 kohm. No capacitor sits on COMP: Rc sets no time constant.
+    const double source = 48e-6;
+    auto rc_for = [&](double formerRc) { return (kLm3478CompOffset + source * formerRc / kLm3478CompGain) / source; };
     std::vector<double> duty;
-    for (const double rc : {14.0e3, 16.5e3}) {
+    for (const double rc : {rc_for(14.0e3), rc_for(16.5e3)}) {
         for (const bool reversed : {false, true}) {
             const json t = master_slave_deck(90e3, rc);
             std::string d;
@@ -1648,12 +1662,15 @@ TEST_CASE("A slave's FB on VCC is judged by the printed bias regulator", "[abt27
         CHECK(e.fields() == std::vector<std::string>{"ctl2.U2.FB"});
     };
     const json reg = {{"outputPin", "VCC"}, {"inputPin", "VIN"},
-                      {"regulationVoltage", {{"minimum", 7.0}, {"nominal", 7.5}, {"maximum", 8.0}}}};
-    // Regulated: the pin is above the printed minimum, 7.0 V > 3.4 V. VIN is read by the regulator only, so its own pin
-    // is not exposed by this leaf: the refusal after the amplifier decision names VIN, not FB.
-    const auto e = assembler_error(vcc_deck(reg));
-    CHECK(e.reason() == R::PinNotExposed);
-    CHECK(e.fields() == std::vector<std::string>{"ctl2.U2.VIN"});
+                      {"regulationVoltage", {{"minimum", 7.0}, {"nominal", 7.5}, {"maximum", 8.0}}},
+                      {"currentLimit", 0.05}, {"dropoutResistance", 10.0}};
+    // Regulated: 12 V - 10 ohm x 50 mA = 11.5 V is above the 8.0 V maximum, so the dropout is not reached, and the pin is
+    // above the printed minimum, 7.0 V > 3.4 V. The leaf models the regulator from VIN: the circuit is accepted.
+    // TEST INPUT: the supply lockout the regulator model needs, round values below 7 V; only this check's part states it.
+    json accepted = vcc_deck(reg);
+    electrical(stage_of(accepted, "ctl2")["circuit"]["components"][0]["data"])["uvlo"] =
+        json::array({json{{"side", "input"}, {"startThreshold", 5.0}, {"stopThreshold", 4.0}}});
+    CHECK_NOTHROW(assemble(accepted));
 
     undetermined(vcc_deck(nullptr));   // no biasRegulator in the record
     json x = reg;                      // dropout: 12 V is not above a 13 V regulation maximum
@@ -1753,6 +1770,17 @@ const std::vector<double>& vector_of(const Kirchhoff::NgspiceRunResult& r, const
     return it->second;
 }
 
+// The control stage's error divider Ra / Rb (1 kohm) on `rail` volts with the part's printed COMP offset added to what it gave
+// with `ra` ohm: the comparator's net signal, gain (V(COMP) - offset) at gain 1, stays what the test was written for.
+json comp_raised(json t, double rail, double ra, double offset) {
+    const double volts = rail * 1e3 / (ra + 1e3) + offset;
+    bool found = false;
+    for (auto& c : stage_of(t, "ctl")["circuit"]["components"])
+        if (c["name"] == "Ra") { c["data"] = resistor_seed(1e3 * (rail / volts - 1.0)); found = true; }
+    REQUIRE(found);
+    return t;
+}
+
 // TEST INPUT: the LM3478 with the LM5122's resistor-programmed ramp (SNVS954H p.17 Eq 5: 6e9 V ohm / s) on an added pin 9
 // SLOPE; `rs` are resistors from that pin to GND.
 json slope_resistor_deck(const std::vector<double>& rs, bool wired = true) {
@@ -1785,7 +1813,7 @@ TEST_CASE("The resistor on the slope pin programs the ramp the sense signal carr
     CHECK(v.slopeResistor->stage == "ctl");
     CHECK(v.slopeResistor->component == "RSL1");
     CHECK(v.slopeResistor->value == Approx(57.6e3));
-    // 6e9 / 57.6 kohm for one 300 kHz period = 0.3472 V. errP is 12 V / 62 = 0.1935 V and the shunt carries 12 mA x 0.1 ohm:
+    // 6e9 / 57.6 kohm for one 300 kHz period = 0.3472 V. The error at the comparator is 12 V / 62 = 0.1935 V and the shunt carries 12 mA x 0.1 ohm:
     // the gate turns off after (0.1935 - 0.0012) / 0.3472 = 0.554 of the period. Without the ramp it would never turn off.
     const double period = 6e9 / 57.6e3 / 300e3;
     const auto r = run(d);
@@ -1823,7 +1851,7 @@ TEST_CASE("A pin-set slope ramp follows the voltage between that pin and the con
     for (const auto& [doc, vdd] : std::vector<std::pair<json, double>>{{tps40210_deck(261e3, 100e-12), 12.0}, {t, 6.0}}) {
         INFO("V(VDD) = " << vdd);
         std::string d;
-        const auto v = only_derived(assemble(doc, &d));
+        const auto v = only_derived(assemble(comp_raised(doc, 12.0, 61e3, 1.2), &d));
         REQUIRE(v.slopeRamp);
         CHECK(v.slopeRamp->kind == CTAS::SlopeRamp::Kind::PerCycleFromPin);
         CHECK(v.slopeRamp->pin == "VDD");
@@ -1833,7 +1861,8 @@ TEST_CASE("A pin-set slope ramp follows the voltage between that pin and the con
         const auto &sense = vector_of(r, "xctl.u1__sense"), &isns = vector_of(r, "xctl.isns");
         double peak = 0.0;
         for (size_t i = 0; i < sense.size(); ++i) peak = std::max(peak, sense[i] - *v.internalGain * isns[i]);
-        CHECK(peak == Approx(0.05 * vdd).epsilon(1e-3));
+        // ... and the 1.2 V COMP offset comp_raised() gives the part, which the comparator sees on the same node.
+        CHECK(peak == Approx(0.05 * vdd + 1.2).epsilon(1e-3));
         CHECK(duty_of(r, "gate") == Approx((12.0 / 62.0 - *v.internalGain * 12e-3 * 0.1) / (0.05 * vdd)).margin(0.02));
     }
     const auto e = assembler_error(unwired());
@@ -2026,4 +2055,446 @@ TEST_CASE("A mode pin on a level the record does not list is refused", "[abt2730
         CHECK(e.fields() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.electrical.modePin.levels"});
         CHECK_NOTHROW(assemble(mode_deck(json::array({low, high}), other)));
     }
+}
+
+// ---------------------------------------------------------------------------------------------- synchronous pair
+namespace {
+// LM5122 as catalogued (CTAS/tests/fixtures/lm5122.json). TEST INPUTS: 60 ns before HO rises instead of the printed 80 ns,
+// so the two dead times are told apart; no slope ramp (the row says only that it is set outside the part).
+json lm5122_part(const std::string& topology = "boostConverter") {
+    json d = ctas_fixture("lm5122.json");
+    electrical(d)["gateDrive"]["deadTimes"] = json::array(
+        {json{{"edge", "highSideOffToLowSideOn"}, {"value", {{"nominal", 80e-9}}}},
+         json{{"edge", "lowSideOffToHighSideOn"}, {"value", {{"nominal", 60e-9}}}}});
+    electrical(d)["slopeCompensation"]["ramp"] = {{"kind", "none"}};
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["function"]["intendedTopologies"] = json::array({topology});
+    return d;
+}
+enum class Mode { Vcc, ZeroOhmToVcc, ZeroOhmToGround, ZeroOhmToBoth, TenKToVcc };
+// A synchronous boost: VIN 7.6 V -> Rs 5 mohm -> L1 -> SW; Q1 (LO) SW -> GND, Q2 (HO) SW -> VOUT. VCC is on the 7.6 V rail;
+// BST is charged from it through Db into Cb. The error is a divider on errP (FB not wired): 0.12 V = 2.4 A peak.
+// `lowShunt`: Rs sits under Q1 instead.
+json synchronous_deck(const json& part, Mode mode = Mode::Vcc, bool lowShunt = false) {
+    const json inductor{{"magnetic", json::object()},
+                        {"inputs", {{"designRequirements", {{"magnetizingInductance", {{"nominal", 10e-6}}},
+                                                            {"turnsRatios", json::array()}}}}}};
+    json diode;
+    diode["semiconductor"]["diode"] = json::object();
+    diode["inputs"]["designRequirements"] = json{{"deviceType", "diode"}, {"ratedReverseVoltage", 60.0},
+                                                 {"ratedForwardCurrent", 1.0}, {"maximumForwardVoltage", 0.5}};
+    const json pc = json::array({comp("Rs", resistor_seed(5e-3)), comp("L1", inductor), comp("Q1", mosfet_seed()),
+                                 comp("Q2", mosfet_seed()), comp("C2", capacitor_seed(10e-6)), comp("R2", resistor_seed(10.0)),
+                                 comp("D1", diode), comp("D2", diode)});   // the switches' body diodes
+    json vin = net("vin", {{lowShunt ? "L1" : "Rs", lowShunt ? "primary_start" : "1"}}, "VIN");
+    json gnd = net("gnd", {{"C2", "2"}, {"R2", "2"}}, "GND");
+    json csn = lowShunt ? net("src", {{"Q1", "source"}, {"D1", "anode"}, {"Rs", "1"}}, "CSW")
+                        : net("nsh", {{"Rs", "2"}, {"L1", "primary_start"}}, "CSW");
+    if (!lowShunt) gnd["endpoints"].push_back({{"component", "D1"}, {"pin", "anode"}});
+    gnd["endpoints"].push_back(lowShunt ? json{{"component", "Rs"}, {"pin", "2"}} : json{{"component", "Q1"}, {"pin", "source"}});
+    const json pn = json::array({vin, csn, gnd,
+                                 net("sw", {{"L1", "primary_end"}, {"Q1", "drain"}, {"D1", "cathode"}, {"Q2", "source"}, {"D2", "anode"}}, "SW"),
+                                 net("vout", {{"Q2", "drain"}, {"D2", "cathode"}, {"C2", "1"}, {"R2", "1"}}, "VOUT"),
+                                 net("g", {{"Q1", "gate"}}, "GATE"), net("g2", {{"Q2", "gate"}}, "GATEH")});
+    json cc = json::array({comp("U1", part), comp("Ra", resistor_seed(62e3)), comp("Rb", resistor_seed(1e3)),
+                           comp("RT", resistor_seed(36e3)), comp("Db", diode), comp("Cb", capacitor_seed(100e-9))});
+    json vsup = net("vsup", {{"Ra", "1"}, {"U1", "VCC"}, {"Db", "anode"}}, "VSUP");
+    json cgnd = net("gnd", {{"Rb", "2"}, {"RT", "2"}, {"U1", "errM"}, {"U1", "AGND"}, {"U1", "PGND"}}, "GND");
+    json csw = net("csw", {{"U1", lowShunt ? "CSP" : "CSN"}}, "CSW");
+    (lowShunt ? cgnd : vsup)["endpoints"].push_back({{"component", "U1"}, {"pin", lowShunt ? "CSN" : "CSP"}});
+    json modeNet = net("mode", {{"U1", "MODE"}});
+    auto strap = [&](const char* ref, double r, json& to) {
+        cc.push_back(comp(ref, resistor_seed(r)));
+        modeNet["endpoints"].push_back({{"component", ref}, {"pin", "1"}});
+        to["endpoints"].push_back({{"component", ref}, {"pin", "2"}});
+    };
+    if (mode == Mode::Vcc) vsup["endpoints"].push_back({{"component", "U1"}, {"pin", "MODE"}});
+    if (mode == Mode::ZeroOhmToVcc || mode == Mode::ZeroOhmToBoth) strap("R7", 0.0, vsup);
+    if (mode == Mode::TenKToVcc) strap("R7", 10e3, vsup);
+    if (mode == Mode::ZeroOhmToGround || mode == Mode::ZeroOhmToBoth) strap("R8", 0.0, cgnd);
+    json cn = json::array({vsup, cgnd, csw, net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                           net("rt", {{"U1", "SYNCIN/RT"}, {"RT", "1"}}), net("bst", {{"Db", "cathode"}, {"Cb", "1"}, {"U1", "BST"}}),
+                           net("sw", {{"Cb", "2"}, {"U1", "SW"}}, "SW"), net("lo", {{"U1", "LO"}}, "GATE"),
+                           net("ho", {{"U1", "HO"}}, "GATEH")});
+    if (mode != Mode::Vcc) cn.push_back(modeNet);
+    return deck(7.6, pc, pn, {"VIN", "VOUT", "GND", "GATE", "GATEH", "SW", "CSW"}, cc, cn,
+                {"VSUP", "GND", "GATE", "GATEH", "SW", "CSW"}, {{"GATEH", "GATEH"}, {"SW", "SW"}, {"CSW", "CSW"}});
+}
+}  // namespace
+
+TEST_CASE("Synchronous pair: both gates are wired, with their rails and dead times in the report",
+          "[abt2730][synchronous]") {
+    const auto v = only_derived(assemble(synchronous_deck(lm5122_part())));
+    REQUIRE(v.synchronousGate);
+    CHECK_FALSE(v.synchronousGate->mainSwitchHighSide);
+    CHECK(v.synchronousGate->gatePins == std::vector<std::string>{"HO"});
+    CHECK(v.synchronousGate->levelPins == std::vector<std::string>{"BST", "SW"});
+    CHECK(v.gateDrivePins == std::vector<std::string>{"VCC", "PGND"});
+    CHECK(v.synchronousGate->highOffToLowOn == Approx(80e-9));
+    CHECK(v.synchronousGate->lowOffToHighOn == Approx(60e-9));
+    const json j = Kirchhoff::to_json(v).at("synchronousGate");
+    CHECK(j.at("mainSwitch") == "lowSide");
+    CHECK(j.at("gatePins") == json{"HO"});
+    // A part with one gate output reports none.
+    CHECK_FALSE(only_derived(assemble(lowside_deck(lm3478_part(1.0), {10.0}))).synchronousGate);
+    // An unwired rail pin of the rectifier's gate is refused.
+    json t = synchronous_deck(lm5122_part());
+    for (auto& s : t["topology"]["stages"])
+        for (auto& c : s["circuit"]["connections"])
+            if (c["name"] == "bst") c["endpoints"].erase(2);
+    const auto e = assembler_error(t);
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+    CHECK(e.fields() == std::vector<std::string>{"U1.BST"});
+}
+
+TEST_CASE("Synchronous pair simulated: both switches run every period, apart by the dead times, never both driven",
+          "[abt2730][synchronous][simulated]") {
+    std::string d;
+    assemble(comp_raised(synchronous_deck(lm5122_part()), 7.6, 62e3, 1.1), &d);
+    const auto r = Kirchhoff::run_ngspice_in_process(d);
+    INFO(d << "\nngspice: " << r.error);
+    REQUIRE(r.success);
+    auto vec = [&](std::string n) -> const std::vector<double>& {
+        for (const auto& [name, v] : r.vectors) {
+            std::string l = name;
+            std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (l == n || l == "v(" + n + ")") return v;
+        }
+        FAIL("no vector " << n);
+        throw std::logic_error("unreachable");
+    };
+    const auto &lo = vec("gate"), &ho = vec("w_gateh"), &sw = vec("w_sw"), &vout = vec("vout");
+    // The midpoint crossings after 100 us, 25 periods of 4 us. LO swings 7.6 V, HO the bootstrap voltage (7 V or so).
+    std::vector<double> loUp, loDown, hoUp, hoDown;
+    double both = 0.0;
+    for (size_t i = 1; i < r.time.size(); ++i) {
+        if (r.time[i - 1] < 100e-6) continue;
+        auto cross = [&](double a, double b, std::vector<double>& up, std::vector<double>& down) {
+            if ((a < 3.5) == (b < 3.5)) return;
+            (a < 3.5 ? up : down).push_back(r.time[i - 1] + (3.5 - a) / (b - a) * (r.time[i] - r.time[i - 1]));
+        };
+        cross(lo[i - 1], lo[i], loUp, loDown);
+        cross(ho[i - 1] - sw[i - 1], ho[i] - sw[i], hoUp, hoDown);
+        both = std::max(both, std::min(lo[i], ho[i] - sw[i]));
+    }
+    CHECK(both < 0.1);   // V: neither gate is near its threshold (3 V) while the other is driven
+    REQUIRE(loUp.size() == 25);
+    REQUIRE(loDown.size() == 25);
+    REQUIRE(hoUp.size() >= 24);
+    REQUIRE(hoDown.size() >= 24);
+    auto gaps = [](const std::vector<double>& from, const std::vector<double>& to) {
+        std::vector<double> g;
+        for (double f : from) {
+            const auto it = std::lower_bound(to.begin(), to.end(), f);
+            if (it != to.end()) g.push_back(*it - f);
+        }
+        return g;
+    };
+    double worst = 0.0;
+    for (double g : gaps(hoDown, loUp)) worst = std::max(worst, std::abs(g - 80e-9));
+    for (double g : gaps(loDown, hoUp)) worst = std::max(worst, std::abs(g - 60e-9));
+    INFO("largest dead-time error " << worst * 1e9 << " ns");
+    CHECK(worst < 8e-9);   // the latches switch at an accepted time point; the deck's step is at most 50 ns (measured 4.5 ns)
+    CHECK(vout.back() > 8.0);   // it boosts 7.6 V
+}
+
+TEST_CASE("Synchronous pair: the mode pin is read through a 0 ohm strap, and diode emulation is refused",
+          "[abt2730][synchronous][modeselect]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    CHECK(only_derived(assemble(synchronous_deck(lm5122_part(), Mode::ZeroOhmToVcc))).synchronousGate);
+    const auto low = expect_error<CTAS::CtasConversionError>([&] { assemble(synchronous_deck(lm5122_part(), Mode::ZeroOhmToGround)); });
+    CHECK(low.reason() == CTAS::CtasConversionReason::MissingDatasheetField);
+    CHECK(low.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.electrical.zeroCrossDetection"});
+    for (const Mode m : {Mode::ZeroOhmToBoth, Mode::TenKToVcc}) {
+        const auto e = assembler_error(synchronous_deck(lm5122_part(), m));
+        INFO(static_cast<int>(m) << " " << e.what());
+        CHECK(e.reason() == R::ModeSelectLevelUnknown);
+        CHECK(e.fields() == std::vector<std::string>{"ctl.U1.MODE"});
+    }
+}
+
+// TEST INPUTS: a 10 kohm / 2 kohm divider from the 7.6 V rail on UVLO (1.267 V), 100 nF on RES, OPT on ground. The thresholds
+// are the sheet's (SNVS954H p.7, p.9), which the fixture row does not state.
+TEST_CASE("Synchronous pair: the enable pin, the zero-cross pins and the unsimulated pins reach the leaf or the report",
+          "[abt2730][synchronous][enable]") {
+    auto wired = [](const json& part, Mode mode) {
+        json t = synchronous_deck(part, mode);
+        json& c = stage_of(t, "ctl")["circuit"];
+        c["components"].push_back(comp("Ru", resistor_seed(10e3)));
+        c["components"].push_back(comp("Rl", resistor_seed(2e3)));
+        c["components"].push_back(comp("Cres", capacitor_seed(100e-9)));
+        net_of(c, "vsup")["endpoints"].push_back({{"component", "Ru"}, {"pin", "1"}});
+        for (const json& e : {json{{"component", "Rl"}, {"pin", "2"}}, json{{"component", "Cres"}, {"pin", "2"}},
+                              json{{"component", "U1"}, {"pin", "OPT"}}})
+            net_of(c, "gnd")["endpoints"].push_back(e);
+        c["connections"].push_back(net("uvlo", {{"U1", "UVLO"}, {"Ru", "2"}, {"Rl", "1"}}));
+        c["connections"].push_back(net("res", {{"U1", "RES"}, {"Cres", "1"}}));
+        return t;
+    };
+    json part = lm5122_part();
+    electrical(part)["enable"] = {{"pin", "UVLO"}, {"startThreshold", {{"nominal", 1.2}}}, {"hysteresisCurrent", {{"nominal", 10e-6}}},
+                                  {"standbyThreshold", {{"nominal", 0.4}}}};
+    electrical(part)["zeroCrossDetection"] = {{"positivePin", "CSP"}, {"negativePin", "CSN"}, {"threshold", {{"nominal", 6e-3}}}};
+    const auto v = only_derived(assemble(wired(part, Mode::Vcc)));
+    REQUIRE(v.enableInput);
+    CHECK(v.enableInput->pin == "UVLO");
+    CHECK(v.enableInput->startThreshold == Approx(1.2));
+    CHECK(v.enableInput->stopThreshold == Approx(1.2));
+    REQUIRE(v.enableInput->hysteresisCurrent);
+    CHECK(*v.enableInput->hysteresisCurrent == Approx(10e-6));
+    CHECK_FALSE(v.zeroCrossThreshold);   // forced PWM
+    REQUIRE(v.unsimulatedPins.size() == 2);
+    CHECK(v.unsimulatedPins[0].pin == "RES");
+    CHECK(v.unsimulatedPins[0].function == CTAS::UnsimulatedFunction::OverloadRestart);
+    CHECK(v.unsimulatedPins[1].pin == "OPT");
+    CHECK(v.unsimulatedPins[1].function == CTAS::UnsimulatedFunction::SyncOutput);
+    const json j = Kirchhoff::to_json(v);
+    CHECK(j.at("enableInput").at("pin") == "UVLO");
+    CHECK(j.at("unsimulatedPins") == json::array({{{"pin", "RES"}, {"function", "OverloadRestart"}},
+                                                  {{"pin", "OPT"}, {"function", "SyncOutput"}}}));
+    std::string emulation;
+    const auto low = only_derived(assemble(wired(part, Mode::ZeroOhmToGround), &emulation));   // diode emulation
+    CHECK(emulation.find("((0.006)-V(VSUP,CSW))") != std::string::npos);   // the comparator reads the nets of CSP and CSN
+    REQUIRE(low.zeroCrossThreshold);
+    CHECK(*low.zeroCrossThreshold == Approx(6e-3));
+    // Nothing wired: nothing reported.
+    const auto bare = only_derived(assemble(synchronous_deck(part)));
+    CHECK_FALSE(bare.enableInput);
+    CHECK(bare.unsimulatedPins.empty());
+    // A wired enable pin whose record states no threshold.
+    const auto e = assembler_error(wired(lm5122_part(), Mode::Vcc));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.UVLO", "manufacturerInfo.datasheetInfo.electrical.enable"});
+}
+
+TEST_CASE("Synchronous pair: a high-side main switch with the shunt in the low side is refused",
+          "[abt2730][synchronous][refusal]") {
+    CHECK(only_derived(assemble(synchronous_deck(lm5122_part(), Mode::Vcc, true))).shuntPlacement == "lowSide");
+    const auto e = assembler_error(synchronous_deck(lm5122_part("buckConverter"), Mode::Vcc, true));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::CurrentSenseShuntNotInMainSwitch);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.CSP", "pwr.Rs"});
+}
+
+// LM5117 as a synchronous buck, both outputs driven (the record's HO / LO pair and dead times). TEST INPUTS: DEMB high is
+// forced PWM (the example states no mode pin); 12 V input with VCC and DEMB on it, L 10 uH into 1 ohm, Rs 10 mohm under Q2
+// from CS to GND, R_RAMP 120 kohm / C_RAMP 820 pF from the switch node, V(COMP) 2.0 V, the same clock, lag and discharge
+// switch as lm5117_deck.
+namespace {
+json lm5117_synchronous_deck() {
+    json u = psma_file("CTAS/examples/lm5117-emulated-current-mode-buck.json");
+    electrical(u)["modePin"] = {{"pin", "DEMB"}, {"levels", json::array({json{{"logicLevel", "low"}, {"lightLoad", "autoLightLoad"}},
+                                                                         json{{"logicLevel", "high"}, {"lightLoad", "forcedPwm"}}})}};
+    json diode, inductor;
+    diode["semiconductor"]["diode"] = json::object();
+    diode["inputs"]["designRequirements"] = json{{"deviceType", "diode"}};
+    inductor["magnetic"] = json::object();
+    inductor["inputs"]["designRequirements"] = json{{"magnetizingInductance", {{"nominal", 10e-6}}}, {"turnsRatios", json::array()}};
+    const json pc = json::array({comp("Q1", mosfet_seed()), comp("Q2", mosfet_seed()), comp("D2", diode), comp("L1", inductor),
+                                 comp("Rs", resistor_seed(0.01)), comp("Rl", resistor_seed(1.0)), comp("Co", capacitor_seed(10e-6)),
+                                 comp("Rramp", resistor_seed(120e3)), comp("Cramp", capacitor_seed(820e-12))});
+    const json pn = json::array({net("vin", {{"Q1", "drain"}}, "VIN"), net("g", {{"Q1", "gate"}}, "GATE"), net("g2", {{"Q2", "gate"}}, "GATEL"),
+                                 net("sw", {{"Q1", "source"}, {"Q2", "drain"}, {"D2", "cathode"}, {"L1", "primary_start"}, {"Rramp", "1"}}, "SW"),
+                                 net("cs", {{"Q2", "source"}, {"D2", "anode"}, {"Rs", "1"}}, "CS"),
+                                 net("vout", {{"L1", "primary_end"}, {"Rl", "1"}, {"Co", "1"}}, "VOUT"),
+                                 net("ramp", {{"Rramp", "2"}, {"Cramp", "1"}}, "RAMP"),
+                                 net("gnd", {{"Rs", "2"}, {"Rl", "2"}, {"Co", "2"}, {"Cramp", "2"}}, "GND")});
+    const json cc = json::array({comp("U1", u), comp("Ra", resistor_seed(5e3)), comp("Rb", resistor_seed(1e3)),
+                                 comp("RT", resistor_seed(25e3)), comp("Db", diode), comp("Cb", capacitor_seed(100e-9))});
+    const json cn = json::array({net("vsup", {{"Ra", "1"}, {"U1", "VCC"}, {"U1", "DEMB"}, {"Db", "anode"}}, "VSUP"),
+                                 net("err", {{"Ra", "2"}, {"Rb", "1"}, {"U1", "errP"}}),
+                                 net("gnd", {{"Rb", "2"}, {"RT", "2"}, {"U1", "errM"}, {"U1", "AGND"}, {"U1", "PGND"}, {"U1", "CSG"}}, "GND"),
+                                 net("rt", {{"U1", "RT"}, {"RT", "1"}}), net("hb", {{"Db", "cathode"}, {"Cb", "1"}, {"U1", "HB"}}),
+                                 net("sw", {{"Cb", "2"}, {"U1", "SW"}}, "SW"), net("ho", {{"U1", "HO"}}, "GATE"), net("lo", {{"U1", "LO"}}, "GATEL"),
+                                 net("cs", {{"U1", "CS"}}, "CS"), net("ramp", {{"U1", "RAMP"}}, "RAMP")});
+    json t = deck(12.0, pc, pn, {"VIN", "VOUT", "GND", "GATE", "GATEL", "SW", "CS", "RAMP"}, cc, cn,
+                  {"VSUP", "GND", "GATE", "GATEL", "SW", "CS", "RAMP"},
+                  {{"GATEL", "GATEL"}, {"SW", "SW"}, {"CS", "CS"}, {"RAMP", "RAMP"}});
+    t["simulation"]["analyses"][0]["maximumTimeStep"] = 1e-8;
+    return t;
+}
+}  // namespace
+
+TEST_CASE("Synchronous pair: a part that emulates its current runs a high-side main switch from a low-side shunt",
+          "[abt2730][synchronous][emulated]") {
+    auto o = lm5117_options();
+    o.controllers["ctl.U1"].driveHigh.reset();   // the gates follow the part's own pins
+    o.controllers["ctl.U1"].driveLow.reset();
+    Kirchhoff::AssemblyReport rep;
+    const std::string d = assemble_with(lm5117_synchronous_deck(), o, &rep);
+    const auto v = only_derived(rep);
+    REQUIRE(v.synchronousGate);
+    CHECK(v.synchronousGate->mainSwitchHighSide);
+    CHECK(v.synchronousGate->gatePins == std::vector<std::string>{"LO"});
+    CHECK(v.shuntPlacement == "lowSide");
+    CHECK(v.emulatedRampPin == "RAMP");
+    const auto r = run(d);
+    const auto &ho = vector_of(r, "gate"), &sw = vector_of(r, "w_sw"), &lo = vector_of(r, "w_gatel"), &vout = vector_of(r, "vout");
+    size_t hoRises = 0, loRises = 0, both = 0;
+    for (size_t i = 1; i < r.time.size(); ++i) {
+        const double h0 = ho[i - 1] - sw[i - 1], h = ho[i] - sw[i];
+        if (h0 < 5.0 && h >= 5.0) ++hoRises;
+        if (lo[i - 1] < 5.0 && lo[i] >= 5.0) ++loRises;
+        if (h >= 5.0 && lo[i] >= 5.0) ++both;
+    }
+    CHECK(hoRises >= 35);   // 40 periods of 5 us
+    CHECK(loRises >= 35);
+    CHECK(both == 0);
+    CHECK(vout.back() > 4.0);    // it bucks: V(COMP) allows a peak of (2.0 - 1.2) / (10 x 10 mohm) = 8 A into 1 ohm
+    CHECK(vout.back() < 8.5);
+}
+
+// ------------------------------------------------------------------------------------------- the gates' supply
+namespace {
+// synchronous_deck with VCC off the 7.6 V rail, on its own net with 100 nF, the bootstrap diode and MODE, and VIN on that
+// rail.
+json own_supply_deck(const json& part) {
+    json t = synchronous_deck(part);
+    for (auto& s : t["topology"]["stages"]) {
+        json& c = s["circuit"];
+        for (auto& n : c["connections"]) {
+            if (n["name"] != "vsup") continue;
+            json rail = json::array(), vcc = json::array({{{"component", "Cv"}, {"pin", "1"}}});
+            for (const auto& e : n["endpoints"])
+                (e.value("component", "") == "Db" || e.value("pin", "") == "VCC" || e.value("pin", "") == "MODE" ? vcc : rail).push_back(e);
+            rail.push_back({{"component", "U1"}, {"pin", "VIN"}});
+            n["endpoints"] = rail;
+            c["components"].push_back(comp("Cv", capacitor_seed(100e-9)));
+            c["connections"].push_back({{"name", "vcc"}, {"endpoints", vcc}});
+            for (auto& g : c["connections"])
+                if (g["name"] == "gnd") g["endpoints"].push_back({{"component", "Cv"}, {"pin", "2"}});
+            return t;
+        }
+    }
+    throw std::logic_error("synchronous_deck has no vsup net");
+}
+// The sheet's VCC dropout: 0.28 V typical at 25 mA (SNVS954H p.7).
+json supplied_part() {
+    json d = lm5122_part();
+    electrical(d)["biasRegulator"]["dropoutResistance"] = 11.2;
+    return d;
+}
+}  // namespace
+
+TEST_CASE("A VCC pin the gates swing to is supplied by the part's own regulator, or refused when nothing charges it",
+          "[abt2730][gatesupply]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    const auto v = only_derived(assemble(own_supply_deck(supplied_part())));
+    REQUIRE(v.internalSupply);
+    CHECK(v.internalSupply->inputPin == "VIN");
+    CHECK(v.internalSupply->outputPin == "VCC");
+    CHECK(v.internalSupply->regulationVoltage == Approx(7.6));
+    CHECK(v.internalSupply->uvloStart == Approx(4.0));
+    CHECK(Kirchhoff::to_json(v).at("internalSupply").at("outputPin") == "VCC");
+    // The first guess of the DC operating point: 7.6 V from a 7.6 V input is in dropout, 7.6 - 11.2 ohm x 62 mA / 2; from
+    // 12 V it is half the deck's 1 uV under the regulated level. None where the run starts from stated conditions.
+    auto nodeset = [](const json& t) {
+        std::string d;
+        assemble(t, &d);
+        const std::string key = ".nodeset v(Xctl.vcc)=";
+        const size_t at = d.find(key);
+        return at == std::string::npos ? std::optional<double>() : std::optional<double>(std::stod(d.substr(at + key.size())));
+    };
+    json own = own_supply_deck(supplied_part());
+    REQUIRE(nodeset(own));
+    CHECK(*nodeset(own) == Approx(7.2528));
+    own["inputs"]["operatingPoints"][0]["inputVoltage"] = 12.0;
+    own["inputs"]["designRequirements"]["inputVoltage"]["nominal"] = 12.0;
+    REQUIRE(nodeset(own));
+    CHECK(*nodeset(own) == Approx(7.5999995).epsilon(1e-9));
+    own["simulation"]["initialConditions"] = json::array({{{"node", "Vout"}, {"voltage", 12.0}}});
+    CHECK_FALSE(nodeset(own));
+    // On the converter's input the regulator is not needed.
+    CHECK_FALSE(only_derived(assemble(synchronous_deck(lm5122_part()))).internalSupply);
+    // The record prints the regulator without its dropout: typed, from CTAS.
+    const auto c = expect_error<CTAS::CtasConversionError>([&] { assemble(own_supply_deck(lm5122_part())); });
+    CHECK(c.reason() == CTAS::CtasConversionReason::MissingDatasheetField);
+    CHECK(c.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.electrical.biasRegulator.dropoutResistance"});
+    // No regulator in the record: a capacitor and the bootstrap diode do not charge VCC.
+    json bare = supplied_part();
+    electrical(bare).erase("biasRegulator");
+    json t = own_supply_deck(bare);
+    for (auto& s : t["topology"]["stages"])
+        for (auto& n : s["circuit"]["connections"])
+            if (n["name"] == "vsup")   // VIN has no role in the leaf without the regulator
+                for (size_t i = n["endpoints"].size(); i-- > 0;)
+                    if (n["endpoints"][i].value("pin", "") == "VIN") n["endpoints"].erase(i);
+    const auto e = assembler_error(t);
+    CHECK(e.reason() == R::GateSupplyNotDriven);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.VCC"});
+    // A resistor from the 7.6 V rail does.
+    for (auto& s : t["topology"]["stages"]) {
+        json& b = s["circuit"];
+        bool here = false;
+        for (auto& n : b["connections"])
+            if (n["name"] == "vsup" || n["name"] == "vcc") {
+                n["endpoints"].push_back({{"component", "Rv"}, {"pin", n["name"] == "vsup" ? "1" : "2"}});
+                here = true;
+            }
+        if (here) b["components"].push_back(comp("Rv", resistor_seed(10.0)));
+    }
+    CHECK_FALSE(only_derived(assemble(t)).internalSupply);
+}
+
+TEST_CASE("A controller on its own regulator simulated: its low-side gate reaches the regulated VCC",
+          "[abt2730][gatesupply][simulated]") {
+    std::string d;
+    assemble(comp_raised(own_supply_deck(supplied_part()), 7.6, 62e3, 1.1), &d);
+    const auto r = Kirchhoff::run_ngspice_in_process(d);
+    INFO(d << "\nngspice: " << r.error);
+    REQUIRE(r.success);
+    const std::vector<double>& gate = vector_of(r, "gate");
+    const std::vector<double>& vcc = vector_of(r, "xctl.vcc");
+    size_t rises = 0;
+    for (size_t i = 1; i < gate.size(); ++i) if (gate[i - 1] < 3.5 && gate[i] >= 3.5) ++rises;
+    CHECK(*std::max_element(gate.begin(), gate.end()) > 7.0);   // near 0 V without the regulator
+    // 7.6 V less the dropout of the bootstrap charging current. Read on VCC itself: the ideal gate output follows its
+    // logic state, whose 1 ns filter overshoots by up to 1.4 % at this step.
+    CHECK(*std::max_element(vcc.begin(), vcc.end()) == Approx(7.6).epsilon(1e-3));
+    CHECK(rises >= 25);
+}
+
+TEST_CASE("The soft-start pin is wired to the amplifier's reference: COMP stays low until V(SS) passes V(FB)",
+          "[abt2730][gatesupply][softstart][simulated]") {
+    // TEST INPUTS: 1 nF on SS, 5 V at which SS stops rising and 2.8 V at which COMP does (the sheet prints neither), FB on
+    // the 0.12 V divider that drove errP, 100 pF from COMP to FB; started from VOUT = 7.6 V, so VCC and SS rise from 0 V.
+    json part = supplied_part();
+    electrical(part)["softStart"] = {{"pin", "SS"}, {"chargeCurrent", {{"nominal", 10e-6}}}, {"clampVoltage", 5.0},
+                                     {"referenceOffset", 0.0}, {"reference", "lowerOfSoftStartAndReference"}};
+    electrical(part)["errorAmplifier"]["outputLevels"]["high"] = {{"referencePin", "AGND"}, {"level", {{"minimum", 2.8}}}};
+    json t = own_supply_deck(part);
+    json& c = stage_of(t, "ctl")["circuit"];
+    drop_pin(net_of(c, "err"), "U1", "errP");
+    drop_pin(net_of(c, "gnd"), "U1", "errM");
+    c["components"].push_back(comp("Cc", capacitor_seed(100e-12)));
+    c["components"].push_back(comp("Css", capacitor_seed(1e-9)));
+    for (const json& e : {json{{"component", "U1"}, {"pin", "FB"}}, json{{"component", "Cc"}, {"pin", "1"}}})
+        net_of(c, "err")["endpoints"].push_back(e);
+    net_of(c, "gnd")["endpoints"].push_back({{"component", "Css"}, {"pin", "2"}});
+    c["connections"].push_back(net("comp", {{"U1", "COMP"}, {"Cc", "2"}}));
+    c["connections"].push_back(net("ss", {{"U1", "SS"}, {"Css", "1"}}));
+    t["simulation"]["initialConditions"] = json::array({{{"node", "Vout"}, {"voltage", 7.6}}});
+    t["simulation"]["analyses"][0]["stopTime"] = 6e-5;
+    std::string d;
+    const auto v = only_derived(assemble(t, &d));
+    CHECK(v.softStartPin == "SS");
+    CHECK(Kirchhoff::to_json(v).at("softStartPin") == "SS");
+    const auto r = run(d);
+    const auto &vcc = vector_of(r, "xctl.vcc"), &ss = vector_of(r, "xctl.ss"), &comp = vector_of(r, "xctl.comp"),
+               &fb = vector_of(r, "xctl.err");
+    size_t supply = 0, up = 0;
+    while (supply < vcc.size() && vcc[supply] < 4.0) ++supply;
+    while (up < comp.size() && comp[up] < 0.26) ++up;       // the printed low level is 0.25 V
+    REQUIRE(supply < vcc.size());
+    REQUIRE(up < comp.size());
+    CHECK(r.time[supply] == Approx(6.5e-6).margin(1e-6));   // 62 mA into 100 nF: 4 V in 6.5 us
+    CHECK(ss[supply] < 1e-3);                               // SS waits for the lockout
+    CHECK(ss[up] == Approx(fb[up]).margin(5e-3));           // V(FB) = 7.6 V / 63 = 0.12 V
+    CHECK(ss[up] > 0.12);
+    CHECK(value_at(r, ss, 5e-5) - value_at(r, ss, 3e-5) == Approx(0.2).margin(2e-3));   // 10 uA into 1 nF
+    // A soft start the record does not describe leaves its wired pin without a role.
+    json bare = t;
+    for (auto& k : stage_of(bare, "ctl")["circuit"]["components"])
+        if (k["name"] == "U1") electrical(k["data"]).erase("softStart");
+    const auto e = assembler_error(bare);
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::PinNotExposed);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.SS"});
 }

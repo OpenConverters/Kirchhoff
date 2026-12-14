@@ -139,6 +139,9 @@ def lm3478_part():
     # LM3478's printed ramp (SNVS085Y p.5, p.14 Eq 5)
     electrical(d)["slopeCompensation"] = {
         "source": "internal", "ramp": {"kind": "perCycle", "amplitude": 0.092, "pinCurrentAmplitude": 40e-6}}
+    # From TI's own unencrypted model SNVMAW9 (LM3478_TRANS.lib line 111: 1.08 V(COMP) - 1.48 - ramp), not from the sheet,
+    # which prints neither value.
+    electrical(d)["controlInput"] = {"pin": "COMP", "offset": {"nominal": 1.48 / 1.08}, "gain": {"nominal": 1.08}}
     d["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"] = [
         {"pin": "1", "name": "ISEN", "function": "currentSense"}, {"pin": "2", "name": "COMP", "function": "compensation"},
         {"pin": "3", "name": "FB", "function": "feedback"}, {"pin": "4", "name": "AGND", "function": "agnd"},

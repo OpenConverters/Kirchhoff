@@ -59,6 +59,13 @@ enum class AssemblerErrorReason {
                                  // side) nor on a power-stage input port (high side: the converter's input rail, a
                                  // powerStage's inputPort as joined by interStageConnections); fields() = {"stage.ref.pin"
                                  // of the sense pin, "stage.shunt"}  (Alf 2026-12-02)
+    GateSupplyNotDriven,         // the gate outputs of a controller swing to a vin / vcc pin whose net nothing charges from
+                                 // the converter's input, and its record states no regulator of its own for that pin
+                                 // (electrical.biasRegulator): every gate would stay near 0 V; fields() = {"stage.ref.pin"}
+    CurrentSenseShuntNotInMainSwitch, // the controller's main switch is the high side of a synchronous pair and the
+                                 // current-sense shunt is in the low side, whose current is the rectifier's, not the main
+                                 // switch's, and the part does not emulate the current (currentSense.rampPin); fields() =
+                                 // {"stage.ref.pin" of the sense pin, "stage.shunt"}
     ErrorAmplifierOutputUnclamped, // the circuit closes a SWITCHING loop through a part's internal error amplifier (its
                                  // gate output reaches a semiconductor), and the record prints no COMP output levels to
                                  // clamp it to (the CTAS schema has no such field): the loop would run unclamped.
@@ -78,8 +85,8 @@ enum class AssemblerErrorReason {
                                  // no single frequency. fields() = {"stage.ref"} of every clocked controller
                                  // (ABT #3539, ruling 20 of ABT #3049)
     // ABT #3541 (CTAS 83ccfde: converter ICs with integrated switches)
-    ModeSelectLevelUnknown,      // the part's electrical.modePin.pin sits on a net that is neither the controller's
-                                 // ground nor one of its vin / vcc pins, so its level cannot be told;
+    ModeSelectLevelUnknown,      // the part's electrical.modePin.pin is tied (directly or through 0 ohm) neither to
+                                 // the controller's ground nor to one of its vin / vcc pins, or to both;
                                  // fields() = {"stage.ref.pin"}
     PowerGoodNetLoaded,          // a four-switch buck-boost's open-drain power-good pin drives a net that holds more than
                                  // pull-up resistors (the flag is not modelled, so nothing may read it); fields() =
@@ -331,7 +338,42 @@ struct DerivedRailVoltage {
     RailVoltageSource source = RailVoltageSource::DeclaredOutput;
 };
 
+// The second gate output of a controller with a synchronous rectifier (CTAS synchronous_gate_drive): its pins and the
+// printed dead times.
+struct SynchronousGateValues {
+    bool mainSwitchHighSide = false;       // the scheme drives the high side (buck) / the low side (boost, flyback, SEPIC)
+    std::vector<std::string> gatePins;     // the rectifier's gate output pin(s)
+    std::vector<std::string> levelPins;    // the pins its drive levels follow
+    double highOffToLowOn = 0.0, lowOffToHighOn = 0.0;   // s
+};
+
+// The controller's own VCC regulator, modelled in its leaf (CTAS internal_supply): the gates are held off until
+// V(outputPin) reaches uvloStart.
+struct InternalSupplyValues {
+    std::string inputPin, outputPin;
+    double regulationVoltage = 0.0, uvloStart = 0.0;   // V
+};
+
+// The wired enable / line-UVLO pin, modelled in the leaf (CTAS enable_input).
+struct EnableInputValues {
+    std::string pin;
+    double startThreshold = 0.0, stopThreshold = 0.0;   // V
+    std::optional<double> hysteresisCurrent;            // A, out of the pin while the part is enabled
+    std::optional<double> standbyThreshold;             // V
+};
+
+// A wired controller pin whose function the deck does not simulate (CTAS unsimulated_pins).
+struct UnsimulatedPin {
+    std::string pin;
+    CTAS::UnsimulatedFunction function;
+};
+
 struct DerivedControllerValues {
+    std::optional<InternalSupplyValues> internalSupply;
+    std::optional<EnableInputValues> enableInput;
+    std::optional<double> zeroCrossThreshold;           // V, set when the rectifier runs in diode emulation
+    std::vector<UnsimulatedPin> unsimulatedPins;
+    std::string softStartPin;                           // the wired soft-start pin the leaf models; empty: none
     std::string stage;                                  // the controller's stage
     std::string component;                              // the controller's ref
     std::optional<double> switchingFrequency;           // Hz, the clock the lowered leaf runs at (none: no clock)
@@ -384,6 +426,7 @@ struct DerivedControllerValues {
     // driveHigh / driveLow, or a part's ControllerSettings), and the part pins the gate levels follow.
     std::string gateDriveLevels;
     std::vector<std::string> gateDrivePins;
+    std::optional<SynchronousGateValues> synchronousGate;   // set: the part also drives a synchronous rectifier
     // Four-switch buck-boost (CTAS fourSwitchBuckBoost, ABT #3543): the circuit values its lowering reads.
     std::optional<CircuitComponentValue> slopeCapacitor;  // C_SLOPE on electrical.slopeCompensation.ramp.pin
     std::optional<CircuitComponentValue> modeStrapResistor;  // R_MODE from electrical.modePin.pin to the analog ground

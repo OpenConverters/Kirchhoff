@@ -321,10 +321,12 @@ TEST_CASE("constantOffTime and internal-sense peakCurrentMode leaves (TEST INPUT
     control_law(p) = {{"controlScheme", "peakCurrentMode"},
                                      {"currentSense", {{"switch", "main"}, {"transresistance", 0.1}}}};
     electrical(p)["slopeCompensation"]["ramp"] = {{"kind", "perCycle"}, {"amplitude", 0.45}};
+    // TEST INPUT: COMP law offset 0, gain 1 (the comparator reads the error input as it is).
+    electrical(p)["controlInput"] = {{"pin", "COMP"}, {"offset", {{"nominal", 0.0}}}, {"gain", {{"nominal", 1.0}}}};
     const json pl = lower(p, c);
     CHECK(port_names(pl) == std::vector<std::string>{"errP", "errM", "sw0D", "sw0S", "sw1D", "sw1S"});
     CHECK(component(pl, "Slope").at("timeBase").at("oscillator").at("behavioral").at("amplitude") == Approx(0.45));
-    CHECK(component(pl, "Sense").at("behavioral").at("output").at("expression") == "(0.125)*v(d,s)*v(g,gr)+v(rampP,rampM)");
+    CHECK(component(pl, "Sense").at("behavioral").at("output").at("expression") == "(0)+((0.125)*v(d,s)*v(g,gr)+v(rampP,rampM))/(1)");   // offset + (sense + ramp) / gain
     CHECK(component(pl, "OrR").at("behavioral").at("output").at("expression") == "max(v(a,ref),v(p,ref))");
     electrical(p)["slopeCompensation"]["ramp"] = {{"kind", "notPrinted"}};
     CHECK(ctas_error([&] { lower(p, c); }).reason() == R::MissingDatasheetField);
@@ -875,6 +877,8 @@ TEST_CASE("A variable-frequency controller's sync output clocks no other control
     control_law(u2) = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}, {"internalGain", 1.0}}}};
     electrical(u2)["slopeCompensation"] = {{"source", "internal"},
         {"ramp", {{"kind", "perCycle"}, {"amplitude", 0.092}, {"pinCurrentAmplitude", 40e-6}}}};   // LM3478's own (SNVS085Y p.5, p.14 Eq 5)
+    // From TI's own unencrypted model SNVMAW9 (LM3478_TRANS.lib line 111: 1.08 V(COMP) - 1.48 - ramp), not from the sheet.
+    electrical(u2)["controlInput"] = {{"pin", "COMP"}, {"offset", {{"nominal", 1.48 / 1.08}}}, {"gain", {{"nominal", 1.08}}}};
     json t = cot_deck(u1);
     cot_comps(t).push_back(jcomp("U2", u2));
     cot_conns(t).push_back(jnet("sync", {{"U1", "SYNCOUT"}, {"U2", "FA/SD"}}));

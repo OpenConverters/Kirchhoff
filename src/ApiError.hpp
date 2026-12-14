@@ -68,7 +68,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_ASSEMBLER_REASONS(X) X(CatalogueDirectoryRequired) X(MissingField) X(UnsupportedFamily) \
     X(AmbiguousTimingComponent) X(ProgrammingComponentNotFound) X(CurrentSenseShuntNotFound) \
     X(CurrentSenseShuntAmbiguous) X(ControllerGroundAmbiguous) X(ConflictingPinWiring) X(NoReferencePeriod) \
-    X(PinNotExposed) X(CurrentSenseShuntNotOnPowerInput) X(ErrorAmplifierOutputUnclamped) \
+    X(PinNotExposed) X(CurrentSenseShuntNotOnPowerInput) X(CurrentSenseShuntNotInMainSwitch) X(GateSupplyNotDriven) \
+    X(ErrorAmplifierOutputUnclamped) \
     X(StimulusReferenceNotFound) X(InvalidStimulus) X(UnsupportedStimulus) X(InitialConditionNodeNotFound) \
     X(AmbiguousSwitchingFrequency) \
     X(ModeSelectLevelUnknown) \
@@ -91,6 +92,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 // DerivedControllerValues::frequencyRangeStatus (ABT #3049, ruling 50).
 // The slope ramp a peak-current part adds: the label of DerivedControllerValues::slopeRamp.
 #define KH_CTAS_SLOPE_RAMP_KINDS(X) X(None) X(PerCycle) X(PerCycleFromPin) X(Slope) X(ProgrammedByResistor)
+// A wired pin the deck does not simulate: the label of DerivedControllerValues::unsimulatedPins.
+#define KH_CTAS_UNSIMULATED_FUNCTIONS(X) X(OverloadRestart) X(SyncOutput)
 #define KH_CTAS_FREQUENCY_RANGE_STATUSES(X) X(Within) X(OutsideRecommendedRange)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
     X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \
@@ -139,6 +142,7 @@ KH_DEFINE_REASON_TABLE(Kirchhoff::AssemblerErrorReason, KH_ASSEMBLER_REASONS)
 KH_DEFINE_REASON_TABLE(CTAS::CtasConversionReason, KH_CTAS_REASONS)
 KH_DEFINE_REASON_TABLE(CTAS::FrequencyRangeStatus, KH_CTAS_FREQUENCY_RANGE_STATUSES)
 KH_DEFINE_REASON_TABLE(CTAS::SlopeRamp::Kind, KH_CTAS_SLOPE_RAMP_KINDS)
+KH_DEFINE_REASON_TABLE(CTAS::UnsimulatedFunction, KH_CTAS_UNSIMULATED_FUNCTIONS)
 KH_DEFINE_REASON_TABLE(CAS::CasErrorReason, KH_CAS_REASONS)
 KH_DEFINE_REASON_TABLE(CAS::EsrSource, KH_CAS_ESR_SOURCES)
 KH_DEFINE_REASON_TABLE(SAS::SasErrorReason, KH_SAS_REASONS)

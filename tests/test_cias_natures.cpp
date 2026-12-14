@@ -244,3 +244,40 @@ TEST_CASE("datasheet L(I) flux table: an RL step matches its ODE reference withi
         CHECK(r.rmsErr < 0.001 * st.v0 / R);
     }
 }
+
+// A 0 ohm part is written as a small resistor (CIAS kZeroOhmRealization). 1 uF at 7.6 V with a pin strapped to it and no
+// load keeps its voltage: the node shunts of a real deck take 0.03 mV in 2 ms. At 1e-12 ohm the strap's 1e12 S left
+// 1e-4 S of rounding on the capacitor's row at each step and the node read 8.49 V at the end (PMP21274: the LM5122's VCC,
+// strapped to MODE, drifted from 7.6 V to 9.3 V).
+TEST_CASE("a 0 ohm strap does not charge the capacitor it is tied to", "[cias][zeroohm][ngspice]") {
+    REQUIRE(Kirchhoff::ngspice_in_process_available());
+    const json strap = {{"name", "dut"},
+                        {"ports", json::array({{{"name", "a"}}, {{"name", "b"}}})},
+                        {"components", json::array({{{"name", "R1"},
+                            {"data", {{"resistor", json::object()},
+                                      {"inputs", {{"designRequirements", {{"resistance", {{"nominal", 0.0}}}}}}}}}}})},
+                        {"connections", json::array({pin_port_net("na", "R1", "1", "a"), pin_port_net("nb", "R1", "2", "b")})}};
+    const std::string deck = "* 0 ohm strap\n" +
+        CIAS::CiasCircuitConverter(CIAS::CircuitSimulator::Ngspice).to_subckt(CIAS::CiasCircuit::from_json(strap)) +
+        "\nC1 vcc 0 1u\nXdut mode vcc dut\n.ic v(vcc)=7.6\n"
+        ".options reltol=1e-3 abstol=1e-9 vntol=1e-6 method=gear klu rshunt=1e9 itl4=100\n"
+        ".tran 22n 2m 0 22n uic\n.end\n";
+    INFO(deck);
+    const auto r = Kirchhoff::run_ngspice_in_process(deck, 120.0);
+    REQUIRE(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+    REQUIRE(r.time.back() >= 0.999 * 2e-3);
+    bool seen = false;
+    for (const auto& [k, v] : r.vectors) {
+        std::string kl = k;
+        for (auto& c : kl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (kl != "vcc" && kl != "v(vcc)") continue;
+        seen = true;
+        // From 1 us: the first point under uic is before the capacitor's state is loaded.
+        for (size_t i = 0; i < v.size(); ++i)
+            if (r.time[i] >= 1e-6 && std::abs(v[i] - 7.6) > 1e-3) {
+                FAIL_CHECK("V(vcc) = " << v[i] << " V at " << r.time[i] << " s");
+                break;
+            }
+    }
+    CHECK(seen);
+}

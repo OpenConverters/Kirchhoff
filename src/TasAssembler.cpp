@@ -1086,6 +1086,16 @@ std::map<std::string, ControllerSettings> controller_settings_from_json(const js
 
 static std::string to_lower(std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
 
+static json unsimulated_pins_json(const std::vector<UnsimulatedPin>& pins) {
+    json out = json::array();
+    for (const auto& p : pins) {
+        const char* name = api::reason_name(p.function);
+        if (!name) throw std::logic_error("unsimulated_pins_json: unknown CTAS::UnsimulatedFunction enumerator");
+        out.push_back(json{{"pin", p.pin}, {"function", name}});
+    }
+    return out;
+}
+
 json to_json(const DerivedControllerValues& d) {
     auto opt = [](const std::optional<double>& v) { return v ? json(*v) : json(nullptr); };
     auto comp = [](const std::optional<CircuitComponentValue>& c) {
@@ -1127,6 +1137,25 @@ json to_json(const DerivedControllerValues& d) {
                 {"referenceVoltage", opt(d.referenceVoltage)},
                 {"amplifierReferencePin", str(d.amplifierReferencePin)},
                 {"gateDriveLevels", str(d.gateDriveLevels)}, {"gateDrivePins", d.gateDrivePins},
+                {"internalSupply", d.internalSupply
+                     ? json{{"inputPin", d.internalSupply->inputPin}, {"outputPin", d.internalSupply->outputPin},
+                            {"regulationVoltage", d.internalSupply->regulationVoltage}, {"uvloStart", d.internalSupply->uvloStart}}
+                     : json(nullptr)},
+                {"softStartPin", str(d.softStartPin)},
+                {"enableInput", d.enableInput
+                     ? json{{"pin", d.enableInput->pin}, {"startThreshold", d.enableInput->startThreshold},
+                            {"stopThreshold", d.enableInput->stopThreshold},
+                            {"hysteresisCurrent", opt(d.enableInput->hysteresisCurrent)},
+                            {"standbyThreshold", opt(d.enableInput->standbyThreshold)}}
+                     : json(nullptr)},
+                {"zeroCrossThreshold", opt(d.zeroCrossThreshold)},
+                {"unsimulatedPins", unsimulated_pins_json(d.unsimulatedPins)},
+                {"synchronousGate", d.synchronousGate
+                     ? json{{"mainSwitch", d.synchronousGate->mainSwitchHighSide ? "highSide" : "lowSide"},
+                            {"gatePins", d.synchronousGate->gatePins}, {"levelPins", d.synchronousGate->levelPins},
+                            {"highOffToLowOn", d.synchronousGate->highOffToLowOn},
+                            {"lowOffToHighOn", d.synchronousGate->lowOffToHighOn}}
+                     : json(nullptr)},
                 {"slopeCapacitor", comp(d.slopeCapacitor)}, {"modeStrapResistor", comp(d.modeStrapResistor)},
                 {"modeStrapTie", str(d.modeStrapTie)}, {"modeStrapVoltage", opt(d.modeStrapVoltage)},
                 {"modeLightLoad", str(d.modeLightLoad)}, {"modeOverload", str(d.modeOverload)},
@@ -1251,6 +1280,23 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         auto it = groupOf.find({stage, port});
         if (it != groupOf.end()) return group_node(it->second);
         return stage + "__" + port;
+    };
+    // The ngspice node of a component pin's net: its stage port's node, or the net inside the stage's subcircuit.
+    auto deck_node_of = [&](const std::string& stage, const std::string& comp, const std::string& pin) -> std::string {
+        for (const auto& st : topo.at("stages")) {
+            if (st.at("name").get<std::string>() != stage) continue;
+            for (const auto& conn : st.at("circuit").at("connections")) {
+                std::string port;
+                bool here = false;
+                for (const auto& ep : conn.at("endpoints")) {
+                    if (ep.contains("port")) port = ep.at("port").get<std::string>();
+                    else if (ep.value("component", "") == comp && ep.value("pin", "") == pin) here = true;
+                }
+                if (here) return port.empty() ? "X" + sanitize(stage) + "." + conn.at("name").get<std::string>()
+                                              : node_for_stage_port(stage, port);
+            }
+        }
+        throw std::logic_error("TasAssembler: pin " + stage + "." + comp + "." + pin + " is on no net");
     };
 
     // --- 2. each stage -> its OWN .subckt (CIAS brick), instantiated with an X line ---
@@ -1784,6 +1830,37 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         return floor;
     };
+    // Can anything charge a supply net from the converter's input while nothing switches yet? A path from a converter
+    // input or another part's bias regulator through resistors, windings, diodes (anode to cathode) or any other part
+    // that may conduct; never through a capacitor, a controller or the ground. It proves only that the net is not dead.
+    auto net_may_be_supplied = [&](const std::string& start) {
+        std::set<std::string> seen{start};
+        std::vector<std::string> queue{start};
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+            const std::string net = queue[qi];
+            if (net == "0") continue;
+            if (deckNets.is_converter_input(net) || !bias_supplies_on(net).empty()) return true;
+            for (const auto& t : deckNets.terminals_on(net)) {
+                const json& d = *deckData.at({t.stage, t.component});
+                if (!d.is_object()) return true;   // an unresolved part cannot be proven not to supply it
+                if (d.contains("capacitor") || d.contains("controller")) continue;
+                if (d.contains("semiconductor") && d.at("semiconductor").contains("diode")) {
+                    const std::string end = t.pin == "anode" || t.pin == "cathode" ? t.pin
+                        : lowering_of(t.stage, t.component, [&] { return SAS::leaf_port_for_pin(d, t.pin); });
+                    if (end == "anode") continue;
+                }
+                // A winding conducts between its own two ends only.
+                const auto winding = [&](const std::string& pin) {
+                    return d.contains("magnetic") ? pin.substr(0, pin.rfind('_')) : std::string();
+                };
+                for (const auto& [pin, pn] : deckNets.pins_of(t.stage, t.component))
+                    if (pin != t.pin && winding(pin) == winding(t.pin) && seen.insert(pn).second) queue.push_back(pn);
+            }
+        }
+        return false;
+    };
+    // The .nodeset guesses of the controllers' own VCC regulators: (deck node, V).
+    std::vector<std::pair<std::string, double>> supplyGuesses;
     // A synchronised part runs at the sync frequency only in the configuration its record describes. Refused
     // (SynchronizationFrequencyUnknown) when the circuit selects one whose sync-to-switching ratio the record does not
     // state: LM25122 Table 1 runs at f_SYNC in Slave1 (FB = VCC, OPT = GND) and at f_SYNC / 2 in Slave2 (OPT = VCC) and in
@@ -2477,13 +2554,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (fourSwitch) {
                 const CTAS::FourSwitchBuckBoostPins fp = CTAS::four_switch_buck_boost_pins(data);
                 const std::string el = "manufacturerInfo.datasheetInfo.electrical.";
-                // EN/UVLO: the record has no slot for the enable comparator's threshold (a schema gap), so a wired
-                // enable pin cannot be modelled and is refused rather than ignored.
+                // EN/UVLO: the four-switch leaf has no enable input (CTAS enableInput covers the one-gate and gate-pair
+                // leaves), so a wired enable pin is refused rather than ignored.
                 for (const auto& p : controller_pins_of(data, "enable"))
                     if (ctlPins.count(p))
                         throw AssemblerError(AssemblerErrorReason::MissingField, {sname + "." + cname + "." + p, el + "enable"},
                                              "TasAssembler: controller '" + cname + "' wires its enable pin '" + p +
-                                             "', and the CTAS record has no field for the enable threshold");
+                                             "', and the four-switch leaf does not model the enable threshold");
                 for (const auto& [pin, port] : fp.pinPorts) {
                     if (!ctlPins.count(pin))
                         throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
@@ -2584,6 +2661,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 CTAS::check_four_switch_operating_point(data, ctx.ctas, op_input_voltage(in), vout);
             }
             // Part form (CTAS c633e52 / c9bf2fb): the pins the leaf reads are found in the circuit (ABT #2730).
+            std::optional<bool> shuntOnLowSide;   // set with derived->shuntPlacement
             if (partForm && !fourSwitch) {
                 const json& beh = *controller_law(data);
                 auto resistor_value = [&](const std::string& st, const std::string& ref) -> double {
@@ -2643,6 +2721,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     derived->currentSensePin = csPin;
                     derived->shuntReferencePin = csReturn;
                     derived->shuntPlacement = ds.lowSide ? "lowSide" : "highSide";
+                    shuntOnLowSide = ds.lowSide;
                     const json& cs = beh.at("currentSense");
                     if (cs.contains("internalGain") && cs.at("internalGain").is_number())
                         derived->internalGain = cs.at("internalGain").get<double>();
@@ -2747,6 +2826,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     derived->internalGain = cs.value("internalGain", json()).is_number()
                                                 ? std::optional<double>(cs.at("internalGain").get<double>()) : std::nullopt;
                     derived->shuntPlacement = lowSide ? "lowSide" : "highSide";
+                    shuntOnLowSide = lowSide;
                     if (lowSide) {
                         derived->shuntReferencePin = gnd->second.front();
                         pinAlias[{cname, csPin}].push_back("isenseP");
@@ -2842,12 +2922,33 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + mp},
                                              "TasAssembler: the mode-select pin '" + mp + "' of controller '" + cname +
                                              "' is not wired");
-                    bool low = mit->second == "0", high = false;
-                    for (const auto& g : groundSet)
-                        if (ctlPins.count(g) && ctlPins.at(g) == mit->second) low = true;
+                    std::set<std::string> groundNets{"0"}, supplyNets;
+                    for (const auto& g : groundSet) if (ctlPins.count(g)) groundNets.insert(ctlPins.at(g));
                     for (const char* fn : {"vin", "vcc"})
-                        for (const auto& hp : controller_pins_of(data, fn))
-                            if (ctlPins.count(hp) && ctlPins.at(hp) == mit->second) high = true;
+                        for (const auto& hp : controller_pins_of(data, fn)) if (ctlPins.count(hp)) supplyNets.insert(ctlPins.at(hp));
+                    // The pin's net and every net a 0 ohm strap joins to it, as far as the first ground or supply.
+                    bool low = false, high = false;
+                    std::set<std::string> seen{mit->second};
+                    std::vector<std::string> queue{mit->second};
+                    for (size_t qi = 0; qi < queue.size(); ++qi) {
+                        const std::string net = queue[qi];
+                        if (groundNets.count(net)) low = true;
+                        if (supplyNets.count(net)) high = true;
+                        if (groundNets.count(net) || supplyNets.count(net)) continue;
+                        for (const auto& t : deckNets.terminals_on(net)) {
+                            const json& d = *deckData.at({t.stage, t.component});
+                            if (!d.is_object() || !d.contains("resistor")) continue;
+                            const std::optional<double> r = lowering_of(t.stage, t.component, [&] {
+                                return passive_value(t.component, d, "resistor"); });
+                            if (!r)
+                                throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
+                                                     "TasAssembler: resistor '" + t.stage + "." + t.component + "' on the mode-select "
+                                                     "pin of controller '" + cname + "' has no single resistance");
+                            if (*r != 0.0) continue;
+                            for (const auto& [pin, pn] : deckNets.pins_of(t.stage, t.component))
+                                if (seen.insert(pn).second) queue.push_back(pn);
+                        }
+                    }
                     if (low == high)
                         throw AssemblerError(AssemblerErrorReason::ModeSelectLevelUnknown, {sname + "." + cname + "." + mp},
                                              "TasAssembler: the mode-select pin '" + mp + "' of controller '" + cname +
@@ -2902,6 +3003,14 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         gateNets.push_back(ctlPins.at(p));
                     }
                 }
+                auto wire_gate_drive_pin = [&](const std::string& pin, const std::string& port) {
+                    if (!ctlPins.count(pin))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
+                                             "TasAssembler: the gate drive of controller '" + cname + "' follows its "
+                                             "pin '" + pin + "', which is not wired");
+                    no_direct_port(port.c_str());
+                    pinAlias[{cname, pin}].push_back(port);
+                };
                 // Gate-drive levels on the part's pins (CTAS 404684e): each named pin -> its leaf rail port.
                 if (levels) {
                     switch (levels->kind) {
@@ -2913,17 +3022,37 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     }
                     for (const auto& [pin, port] : levels->pinPorts) {
                         if (port == "gate") continue;   // the output pin, wired above
-                        if (!ctlPins.count(pin))
-                            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
-                                                 "TasAssembler: the gate drive of controller '" + cname + "' follows its "
-                                                 "pin '" + pin + "', which is not wired");
-                        no_direct_port(port.c_str());
-                        pinAlias[{cname, pin}].push_back(port);
+                        wire_gate_drive_pin(pin, port);
                         derived->gateDrivePins.push_back(pin);
                     }
                 }
+                // A high-side / low-side pair (CTAS gateSync): the other output is the synchronous rectifier's gate.
+                if (const std::optional<CTAS::SynchronousGateDrive> sync =
+                        lowering_of(sname, cname, [&] { return CTAS::synchronous_gate_drive(data); })) {
+                    const bool mainHigh = sync->mainSwitch == CTAS::SynchronousGateDrive::MainSwitch::HighSide;
+                    // Peak current mode reads the main switch's current while it is on; a shunt in the low side carries
+                    // the rectifier's current instead, which only the emulated current sense uses (it holds its valley).
+                    if (mainHigh && shuntOnLowSide && *shuntOnLowSide && derived->emulatedRampPin.empty())
+                        throw AssemblerError(AssemblerErrorReason::CurrentSenseShuntNotInMainSwitch,
+                                             {sname + "." + cname + "." + derived->currentSensePin,
+                                              derived->shunts.front().stage + "." + derived->shunts.front().component},
+                                             "TasAssembler: the main switch of controller '" + cname + "' is the high side, "
+                                             "and its current-sense shunt '" + derived->shunts.front().stage + "." +
+                                             derived->shunts.front().component + "' is in the low side, which carries the "
+                                             "synchronous rectifier's current");
+                    const CTAS::GateDriveLevels& g = sync->synchronous;
+                    const bool split = g.output.kind == CTAS::GateDriveLevels::Output::Kind::Split;
+                    const std::string outPin = split ? g.output.sourcePin : g.output.pin;
+                    derived->synchronousGate = SynchronousGateValues{mainHigh, {}, {}, sync->highOffToLowOn, sync->lowOffToHighOn};
+                    for (const auto& [pin, port] : g.pinPorts) {
+                        wire_gate_drive_pin(pin, port);
+                        const bool output = pin == outPin || (split && pin == g.output.sinkPin);
+                        (output ? derived->synchronousGate->gatePins : derived->synchronousGate->levelPins).push_back(pin);
+                        if (output) gateNets.push_back(ctlPins.at(pin));
+                    }
+                }
             }
-            for (const char* gp : {"gate", "gateSink", "gateA", "gateB", "gA", "gB", "gE", "gF", "gG", "gH"})
+            for (const char* gp : {"gate", "gateSink", "gateSync", "gateSyncSink", "gateA", "gateB", "gA", "gB", "gE", "gF", "gG", "gH"})
                 if (!netOf(cname, gp).empty()) gateNets.push_back(deckNets.net_of(sname, cname, gp));
             // The internal error amplifier (Alf 2026-12-02): when the brick wires the part's feedback pin, the leaf models
             // the amplifier from electrical.errorAmplifier, FB -> fb (inverting input), COMP -> comp (output, the
@@ -3065,6 +3194,18 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     }
                     const auto gnd = ground(GroundRole::Analog);
                     ctx.ctas.internalErrorAmplifier = true;
+                    // The soft-start pin limits this amplifier's reference (CTAS soft_start; the four-switch leaf aliases
+                    // its own). A wired pin the record does not describe stays PinNotExposed.
+                    if (!fourSwitch)
+                        for (const auto& p : controller_pins_of(data, "softStart")) {
+                            if (!ctlPins.count(p)) continue;
+                            const auto ss = lowering_of(sname, cname, [&] { return CTAS::soft_start(data); });
+                            if (!ss || ss->pin != p) continue;
+                            no_direct_port("ss");
+                            pinAlias[{cname, p}].push_back("ss");
+                            ctx.ctas.softStart = true;
+                            derived->softStartPin = p;
+                        }
                     pinAlias[{cname, fbWired}].push_back("fb");
                     if (ctlPins.count(compPins.front())) pinAlias[{cname, compPins.front()}].push_back("comp");
                     for (const auto& gp : gnd.second) pinAlias[{cname, gp}].push_back("ampRef");
@@ -3093,6 +3234,91 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     derived->referenceVoltage = m.referenceVoltage;
                 }
             }
+            // The supply pins (pins[] vin / vcc) the gate outputs swing to. The output of the part's own regulator (CTAS
+            // internal_supply, ABT #2730) is modelled in the leaf as the four-switch parts model theirs, unless the deck
+            // puts the converter's input on it; any other supply net must not be dead, or no gate would ever rise. A deck
+            // started from stated initial conditions has its supplies from them.
+            if (catalogueController && !fourSwitch) {
+                std::vector<std::string> level = derived->gateDrivePins;
+                if (derived->synchronousGate)
+                    level.insert(level.end(), derived->synchronousGate->levelPins.begin(), derived->synchronousGate->levelPins.end());
+                for (const char* fn : {"vin", "vcc"})
+                    for (const auto& p : controller_pins_of(data, fn)) {
+                        if (std::find(level.begin(), level.end(), p) == level.end()) continue;
+                        const std::string net = ctlPins.at(p);
+                        if (deckNets.is_converter_input(net)) continue;
+                        const auto printed = lowering_of(sname, cname, [&] { return CTAS::bias_regulator_levels(data); });
+                        if (printed && printed->outputPin == p) {
+                            const auto supply = *lowering_of(sname, cname, [&] { return CTAS::internal_supply(data); });
+                            for (const auto& [pin, port] : supply.pinPorts) {
+                                if (!ctlPins.count(pin))
+                                    throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
+                                                         "TasAssembler: the internal supply of controller '" + cname +
+                                                         "' uses its pin '" + pin + "', which is not wired");
+                                no_direct_port(port.c_str());
+                                pinAlias[{cname, pin}].push_back(port);
+                            }
+                            ctx.ctas.internalSupply = true;
+                            derived->internalSupply = InternalSupplyValues{supply.regulator.inputPin, supply.regulator.outputPin,
+                                                                           supply.regulator.regulationVoltage, supply.uvloStart};
+                            // The first guess of a deck that starts from a DC operating point (.nodeset, below): just under
+                            // the level the regulator can hold, on the sloping part of its law.
+                            double guess = supply.regulator.regulationVoltage - 0.5 * kDeckVoltageTolerance;
+                            const json& in = tasDoc.at("inputs");
+                            if (deckNets.is_converter_input(ctlPins.at(supply.regulator.inputPin))
+                                && in.at("designRequirements").value("inputType", "dc") == "dc")
+                                guess = std::min(guess, op_input_voltage(in) - 0.5 * supply.regulator.dropoutResistance
+                                                                                   * supply.regulator.currentLimit);
+                            supplyGuesses.push_back({deck_node_of(sname, cname, p), guess});
+                            continue;
+                        }
+                        if (!useIcDeck && !net_may_be_supplied(net))
+                            throw AssemblerError(AssemblerErrorReason::GateSupplyNotDriven, {sname + "." + cname + "." + p},
+                                                 "TasAssembler: the gate outputs of controller '" + cname + "' swing to its "
+                                                 "supply pin '" + p + "', nothing in the circuit charges that net from the "
+                                                 "converter's input, and the record states no regulator that drives it");
+                    }
+            }
+            // The enable / line-UVLO pin (CTAS enable_input, ABT #2730): the circuit's divider on it holds the gates off.
+            // consumedPins: an enable pin the record also names as its mode pin was read above.
+            if (catalogueController && !fourSwitch)
+                for (const auto& p : controller_pins_of(data, "enable")) {
+                    if (!ctlPins.count(p) || consumedPins.count({cname, p})) continue;
+                    const auto enable = lowering_of(sname, cname, [&] { return CTAS::enable_input(data); });
+                    if (!enable || enable->pin != p)
+                        throw AssemblerError(AssemblerErrorReason::MissingField,
+                                             {sname + "." + cname + "." + p, "manufacturerInfo.datasheetInfo.electrical.enable"},
+                                             "TasAssembler: controller '" + cname + "' wires its enable pin '" + p +
+                                             "', and its record states no enable threshold for it");
+                    for (const char* port : {"en", "enRef"}) no_direct_port(port);
+                    pinAlias[{cname, p}].push_back("en");
+                    for (const auto& gp : ground(GroundRole::Analog).second) pinAlias[{cname, gp}].push_back("enRef");
+                    ctx.ctas.enableInput = true;
+                    derived->enableInput = EnableInputValues{p, enable->startThreshold, enable->stopThreshold,
+                                                             enable->hysteresisCurrent, enable->standbyThreshold};
+                }
+            // Diode emulation: the pins whose difference turns the synchronous rectifier off. A record without them is
+            // refused by CTAS (MissingDatasheetField, electrical.zeroCrossDetection).
+            if (derived && derived->synchronousGate
+                && ctx.ctas.lightLoadMode == CTAS::CtasContext::LightLoadMode::AutoLightLoad)
+                if (const auto zc = lowering_of(sname, cname, [&] { return CTAS::zero_cross_detection(data); })) {
+                    for (const auto& [pin, port] : zc->pinPorts) {
+                        if (!ctlPins.count(pin))
+                            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
+                                                 "TasAssembler: the zero-cross detection of controller '" + cname +
+                                                 "' reads its pin '" + pin + "', which is not wired");
+                        no_direct_port(port.c_str());
+                        pinAlias[{cname, pin}].push_back(port);
+                    }
+                    derived->zeroCrossThreshold = zc->threshold;
+                }
+            // Wired pins whose function is outside normal running and is not simulated: reported, never dropped silently.
+            if (catalogueController)
+                for (const auto& [pin, function] : CTAS::unsimulated_pins(data)) {
+                    if (!ctlPins.count(pin) || pinAlias.count({cname, pin}) || consumedPins.count({cname, pin})) continue;
+                    consumedPins.insert({cname, pin});
+                    derived->unsimulatedPins.push_back({pin, function});
+                }
             // A ground pin no modelled function uses, wired to node 0: the leaf's internal references ARE node 0, so the
             // pin is consumed exactly. On any other net it stays unexposed (PinNotExposed).
             for (const auto& g : groundSet) {
@@ -3543,6 +3769,16 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // just the ngspice realisation.
     const json initialConditions = sim.value("initialConditions", json::array());
     const bool useIc = !initialConditions.empty();
+    // A part's own VCC regulator is a limited current: above its level and at its limit the law has no slope, and with
+    // only capacitors on the net ngspice accepts a DC operating point at any voltage (-4.5e10 V was seen). .nodeset is the
+    // first guess of that solve only; under uic there is no such solve.
+    if (!useIc)
+        for (const auto& [node, voltage] : supplyGuesses) {
+            std::ostringstream v;
+            v.precision(17);   // the guess sits half a tolerance under the regulated level
+            v << ".nodeset v(" << node << ")=" << voltage << "\n";
+            os << v.str();
+        }
     // A node is either an inter-stage group / external-port name, or "<stage>.<net>" for a net INSIDE a
     // stage's subcircuit (e.g. an isolated rail that has no external port): the stage is instantiated as
     // X<stage>, and ngspice addresses its internal node as X<stage>.<net>.

@@ -971,7 +971,8 @@ namespace {
 // sense on the record's ISEN pin, pins[] and the R_T oscillator curve (RFA 15k..195k -> 924.5..103.3 kHz) from LM3478's
 // TAS row (ca7dff9). LM3478's row states no controlLaw.currentSense.internalGain, which the CTAS part form requires:
 // none is added. The slope ramp is LM3478's own (SNVS085Y: 92 mV per period p.5, K = 40 uA out of ISEN p.14 Eq 5). The drive
-// rails 10 / 0 V of the original fixture are the assembly's controller settings (lm3478_rails).
+// rails 10 / 0 V of the original fixture are the assembly's controller settings (lm3478_rails). controlInput is from TI's own
+// unencrypted model SNVMAW9 (LM3478_TRANS.lib line 111: 1.08 V(COMP) - 1.48 - ramp), not from the sheet, which prints neither value.
 json lm3478_test() {
     json d = ctas_fixture("lm3478.json");
     d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"}, {"frequencyCurve", {{"xLabel", "RFA [ohm]"}, {"xData", {15000.0, 30000.0, 35000.0, 40000.0, 45000.0, 60000.0, 70000.0, 80000.0, 90000.0, 110000.0, 140000.0, 160000.0, 190000.0, 195000.0}}, {"yLabel", "fSW [Hz]"}, {"yData", {924500.0, 519100.0, 449900.0, 402800.0, 363100.0, 281400.0, 247800.0, 222000.0, 201100.0, 171200.0, 140500.0, 124300.0, 105900.0, 103300.0}}, {"conditions", {{"supplyVoltage", 12}, {"temperature", 25}}}}}};
@@ -979,6 +980,8 @@ json lm3478_test() {
     d["controller"]["manufacturerInfo"]["datasheetInfo"]["controlLaw"] = {{"controlScheme", "peakCurrentMode"}, {"currentSense", {{"pin", "ISEN"}}}};
     d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["slopeCompensation"] = {{"source", "internal"},
         {"ramp", {{"kind", "perCycle"}, {"amplitude", 0.092}, {"pinCurrentAmplitude", 40e-6}}}};
+    d["controller"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["controlInput"] =
+        {{"pin", "COMP"}, {"offset", {{"nominal", 1.48 / 1.08}}}, {"gain", {{"nominal", 1.08}}}};
     return d;
 }
 Kirchhoff::AssemblyOptions lm3478_rails() {
