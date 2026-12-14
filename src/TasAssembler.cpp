@@ -3324,10 +3324,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     derived->enableInput = EnableInputValues{p, enable->startThreshold, enable->stopThreshold,
                                                              enable->hysteresisCurrent, enable->standbyThreshold};
                 }
-            // Diode emulation: the pins whose difference turns the synchronous rectifier off. A record without them is
-            // refused by CTAS (MissingDatasheetField, electrical.zeroCrossDetection).
+            // Diode emulation, selected by the mode pin or forced by the part while its soft-start pin is low (CTAS
+            // softStart.diodeEmulationBelow): the pins whose difference turns the synchronous rectifier off. A record
+            // without them is refused by CTAS (MissingDatasheetField, electrical.zeroCrossDetection).
             if (derived && derived->synchronousGate
-                && ctx.ctas.lightLoadMode == CTAS::CtasContext::LightLoadMode::AutoLightLoad)
+                && (ctx.ctas.lightLoadMode == CTAS::CtasContext::LightLoadMode::AutoLightLoad
+                    || (ctx.ctas.softStart
+                        && lowering_of(sname, cname, [&] { return CTAS::soft_start(data); })->diodeEmulationBelow)))
                 if (const auto zc = lowering_of(sname, cname, [&] { return CTAS::zero_cross_detection(data); })) {
                     for (const auto& [pin, port] : zc->pinPorts) {
                         if (!ctlPins.count(pin))
