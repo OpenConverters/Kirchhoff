@@ -1810,9 +1810,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         return capacitor_capacitance(d, pf, ref);
     };
     // The least steady voltage of a supply net above node 0, known before the converter runs (ABT #3049, a slave's
-    // FB = VCC): a DC converter input, which the deck drives at op_input_voltage; or the printed minimum of a bias
-    // regulator whose source is itself known to keep it in regulation and whose ground is node 0. nullopt otherwise: an
-    // output rail (it is not up when the part starts), a regulator in dropout, one whose auxiliary input is fed, or
+    // FB = VCC): a DC converter input, which the deck drives at op_input_voltage; or, for a bias
+    // regulator whose source is itself known and whose ground is node 0, the lower of its printed minimum and what its
+    // dropout leaves of the source (Alf 2026-12-14). nullopt otherwise: an
+    // output rail (it is not up when the part starts), one whose auxiliary input is fed, or
     // one whose record prints no bounds or a dropout resistance without the current limit that bounds its drop.
     // The regulator's source may also sit behind a resistor (the RC filter on an LM5122's VIN, PMP21112 R29 and C35): when
     // nothing but capacitors and this part is on the net, the steady current through that resistor is the regulator's, at
@@ -1859,7 +1860,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 if (const auto filter = behind_one_resistor(source, s))
                     if (const auto feed = supply_voltage_floor(filter->net, seen)) v = *feed - filter->resistance * *b.currentLimit;
             const double drop = b.dropoutResistance ? *b.dropoutResistance * *b.currentLimit : 0.0;
-            if (v && *v - drop > *b.maximum && (!floor || *b.minimum > *floor)) floor = b.minimum;
+            if (!v || !(*v - drop > 0.0)) continue;
+            const double least = std::min(*b.minimum, *v - drop);
+            if (!floor || least > *floor) floor = least;
         }
         return floor;
     };

@@ -1666,14 +1666,17 @@ TEST_CASE("A slave's FB on VCC is judged by the printed bias regulator", "[abt27
                       {"currentLimit", 0.05}, {"dropoutResistance", 10.0}};
     // Regulated: 12 V - 10 ohm x 50 mA = 11.5 V is above the 8.0 V maximum, so the dropout is not reached, and the pin is
     // above the printed minimum, 7.0 V > 3.4 V. The leaf models the regulator from VIN: the circuit is accepted.
-    // TEST INPUT: the supply lockout the regulator model needs, round values below 7 V; only this check's part states it.
-    json accepted = vcc_deck(reg);
-    electrical(stage_of(accepted, "ctl2")["circuit"]["components"][0]["data"])["uvlo"] =
-        json::array({json{{"side", "input"}, {"startThreshold", 5.0}, {"stopThreshold", 4.0}}});
+    // TEST INPUT: the supply lockout the regulator model needs, round values below 7 V; the checks that accept state it.
+    auto with_lockout = [&](json t) {
+        electrical(stage_of(t, "ctl2")["circuit"]["components"][0]["data"])["uvlo"] =
+            json::array({json{{"side", "input"}, {"startThreshold", 5.0}, {"stopThreshold", 4.0}}});
+        return t;
+    };
+    const json accepted = with_lockout(vcc_deck(reg));
     CHECK_NOTHROW(assemble(accepted));
 
     // VIN behind the RC filter PMP21112 and TIDA-01610 draw (TEST INPUT: round values). 12 V - (filter + 10 ohm) x 50 mA:
-    // 11.0 V behind 10 ohm is above 8.0 V; 7.5 V behind 80 ohm is not. A second load on the filtered net: its current, and
+    // 11.0 V behind 10 ohm leaves the regulator its 7.0 V minimum; 180 ohm leaves 2.5 V, below 3.4 V. A second load on the filtered net: its current, and
     // with it the voltage behind the resistor, is not known.
     auto filtered = [&](double ohms, bool loaded) {
         json t = accepted;
@@ -1693,17 +1696,21 @@ TEST_CASE("A slave's FB on VCC is judged by the printed bias regulator", "[abt27
         return t;
     };
     CHECK_NOTHROW(assemble(filtered(10.0, false)));
-    undetermined(filtered(80.0, false));
+    undetermined(filtered(180.0, false));
     undetermined(filtered(10.0, true));
 
     undetermined(vcc_deck(nullptr));   // no biasRegulator in the record
-    json x = reg;                      // dropout: 12 V is not above a 13 V regulation maximum
+    // In dropout VCC is at least what the drop leaves of VIN (Alf 2026-12-14): the lower of that and the printed minimum.
+    json x = reg;                      // 12 V is not above a 13 V regulation maximum; min(7.0, 11.5) V > 3.4 V
     x["regulationVoltage"]["maximum"] = 13.0;
-    undetermined(vcc_deck(x));
-    x = reg;                           // 12 V - 100 ohm x 50 mA = 7 V is not above 8 V
+    CHECK_NOTHROW(assemble(with_lockout(vcc_deck(x))));
+    x = reg;                           // 12 V - 100 ohm x 50 mA = 7 V, not above 8 V; min(7.0, 7.0) V > 3.4 V
     x["dropoutResistance"] = 100.0;
     x["currentLimit"] = 0.05;
-    undetermined(vcc_deck(x));
+    CHECK_NOTHROW(assemble(with_lockout(vcc_deck(x))));
+    x["dropoutResistance"] = 180.0;    // 12 V - 9 V = 3.0 V is below 3.4 V
+    undetermined(with_lockout(vcc_deck(x)));
+    x["dropoutResistance"] = 100.0;
     x.erase("currentLimit");           // a dropout resistance with no bound on the current
     undetermined(vcc_deck(x));
     x = reg;                           // a bound the sheet does not print
