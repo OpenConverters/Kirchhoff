@@ -3175,7 +3175,6 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         no_direct_port("ss");
                         pinAlias[{cname, p}].push_back("ss");
                         ctx.ctas.softStart = true;
-                        derived->softStartPin = p;
                     }
                 } else if (!fbWired.empty()) {
                     // A synchronised controller with its feedback pin tied to its own supply is a slave: its error

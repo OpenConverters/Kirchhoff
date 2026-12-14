@@ -2529,3 +2529,46 @@ TEST_CASE("The soft-start pin is wired to the amplifier's reference: COMP stays 
     CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::PinNotExposed);
     CHECK(e.fields() == std::vector<std::string>{"ctl.U1.SS"});
 }
+
+TEST_CASE("The soft-start pin of a part whose amplifier is switched off charges nothing and only forces diode emulation",
+          "[abt2730][gatesupply][softstart][slavesoftstart]") {
+    // LM5122 SNVS954H 7.4.4: FB on VCC (here on the 7.6 V rail, above 3.4 V) is slave mode, its 10 uA is disabled. TEST
+    // INPUTS: 1 nF on SS, charged by 100 kohm from the 7.6 V rail in the master's place. What the leaf does is simulated in CTAS ([slavesoftstart]).
+    json part = supplied_part();
+    electrical(part)["zeroCrossDetection"] = {{"positivePin", "CSP"}, {"negativePin", "CSN"}, {"threshold", {{"nominal", 6e-3}}}};
+    electrical(part)["softStart"] = {{"pin", "SS"}, {"chargeCurrent", {{"nominal", 10e-6}}}, {"clampVoltage", 5.0},
+                                     {"referenceOffset", 0.0}, {"reference", "lowerOfSoftStartAndReference"}};
+    auto slave = [](const json& p) {
+        json t = synchronous_deck(p);
+        json& c = stage_of(t, "ctl")["circuit"];
+        drop_pin(net_of(c, "err"), "U1", "errP");
+        drop_pin(net_of(c, "gnd"), "U1", "errM");
+        net_of(c, "err")["endpoints"].push_back({{"component", "U1"}, {"pin", "COMP"}});
+        c["components"].push_back(comp("Css", capacitor_seed(1e-9)));
+        c["components"].push_back(comp("Rss", resistor_seed(100e3)));
+        for (const json& e : {json{{"component", "U1"}, {"pin", "FB"}}, json{{"component", "Rss"}, {"pin", "1"}}})
+            net_of(c, "vsup")["endpoints"].push_back(e);
+        net_of(c, "gnd")["endpoints"].push_back({{"component", "Css"}, {"pin", "2"}});
+        c["connections"].push_back(net("ss", {{"U1", "SS"}, {"Css", "1"}, {"Rss", "2"}}));
+        return t;
+    };
+    // The record prints no forced diode emulation: the pin draws nothing and has no effect.
+    const auto plain = only_derived(assemble(slave(part)));
+    CHECK(plain.errorAmplifierDisabledBy);
+    CHECK(plain.softStartPin.empty());
+    CHECK_FALSE(plain.zeroCrossThreshold);
+
+    electrical(part)["softStart"]["diodeEmulationBelow"] = 1.2;
+    std::string d;
+    const auto v = only_derived(assemble(slave(part), &d));
+    CHECK(v.softStartPin.empty());   // it runs no soft start of its own
+    CHECK(v.zeroCrossThreshold);
+    CHECK(d.find("((1.2)-V(ss,GND))") != std::string::npos);      // the forced emulation reads the SS net
+    CHECK(d.find("((0.006)-V(VSUP,CSW))") != std::string::npos);   // its comparator the nets of CSP and CSN
+    CHECK(d.find("BU1_Iss") == std::string::npos);                 // no charging current
+    // A record that does not describe the pin leaves it without a role, as on a master.
+    electrical(part).erase("softStart");
+    const auto e = assembler_error(slave(part));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::PinNotExposed);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.SS"});
+}

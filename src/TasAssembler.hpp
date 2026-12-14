@@ -373,7 +373,8 @@ struct DerivedControllerValues {
     std::optional<EnableInputValues> enableInput;
     std::optional<double> zeroCrossThreshold;           // V, set when the rectifier runs in diode emulation
     std::vector<UnsimulatedPin> unsimulatedPins;
-    std::string softStartPin;                           // the wired soft-start pin the leaf models; empty: none
+    std::string softStartPin;                           // the wired pin whose soft start the leaf runs (its current, its limit on the
+                                                        // reference); empty: none, also for a slave, which has neither
     std::string stage;                                  // the controller's stage
     std::string component;                              // the controller's ref
     std::optional<double> switchingFrequency;           // Hz, the clock the lowered leaf runs at (none: no clock)
