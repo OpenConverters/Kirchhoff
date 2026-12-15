@@ -1137,6 +1137,7 @@ json to_json(const DerivedControllerValues& d) {
                 {"errorAmplifierSinkCurrent", opt(d.errorAmplifierSinkCurrent)},
                 {"errorAmplifierOutputHigh", opt(d.errorAmplifierOutputHigh)},
                 {"errorAmplifierOutputLow", opt(d.errorAmplifierOutputLow)},
+                {"errorAmplifierGuaranteedHigh", opt(d.errorAmplifierGuaranteedHigh)},
                 {"errorAmplifierDisabledBy",
                  d.errorAmplifierDisabledBy ? json{{"pin", d.errorAmplifierDisabledBy->pin},
                                                    {"voltage", d.errorAmplifierDisabledBy->voltage},
@@ -3303,6 +3304,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                         pinAlias[{cname, pin}].push_back(port);
                     }
                     if (m.outputHigh) derived->errorAmplifierOutputHigh = m.outputHigh->level;
+                    if (m.outputHigh) derived->errorAmplifierGuaranteedHigh = m.outputHigh->guaranteed;
                     if (m.outputLow) derived->errorAmplifierOutputLow = m.outputLow->level;
                     derived->feedbackPin = fbWired;
                     derived->compensationPin = compPins.front();

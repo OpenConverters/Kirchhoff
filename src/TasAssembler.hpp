@@ -437,6 +437,9 @@ struct DerivedControllerValues {
     std::optional<double> referenceVoltage;             // V, resolved
     std::string amplifierReferencePin;                  // the ground pin the amplifier and reference return to (agnd first)
     std::optional<double> errorAmplifierOutputHigh;     // V above its printed reference pin (outputLevels.high, resolved)
+    // Set: the sheet prints the high level only as a minimum (this value, V above the same pin), so errorAmplifierOutputHigh
+    // is the part's own supply instead (CTAS LevelBasis::OwnSupply, Alf 2026-12-14). A COMP above it is not guaranteed.
+    std::optional<double> errorAmplifierGuaranteedHigh;
     std::optional<double> errorAmplifierOutputLow;      // V above its printed reference pin (outputLevels.low, resolved)
     // Set: the circuit switches the amplifier off, it is not in the deck, and compensationPin is an input driven from
     // outside (an interleaved slave sharing the master's COMP). feedbackPin and the errorAmplifier* values are then unset.
