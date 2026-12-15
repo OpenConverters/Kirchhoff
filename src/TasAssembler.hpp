@@ -119,7 +119,9 @@ enum class AssemblerErrorReason {
                                        // the record prints no maximum. fields() = {"stage.ref.<pin>"}, and the record's
                                        // aboveVoltage.maximum when it is absent
     InvalidAssemblyOption              // AssemblyOptions::controllers names no catalogue controller the deck renders, or its
-                                       // JSON form is malformed; fields() = {"controllers.<stage>.<component>[.<key>]"}
+                                       // JSON form is malformed; fields() = {"controllers.<stage>.<component>[.<key>]"}.
+                                       // AssemblyOptions::semiconductorStandIns names no semiconductor the deck lowers;
+                                       // fields() = {"semiconductorStandIns.<component>"}
 };
 
 class AssemblerError : public std::runtime_error {
@@ -258,6 +260,11 @@ struct AssemblyOptions {
     // Per catalogue controller, keyed "<stage>.<component>". A key no rendered catalogue controller has is refused
     // (InvalidAssemblyOption).
     std::map<std::string, ControllerSettings> controllers;
+    // Per semiconductor, keyed by its component ref as PEAS::Fidelity::componentOrigins: the stand-in SAS lowers that part
+    // with (SasLoweringRequest::with_stand_in; Alf 2026-12-14, ruling 141). Stated by the CALLER, who decides which parts
+    // run that way; SAS refuses a stand-in that does not apply to the part. A key no lowered semiconductor has is refused
+    // (InvalidAssemblyOption, fields {"semiconductorStandIns.<ref>"}). Empty: every part runs with its full model.
+    std::map<std::string, SAS::SemiconductorStandIn> semiconductorStandIns;
 };
 
 // The JSON form: {"<stage>.<component>": {"driveHigh"?, "driveLow"?, "vendorModelValues"?: {"<CTAS key>": number}}}.

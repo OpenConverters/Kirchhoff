@@ -67,6 +67,14 @@ json unwrap_api(const std::string& r) {
           "Design a " #name " for the given spec and return its full TAS topology document "  \
           "(dict). Pass the result to tas_to_ngspice() to get a runnable deck.")
 
+// semiconductor_stand_ins: {component: SemiconductorStandIn}; a key that is not a str or a value that is not a
+// SemiconductorStandIn raises (pybind11 cast error), never dropped.
+static std::map<std::string, SAS::SemiconductorStandIn> py_stand_ins(const py::dict& d) {
+    std::map<std::string, SAS::SemiconductorStandIn> out;
+    for (const auto& [k, v] : d) out.emplace(k.cast<std::string>(), v.cast<SAS::SemiconductorStandIn>());
+    return out;
+}
+
 PYBIND11_MODULE(PyKirchhoff, m) {
     m.doc() = R"pbdoc(
 PyKirchhoff — design and simulate power converters from a high-level spec.
@@ -226,16 +234,19 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
     m.def("tas_to_ngspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
                                 const py::object& leakageProvider, const py::object& junctionTemperature,
-                                const py::object& sampleTimeConstant, const json& controllerSettings) {
+                                const py::object& sampleTimeConstant, const json& controllerSettings,
+                                const py::dict& standIns) {
               Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
                                            py_optional_number(junctionTemperature)};
               o.sampleTimeConstant = py_optional_number(sampleTimeConstant);
               o.controllers = Kirchhoff::controller_settings_from_json(controllerSettings);
+              o.semiconductorStandIns = py_stand_ins(standIns);
               return Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o);
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
           py::arg("sample_time_constant") = py::none(), py::arg("controller_settings") = json::object(),
+          py::arg("semiconductor_stand_ins") = py::dict(),
           "Assemble any TAS topology document into a runnable ngspice deck (string).\n"
           "fidelity selects the component models, e.g. {\"origin\": \"REQUIREMENTS\"} for an\n"
           "ideal-component deck (other origins: \"DATASHEET\", \"MKF_MODEL\").\n"
@@ -250,16 +261,22 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "sample_time_constant: s, how fast the sample-and-hold of an emulated current sense (LM5117) follows its\n"
           "input. No default: None is refused for such a part (CTAS MissingSimulationSetting).\n"
           "controller_settings: {'<stage>.<component>': {'driveHigh': V, 'driveLow': V, 'vendorModelValues':\n"
-          "{'<CTAS key>': value}}}, what neither a catalogue controller's record nor the circuit states.");
+          "{'<CTAS key>': value}}}, what neither a catalogue controller's record nor the circuit states.\n"
+          "semiconductor_stand_ins: {'<component>': SemiconductorStandIn}, the stand-in a semiconductor runs with\n"
+          "(DIODE_FORWARD_POINT: a diode without a forward curve, through its printed V_F at I_F). SAS refuses one\n"
+          "that does not apply to the part; a component no lowered semiconductor has raises AssemblerErrorReason\n"
+          "InvalidAssemblyOption.");
 
     m.def("assemble_ngspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
                                 const py::object& leakageProvider, const py::object& junctionTemperature,
-                                const py::object& sampleTimeConstant, const json& controllerSettings) {
+                                const py::object& sampleTimeConstant, const json& controllerSettings,
+                                const py::dict& standIns) {
               Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
                                            py_optional_number(junctionTemperature)};
               o.sampleTimeConstant = py_optional_number(sampleTimeConstant);
               o.controllers = Kirchhoff::controller_settings_from_json(controllerSettings);
+              o.semiconductorStandIns = py_stand_ins(standIns);
               Kirchhoff::AssemblyReport report;
               std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o, report);
               json list = json::array();
@@ -290,6 +307,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
           py::arg("sample_time_constant") = py::none(), py::arg("controller_settings") = json::object(),
+          py::arg("semiconductor_stand_ins") = py::dict(),
           "tas_to_ngspice that also reports what the assembly left out of the deck:\n"
           "{'deck': str, 'bomOnlyControllers': [{'stage', 'component', 'reason', 'missing'}]}.\n"
           "A role:control stage whose controllers cannot be lowered (no control law, not a shunt\n"

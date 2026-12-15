@@ -1274,6 +1274,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     const LeakageProvider& leakageProvider = options.leakageProvider;
     std::set<std::string> unusedControllerSettings;   // keys of options.controllers no rendered part has read
     for (const auto& [ref, settings] : options.controllers) unusedControllerSettings.insert(ref);
+    std::set<std::string> unusedStandIns;   // keys of options.semiconductorStandIns no lowered semiconductor has
+    for (const auto& [ref, standIn] : options.semiconductorStandIns) unusedStandIns.insert(ref);
     // Every controller left out of the deck is recorded (ABT #2705 round 4: skip, but report it).
     // "stage.ref" of every controller left out of the deck (named by NoReferencePeriod when nothing else clocks it).
     std::vector<std::string> leftOutControllers;
@@ -2198,6 +2200,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     auto lowering_conditions = [&](const std::string& ref) -> LoweringConditions {
         LoweringConditions c;
         c.junctionTemperature = junctionTemperature;
+        if (const auto it = options.semiconductorStandIns.find(ref); it != options.semiconductorStandIns.end())
+            c.semiconductorStandIn = it->second;
         c.deriveSwitchingFrequency = [&, ref] { return deck_switching_frequency_or_refuse("capacitor '" + ref + "'"); };
         return c;
     };
@@ -2475,6 +2479,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             ctx.ambientTemperature = ambient;
             ctx.leakageOf = leakageOf;
             ctx.lowering = lowering_conditions(cname);
+            if (data.contains("semiconductor")) unusedStandIns.erase(cname);
             // Oscillator programming (CTAS electrical.oscillator): the resistor / capacitor on the part's
             // programmingPin are the circuit's R_T / C_T, each valued by its own family converter. Read only for a
             // controller with a control law: one without is BOM-only or refused by CTAS, and no clock is built.
@@ -3995,6 +4000,12 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         for (const auto& ref : unusedControllerSettings) f.push_back("controllers." + ref);
         throw AssemblerError(AssemblerErrorReason::InvalidAssemblyOption, f,
                              "TasAssembler: the controller settings name no catalogue controller this deck renders");
+    }
+    if (!unusedStandIns.empty()) {
+        std::vector<std::string> f;
+        for (const auto& ref : unusedStandIns) f.push_back("semiconductorStandIns." + ref);
+        throw AssemblerError(AssemblerErrorReason::InvalidAssemblyOption, f,
+                             "TasAssembler: the semiconductor stand-ins name no semiconductor this deck lowers");
     }
     if (report)
         for (auto& b : report->bomOnlyControllers)

@@ -38,6 +38,8 @@ struct LoweringConditions {
     std::optional<double> switchingFrequency;    // the converter's operating switching frequency [Hz]
     // Where switchingFrequency is read from, for the MissingField refusal when it is absent.
     std::string switchingFrequencySource = "inputs.designRequirements.switchingFrequency";
+    // The stand-in the caller asked for on this part (AssemblyOptions::semiconductorStandIns); none: its full model.
+    std::optional<SAS::SemiconductorStandIn> semiconductorStandIn;
     // When switchingFrequency is unset: derives it on first need, or throws the typed refusal saying why it cannot
     // (never returns a default). Empty: nothing to derive from (MissingField naming switchingFrequencySource).
     std::function<double()> deriveSwitchingFrequency;
@@ -48,8 +50,11 @@ struct LoweringConditions {
 // piecewiseLinearCapacitance atom (C linear between the measured points, Q quadratic per segment; CIAS emits two
 // exact pwl tables on ngspice, the closed uramp sum on LTspice): the Coss model Kirchhoff simulates with (Alf,
 // continuous Coss, D6).
+// With a stand-in stated for the part, the same request with_stand_in (SAS refuses one that does not apply to the part).
 inline SAS::SasLoweringRequest sas_request(const LoweringConditions& c) {
-    return SAS::SasLoweringRequest::spice_diode_card(c.junctionTemperature, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE);
+    const SAS::SasLoweringRequest r =
+        SAS::SasLoweringRequest::spice_diode_card(c.junctionTemperature, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE);
+    return c.semiconductorStandIn ? r.with_stand_in(*c.semiconductorStandIn) : r;
 }
 
 // The CAS request for the part `ref`: the operating switching frequency, whatever the origin.

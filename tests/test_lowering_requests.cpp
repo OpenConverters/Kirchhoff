@@ -318,6 +318,62 @@ TEST_CASE("The diode model each DATASHEET semiconductor was lowered with is repo
     CHECK_FALSE(entries.at(0).contains("bodyDiode"));
 }
 
+TEST_CASE("A diode without a forward curve runs through its printed point when the caller asks for the stand-in "
+          "(B520C, ruling 141)", "[lowering-request][sas][standin]") {
+    const json diode = record("diodes", "B520C");   // Schottky, V_F 0.55 V at 5 A, no forward curve
+    const Kirchhoff::BuckDesign d = Kirchhoff::design_buck(buck_spec(250e3));
+    json tas = Kirchhoff::build_buck_tas(d);
+    component_data(tas, "D1") = diode;
+    Kirchhoff::AssemblyOptions o;
+    o.junctionTemperature = 25.0;
+    // Without the stand-in the part is refused for its missing curve.
+    try {
+        Kirchhoff::tas_to_ngspice(tas, kRequirements, o);
+        FAIL("no throw");
+    } catch (const SAS::SasConversionError& e) {
+        CHECK(e.reason() == SAS::SasErrorReason::DiodeCurveMissing);
+    }
+    // Asked for: lowered through its printed point, and reported.
+    o.semiconductorStandIns["D1"] = SAS::SemiconductorStandIn::DIODE_FORWARD_POINT;
+    Kirchhoff::AssemblyReport report;
+    const std::string deck = Kirchhoff::tas_to_ngspice(tas, kRequirements, o, report);
+    CHECK(deck.find("D1") != std::string::npos);
+    REQUIRE(report.semiconductorModels.size() == 1);
+    const Kirchhoff::SemiconductorModel& m = report.semiconductorModels.front();
+    CHECK(m.component == "D1");
+    CHECK(m.standIn == std::optional<SAS::SemiconductorStandIn>(SAS::SemiconductorStandIn::DIODE_FORWARD_POINT));
+    CHECK_FALSE(m.diodeCard.has_value());
+    REQUIRE(m.diodePointCard.has_value());
+    CHECK(m.diodePointCard->forwardVoltage == 0.55);
+    CHECK(m.diodePointCard->forwardCurrent == 5.0);
+    const json j = Kirchhoff::to_json(m);
+    CHECK(j.at("standIn") == "DIODE_FORWARD_POINT");
+    CHECK(j.at("diodePoint").at("forwardVoltage") == 0.55);
+
+    // A stand-in SAS cannot apply (an ideal MOSFET) is refused by SAS, never ignored.
+    Kirchhoff::AssemblyOptions onSwitch = o;
+    onSwitch.semiconductorStandIns["Q1"] = SAS::SemiconductorStandIn::DIODE_FORWARD_POINT;
+    try {
+        Kirchhoff::tas_to_ngspice(tas, kRequirements, onSwitch);
+        FAIL("no throw");
+    } catch (const SAS::SasConversionError& e) {
+        CHECK(e.reason() == SAS::SasErrorReason::InvalidRequest);
+        CHECK(e.fields() == std::vector<std::string>{"standIn"});
+    }
+    // A key no lowered semiconductor has (a capacitor; no such component) is refused, typed.
+    for (const std::string ref : {"Cout", "Dnone"}) {
+        Kirchhoff::AssemblyOptions stray = o;
+        stray.semiconductorStandIns[ref] = SAS::SemiconductorStandIn::DIODE_FORWARD_POINT;
+        try {
+            Kirchhoff::tas_to_ngspice(tas, kRequirements, stray);
+            FAIL("no throw");
+        } catch (const Kirchhoff::AssemblerError& e) {
+            CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::InvalidAssemblyOption);
+            CHECK(e.fields() == std::vector<std::string>{"semiconductorStandIns." + ref});
+        }
+    }
+}
+
 TEST_CASE("An ideal lowering with no junction temperature stated works", "[lowering-request][sas][ideal]") {
     // Every ideal converter deck below states no temperature (AssemblyOptions left unset): it assembles, and every
     // semiconductor seed of it lowers with a request stating none.
