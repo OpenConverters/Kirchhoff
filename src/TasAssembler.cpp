@@ -474,7 +474,15 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
                                                             low.esrFrequency, request.switchingFrequency()});
         return std::move(low.leaf);
     }
-    if (data.contains("semiconductor")) return SAS::sas_to_cias(data, f, sas_request(ctx.lowering));
+    if (data.contains("semiconductor")) {
+        const SAS::SasLoweringRequest request = sas_request(ctx.lowering);
+        SAS::SasLowering low = SAS::sas_lower(data, f, request);
+        if (ctx.report && (low.bodyDiodeCard || low.diodeCard || low.diodePointCard))   // DATASHEET diode models only
+            ctx.report->semiconductorModels.push_back(SemiconductorModel{ctx.stage, ctx.ref, request.standIn(),
+                                                                         low.bodyDiodeCard, low.diodeCard,
+                                                                         low.diodePointCard});
+        return std::move(low.leaf);
+    }
     if (data.contains("magnetic")) {
         MAS::MasLowering low = MAS::mas_lower(data, f, "transformer", ctx.wiredSecondaries, ctx.leakageOf);
         if (ctx.report && low.chipBead)
@@ -1188,6 +1196,32 @@ json to_json(const CapacitorEsr& c) {
     return json{{"stage", c.stage}, {"component", c.component}, {"esr", c.esr}, {"source", source},
                 {"esrFrequency", c.esrFrequency ? json(*c.esrFrequency) : json(nullptr)},
                 {"switchingFrequency", c.switchingFrequency}};
+}
+
+json to_json(const SemiconductorModel& m) {
+    json j{{"stage", m.stage}, {"component", m.component}, {"standIn", nullptr}};
+    if (m.standIn) {
+        const char* name = api::reason_name(*m.standIn);
+        if (!name) throw std::logic_error("to_json(SemiconductorModel): unknown SAS::SemiconductorStandIn enumerator");
+        j["standIn"] = name;
+    }
+    const auto card = [](const SAS::DiodeCardFit& c) {
+        const char* source = api::reason_name(c.ratedCurrentSource);
+        if (!source) throw std::logic_error("to_json(SemiconductorModel): unknown SAS::FitCurrentSource enumerator");
+        return json{{"forwardCurrentMin", c.currentMin}, {"forwardCurrentMax", c.currentMax}, {"currentSource", source},
+                    {"curveTemperature", c.curveTemperature}, {"maxRelativeError", c.maxRelativeError},
+                    {"saturationCurrent", c.saturationCurrent}, {"emissionCoefficient", c.cardEmissionCoefficient},
+                    {"seriesResistance", c.seriesResistance}};
+    };
+    if (m.bodyDiodeCard) j["bodyDiode"] = card(*m.bodyDiodeCard);
+    if (m.diodeCard) j["diode"] = card(*m.diodeCard);
+    if (m.diodePointCard) {
+        const SAS::DiodePointCard& p = *m.diodePointCard;
+        j["diodePoint"] = json{{"forwardVoltage", p.forwardVoltage}, {"forwardCurrent", p.forwardCurrent},
+                               {"saturationCurrent", p.saturationCurrent}, {"emissionCoefficient", p.emissionCoefficient},
+                               {"seriesResistance", p.seriesResistance}};
+    }
+    return j;
 }
 
 json to_json(const ChipBead& b) {

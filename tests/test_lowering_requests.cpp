@@ -273,6 +273,51 @@ TEST_CASE("A bound semiconductor is refused when the caller states no junction t
     CHECK_NOTHROW(Kirchhoff::build_flyback_brick(fd, kRequirements));
 }
 
+TEST_CASE("The diode model each DATASHEET semiconductor was lowered with is reported (1N5404)",
+          "[lowering-request][sas][standin]") {
+    const json diode = record("diodes", "1N5404");
+    const Kirchhoff::BuckDesign d = Kirchhoff::design_buck(buck_spec(250e3));
+    json tas = Kirchhoff::build_buck_tas(d);
+    component_data(tas, "D1") = diode;
+    std::string stage;
+    for (const auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").is_object())
+            for (const auto& c : st.at("circuit").at("components"))
+                if (c.at("name") == "D1") stage = st.at("name");
+    // SAS's own report of the same lowering is what the entry carries.
+    const SAS::SasLowering low = SAS::sas_lower(diode, kDatasheet,
+        SAS::SasLoweringRequest::spice_diode_card(25.0, SAS::CossModel::PIECEWISE_LINEAR_CAPACITANCE));
+    REQUIRE(low.diodeCard.has_value());
+
+    Kirchhoff::AssemblyOptions at25;
+    at25.junctionTemperature = 25.0;
+    Kirchhoff::AssemblyReport report;
+    Kirchhoff::tas_to_ngspice(tas, kRequirements, at25, report);
+    // D1 is the only DATASHEET semiconductor: the ideal switch has no diode model and no entry.
+    REQUIRE(report.semiconductorModels.size() == 1);
+    const Kirchhoff::SemiconductorModel& m = report.semiconductorModels.front();
+    CHECK(m.stage == stage);
+    CHECK(m.component == "D1");
+    CHECK_FALSE(m.standIn.has_value());
+    CHECK_FALSE(m.bodyDiodeCard.has_value());
+    CHECK_FALSE(m.diodePointCard.has_value());
+    REQUIRE(m.diodeCard.has_value());
+    CHECK(m.diodeCard->ratedCurrentSource == SAS::FitCurrentSource::FORWARD_CURRENT);
+    CHECK(m.diodeCard->currentMax == low.diodeCard->currentMax);
+    CHECK(m.diodeCard->saturationCurrent == low.diodeCard->saturationCurrent);
+
+    const std::string out = Kirchhoff::api::assemble_ngspice_circuit(tas.dump(), R"({"origin":"REQUIREMENTS"})", "",
+                                                                     Kirchhoff::api::LeakageProviderJson(), 25.0);
+    api_ok(out);
+    const json entries = json::parse(out).at("semiconductorModels");
+    REQUIRE(entries.size() == 1);
+    CHECK(entries.at(0) == Kirchhoff::to_json(m));
+    CHECK(entries.at(0).at("standIn").is_null());
+    CHECK(entries.at(0).at("diode").at("currentSource") == "FORWARD_CURRENT");
+    CHECK(entries.at(0).at("diode").at("forwardCurrentMax") == low.diodeCard->currentMax);
+    CHECK_FALSE(entries.at(0).contains("bodyDiode"));
+}
+
 TEST_CASE("An ideal lowering with no junction temperature stated works", "[lowering-request][sas][ideal]") {
     // Every ideal converter deck below states no temperature (AssemblyOptions left unset): it assembles, and every
     // semiconductor seed of it lowers with a request stating none.

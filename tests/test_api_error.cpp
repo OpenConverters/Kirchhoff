@@ -114,6 +114,21 @@ TEST_CASE("Every CAS ESR source has its enumerator's name (the capacitorEsr labe
     for (const auto& [source, name] : expected) CHECK(std::string(kapi::reason_name(source)) == name);
 }
 
+TEST_CASE("Every SAS fit current source and stand-in has its enumerator's name (the semiconductorModels labels)",
+          "[api-error][standin]") {
+    using FC = SAS::FitCurrentSource;
+    using PF = std::pair<FC, std::string>;
+    const std::vector<PF> sources = {PF{FC::BODY_DIODE_CONTINUOUS_CURRENT, "BODY_DIODE_CONTINUOUS_CURRENT"},
+                                     PF{FC::BODY_DIODE_CURVE_LAST_POINT, "BODY_DIODE_CURVE_LAST_POINT"},
+                                     PF{FC::FORWARD_CURRENT, "FORWARD_CURRENT"},
+                                     PF{FC::RECTIFIED_OUTPUT_CURRENT, "RECTIFIED_OUTPUT_CURRENT"}};
+    CHECK(kapi::reason_values(static_cast<FC*>(nullptr)).size() == sources.size());
+    for (const auto& [source, name] : sources) CHECK(std::string(kapi::reason_name(source)) == name);
+    using SI = SAS::SemiconductorStandIn;
+    CHECK(kapi::reason_values(static_cast<SI*>(nullptr)).size() == 1);
+    CHECK(std::string(kapi::reason_name(SI::DIODE_FORWARD_POINT)) == "DIODE_FORWARD_POINT");
+}
+
 TEST_CASE("The reason the SAS diode-card fit added is named", "[api-error][refusal]") {
     // SAS 2b0ede6 (decision 10, 2026-12-08 evening): the fitted SPICE diode card misses the curve.
     CHECK(std::string(kapi::reason_name(SAS::SasErrorReason::DiodeCardFitNotPhysical)) == "DiodeCardFitNotPhysical");

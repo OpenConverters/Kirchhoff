@@ -132,6 +132,9 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         bind_reasons("CasErrorReason", static_cast<CAS::CasErrorReason*>(nullptr));
         bind_reasons("EsrSource", static_cast<CAS::EsrSource*>(nullptr));   // assemble_ngspice()['capacitorEsr'][].source
         bind_reasons("SasErrorReason", static_cast<SAS::SasErrorReason*>(nullptr));
+        // assemble_ngspice()['semiconductorModels'][].bodyDiode / .diode .currentSource, and [].standIn
+        bind_reasons("FitCurrentSource", static_cast<SAS::FitCurrentSource*>(nullptr));
+        bind_reasons("SemiconductorStandIn", static_cast<SAS::SemiconductorStandIn*>(nullptr));
         bind_reasons("RasErrorReason", static_cast<RAS::RasErrorReason*>(nullptr));
         bind_reasons("MasErrorReason", static_cast<MAS::MasErrorReason*>(nullptr));
         // ['chipBeads'][].dcCurrentEffect, .capacitorPlace, .dcResistanceSource
@@ -272,6 +275,8 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
               for (const auto& c : report.capacitorEsr) esr.push_back(Kirchhoff::to_json(c));
               json beads = json::array();
               for (const auto& b : report.chipBeads) beads.push_back(Kirchhoff::to_json(b));
+              json semis = json::array();
+              for (const auto& m : report.semiconductorModels) semis.push_back(Kirchhoff::to_json(m));
               json unloaded = json::array();
               for (const auto& u : report.unloadedOutputs)
                   unloaded.push_back(json{{"output", u.name}, {"outputIndex", u.index}, {"node", u.node}});
@@ -279,6 +284,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                           {"derivedControllerValues", std::move(derived)},
                           {"droppedInitialConditions", std::move(dropped)},
                           {"capacitorEsr", std::move(esr)}, {"chipBeads", std::move(beads)},
+                          {"semiconductorModels", std::move(semis)},
                           {"unloadedOutputs", std::move(unloaded)}};
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
@@ -305,6 +311,13 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "'maxImpedanceError', 'dcCurrentEffect'}], the model each DATASHEET chip bead was fitted with and its relative\n"
           "|Z| error over the maker's whole curve. capacitorPlace is a BeadCapacitorPlace name (NONE: capacitance None),\n"
           "dcResistanceSource a BeadDcResistanceSource name, dcCurrentEffect a BeadDcCurrentEffect name.\n"
+          "'semiconductorModels': [{'stage', 'component', 'standIn', 'bodyDiode', 'diode', 'diodePoint'}], the diode model\n"
+          "each DATASHEET semiconductor was lowered with. bodyDiode / diode (present when fitted): {'forwardCurrentMin',\n"
+          "'forwardCurrentMax', 'currentSource' (a FitCurrentSource name; BODY_DIODE_CURVE_LAST_POINT: the curve's last\n"
+          "drawn point, the record states no body-diode current), 'curveTemperature', 'maxRelativeError',\n"
+          "'saturationCurrent', 'emissionCoefficient', 'seriesResistance'}. diodePoint (the DIODE_FORWARD_POINT stand-in):\n"
+          "{'forwardVoltage', 'forwardCurrent', 'saturationCurrent', 'emissionCoefficient', 'seriesResistance'}; standIn\n"
+          "is a SemiconductorStandIn name or None.\n"
           "'unloadedOutputs': [{'output', 'outputIndex', 'node'}], each output whose operating point states 0 A: no\n"
           "load element; node is where its voltage is read.");
 

@@ -611,6 +611,13 @@ json capacitor_esr_json(const Kirchhoff::AssemblyReport& report) {
     return list;
 }
 
+// The diode model each DATASHEET semiconductor was lowered with (SAS::SasLowering; rulings 141 and 146).
+json semiconductor_models_json(const Kirchhoff::AssemblyReport& report) {
+    json list = json::array();
+    for (const auto& m : report.semiconductorModels) list.push_back(Kirchhoff::to_json(m));
+    return list;
+}
+
 // The model each DATASHEET chip bead was lowered with and its fit error (MAS::ChipBeadModel).
 json chip_beads_json(const Kirchhoff::AssemblyReport& report) {
     json list = json::array();
@@ -660,6 +667,7 @@ std::string assemble_ngspice_circuit(const std::string& tas, const std::string& 
                     {"derivedControllerValues", derived_controller_values_json(report)},
                     {"droppedInitialConditions", dropped_initial_conditions_json(report)},
                     {"capacitorEsr", capacitor_esr_json(report)}, {"chipBeads", chip_beads_json(report)},
+                    {"semiconductorModels", semiconductor_models_json(report)},
                     {"unloadedOutputs", unloaded_outputs_json(report)}}.dump();
     });
 }
@@ -711,6 +719,7 @@ std::string simulate_ngspice(const std::string& tas, const std::string& fidelity
         out["droppedInitialConditions"] = dropped_initial_conditions_json(report);
         out["capacitorEsr"] = capacitor_esr_json(report);
         out["chipBeads"] = chip_beads_json(report);
+        out["semiconductorModels"] = semiconductor_models_json(report);
         out["unloadedOutputs"] = unloaded_outputs_json(report);
         if (r.success && !r.time.empty()) {
             out["tStart"] = r.time.front();

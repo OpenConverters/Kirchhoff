@@ -28,6 +28,7 @@
 #include "CtasConverter.hpp"  // CTAS::FrequencyRangeStatus
 #include "Fidelity.hpp"
 #include "MasConverter.hpp"   // MAS::ChipBeadModel
+#include "SasConverter.hpp"   // SAS::DiodeCardFit, SAS::DiodePointCard, SAS::SemiconductorStandIn
 
 namespace Kirchhoff {
 
@@ -507,6 +508,28 @@ struct ChipBead {
 };
 // The typed labels as their enumerator names (PyKirchhoff.BeadDcCurrentEffect, BeadCapacitorPlace, BeadDcResistanceSource).
 nlohmann::json to_json(const ChipBead& b);
+/**
+ * @brief The diode models a DATASHEET semiconductor was lowered with (Alf 2026-12-14, rulings 141 and 146).
+ *
+ * One entry per DATASHEET semiconductor whose lowering fitted or built a diode card (an ideal part, or one without a diode,
+ * has no entry). The members are SAS's own report (SasConverter.hpp): bodyDiodeCard for a MOSFET's body diode, diodeCard for
+ * a diode fitted to its forward curve, diodePointCard for a diode simulated with the DIODE_FORWARD_POINT stand-in (standIn
+ * set). A card's ratedCurrentSource says what set its fit range: BODY_DIODE_CURVE_LAST_POINT is the curve's last drawn
+ * point, not a rating (the record states no body-diode continuous current). Callers switch on these enums.
+ */
+struct SemiconductorModel {
+    std::string stage;                    // the TAS stage name
+    std::string component;                // the component ref inside the stage's brick
+    std::optional<SAS::SemiconductorStandIn> standIn;   // the stand-in the caller asked for (none: the part's full model)
+    std::optional<SAS::DiodeCardFit> bodyDiodeCard;
+    std::optional<SAS::DiodeCardFit> diodeCard;
+    std::optional<SAS::DiodePointCard> diodePointCard;
+};
+// {stage, component, standIn: SemiconductorStandIn name | null, bodyDiode?, diode?: {forwardCurrentMin, forwardCurrentMax,
+// currentSource: FitCurrentSource name, curveTemperature, maxRelativeError, saturationCurrent, emissionCoefficient,
+// seriesResistance}, diodePoint?: {forwardVoltage, forwardCurrent, saturationCurrent, emissionCoefficient,
+// seriesResistance}} (PyKirchhoff.FitCurrentSource, SemiconductorStandIn).
+nlohmann::json to_json(const SemiconductorModel& m);
 /// An output terminal whose operating point states a load current of exactly 0 A: the deck has no load element for it
 /// (TAS inputs.json, ABT #3049). `node` is its deck node, so a caller can still read the rail's voltage.
 struct UnloadedOutput {
@@ -521,6 +544,7 @@ struct AssemblyReport {
     std::vector<DroppedInitialCondition> droppedInitialConditions;   // ngspice decks only (the LTspice dialect keeps all)
     std::vector<CapacitorEsr> capacitorEsr;
     std::vector<ChipBead> chipBeads;
+    std::vector<SemiconductorModel> semiconductorModels;
     std::vector<UnloadedOutput> unloadedOutputs;
 };
 

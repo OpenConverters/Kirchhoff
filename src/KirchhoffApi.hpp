@@ -107,6 +107,13 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // maker's measured bead has less than the maximum he states). capacitorPlace: "NONE" (capacitance null),
 // "ACROSS_BOTH_SECTIONS", "ACROSS_FIRST_SECTION". dcCurrentEffect: today only "NO_DC_CURRENT_EFFECT" (the curves are
 // measured without DC current).
+// And "semiconductorModels": [{stage, component, standIn, bodyDiode?, diode?, diodePoint?}] -- the diode model each
+// DATASHEET semiconductor was lowered with (Kirchhoff::SemiconductorModel). bodyDiode / diode: {forwardCurrentMin,
+// forwardCurrentMax, currentSource, curveTemperature, maxRelativeError, saturationCurrent, emissionCoefficient,
+// seriesResistance}; currentSource is the SAS::FitCurrentSource name ("BODY_DIODE_CURVE_LAST_POINT": the curve's last
+// drawn point, the record states no body-diode continuous current). diodePoint: {forwardVoltage, forwardCurrent,
+// saturationCurrent, emissionCoefficient, seriesResistance}, the DIODE_FORWARD_POINT stand-in; standIn is the
+// SAS::SemiconductorStandIn name or null.
 // And "unloadedOutputs": [{output, outputIndex, node}] -- each output whose operating point states a load current of 0 A:
 // it has no load element, and node is where its voltage is read.
 // A failure is reported as "Exception: ..." like generate_ngspice_circuit; a family's typed refusal carries code
