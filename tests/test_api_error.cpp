@@ -107,7 +107,9 @@ TEST_CASE("Every CAS ESR source has its enumerator's name (the capacitorEsr labe
     using ES = CAS::EsrSource;
     using P = std::pair<ES, std::string>;
     const std::vector<P> expected = {P{ES::STORED_MODEL_PARAMS, "STORED_MODEL_PARAMS"}, P{ES::ESR_POINTS, "ESR_POINTS"},
-                                     P{ES::ESR_FROM_DF, "ESR_FROM_DF"}, P{ES::SCALAR_ESR, "SCALAR_ESR"}};
+                                     P{ES::ESR_FROM_DF, "ESR_FROM_DF"}, P{ES::SCALAR_ESR, "SCALAR_ESR"},
+                                     P{ES::CONSTANT_DF, "CONSTANT_DF"}, P{ES::CONSTANT_DF_FROM_ESR, "CONSTANT_DF_FROM_ESR"},
+                                     P{ES::ESR_FROM_IMPEDANCE, "ESR_FROM_IMPEDANCE"}};
     CHECK(kapi::reason_values(static_cast<ES*>(nullptr)).size() == expected.size());
     for (const auto& [source, name] : expected) CHECK(std::string(kapi::reason_name(source)) == name);
 }

@@ -95,7 +95,9 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // And "capacitorEsr": [{stage, component, esr, source, esrFrequency, switchingFrequency}] -- the ESR each DATASHEET
 // capacitor was lowered with; source is the CAS::EsrSource name: "ESR_POINTS" (the maker's curve at the switching
 // frequency), "ESR_FROM_DF" (the maker's dissipation factor at esrFrequency, because the part has no curve or its
-// curve does not reach the switching frequency), "SCALAR_ESR", "STORED_MODEL_PARAMS". esrFrequency null: not stated.
+// curve does not reach the switching frequency), "SCALAR_ESR", "STORED_MODEL_PARAMS", "CONSTANT_DF" and
+// "CONSTANT_DF_FROM_ESR" (a ceramic's stated loss carried to the switching frequency), "ESR_FROM_IMPEDANCE" (wet
+// electrolytic: its impedance). esrFrequency null: not stated.
 // And "chipBeads": [{stage, component, dcResistance, dcResistanceSource, sections: [{inductance, resistance}],
 // capacitorPlace, capacitance, impedancePoints, resistanceOnlyPoints, frequencyMin, frequencyMax, impedanceFrequencyMax,
 // cornersInsideCurve, withinTarget, rmsImpedanceError, maxImpedanceError, dcCurrentEffect}] -- the model each DATASHEET chip
