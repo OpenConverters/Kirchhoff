@@ -78,7 +78,14 @@ enum class AssemblerErrorReason {
                                  // fields() = {"simulation.stimulus[i].waveform.reference"}
     InvalidStimulus,             // onLevel == offLevel: not a drive; fields() names both
     UnsupportedStimulus,         // a stimulus form the emitter does not lower (an unknown reference kind, a
-                                 // "<stage>.<net>" reference in another stage than the stimulus's own)
+                                 // "<stage>.<net>" reference in another stage than the stimulus's own; a drive on a
+                                 // switch that is not pwm, e.g. constant / pwmSchedule, fields() =
+                                 // {"simulation.stimulus[i].waveform.type"}; a node stimulus whose waveform is not
+                                 // constant, or whose reference is a top-level node)
+    StimulusTargetNotFound,      // a node stimulus (TAS nodeStimulus, signal voltage; ruling 167 of ABT #3049) names a
+                                 // net that is no connection of its stage, a component pin that neither a connection
+                                 // nor a card of the stage's subcircuit uses, or a stage not rendered into the deck;
+                                 // fields() = {"simulation.stimulus[i].target"}
     InitialConditionNodeNotFound, // simulation.initialConditions names a node the assembled netlist does not have;
                                  // fields() = {"simulation.initialConditions[i].node"}
     AmbiguousSwitchingFrequency, // a part is lowered at the converter's switching frequency, the design states none and

@@ -70,7 +70,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(CurrentSenseShuntAmbiguous) X(ControllerGroundAmbiguous) X(ConflictingPinWiring) X(NoReferencePeriod) \
     X(PinNotExposed) X(CurrentSenseShuntNotOnPowerInput) X(CurrentSenseShuntNotInMainSwitch) X(GateSupplyNotDriven) \
     X(ErrorAmplifierOutputUnclamped) \
-    X(StimulusReferenceNotFound) X(InvalidStimulus) X(UnsupportedStimulus) X(InitialConditionNodeNotFound) \
+    X(StimulusReferenceNotFound) X(InvalidStimulus) X(UnsupportedStimulus) X(StimulusTargetNotFound) \
+    X(InitialConditionNodeNotFound) \
     X(AmbiguousSwitchingFrequency) \
     X(ModeSelectLevelUnknown) \
     X(PowerGoodNetLoaded) \

@@ -2239,16 +2239,58 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // top-level node reference is emitted at deck level (the gate must then sit on a stage port); a
     // componentPin or "<stage>.<net>" reference is emitted INSIDE the stimulus's stage subcircuit, between the
     // two nets there, so neither needs a port (a P-FET's source behind a current-sense shunt).
+    // A node stimulus (TAS nodeStimulus, signal "voltage", ruling 167 of ABT #3049) holds one net or component pin
+    // of its stage at a constant voltage from its reference: a DC source emitted inside that stage's subcircuit
+    // (on: the level; kind/refA/refB: the reference as for a pwm drive). Every other stimulus form the emitter
+    // does not lower (a constant / pwmSchedule drive on a switch) is refused with UnsupportedStimulus naming
+    // its waveform type: it used to be skipped silently, leaving the switch undriven.
     struct PwmDrive { double on, off; std::string kind, refA, refB; };   // refA/refB: node | component, pin
     std::vector<PwmDrive> pwmDrive;                                       // index = position in stimulus[]
+    std::vector<bool> isNodeStimulus;                                     // index = position in stimulus[]
     std::set<size_t> emittedInStage;                                     // stimulus indices emitted in a subckt
     {
         const json stimuli = sim.value("stimulus", json::array());
         for (size_t i = 0; i < stimuli.size(); ++i) {
             const json& wf = stimuli.at(i).at("waveform");
             PwmDrive d{};
-            if (wf.value("type", "") == "pwm") {
-                const std::string at = "simulation.stimulus[" + std::to_string(i) + "].waveform";
+            const bool node = stimuli.at(i).value("signal", "") == "voltage";
+            isNodeStimulus.push_back(node);
+            const std::string type = wf.value("type", "");
+            const std::string at = "simulation.stimulus[" + std::to_string(i) + "].waveform";
+            if (node) {
+                if (type != "constant")
+                    throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus, {at + ".type"},
+                                         "TasAssembler: " + at + " is a '" + type + "' waveform on a node stimulus; "
+                                         "the emitter lowers only a constant voltage there");
+                for (const char* f : {"value", "reference"})
+                    if (!wf.contains(f))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {at + "." + f},
+                                             "TasAssembler: " + at + " states no " + f);
+                d.on = d.off = wf.at("value").get<double>();
+            } else if (type != "pwm") {
+                throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus, {at + ".type"},
+                                     "TasAssembler: " + at + " is a '" + type + "' drive on a switch; the emitter "
+                                     "lowers only pwm drives on a switch");
+            }
+            if (node) {
+                const json& ref = wf.at("reference");
+                d.kind = ref.value("kind", "");
+                if (d.kind == "node") d.refA = ref.at("node").get<std::string>();
+                else if (d.kind == "componentPin") {
+                    d.refA = ref.at("component").get<std::string>();
+                    d.refB = ref.at("pin").get<std::string>();
+                } else if (d.kind != "ground")
+                    throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus, {at + ".reference.kind"},
+                                         "TasAssembler: " + at + ".reference has kind '" + d.kind +
+                                         "', which is none of ground / node / componentPin");
+                // The source sits inside the stage's subcircuit, so a top-level node (an inter-stage connection or
+                // external port) cannot be its reference there.
+                if (d.kind == "node" && d.refA.find('.') == std::string::npos)
+                    throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus, {at + ".reference"},
+                                         "TasAssembler: " + at + ".reference '" + d.refA + "' is a top-level node; "
+                                         "a node stimulus is referenced to ground or to a net / pin of its own stage");
+            }
+            if (type == "pwm" && !node) {
                 for (const char* f : {"onLevel", "offLevel", "reference"})
                     if (!wf.contains(f))
                         throw AssemblerError(AssemblerErrorReason::MissingField, {at + "." + f},
@@ -3654,7 +3696,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 subcktText = out.str();
             }
         }
-        // pwm stimuli of this stage referenced to one of its own nets: the source goes inside the subckt.
+        // pwm stimuli of this stage referenced to one of its own nets, and every node stimulus of this stage: the
+        // source goes inside the subckt.
         {
             // (component, brick pin) -> its net's node name inside the subckt (the port name if the net is
             // exposed, else the connection name); connection name -> node name, for "<stage>.<net>".
@@ -3674,13 +3717,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             for (size_t i = 0; i < stimuli.size(); ++i) {
                 const json& st = stimuli.at(i);
                 const PwmDrive& d = pwmDrive.at(i);
-                if (st.at("waveform").value("type", "") != "pwm" || !in_stage_reference(d)) continue;
+                if (!isNodeStimulus.at(i) && !in_stage_reference(d)) continue;   // pwm drives only reach here
                 if (st.at("stage").get<std::string>() != sname) continue;
-                const std::string comp = st.at("component").get<std::string>();
-                const std::string sig = st.at("signal").get<std::string>();
                 const std::string at = "simulation.stimulus[" + std::to_string(i) + "].waveform.reference";
                 std::string refNode;
-                if (d.kind == "componentPin") {
+                if (d.kind == "ground") {   // a node stimulus only: node 0 is global inside a subcircuit too
+                    refNode = "0";
+                } else if (d.kind == "componentPin") {
                     auto r = pinNet.find({d.refA, d.refB});
                     if (r == pinNet.end())
                         throw AssemblerError(AssemblerErrorReason::StimulusReferenceNotFound, {at},
@@ -3701,6 +3744,61 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                              "stage '" + sname + "'");
                     refNode = r->second;
                 }
+                if (isNodeStimulus.at(i)) {
+                    // The target: a connection of this stage, or a component pin. A pin no connection wires keeps
+                    // the CIAS emitter's own name for an open pin (CiasCircuitConverter::emit_peas_cards,
+                    // "nfloat_<component>_<pin>"); it must then appear on a card of this subcircuit, so a pin the
+                    // component does not have is refused, not given a node of its own.
+                    const json& t = st.at("target");   // schema-required on a nodeStimulus
+                    const std::string tat = "simulation.stimulus[" + std::to_string(i) + "].target";
+                    const std::string tkind = t.value("kind", "");
+                    std::string targetNode, label;
+                    if (tkind == "net") {
+                        const std::string n = t.at("net").get<std::string>();
+                        auto r = connNet.find(n);
+                        if (r == connNet.end())
+                            throw AssemblerError(AssemblerErrorReason::StimulusTargetNotFound, {tat},
+                                                 "TasAssembler: " + tat + " names net '" + n +
+                                                 "', which is no connection of stage '" + sname + "'");
+                        targetNode = r->second;
+                        label = n;
+                    } else if (tkind == "componentPin") {
+                        const std::string tc = t.at("component").get<std::string>();
+                        const std::string tp = t.at("pin").get<std::string>();
+                        auto r = pinNet.find({tc, tp});
+                        if (r != pinNet.end()) {
+                            targetNode = r->second;
+                        } else {
+                            const std::string open = "nfloat_" + tc + "_" + tp;
+                            bool onCard = false;   // a whole-word node token of some card
+                            for (size_t at2 = subcktText.find(open); at2 != std::string::npos && !onCard;
+                                 at2 = subcktText.find(open, at2 + 1)) {
+                                const size_t e = at2 + open.size();
+                                onCard = at2 > 0 && (subcktText[at2 - 1] == ' ' || subcktText[at2 - 1] == '\t') &&
+                                         (e == subcktText.size() || std::isspace(static_cast<unsigned char>(subcktText[e])));
+                            }
+                            if (!onCard)
+                                throw AssemblerError(AssemblerErrorReason::StimulusTargetNotFound, {tat},
+                                                     "TasAssembler: " + tat + " names " + tc + "." + tp +
+                                                     ", which no connection of stage '" + sname +
+                                                     "' wires and no card of its subcircuit uses");
+                            targetNode = open;
+                        }
+                        label = tc + "_" + tp;
+                    } else {
+                        throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus, {tat + ".kind"},
+                                             "TasAssembler: " + tat + " has kind '" + tkind +
+                                             "', which is neither net nor componentPin");
+                    }
+                    std::ostringstream c;
+                    c.precision(10);   // as the pwm card
+                    c << "Vnode_" << sanitize(label) << " " << targetNode << " " << refNode << " DC " << d.on << "\n";
+                    cards += c.str();
+                    emittedInStage.insert(i);
+                    continue;
+                }
+                const std::string comp = st.at("component").get<std::string>();
+                const std::string sig = st.at("signal").get<std::string>();
                 auto g = pinNet.find({comp, sig});
                 if (g == pinNet.end())
                     throw AssemblerError(AssemblerErrorReason::PinNotExposed, {sname + "." + comp + "." + sig},
@@ -3822,7 +3920,14 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         for (size_t i = 0; i < stimuli.size(); ++i) {
             const json& st = stimuli.at(i);
             const json& wf = st.at("waveform");
-            if (wf.value("type", "") != "pwm") continue;
+            if (isNodeStimulus.at(i)) {
+                if (!emittedInStage.count(i))   // its stage was not rendered into the deck
+                    throw AssemblerError(AssemblerErrorReason::StimulusTargetNotFound,
+                                         {"simulation.stimulus[" + std::to_string(i) + "].target"},
+                                         "TasAssembler: node stimulus of stage '" + st.at("stage").get<std::string>() +
+                                         "' targets a stage rendered into no subcircuit of the deck");
+                continue;
+            }
             const std::string stage = st.at("stage").get<std::string>();
             const std::string comp = st.at("component").get<std::string>();
             const std::string sig = st.at("signal").get<std::string>();   // schema-required on a stimulus

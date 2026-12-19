@@ -471,3 +471,126 @@ TEST_CASE("Stimulus drive: a control-stage-driven floating-source switch has an 
     check("totem-pole pfc", Kirchhoff::build_pfc_tas(Kirchhoff::design_pfc(tp)), "pfcPower",
           {{"Q1", "swNode", "gHi", "gnd"}});
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Ruling 167 of ABT #3049: a node stimulus (TAS nodeStimulus draft: signal "voltage", target net | componentPin,
+// waveform constant {value, reference}) is a DC source between its target and its reference, inside the target's
+// stage subcircuit. Every stimulus form the emitter cannot lower is refused (it used to be skipped silently).
+namespace {
+
+// The low-side fixture held OFF (pwm duty 0 -> DC 0 V gate) plus R3 1 kohm from VOUT to an open pin R3.2 (no
+// connection wires it, like PMP21112's R13.2 once its single-pin test point is dropped). With R3.2 open, VOUT is
+// the 1 kohm / 100 ohm divider of 12 V: 1.0909 V.
+json open_pin_comps() {
+    return json::array({comp("Q1", mosfet("nChannel")), comp("R2", resistor(1e3)), comp("R3", resistor(1e3))});
+}
+json open_pin_conns() {
+    return json::array({net("vin", {{"R2", "1"}}, "VIN"), net("vout", {{"R2", "2"}, {"Q1", "drain"}, {"R3", "1"}}, "VOUT"),
+                        net("gnd", {{"Q1", "source"}}, "GND"), net("g", {{"Q1", "gate"}}, "GATE")});
+}
+// R3 from VOUT to net "fb", R4 1 kohm from "fb" to ground.
+json fb_comps() {
+    return json::array({comp("Q1", mosfet("nChannel")), comp("R2", resistor(1e3)), comp("R3", resistor(1e3)),
+                        comp("R4", resistor(1e3))});
+}
+json fb_conns() {
+    return json::array({net("vin", {{"R2", "1"}}, "VIN"), net("vout", {{"R2", "2"}, {"Q1", "drain"}, {"R3", "1"}}, "VOUT"),
+                        net("fb", {{"R3", "2"}, {"R4", "1"}}), net("gnd", {{"Q1", "source"}, {"R4", "2"}}, "GND"),
+                        net("g", {{"Q1", "gate"}}, "GATE")});
+}
+json node_stim(const json& target, double value, const json& reference) {
+    return json{{"stage", "pwr"}, {"signal", "voltage"}, {"target", target},
+                {"waveform", json{{"type", "constant"}, {"value", value}, {"reference", reference}}}};
+}
+json pin_target(const std::string& c, const std::string& p) {
+    return json{{"kind", "componentPin"}, {"component", c}, {"pin", p}};
+}
+json with_node_stim(const json& comps, const json& conns, const json& st) {
+    json doc = deck_doc(comps, conns, true, pwm(5.0, 0.0, json{{"kind", "ground"}}, 0.0));
+    doc["simulation"]["stimulus"].push_back(st);
+    return doc;
+}
+const json kGround{{"kind", "ground"}};
+
+}  // namespace
+
+TEST_CASE("Node stimulus: a constant voltage on an open component pin is a DC source from ground", "[stimulus][node]") {
+    const std::string deck = deck_of(with_node_stim(open_pin_comps(), open_pin_conns(), node_stim(pin_target("R3", "2"), 0.33, kGround)));
+    const std::string sub = pwr_subckt(deck);
+    INFO(sub);
+    // The source sits on the open pin's own node (the one R3's card uses), referenced to node 0.
+    CHECK(sub.find("\nVnode_R3_2 nfloat_R3_2 0 DC 0.33\n") != std::string::npos);
+    CHECK(std::regex_search(sub, std::regex("\nRR3 [^ ]+ nfloat_R3_2 ")));
+    const auto r = run(deck);
+    CHECK(avg(r, "xpwr.nfloat_r3_2") == Approx(0.33).margin(1e-6));
+    // VOUT: (12 - V)/1k = V/100 + (V - 0.33)/1k  ->  V = 12.33 / 12 = 1.0275 V (1.0909 V with the pin open).
+    CHECK(avg(r, "vout") == Approx(12.33 / 12.0).margin(1e-3));
+}
+
+TEST_CASE("Node stimulus: a net target referenced to a component pin of its stage", "[stimulus][node]") {
+    const std::string deck = deck_of(with_node_stim(fb_comps(), fb_conns(),
+                                                    node_stim(json{{"kind", "net"}, {"net", "fb"}}, 0.5, pin_target("Q1", "source"))));
+    const std::string sub = pwr_subckt(deck);
+    INFO(sub);
+    CHECK(std::regex_search(sub, std::regex("\nVnode_fb fb [^ ]+ DC 0\\.5\n")));
+    const auto r = run(deck);
+    CHECK(avg(r, "xpwr.fb") == Approx(0.5).margin(1e-6));
+    // VOUT: (12 - V)/1k = V/100 + (V - 0.5)/1k  ->  V = 12.5 / 12 = 1.0417 V.
+    CHECK(avg(r, "vout") == Approx(12.5 / 12.0).margin(1e-3));
+}
+
+TEST_CASE("Node stimulus: a node stimulus does not count as a pwm stimulus", "[stimulus][node]") {
+    // The only pwm drive is the one on Q1: the deck's timescale is its 100 kHz, nothing comes from the node source.
+    const std::string deck = deck_of(with_node_stim(open_pin_comps(), open_pin_conns(), node_stim(pin_target("R3", "2"), 0.33, kGround)));
+    CHECK(deck.find("Vstim_pwr_Q1 pwr__GATE 0 DC 0\n") != std::string::npos);
+}
+
+TEST_CASE("Stimulus: forms the emitter does not lower are refused, never skipped", "[stimulus][node][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    SECTION("a constant drive on a switch is UnsupportedStimulus naming its waveform type") {
+        json st{{"stage", "pwr"}, {"component", "Q1"}, {"signal", "gate"}, {"waveform", json{{"type", "constant"}, {"value", 1}}}};
+        const auto e = refusal(deck_doc(lowside_comps(), lowside_conns(), true, st));
+        CHECK(e.reason() == R::UnsupportedStimulus);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[0].waveform.type"});
+    }
+    SECTION("a pwmSchedule drive on a switch is UnsupportedStimulus") {
+        json st{{"stage", "pwr"}, {"component", "Q1"}, {"signal", "gate"}, {"waveform", json{{"type", "pwmSchedule"}}}};
+        const auto e = refusal(deck_doc(lowside_comps(), lowside_conns(), true, st));
+        CHECK(e.reason() == R::UnsupportedStimulus);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[0].waveform.type"});
+    }
+    SECTION("a pwm waveform on a node stimulus is UnsupportedStimulus") {
+        json st = node_stim(pin_target("R3", "2"), 0.33, kGround);
+        st["waveform"] = pwm(5.0, 0.0, kGround).at("waveform");
+        const auto e = refusal(with_node_stim(open_pin_comps(), open_pin_conns(), st));
+        CHECK(e.reason() == R::UnsupportedStimulus);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[1].waveform.type"});
+    }
+    SECTION("a node stimulus with no reference is MissingField") {
+        json st = node_stim(pin_target("R3", "2"), 0.33, kGround);
+        st["waveform"].erase("reference");
+        const auto e = refusal(with_node_stim(open_pin_comps(), open_pin_conns(), st));
+        CHECK(e.reason() == R::MissingField);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[1].waveform.reference"});
+    }
+    SECTION("a top-level node reference is UnsupportedStimulus") {
+        const auto e = refusal(with_node_stim(open_pin_comps(), open_pin_conns(),
+                                              node_stim(pin_target("R3", "2"), 0.33, json{{"kind", "node"}, {"node", "GND"}})));
+        CHECK(e.reason() == R::UnsupportedStimulus);
+    }
+    SECTION("an unknown net is StimulusTargetNotFound") {
+        const auto e = refusal(with_node_stim(fb_comps(), fb_conns(), node_stim(json{{"kind", "net"}, {"net", "nowhere"}}, 0.5, kGround)));
+        CHECK(e.reason() == R::StimulusTargetNotFound);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[1].target"});
+    }
+    SECTION("a pin no connection wires and no card uses is StimulusTargetNotFound") {
+        const auto e = refusal(with_node_stim(open_pin_comps(), open_pin_conns(), node_stim(pin_target("R3", "7"), 0.33, kGround)));
+        CHECK(e.reason() == R::StimulusTargetNotFound);
+    }
+    SECTION("a target in another stage is StimulusTargetNotFound") {
+        json st = node_stim(pin_target("R3", "2"), 0.33, kGround);
+        st["stage"] = "nowhere";
+        const auto e = refusal(with_node_stim(open_pin_comps(), open_pin_conns(), st));
+        CHECK(e.reason() == R::StimulusTargetNotFound);
+    }
+}

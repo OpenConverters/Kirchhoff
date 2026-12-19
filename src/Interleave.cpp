@@ -94,6 +94,9 @@ json interleave_stage(const json& tas, const std::string& stageName, int N, cons
         json stim = json::array();
         for (const auto& s : out.at("simulation").at("stimulus")) {
             if (s.value("stage", "") != stageName) { stim.push_back(s); continue; }
+            if (s.value("signal", "") == "voltage")   // a node stimulus names no switch to replicate
+                throw std::invalid_argument("interleave_stage: a node stimulus on stage '" + stageName
+                                            + "' cannot be replicated per phase");
             for (int k = 1; k <= N; ++k) {
                 json q = s;
                 q["component"] = sfx(s.at("component").get<std::string>(), k);
