@@ -244,6 +244,19 @@ struct ControllerSettings {
     std::map<std::string, double> vendorModelValues;
 };
 
+/**
+ * @brief How a deck that states initial conditions (TAS simulation.initialConditions) starts its transient (Alf
+ *        2026-12-19, ruling 165).
+ *
+ * SKIP_OPERATING_POINT is the TAS realisation (.ic + `.tran ... uic`): ngspice computes no operating point, every node the
+ * conditions do not name starts at 0 V. OPERATING_POINT_HELD states the same `.ic` lines without uic: ngspice first solves
+ * a DC operating point with those nodes held at their stated voltages, and the transient starts from it, so a node no
+ * condition names (a capacitor-free diode-OR node fed from a held output) starts consistent with its neighbours. A caller
+ * choice, like semiconductorStandIns; the TAS document is the same. If that operating point does not converge, the run
+ * fails (ngspice's status); nothing falls back to uic.
+ */
+enum class InitialStateMode { SKIP_OPERATING_POINT, OPERATING_POINT_HELD };
+
 struct AssemblyOptions {
     std::string catalogueDir;          // empty: no catalogue URI resolution
     LeakageProvider leakageProvider;   // empty: a CMC without stated leakage throws MAS LeakageUnavailable
@@ -265,6 +278,11 @@ struct AssemblyOptions {
     // run that way; SAS refuses a stand-in that does not apply to the part. A key no lowered semiconductor has is refused
     // (InvalidAssemblyOption, fields {"semiconductorStandIns.<ref>"}). Empty: every part runs with its full model.
     std::map<std::string, SAS::SemiconductorStandIn> semiconductorStandIns;
+    // How a deck with initial conditions starts (InitialStateMode). OPERATING_POINT_HELD on a document that states no
+    // initial conditions is refused (InvalidAssemblyOption, fields {"initialStateMode"}), and so is a stated winding
+    // current under it (ngspice reads an inductor's IC= only under uic): fields
+    // {"simulation.initialConditions[<i>].current"}.
+    InitialStateMode initialStateMode = InitialStateMode::SKIP_OPERATING_POINT;
 };
 
 // The JSON form: {"<stage>.<component>": {"driveHigh"?, "driveLow"?, "vendorModelValues"?: {"<CTAS key>": number}}}.
@@ -556,6 +574,9 @@ struct AssemblyReport {
     std::vector<ChipBead> chipBeads;
     std::vector<SemiconductorModel> semiconductorModels;
     std::vector<UnloadedOutput> unloadedOutputs;
+    // The way the deck starts its transient when it states initial conditions (AssemblyOptions::initialStateMode);
+    // unset for a deck without any (ngspice then solves a plain operating point).
+    std::optional<InitialStateMode> initialStateMode;
 };
 
 // The derived values as JSON (null for an absent optional), for the api and the bindings. An enum is its enumerator's name

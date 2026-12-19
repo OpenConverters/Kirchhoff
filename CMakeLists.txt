@@ -581,6 +581,8 @@ add_executable(test_ltspice_backend tests/test_ltspice_backend.cpp)
 target_link_libraries(test_ltspice_backend PRIVATE kirchhoff Catch2::Catch2WithMain)
 
 # Requirements-conformance gate: every topology must deliver its spec'd output voltage + power.
+add_executable(test_initial_state_mode tests/test_initial_state_mode.cpp)   # ruling 165
+target_link_libraries(test_initial_state_mode PRIVATE kirchhoff Catch2::Catch2WithMain)
 add_executable(test_requirements tests/test_requirements.cpp)
 target_link_libraries(test_requirements PRIVATE kirchhoff Catch2::Catch2WithMain)
 target_compile_definitions(test_requirements PRIVATE KIRCHHOFF_TEST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"

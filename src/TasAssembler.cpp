@@ -2272,7 +2272,11 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // Every PULSE transition (start time within the period, and the period): used below to keep the
     // transient's stop time out of a gate edge.
     std::vector<PulseEdge> pulseEdges;
-    const bool useIcDeck = !sim.value("initialConditions", json::array()).empty();   // .tran … uic (below)
+    // useIcDeck: the document states initial conditions; skipsOperatingPoint: the deck realises them with `.tran … uic`
+    // (below), i.e. ngspice solves no operating point at t = 0 (AssemblyOptions::initialStateMode, ruling 165).
+    const bool useIcDeck = !sim.value("initialConditions", json::array()).empty();
+    const bool skipsOperatingPoint =
+        useIcDeck && options.initialStateMode == InitialStateMode::SKIP_OPERATING_POINT;
     // The source card of one pwm stimulus. A statically-held switch (dutyCycle 1.0 / 0.0, e.g. an FSBB leg kept
     // ON in the buck/boost region, or a gate held OFF) is a constant DC drive: a PULSE with ton == period
     // glitches at every period boundary (fall coincident with the next rise), briefly opening the switch.
@@ -2299,7 +2303,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             // operating point is solved at t = 0, and a gate already on there shorts its inductor through
             // the switch (12 V / 10 mΩ = 1.2 kA in an interleaved boost, 15 kV on Cout at turn-off).
             double td = (phaseDeg / 360.0) * period;
-            if (useIcDeck && td + ton > period) td -= period;
+            if (skipsOperatingPoint && td + ton > period) td -= period;
             c << "PULSE(" << d.off << " " << d.on << " " << td << " 1n 1n " << ton << " " << period << ")\n";
             pulseEdges.push_back({td, period});                          // edge into onLevel
             pulseEdges.push_back({td + kPulseEdgeTime + ton, period});   // edge back to offLevel
@@ -3881,10 +3885,24 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // just the ngspice realisation.
     const json initialConditions = sim.value("initialConditions", json::array());
     const bool useIc = !initialConditions.empty();
+    // AssemblyOptions::initialStateMode (ruling 165): OPERATING_POINT_HELD states the same .ic lines without uic, so ngspice
+    // solves the operating point with those nodes held, then runs the transient from it.
+    if (options.initialStateMode == InitialStateMode::OPERATING_POINT_HELD && !useIc)
+        throw AssemblerError(AssemblerErrorReason::InvalidAssemblyOption, {"initialStateMode"},
+                             "TasAssembler: initialStateMode OPERATING_POINT_HELD needs initial conditions to hold, and the "
+                             "document states none");
+    if (options.initialStateMode == InitialStateMode::OPERATING_POINT_HELD)
+        for (size_t i = 0; i < initialConditions.size(); ++i)
+            if (initialConditions.at(i).contains("current"))
+                throw AssemblerError(AssemblerErrorReason::InvalidAssemblyOption,
+                                     {"simulation.initialConditions[" + std::to_string(i) + "].current"},
+                                     "TasAssembler: under initialStateMode OPERATING_POINT_HELD ngspice solves the operating "
+                                     "point and reads no winding's IC=; a stated winding current would be left out");
+    if (useIc && report) report->initialStateMode = options.initialStateMode;
     // A part's own VCC regulator is a limited current: above its level and at its limit the law has no slope, and with
     // only capacitors on the net ngspice accepts a DC operating point at any voltage (-4.5e10 V was seen). .nodeset is the
     // first guess of that solve only; under uic there is no such solve.
-    if (!useIc)
+    if (!skipsOperatingPoint)
         for (const auto& [node, voltage] : supplyGuesses) {
             std::ostringstream v;
             v.precision(17);   // the guess sits half a tolerance under the regulated level
@@ -3947,7 +3965,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // values of its two nodes, and a node without one counts as 0 V — a DC SOURCE node included. A cap from
     // the input rail (the AHB's blocking cap Cb, Vin to cb_mid) then started at −V(cb_mid) instead of
     // Vin − V(cb_mid). State every DC source's level, as the ngspice manual prescribes for uic.
-    if (useIc)
+    if (skipsOperatingPoint)
         for (const auto& n : dcSourceNodes) emit_ic(n, vin, "inputs.designRequirements.inputVoltage (source node " + n + ")");
 
     // Gear integration + tight tolerances tame the stiff ideal diodes; both ngspice and LTspice accept these
@@ -3976,7 +3994,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
            << " itl4="   << cfg::tran_iter_limit(in);
     }
     os << "\n";
-    os << ".tran " << maxStep << " " << stopTime << " 0 " << maxStep << (useIc ? " uic" : "") << "\n";
+    os << ".tran " << maxStep << " " << stopTime << " 0 " << maxStep << (skipsOperatingPoint ? " uic" : "") << "\n";
     // Output-averaging window: cover an integer number of the lowest output-ripple cycle so the mean is not
     // biased by ripple phase. A switching converter ripples at fsw → average 50 switching periods; an
     // AC-input converter's output ripples at 2·fline → average a full line period (refPeriod). Clamp at 0 so

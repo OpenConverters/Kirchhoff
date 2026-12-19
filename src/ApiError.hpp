@@ -110,6 +110,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(RECTIFIED_OUTPUT_CURRENT)
 // The stand-in a part was simulated with (AssemblyReport::semiconductorModels[].standIn; ruling 141, Alf 2026-12-14).
 #define KH_SAS_STAND_INS(X) X(DIODE_FORWARD_POINT)
+// How a deck with initial conditions starts its transient (AssemblyOptions / AssemblyReport::initialStateMode; ruling 165).
+#define KH_INITIAL_STATE_MODES(X) X(SKIP_OPERATING_POINT) X(OPERATING_POINT_HELD)
 #define KH_RAS_REASONS(X) X(MissingField) X(SeedNotRealizable) X(NotRisingCharacteristic) X(AmbientRequired) \
     X(UnsupportedTechnology) X(PerElementElectricalNotLowerable) X(OriginNotSupported)
 #define KH_MAS_REASONS(X) X(MissingField) X(WindingMismatch) X(AmbiguousConfiguration) X(LeakageUnavailable) \
@@ -156,6 +158,7 @@ KH_DEFINE_REASON_TABLE(CAS::EsrSource, KH_CAS_ESR_SOURCES)
 KH_DEFINE_REASON_TABLE(SAS::SasErrorReason, KH_SAS_REASONS)
 KH_DEFINE_REASON_TABLE(SAS::FitCurrentSource, KH_SAS_FIT_CURRENT_SOURCES)
 KH_DEFINE_REASON_TABLE(SAS::SemiconductorStandIn, KH_SAS_STAND_INS)
+KH_DEFINE_REASON_TABLE(Kirchhoff::InitialStateMode, KH_INITIAL_STATE_MODES)
 KH_DEFINE_REASON_TABLE(RAS::RasErrorReason, KH_RAS_REASONS)
 KH_DEFINE_REASON_TABLE(MAS::MasErrorReason, KH_MAS_REASONS)
 KH_DEFINE_REASON_TABLE(MAS::BeadDcCurrentEffect, KH_MAS_BEAD_DC_CURRENT_EFFECTS)

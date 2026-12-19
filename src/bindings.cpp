@@ -143,6 +143,8 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         // assemble_ngspice()['semiconductorModels'][].bodyDiode / .diode .currentSource, and [].standIn
         bind_reasons("FitCurrentSource", static_cast<SAS::FitCurrentSource*>(nullptr));
         bind_reasons("SemiconductorStandIn", static_cast<SAS::SemiconductorStandIn*>(nullptr));
+        // tas_to_ngspice / assemble_ngspice initial_state_mode, and assemble_ngspice()['initialStateMode'] (ruling 165)
+        bind_reasons("InitialStateMode", static_cast<Kirchhoff::InitialStateMode*>(nullptr));
         bind_reasons("RasErrorReason", static_cast<RAS::RasErrorReason*>(nullptr));
         bind_reasons("MasErrorReason", static_cast<MAS::MasErrorReason*>(nullptr));
         // ['chipBeads'][].dcCurrentEffect, .capacitorPlace, .dcResistanceSource
@@ -235,18 +237,20 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
                                 const py::object& leakageProvider, const py::object& junctionTemperature,
                                 const py::object& sampleTimeConstant, const json& controllerSettings,
-                                const py::dict& standIns) {
+                                const py::dict& standIns, Kirchhoff::InitialStateMode initialStateMode) {
               Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
                                            py_optional_number(junctionTemperature)};
               o.sampleTimeConstant = py_optional_number(sampleTimeConstant);
               o.controllers = Kirchhoff::controller_settings_from_json(controllerSettings);
               o.semiconductorStandIns = py_stand_ins(standIns);
+              o.initialStateMode = initialStateMode;
               return Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o);
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
           py::arg("sample_time_constant") = py::none(), py::arg("controller_settings") = json::object(),
           py::arg("semiconductor_stand_ins") = py::dict(),
+          py::arg("initial_state_mode") = Kirchhoff::InitialStateMode::SKIP_OPERATING_POINT,
           "Assemble any TAS topology document into a runnable ngspice deck (string).\n"
           "fidelity selects the component models, e.g. {\"origin\": \"REQUIREMENTS\"} for an\n"
           "ideal-component deck (other origins: \"DATASHEET\", \"MKF_MODEL\").\n"
@@ -265,18 +269,24 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "semiconductor_stand_ins: {'<component>': SemiconductorStandIn}, the stand-in a semiconductor runs with\n"
           "(DIODE_FORWARD_POINT: a diode without a forward curve, through its printed V_F at I_F). SAS refuses one\n"
           "that does not apply to the part; a component no lowered semiconductor has raises AssemblerErrorReason\n"
-          "InvalidAssemblyOption.");
+          "InvalidAssemblyOption.\n"
+          "initial_state_mode: an InitialStateMode, how a document with simulation.initialConditions starts.\n"
+          "SKIP_OPERATING_POINT (default): .ic + uic, no operating point. OPERATING_POINT_HELD: the same .ic without uic;\n"
+          "ngspice solves the operating point with those nodes held, then runs the transient (a failed solve fails the\n"
+          "run, no fallback to uic). OPERATING_POINT_HELD without initial conditions, or with a stated winding current,\n"
+          "raises AssemblerErrorReason InvalidAssemblyOption.");
 
     m.def("assemble_ngspice",
           [py_leakage_provider](const json& tas, const json& fidelity, const std::string& catalogueDir,
                                 const py::object& leakageProvider, const py::object& junctionTemperature,
                                 const py::object& sampleTimeConstant, const json& controllerSettings,
-                                const py::dict& standIns) {
+                                const py::dict& standIns, Kirchhoff::InitialStateMode initialStateMode) {
               Kirchhoff::AssemblyOptions o{catalogueDir, py_leakage_provider(leakageProvider),
                                            py_optional_number(junctionTemperature)};
               o.sampleTimeConstant = py_optional_number(sampleTimeConstant);
               o.controllers = Kirchhoff::controller_settings_from_json(controllerSettings);
               o.semiconductorStandIns = py_stand_ins(standIns);
+              o.initialStateMode = initialStateMode;
               Kirchhoff::AssemblyReport report;
               std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::fidelity_from_json(fidelity), o, report);
               json list = json::array();
@@ -302,12 +312,16 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                           {"droppedInitialConditions", std::move(dropped)},
                           {"capacitorEsr", std::move(esr)}, {"chipBeads", std::move(beads)},
                           {"semiconductorModels", std::move(semis)},
-                          {"unloadedOutputs", std::move(unloaded)}};
+                          {"unloadedOutputs", std::move(unloaded)},
+                          {"initialStateMode", report.initialStateMode
+                                                   ? json(Kirchhoff::api::reason_name(*report.initialStateMode))
+                                                   : json(nullptr)}};
           },
           py::arg("tas"), py::arg("fidelity"), py::arg("catalogue_dir") = std::string(),
           py::arg("leakage_provider") = py::none(), py::arg("junction_temperature") = py::none(),
           py::arg("sample_time_constant") = py::none(), py::arg("controller_settings") = json::object(),
           py::arg("semiconductor_stand_ins") = py::dict(),
+          py::arg("initial_state_mode") = Kirchhoff::InitialStateMode::SKIP_OPERATING_POINT,
           "tas_to_ngspice that also reports what the assembly left out of the deck:\n"
           "{'deck': str, 'bomOnlyControllers': [{'stage', 'component', 'reason', 'missing'}]}.\n"
           "A role:control stage whose controllers cannot be lowered (no control law, not a shunt\n"
@@ -337,7 +351,9 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "{'forwardVoltage', 'forwardCurrent', 'saturationCurrent', 'emissionCoefficient', 'seriesResistance'}; standIn\n"
           "is a SemiconductorStandIn name or None.\n"
           "'unloadedOutputs': [{'output', 'outputIndex', 'node'}], each output whose operating point states 0 A: no\n"
-          "load element; node is where its voltage is read.");
+          "load element; node is where its voltage is read.\n"
+          "'initialStateMode': the InitialStateMode name the deck starts with when it states initial conditions\n"
+          "(initial_state_mode), None for a deck without any.");
 
     py::enum_<Kirchhoff::NgspiceRunStatus>(m, "NgspiceRunStatus",
                                            "How an ngspice run ended (decide on this, never on the console text).")
