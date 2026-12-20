@@ -217,6 +217,7 @@ json build_inverting_buck_boost_tas(const InvertingBuckBoostDesign& d) {
     }
     req::finalize_control_seeds(tas, Topology::INVERTING_BUCK_BOOST_CONVERTER);
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

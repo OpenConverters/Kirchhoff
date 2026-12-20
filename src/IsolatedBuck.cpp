@@ -403,6 +403,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
           tas["simulation"]["initialConditions"] = ics; }
         req::finalize_control_seeds(tas, Topology::ISOLATED_BUCK_CONVERTER);
         reference_ideal_gate_drives(tas);
+        wire_controller_seeds(tas);
         return tas;
     }
     // ===== single-secondary path (secondary INTERNAL — byte-identical to the legacy deck) ==========
@@ -549,6 +550,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
       tas["simulation"]["initialConditions"] = ics; }
     req::finalize_control_seeds(tas, Topology::ISOLATED_BUCK_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

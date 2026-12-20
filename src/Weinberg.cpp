@@ -457,6 +457,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
       tas["simulation"]["initialConditions"] = json::array({ic}); }
     req::finalize_control_seeds(tas, Topology::WEINBERG_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

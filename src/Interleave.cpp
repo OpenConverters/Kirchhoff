@@ -1,5 +1,6 @@
 #include "Interleave.hpp"
 #include "KirchhoffConfig.hpp"
+#include "ControllerSeedWiring.hpp"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -28,6 +29,8 @@ json interleave_stage(const json& tas, const std::string& stageName, int N, cons
     if (N < 1) throw std::invalid_argument("interleave_stage: phase count must be >= 1");
     if (N == 1) return tas;
     json out = tas;
+    // The inner builder wired its controller seed to the one phase's gates; the caller wires it again to the N phases.
+    unwire_controller_seeds(out);
     json* stage = nullptr;
     for (auto& st : out.at("topology").at("stages"))
         if (st.at("name") == stageName) stage = &st;

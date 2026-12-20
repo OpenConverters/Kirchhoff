@@ -132,7 +132,7 @@ json build_vienna_tas(const ViennaDesign& d) {
     auto prt  = [](const std::string& p) { json e; e["port"]=p; return e; };
     auto conn = [](const std::string& name, std::vector<json> eps) { json c; c["name"]=name; c["endpoints"]=eps; return c; };
     auto comp = [](const std::string& name, json data) { json c; c["name"]=name; c["data"]=data; return c; };
-    auto bind = [](const char* p, const char* t) { json b; b["port"]=p; b["type"]=t; return b; };
+    auto bind = [](const std::string& p, const std::string& t) { json b; b["port"]=p; b["type"]=t; return b; };
     auto sp = [](const std::string& st, const std::string& po) { json e; e["stage"]=st; e["port"]=po; return e; };
     auto isc = [](const std::string& name, const char* kind, const char* dir, std::vector<json> eps) {
         json c; c["name"]=name; c["kind"]=kind; if (dir[0]) c["direction"]=dir; c["endpoints"]=eps; return c; };
@@ -367,10 +367,17 @@ json build_vienna_tas(const ViennaDesign& d) {
 
     auto pstage = [&](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"]=name; s["role"]=role; s["circuit"]=brick; s["inputPort"]=inb; s["outputPort"]=outb; return s; };
+    std::vector<json> vienna_control_ports = {bind("busP","dcOutput"), bind("busN","dcOutput")};
+    for (int i = 0; i < 3; ++i) {
+        const std::string p = ph[i];
+        vienna_control_ports.push_back(bind(p,"acLine"));
+        vienna_control_ports.push_back(bind("nl"+p,"control"));
+        vienna_control_ports.push_back(bind("g"+p,"control"));
+    }
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("viennaPower", "switchingCell", pcell, bind("a","acInput"), bind("busP","dcOutput")),
-        pstage("viennaControl", "control", ccell, bind("a","sense"), bind("ga","drive"))});
+        pstage("viennaPower", "switchingCell", pcell, bind("a","acLine"), bind("busP","dcOutput")),
+        req::law_control_stage("viennaControl", ccell, vienna_control_ports)});
     // a/b/c are the three input phases (also tapped by the control); gnd = source neutral = midpoint.
     json interStage = json::array({
         isc("PhaseA","externalPort","input",{sp("viennaPower","a"), sp("viennaControl","a")}),
@@ -406,6 +413,8 @@ json build_vienna_tas(const ViennaDesign& d) {
     { json ic; ic["node"]="busN"; ic["voltage"]=-0.5*d.outputVoltage; ics.push_back(ic); }
     tas["simulation"]["initialConditions"] = ics;
     req::finalize_control_seeds(tas, Topology::VIENNA_RECTIFIER_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
+    wire_controller_seeds(tas, {{"viennaPower", "ga", "SWa_SQa"}, {"viennaPower", "gb", "SWb_SQb"},
+                                {"viennaPower", "gc", "SWc_SQc"}});
     return tas;
 }
 

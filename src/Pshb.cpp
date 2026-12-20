@@ -411,6 +411,7 @@ json build_pshb_tas(const PshbDesign& d) {
         stim("S4", outer, 180.0)});
     req::finalize_control_seeds(tas, Topology::PHASE_SHIFTED_HALF_BRIDGE_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

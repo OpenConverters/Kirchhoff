@@ -15,6 +15,7 @@
 // returns, after its topology and stimuli are final (a wrapper that rewires an inner builder's document calls
 // it again); the reference is recomputed from the wiring each time, so it can never go stale.
 
+#include "ControllerSeedWiring.hpp"
 #include "NgspiceNodes.hpp"
 
 #include <nlohmann/json.hpp>

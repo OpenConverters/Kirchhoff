@@ -619,7 +619,9 @@ json build_clllc_tas(const ClllcDesign& d) {
     const double srHysteresis = cfg::kSrTurnOffHysteresis * srSenseScale;
     auto syncRect = [&]() { json j; json& b = j["controller"]["behavioral"];
         b["controlScheme"] = "synchronousRectifier"; b["topology"] = "fullBridge"; b["sensing"] = "current";
-        b["hysteresis"] = srHysteresis; b["driveHigh"] = 5.0; b["driveLow"] = 0.0; b["threshold"] = srThreshold; return j; };
+        b["hysteresis"] = srHysteresis; b["driveHigh"] = 5.0; b["driveLow"] = 0.0; b["threshold"] = srThreshold;
+        j["inputs"]["designRequirements"]["category"] = "syncRectifierController";   // the CTAS seed peas.json requires
+        return j; };
     json ccell; ccell["name"] = "clllc-sr-control";
     ccell["ports"] = json::array({port("senseP"), port("senseM"), port("gA"), port("gB")});
     ccell["components"] = json::array({comp("SR", syncRect())});
@@ -652,7 +654,8 @@ json build_clllc_tas(const ClllcDesign& d) {
     tas["topology"]["stages"] = json::array({
         req::control_stage("llcController"),
         pstage("clllcPower", "switchingCell", pcell, bind("vin", "dcBus"), bind("vout", "dcOutput")),
-        pstage("srControl", "control", ccell, bind("senseP", "sense"), bind("gA", "drive"))});
+        req::law_control_stage("srControl", ccell, {bind("senseP", "control"), bind("senseM", "control"),
+                                                    bind("gA", "control"), bind("gB", "control")})});
     // Node names stay tied to the physical rails (Vin = HV port, Vout = LV port); only the source/load
     // DIRECTION flips for reverse power flow (ABT #85). The sense wires (power->control) are unaffected.
     json powerRails = d.reverse
@@ -775,6 +778,7 @@ json build_clllc_tas(const ClllcDesign& d) {
     }
     req::finalize_control_seeds(tas, Topology::CLLLC_RESONANT_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

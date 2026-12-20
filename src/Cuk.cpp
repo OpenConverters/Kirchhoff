@@ -442,6 +442,7 @@ json build_cuk_tas(const CukDesign& d) {
     }
     req::finalize_control_seeds(tas, Topology::CUK_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

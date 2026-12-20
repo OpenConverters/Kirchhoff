@@ -363,6 +363,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
         tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q2", 180.0)});
     req::finalize_control_seeds(tas, d.fullBridge ? Topology::FULL_BRIDGE_CONVERTER : Topology::HALF_BRIDGE_CONVERTER);
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 } // namespace

@@ -389,6 +389,7 @@ json build_fsbb_tas(const FsbbDesign& d) {
     }
     req::finalize_control_seeds(tas, Topology::FOUR_SWITCH_BUCK_BOOST_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 
@@ -617,6 +618,7 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     tas["simulation"]["stimulus"] = stimuli;
     req::finalize_control_seeds(tas, Topology::FOUR_SWITCH_BUCK_BOOST_CONVERTER);
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

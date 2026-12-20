@@ -300,7 +300,7 @@ json build_pfc_tas(const PfcDesign& d) {
     auto prt  = [](const char* p) { json e; e["port"] = p; return e; };
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
-    auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    auto bind = [](const std::string& p, const std::string& type) { json b; b["port"] = p; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -559,8 +559,9 @@ json build_pfc_tas(const PfcDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acInput"), bind("vout", "dcOutput")),
-        pstage("pfcControl", "control", ccell, bind("nL", "sense"), bind("g", "drive"))});
+        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bind("vout", "dcOutput")),
+        req::law_control_stage("pfcControl", ccell, {bind("busP", "pulsatingDc"), bind("nL", "control"),
+                                                     bind("vout", "dcOutput"), bind("g", "control")})});
     tas["topology"]["interStageConnections"] = json::array({
         isc("AcLine", "externalPort", "input", {sp("pfcPower", "acLine")}),
         isc("AcNeutral", "externalPort", "input", {sp("pfcPower", "acNeutral")}),
@@ -577,6 +578,7 @@ json build_pfc_tas(const PfcDesign& d) {
     { json ic; ic["node"] = "Vout"; ic["voltage"] = d.outputVoltage;
       tas["simulation"]["initialConditions"] = json::array({ic}); }
     req::finalize_control_seeds(tas, Topology::POWER_FACTOR_CORRECTION);  // CTAS seed: topology+fsw for switching controllers
+    wire_controller_seeds(tas, {{"pfcPower", "g", "SW"}});
     return tas;
 }
 
@@ -602,7 +604,7 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
     auto prt  = [](const char* p) { json e; e["port"] = p; return e; };
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
-    auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    auto bind = [](const std::string& p, const std::string& type) { json b; b["port"] = p; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -775,8 +777,10 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acInput"), bind("vout", "dcOutput")),
-        pstage("pfcControl", "control", ccell, bind("nL", "sense"), bind("gLo", "drive"))});
+        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bind("vout", "dcOutput")),
+        req::law_control_stage("pfcControl", ccell, {bind("acLine", "acLine"), bind("acNeutral", "acLine"),
+                                                     bind("nL", "control"), bind("vout", "dcOutput"),
+                                                     bind("gHi", "control"), bind("gLo", "control")})});
     tas["topology"]["interStageConnections"] = json::array({
         isc("AcLine", "externalPort", "input", {sp("pfcPower", "acLine"), sp("pfcControl", "acLine")}),
         isc("AcNeutral", "externalPort", "input", {sp("pfcPower", "acNeutral"), sp("pfcControl", "acNeutral")}),
@@ -792,6 +796,7 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
     { json ic; ic["node"] = "Vout"; ic["voltage"] = d.outputVoltage;
       tas["simulation"]["initialConditions"] = json::array({ic}); }
     req::finalize_control_seeds(tas, Topology::POWER_FACTOR_CORRECTION);
+    wire_controller_seeds(tas, {{"pfcPower", "gHi", "Q1"}, {"pfcPower", "gLo", "Q2"}});
     return tas;
 }
 
@@ -808,7 +813,7 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
     auto prt  = [](const std::string& p) { json e; e["port"] = p; return e; };
     auto conn = [](const std::string& name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const std::string& name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
-    auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    auto bind = [](const std::string& p, const std::string& type) { json b; b["port"] = p; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -971,10 +976,15 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
       json o; o["name"] = "out"; o["power"] = d.outputPower; op["outputs"] = json::array({o});
       tas["inputs"]["operatingPoints"] = json::array({op}); }
 
+    std::vector<json> interleaved_control_ports = {bind("busP", "pulsatingDc"), bind("vout", "dcOutput")};
+    for (int p = 1; p <= N; ++p) {
+        interleaved_control_ports.push_back(bind(nL(p), "control"));
+        interleaved_control_ports.push_back(bind(gp(p), "control"));
+    }
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acInput"), bind("vout", "dcOutput")),
-        pstage("pfcControl", "control", ccell, bind("nL1", "sense"), bind("g1", "drive"))});
+        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bind("vout", "dcOutput")),
+        req::law_control_stage("pfcControl", ccell, interleaved_control_ports)});
     std::vector<json> iscs = {
         isc("AcLine", "externalPort", "input", {sp("pfcPower", "acLine")}),
         isc("AcNeutral", "externalPort", "input", {sp("pfcPower", "acNeutral")}),
@@ -994,6 +1004,11 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
     { json ic; ic["node"] = "Vout"; ic["voltage"] = d.outputVoltage;
       tas["simulation"]["initialConditions"] = json::array({ic}); }
     req::finalize_control_seeds(tas, Topology::POWER_FACTOR_CORRECTION);
+    {
+        std::vector<SeedDrive> drives;
+        for (int p = 1; p <= N; ++p) drives.push_back({"pfcPower", gp(p), "SW" + std::to_string(p)});
+        wire_controller_seeds(tas, drives);
+    }
     return tas;
 }
 
@@ -1016,7 +1031,7 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
     auto prt  = [](const char* p) { json e; e["port"] = p; return e; };
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
-    auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    auto bind = [](const std::string& p, const std::string& type) { json b; b["port"] = p; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -1191,8 +1206,9 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acInput"), bind("vout", "dcOutput")),
-        pstage("pfcControl", "control", ccell, bind("nL", "sense"), bind("g", "drive"))});
+        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bind("vout", "dcOutput")),
+        req::law_control_stage("pfcControl", ccell, {bind("busP", "pulsatingDc"), bind("nL", "control"),
+                                                     bind("vout", "dcOutput"), bind("g", "control")})});
     tas["topology"]["interStageConnections"] = json::array({
         isc("AcLine", "externalPort", "input", {sp("pfcPower", "acLine")}),
         isc("AcNeutral", "externalPort", "input", {sp("pfcPower", "acNeutral")}),
@@ -1209,6 +1225,7 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
     { json ic; ic["node"] = "Vout"; ic["voltage"] = vbus;
       tas["simulation"]["initialConditions"] = json::array({ic}); }
     req::finalize_control_seeds(tas, Topology::POWER_FACTOR_CORRECTION);
+    wire_controller_seeds(tas, {{"pfcPower", "g", "SW"}});
     return tas;
 }
 

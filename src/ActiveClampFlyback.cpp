@@ -832,6 +832,7 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
 
     req::finalize_control_seeds(tas, Topology::ACTIVE_CLAMP_FLYBACK_CONVERTER);
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

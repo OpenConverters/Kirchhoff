@@ -301,6 +301,30 @@ inline json control_stage(const std::string& category,
     return s;
 }
 
+// A physicalControl STAGE carrying a behavioural control LAW that is wired electrically into the converter (PFC and
+// Vienna current/voltage loops, the CLLC/CLLLC synchronous-rectifier controller). `ports` types each brick terminal by
+// the net it touches (Alf 2026-12-20): gate outputs and sense nodes 'control', DC taps as the power stage types that
+// net, AC phase taps 'acLine'; the ground terminal stays untyped (portType has no ground value). Every analog block of
+// the law (AAS summer / integrator / multiplier / comparator, `analog: {<family>: {behavioral}}`) gets the AAS seed
+// peas.json requires on every component, its deviceType read from the block's own family key.
+inline json law_control_stage(const std::string& stageName, json brick, const std::vector<json>& ports) {
+    for (auto& c : brick.at("components")) {
+        json& data = c.at("data");
+        if (!data.contains("analog")) continue;
+        if (data.at("analog").size() != 1)
+            throw std::logic_error("law_control_stage: analog component '" + c.at("name").get<std::string>() +
+                                   "' must state exactly one AAS family");
+        data["inputs"]["designRequirements"]["deviceType"] = data.at("analog").begin().key();
+    }
+    json s;
+    s["name"] = stageName;
+    s["role"] = "control";
+    s["controlImplementation"] = "physical";
+    s["circuit"] = std::move(brick);
+    s["ports"] = ports;
+    return s;
+}
+
 // --- capacitor ---
 inline json capacitor(double capacitance, double ratedVoltage, double minRippleCurrentRms,
                       double maxEsr, const std::string& role) {

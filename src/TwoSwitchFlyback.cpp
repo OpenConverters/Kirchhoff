@@ -140,6 +140,7 @@ json build_two_switch_flyback_tas(const TwoSwitchFlybackDesign& d) {
 
     req::finalize_control_seeds(tas, Topology::TWO_SWITCH_FLYBACK_CONVERTER);
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

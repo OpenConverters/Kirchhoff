@@ -386,6 +386,7 @@ json build_forward_tas(const ForwardDesign& d) {
     tas["simulation"]["stimulus"] = json::array({st});
     req::finalize_control_seeds(tas, Topology::SINGLE_SWITCH_FORWARD_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

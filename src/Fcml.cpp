@@ -440,6 +440,7 @@ json build_fcml_tas(const FcmlCell& c) {
     }
     req::finalize_control_seeds(tas, c.boost ? Topology::BOOST_CONVERTER : Topology::BUCK_CONVERTER);
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 

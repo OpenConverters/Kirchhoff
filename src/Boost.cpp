@@ -197,6 +197,7 @@ static json build_boost_interleaved_tas(const BoostDesign& d) {
                 if (c.at("name") == "Cout") { c["data"]["inputs"]["designRequirements"] = capReq; stamped = true; }
     if (!stamped) throw std::logic_error("build_boost_interleaved_tas: the TAS has no filter-stage Cout");
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 
@@ -349,6 +350,7 @@ json build_boost_tas(const BoostDesign& d) {
     }
     req::finalize_control_seeds(tas, Topology::BOOST_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
+    wire_controller_seeds(tas);
     return tas;
 }
 
