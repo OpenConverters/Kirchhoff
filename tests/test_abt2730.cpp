@@ -2671,3 +2671,86 @@ TEST_CASE("The soft-start pin of a part whose amplifier is switched off charges 
     CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::PinNotExposed);
     CHECK(e.fields() == std::vector<std::string>{"ctl.U1.SS"});
 }
+
+namespace {
+#include "../deps/SAS/tests/standin_fixtures.inc"   // kCSD16415Q5 (TAS verbatim)
+// CSD16415Q5 with what the MOSFET_PRINTED_VALUES stand-in reads that the fixture predates, as test input: C_iss 3150 pF,
+// C_rss 175 pF at 12.5 V, R_G 1.2 Ohm (SLPS259A p.3) and the C_rss curve digitised from SLPS259A p.5 Fig. 5
+// (/home/alf/PSMA/refdesigns_work/dg169/crss_curves.json).
+const std::vector<double> kCrssV{0.063389, 0.40352, 0.69898, 0.9001, 1.5011, 2.1989, 3.5001, 4.7988, 5.9981, 8.002,
+                                 9.9982, 12.0, 13.999, 16.0, 17.999, 20.001, 24.932};
+const std::vector<double> kCrssC{6.554e-10, 5.527e-10, 4.977e-10, 4.706e-10, 4.123e-10, 3.651e-10, 3.075e-10, 2.675e-10,
+                                 2.403e-10, 2.068e-10, 1.831e-10, 1.661e-10, 1.535e-10, 1.444e-10, 1.381e-10, 1.34e-10,
+                                 1.299e-10};
+json printed_disconnect_mosfet() {
+    json d = json::parse(kCSD16415Q5);
+    json& ds = d["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"];
+    ds["electrical"]["inputCapacitance"] = 3.15e-9;
+    ds["electrical"]["reverseTransferCapacitance"] = 1.75e-10;
+    ds["electrical"]["internalGateResistance"] = json{{"nominal", 1.2}, {"maximum", 2.4}};
+    ds["curves"]["crssVsVds"] = json{{"xLabel", "Drain-source voltage [V]"}, {"yLabel", "Reverse transfer capacitance [F]"},
+                                     {"xData", kCrssV}, {"yData", kCrssC},
+                                     {"conditions", {{"gateSourceVoltage", 0.0}, {"frequency", 1e6}}}};
+    return d;
+}
+double crss_at(double v) {   // the test input's own linear interpolation, ends held
+    if (v <= kCrssV.front()) return kCrssC.front();
+    if (v >= kCrssV.back()) return kCrssC.back();
+    size_t k = 1;
+    while (kCrssV[k] < v) ++k;
+    return kCrssC[k - 1] + (kCrssC[k] - kCrssC[k - 1]) * (v - kCrssV[k - 1]) / (kCrssV[k] - kCrssV[k - 1]);
+}
+}  // namespace
+
+TEST_CASE("Disconnect switch as a MOSFET from printed values: the controller's 25 uA charges the part's own gate capacitances",
+          "[abt2730][gatesupply][disconnectswitch][printedmosfet][simulated]") {
+    // Rulings 142/169/171 (Alf 2026-12-14, 2026-12-19): Qd is a catalogue CSD16415Q5 lowered with the MOSFET_PRINTED_VALUES
+    // stand-in, so its gate carries C_gs = C_iss - C_rss = 2.975 nF and the C_rss curve between gate and drain.
+    json t = disconnect_deck(disconnect_part());
+    for (auto& k : stage_of(t, "pwr")["circuit"]["components"])
+        if (k["name"] == "Qd") k["data"] = printed_disconnect_mosfet();
+    Kirchhoff::AssemblyOptions o;
+    o.junctionTemperature = 25.0;
+    o.semiconductorStandIns["Qd"] = SAS::SemiconductorStandIn::MOSFET_PRINTED_VALUES;
+    // Device currents are saved (the default), with the source of this VDMOS off ground: the explicit .save lines
+    // (ruling 177) and bundled ngspice patch 0004 (ruling 179) keep libngspice from crashing here.
+    o.deviceCurrents = Kirchhoff::DeviceCurrents::SAVED;
+    Kirchhoff::AssemblyReport report;
+    const std::string d = Kirchhoff::tas_to_ngspice(comp_raised(t, 7.6, 62e3, 1.1), kReq, o, report);
+    // The deck: the VDMOS card with no gate-drain capacitance of its own, and the gate-drain atom.
+    CHECK(d.find(" VDMOS(") != std::string::npos);
+    CHECK(d.find("cgdmin=0 ") != std::string::npos);   // the card's parameters are emitted in key order
+    CHECK(d.find("cgdmax=0 ") != std::string::npos);
+    CHECK(d.find("* piecewiseLinearCapacitance") != std::string::npos);
+    // The report.
+    const Kirchhoff::SemiconductorModel* qd = nullptr;
+    for (const auto& m : report.semiconductorModels) if (m.component == "Qd") qd = &m;
+    REQUIRE(qd);
+    REQUIRE(qd->standIn == SAS::SemiconductorStandIn::MOSFET_PRINTED_VALUES);
+    REQUIRE(qd->printedMosfet);
+    CHECK(qd->printedMosfet->gateSourceCapacitance == Approx(2.975e-9));
+    const json j = Kirchhoff::to_json(*qd);
+    CHECK(j.at("standIn") == "MOSFET_PRINTED_VALUES");
+    CHECK(j.at("printedMosfet").at("gateDrainCapacitance").size() == 18);
+    CHECK(j.at("printedMosfet").at("gateResistance") == 1.2);
+
+    // Simulated: after the supply comes up the controller's 25 uA charges the gate. The source node DS is not
+    // fixed in this deck (it moves with the converter's inductor while Qd is off), so the charge splits by what each
+    // capacitance sees: 25 uA * dt = (C_gs + 100 pF fixture capacitor) * dV_GS + C_gd(V_DG) * dV_G (drain at Vin).
+    const auto r = run(d);
+    const auto &vcc = vector_of(r, "xctl.vcc"), &dg = vector_of(r, "w_dg"), &ds = vector_of(r, "w_ds"),
+               &csw = vector_of(r, "w_csw");
+    size_t supply = 0;
+    while (supply < vcc.size() && vcc[supply] < 4.0) ++supply;
+    REQUIRE(supply < vcc.size());
+    const double t0 = r.time[supply] + 10e-6, t1 = t0 + 20e-6;
+    const double vg0 = value_at(r, dg, t0), vg1 = value_at(r, dg, t1);
+    const double vgs0 = vg0 - value_at(r, ds, t0), vgs1 = vg1 - value_at(r, ds, t1);
+    REQUIRE(vgs1 < 1.0);   // still off
+    REQUIRE(value_at(r, csw, t0) == Approx(7.6).epsilon(1e-3));   // the drain sits at the input
+    const double cGd = crss_at(7.6 - 0.5 * (vg0 + vg1));
+    const double charge = (2.975e-9 + 100e-12) * (vgs1 - vgs0) + cGd * (vg1 - vg0);
+    CHECK(charge == Approx(25e-6 * 20e-6).epsilon(0.03));
+    // Without the gate-drain atom the same charge would leave this residual: the check sees C_gd.
+    CHECK(std::abs((2.975e-9 + 100e-12) * (vgs1 - vgs0) - 25e-6 * 20e-6) > 0.1 * 25e-6 * 20e-6);
+}

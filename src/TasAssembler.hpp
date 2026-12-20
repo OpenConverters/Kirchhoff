@@ -577,7 +577,8 @@ nlohmann::json to_json(const ChipBead& b);
  * One entry per DATASHEET semiconductor whose lowering fitted or built a diode card (an ideal part, or one without a diode,
  * has no entry). The members are SAS's own report (SasConverter.hpp): bodyDiodeCard for a MOSFET's body diode, diodeCard for
  * a diode fitted to its forward curve, diodePointCard for a diode simulated with the DIODE_FORWARD_POINT stand-in (standIn
- * set). A card's ratedCurrentSource says what set its fit range: BODY_DIODE_CURVE_LAST_POINT is the curve's last drawn
+ * set), printedMosfet for a MOSFET simulated with the MOSFET_PRINTED_VALUES stand-in (its VDMOS card and the gate-drain
+ * capacitance table of its own Cgd atom). A card's ratedCurrentSource says what set its fit range: BODY_DIODE_CURVE_LAST_POINT is the curve's last drawn
  * point, not a rating (the record states no body-diode continuous current). Callers switch on these enums.
  */
 struct SemiconductorModel {
@@ -587,11 +588,15 @@ struct SemiconductorModel {
     std::optional<SAS::DiodeCardFit> bodyDiodeCard;
     std::optional<SAS::DiodeCardFit> diodeCard;
     std::optional<SAS::DiodePointCard> diodePointCard;
+    std::optional<SAS::PrintedMosfetModel> printedMosfet;   // the MOSFET_PRINTED_VALUES stand-in (rulings 142/169/171)
 };
 // {stage, component, standIn: SemiconductorStandIn name | null, bodyDiode?, diode?: {forwardCurrentMin, forwardCurrentMax,
 // currentSource: FitCurrentSource name, curveTemperature, maxRelativeError, saturationCurrent, emissionCoefficient,
 // seriesResistance}, diodePoint?: {forwardVoltage, forwardCurrent, saturationCurrent, emissionCoefficient,
-// seriesResistance}} (PyKirchhoff.FitCurrentSource, SemiconductorStandIn).
+// seriesResistance}, printedMosfet?: {thresholdVoltage, onResistance, onResistanceVgs, transconductance, inputCapacitance,
+// reverseTransferCapacitance, capacitanceMeasurementVds, gateSourceCapacitance, gateResistance, subthresholdSlope,
+// gateDrainCapacitance: [{voltage (V_DG), capacitance}], minimumDrainSourceCapacitance}} (PyKirchhoff.FitCurrentSource,
+// SemiconductorStandIn).
 nlohmann::json to_json(const SemiconductorModel& m);
 /// An output terminal whose operating point states a load current of exactly 0 A: the deck has no load element for it
 /// (TAS inputs.json, ABT #3049). `node` is its deck node, so a caller can still read the rail's voltage.

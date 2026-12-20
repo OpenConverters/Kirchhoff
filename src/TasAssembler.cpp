@@ -481,7 +481,7 @@ json component_to_leaf(const json& data, const PEAS::Fidelity& f, const LeafCont
         if (ctx.report && (low.bodyDiodeCard || low.diodeCard || low.diodePointCard))   // DATASHEET diode models only
             ctx.report->semiconductorModels.push_back(SemiconductorModel{ctx.stage, ctx.ref, request.standIn(),
                                                                          low.bodyDiodeCard, low.diodeCard,
-                                                                         low.diodePointCard});
+                                                                         low.diodePointCard, low.printedMosfet});
         return std::move(low.leaf);
     }
     if (data.contains("magnetic")) {
@@ -1227,6 +1227,20 @@ json to_json(const SemiconductorModel& m) {
         j["diodePoint"] = json{{"forwardVoltage", p.forwardVoltage}, {"forwardCurrent", p.forwardCurrent},
                                {"saturationCurrent", p.saturationCurrent}, {"emissionCoefficient", p.emissionCoefficient},
                                {"seriesResistance", p.seriesResistance}};
+    }
+    if (m.printedMosfet) {
+        const SAS::PrintedMosfetModel& p = *m.printedMosfet;
+        json cgd = json::array();
+        for (const auto& [v, c] : p.gateDrainCapacitance) cgd.push_back(json{{"voltage", v}, {"capacitance", c}});
+        j["printedMosfet"] = json{{"thresholdVoltage", p.thresholdVoltage}, {"onResistance", p.onResistance},
+                                  {"onResistanceVgs", p.onResistanceVgs}, {"transconductance", p.transconductance},
+                                  {"inputCapacitance", p.inputCapacitance},
+                                  {"reverseTransferCapacitance", p.reverseTransferCapacitance},
+                                  {"capacitanceMeasurementVds", p.capacitanceMeasurementVds},
+                                  {"gateSourceCapacitance", p.gateSourceCapacitance},
+                                  {"gateResistance", p.gateResistance}, {"subthresholdSlope", p.subthresholdSlope},
+                                  {"gateDrainCapacitance", cgd},
+                                  {"minimumDrainSourceCapacitance", p.minimumDrainSourceCapacitance}};
     }
     return j;
 }

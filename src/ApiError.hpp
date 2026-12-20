@@ -110,7 +110,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_SAS_FIT_CURRENT_SOURCES(X) X(BODY_DIODE_CONTINUOUS_CURRENT) X(BODY_DIODE_CURVE_LAST_POINT) X(FORWARD_CURRENT) \
     X(RECTIFIED_OUTPUT_CURRENT)
 // The stand-in a part was simulated with (AssemblyReport::semiconductorModels[].standIn; ruling 141, Alf 2026-12-14).
-#define KH_SAS_STAND_INS(X) X(DIODE_FORWARD_POINT)
+#define KH_SAS_STAND_INS(X) X(DIODE_FORWARD_POINT) X(MOSFET_PRINTED_VALUES)
 // How a deck with initial conditions starts its transient (AssemblyOptions / AssemblyReport::initialStateMode; ruling 165).
 #define KH_INITIAL_STATE_MODES(X) X(SKIP_OPERATING_POINT) X(OPERATING_POINT_HELD)
 #define KH_RAS_REASONS(X) X(MissingField) X(SeedNotRealizable) X(NotRisingCharacteristic) X(AmbientRequired) \
