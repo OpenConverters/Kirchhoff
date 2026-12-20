@@ -196,7 +196,7 @@ TEST_CASE("component_waveforms map matches the deck's savecurrents devices", "[c
 
     // Ground truth: run the deck ourselves and collect the @device[...] current vectors present.
     const std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
-    REQUIRE(deck.find("savecurrents") != std::string::npos);
+    REQUIRE(deck.find("\n.save @") != std::string::npos);   // the device currents (ruling 177: explicit .save lines)
     Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck);
     REQUIRE(r.success);
 
@@ -227,7 +227,7 @@ TEST_CASE("component_waveforms map matches the deck's savecurrents devices", "[c
     }
 }
 
-// ABT #3013: DeviceCurrents::NOT_SAVED (AssemblyOptions) leaves `savecurrents` out of the deck: the run keeps node
+// ABT #3013: DeviceCurrents::NOT_SAVED (AssemblyOptions) leaves the device-current saves out of the deck: the run keeps node
 // voltages and source / inductor branch currents only, with the same time points and values, and none of the @dev
 // terminal-current vectors (a fraction of the memory on long runs). SAVED, the default, keeps them for the overlays.
 TEST_CASE("DeviceCurrents::NOT_SAVED drops only the device-current saves; the run is otherwise identical",
@@ -240,10 +240,18 @@ TEST_CASE("DeviceCurrents::NOT_SAVED drops only the device-current saves; the ru
     const std::string saved = Kirchhoff::tas_to_ngspice(tas, fidelity);
     const std::string notSaved = Kirchhoff::tas_to_ngspice(tas, fidelity, lean);
     CHECK(Kirchhoff::tas_to_ngspice(tas, fidelity, Kirchhoff::AssemblyOptions{}) == saved);   // SAVED is the default
-    CHECK(saved.find("savecurrents") != std::string::npos);
+    // SAVED writes the device currents as `.save all` + `.save @dev[key]` lines (ruling 177 of ABT #3049; it was
+    // `.options savecurrents` before), NOT_SAVED writes none of them
+    CHECK(saved.find("savecurrents") == std::string::npos);
     CHECK(notSaved.find("savecurrents") == std::string::npos);
-    std::string savedWithout = saved;
-    savedWithout.erase(savedWithout.find(" savecurrents"), std::string(" savecurrents").size());
+    CHECK(saved.find("\n.save @") != std::string::npos);
+    CHECK(notSaved.find("\n.save") == std::string::npos);
+    std::string savedWithout;
+    {
+        std::istringstream in(saved);
+        for (std::string l; std::getline(in, l);)
+            if (l.rfind(".save ", 0) != 0) savedWithout += l + "\n";
+    }
     CHECK(savedWithout == notSaved);   // nothing else in the deck changes
 
     const Kirchhoff::NgspiceRunResult rs = Kirchhoff::run_ngspice_in_process(saved);

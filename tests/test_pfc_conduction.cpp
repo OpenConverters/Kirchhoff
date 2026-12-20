@@ -423,13 +423,13 @@ const char* const kBoostDiodeCurrent = "@d.xpfcpower.dd5[id]";
 
 // The boost inductor's raw branch current and the boost diode D5's current over the LAST line cycle of the
 // design's own deck, run by Kirchhoff's in-process libngspice (never the ngspice binary), with the input power
-// mean(V(busP)·iL) and the bus ripple Vmax − Vmin over the same window. `savecurrents` (every device current)
-// is dropped for memory; D5's current is saved explicitly beside the default vectors (`.save all`).
+// mean(V(busP)·iL) and the bus ripple Vmax − Vmin over the same window. The device currents (DeviceCurrents::
+// NOT_SAVED) are dropped for memory; D5's current is saved explicitly beside the default vectors (`.save all`).
 SimRun simulate(const Kirchhoff::PfcDesign& d) {
     PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
-    std::string deck = Kirchhoff::tas_to_ngspice(Kirchhoff::build_pfc_tas(d), ideal);
-    for (std::string::size_type at; (at = deck.find(" savecurrents")) != std::string::npos; )
-        deck.erase(at, std::string(" savecurrents").size());
+    Kirchhoff::AssemblyOptions lean;
+    lean.deviceCurrents = Kirchhoff::DeviceCurrents::NOT_SAVED;
+    std::string deck = Kirchhoff::tas_to_ngspice(Kirchhoff::build_pfc_tas(d), ideal, lean);
     const std::string::size_type tran = deck.find("\n.tran ");
     if (tran == std::string::npos) throw std::runtime_error("no .tran line in the PFC deck");
     deck.insert(tran + 1, std::string(".save all ") + kBoostDiodeCurrent + "\n");

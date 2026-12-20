@@ -457,6 +457,9 @@ target_link_libraries(test_klu_refinement PRIVATE kirchhoff Catch2::Catch2WithMa
 # (savecurrents' @m[ib] on a VDMOS, @c1[i] in .ac) no longer crashes the in-process library.
 add_executable(test_ngspice_save_currents tests/test_ngspice_save_currents.cpp)
 target_link_libraries(test_ngspice_save_currents PRIVATE kirchhoff Catch2::Catch2WithMain)
+# DeviceCurrents::SAVED writes explicit .save lines per device type, not .options savecurrents (ruling 177).
+add_executable(test_device_current_saves tests/test_device_current_saves.cpp)
+target_link_libraries(test_device_current_saves PRIVATE kirchhoff Catch2::Catch2WithMain)
 # The runner reads neither spinit nor a user's .spiceinit (ABT #3015). Its own binary: ngSpice_Init runs once per
 # process, so the hostile .spiceinit must be in place before the process's first simulation.
 if (ENABLE_NGSPICE)
@@ -608,7 +611,7 @@ endif()
 if (NOT MSVC)
     foreach(_kh_warn_target
             test_advanced test_analytical test_control_stage test_converter_analytical test_diagnostics
-            test_extract test_ic_rule test_klu_refinement test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_ngspice_save_currents test_no_init_files test_cias_pwlcharge test_cias_natures test_cias_pwlcap test_nrmse_gate
+            test_extract test_ic_rule test_klu_refinement test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_ngspice_save_currents test_device_current_saves test_no_init_files test_cias_pwlcharge test_cias_natures test_cias_pwlcap test_nrmse_gate
             test_pfc test_pfc_conduction test_ptp test_real_fidelity test_real_magnetic test_requirements
             test_resonant_validation test_settings test_vienna test_waveform_compare
             flyback_demo tas_flyback_demo boost_demo psfb_demo ahb_demo acf_demo fsbb_demo pshb_demo

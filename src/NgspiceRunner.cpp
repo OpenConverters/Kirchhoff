@@ -570,7 +570,7 @@ NgspiceRunResult run_ngspice_in_process_chunked(const std::string& deck, double 
         while (ngSpice_running()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     };
     // The pause is a `stop when time > t` debug. It must be deleted by its own number: `delete all` would also
-    // delete the `save @dev[i]` entries .options savecurrents creates in the same debug list, and the run would
+    // delete the `save @dev[i]` entries the deck's .save lines (or .options savecurrents) create in the same debug list, and the run would
     // stream no device currents from then on. ngspice reports the number only in the `status` listing
     // ("11   stop when time > 0.001"), read here.
     int stopNumber = -1;

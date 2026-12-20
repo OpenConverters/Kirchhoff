@@ -30,7 +30,7 @@ CRT oscilloscope.
   the MAS processed descriptors (a JS port of MKF `WaveformProcessor::
   create_waveform`) or measured by ngspice; non-magnetic devices come from a
   single ngspice run (`component_waveforms`) that reads every device's
-  terminal current via `.options savecurrents` and its voltage from the node
+  terminal current via explicit `.save @dev[key]` lines and its voltage from the node
   differences — so a MOSFET shows its V_DS + switch current, a diode its V_AK
   + forward current, a cap its ripple voltage + current. Includes a MAS-Inputs
   JSON download for the MagneticAdviser, and the three export buttons below.
@@ -185,7 +185,7 @@ re-sims (component waveforms, per-magnetic, netlist) model each part:
 
 `component_waveforms` handles both single-atom (ideal) and multi-atom real
 device leaves (switch + Coss + body diode, cap + ESR) by matching the device's
-own conduction branch in the `savecurrents` vectors.
+own conduction branch in the saved device-current vectors.
 
 ## Known gaps / next steps
 

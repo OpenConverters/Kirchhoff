@@ -26,6 +26,7 @@
 #include <tuple>
 #include <regex>
 #include <functional>
+#include <memory>
 
 namespace Kirchhoff {
 
@@ -3971,10 +3972,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // Gear integration + tight tolerances tame the stiff ideal diodes; both ngspice and LTspice accept these
     // option names + the Gear method.
     os << ".options reltol=1e-3 abstol=1e-9 vntol=" << kDeckVoltageTolerance << " method=gear";
-    // savecurrents makes ngspice record every device's terminal current as an @dev[key] vector
-    // (@s.<inst>.<sw>[i], @d...[id], @c...[i], @r...[i], @l...[i]) — the data the per-component
-    // waveform extraction reads. ngspice-only (LTspice has no such option and would reject it).
-    if (!lt && deviceCurrents == DeviceCurrents::SAVED) os << " savecurrents";
+    // DeviceCurrents::SAVED: every device's terminal current as an @dev[key] vector (@s.<inst>.<sw>[i], @d...[id],
+    // @c...[i], @r...[i], @l...[i], @m...[id]) — the data the per-component waveform extraction reads. Written as
+    // explicit `.save` lines after this card (device_current_saves), not `.options savecurrents`, which also asks a
+    // VDMOS for the ib it does not have (ruling 177 of ABT #3049). ngspice-only.
+    const bool saveDeviceCurrents = !lt && deviceCurrents == DeviceCurrents::SAVED;
+    const std::vector<std::string> deviceCurrentSaves =
+        saveDeviceCurrents ? device_current_saves(os.str()) : std::vector<std::string>{};
     // The KLU matrix solver (kNgspiceMatrixSolverOption): ngspice-only, LTspice rejects it.
     if (!lt) os << " " << kNgspiceMatrixSolverOption;
     // SRC: the full-bridge rectifier's secondary floats on its junctions while the diodes are off (cfg::
@@ -3994,6 +3998,18 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
            << " itl4="   << cfg::tran_iter_limit(in);
     }
     os << "\n";
+    if (saveDeviceCurrents) {
+        // `.save all` keeps every node voltage and branch current, as savecurrents did when the deck had no .save
+        os << ".save all\n";
+        // one line per device, as savecurrents wrote them: .save @m.x1.m1[id] @m.x1.m1[is] @m.x1.m1[ig]
+        std::string device;
+        for (const auto& v : deviceCurrentSaves) {
+            const std::string d = v.substr(0, v.find('['));
+            if (d != device) { os << (device.empty() ? "" : "\n") << ".save"; device = d; }
+            os << " " << v;
+        }
+        if (!device.empty()) os << "\n";
+    }
     os << ".tran " << maxStep << " " << stopTime << " 0 " << maxStep << (skipsOperatingPoint ? " uic" : "") << "\n";
     // Output-averaging window: cover an integer number of the lowest output-ripple cycle so the mean is not
     // biased by ripple phase. A switching converter ripples at fsw → average 50 switching periods; an
@@ -4032,6 +4048,192 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (const auto it = clockRangeStatus.find({b.stage, b.component}); it != clockRangeStatus.end())
                 b.frequencyRangeStatus = it->second;
     return os.str();
+}
+
+// ---- device_current_saves (ruling 177 of ABT #3049) ---------------------------------------------------------------
+namespace {
+
+struct NetlistScope {
+    std::vector<std::vector<std::string>> lines;            // this level's cards, tokenised, lower case
+    std::map<std::string, const NetlistScope*> subckts;     // subcircuits defined at this level
+    std::map<std::string, std::string> models;              // .model cards at this level: name -> lower-case card
+    const NetlistScope* parent = nullptr;
+    std::vector<std::unique_ptr<NetlistScope>> owned;
+};
+
+std::vector<std::string> netlist_tokens(const std::string& card) {
+    // a '(' / ')' / '=' / ',' separates like blanks (`.model m vdmos(vto=1` -> m vdmos vto 1)
+    std::vector<std::string> t;
+    std::string cur;
+    for (char ch : card) {
+        if (std::isspace(static_cast<unsigned char>(ch)) || ch == '(' || ch == ')' || ch == ',') {
+            if (!cur.empty()) t.push_back(cur);
+            cur.clear();
+        } else {
+            cur += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+    }
+    if (!cur.empty()) t.push_back(cur);
+    return t;
+}
+
+const std::string* find_model(const NetlistScope* s, const std::string& name) {
+    for (; s; s = s->parent) {
+        auto it = s->models.find(name);
+        if (it != s->models.end()) return &it->second;
+    }
+    return nullptr;
+}
+
+const NetlistScope* find_subckt(const NetlistScope* s, const std::string& name) {
+    for (; s; s = s->parent) {
+        auto it = s->subckts.find(name);
+        if (it != s->subckts.end()) return it->second;
+    }
+    return nullptr;
+}
+
+[[noreturn]] void device_currents_unknown(const std::string& device, const std::string& why) {
+    throw AssemblerError(AssemblerErrorReason::DeviceCurrentsUnknown, {device},
+                         "TasAssembler: the terminal currents of '" + device + "' cannot be saved: " + why);
+}
+
+// The current keys ngspice's ask table offers for an m-device with this model card (`.model name type params`).
+std::vector<const char*> mos_current_keys(const std::string& device, const std::string& model) {
+    const auto t = netlist_tokens(model);
+    if (t.size() < 3) device_currents_unknown(device, "its .model card states no type");
+    const std::string& type = t[2];
+    if (type == "vdmos") return {"id", "is", "ig"};   // vdmos.c: no ib
+    if (type != "nmos" && type != "pmos") device_currents_unknown(device, "model type '" + type + "' is not a MOSFET type");
+    int level = 1;   // ngspice's default MOS level
+    static const std::regex levelRe(R"((?:^|[\s(,])level\s*=\s*([0-9.eE+-]+))");
+    std::smatch m;
+    if (std::regex_search(model, m, levelRe)) {
+        try { level = static_cast<int>(std::stod(m[1].str())); }
+        catch (const std::exception&) { device_currents_unknown(device, "its model's level '" + m[1].str() + "' is not a number"); }
+    }
+    switch (level) {
+        case 1: case 2: case 3: case 6: case 9: return {"id", "is", "ig", "ib"};   // mos1/2/3/6/9
+        case 8: case 49: case 14: case 54: return {"id"};                          // bsim3 / bsim4
+        default: device_currents_unknown(device, "MOS model level " + std::to_string(level) + " is not mapped");
+    }
+}
+
+// The model name of an m-device card: the first token after at least three nodes that names a .model in scope.
+const std::string* mos_model_of(const std::vector<std::string>& card, const NetlistScope* scope,
+                                             const std::string& device) {
+    for (size_t k = 4; k < card.size(); ++k) {
+        if (card[k].find('=') != std::string::npos) break;
+        if (const auto* m = find_model(scope, card[k])) return m;
+    }
+    device_currents_unknown(device, "no .model card of its model is in the netlist");
+}
+
+// The subcircuit an x-card instantiates: the last token before any `params:` / name=value token.
+std::string subckt_of(const std::vector<std::string>& card) {
+    size_t end = card.size();
+    for (size_t k = 1; k < card.size(); ++k)
+        if (card[k] == "params:" || card[k].find('=') != std::string::npos) { end = k; break; }
+    // `name = value` tokenises as name, =value / = : drop a trailing parameter name
+    while (end > 1 && end < card.size() && (card[end].front() == '=')) --end;
+    return end >= 2 ? card[end - 1] : std::string();
+}
+
+void collect_device_saves(const NetlistScope* scope, const std::string& path, std::vector<std::string>& out,
+                          int depth) {
+    if (depth > 64) device_currents_unknown(path, "subcircuits nest deeper than 64 levels (a recursive definition?)");
+    for (const auto& card : scope->lines) {
+        const std::string& name = card[0];
+        const char letter = name[0];
+        // ngspice's flattened name: first letter, '.', the instance path, '.', the card's own name
+        const std::string flat = path.empty() ? name : std::string(1, letter) + "." + path + "." + name;
+        auto save = [&](std::initializer_list<const char*> keys) {
+            for (const char* k : keys) out.push_back("@" + flat + "[" + k + "]");
+        };
+        switch (letter) {
+            case 'x': {
+                const std::string sub = subckt_of(card);
+                const NetlistScope* def = find_subckt(scope, sub);
+                if (!def) device_currents_unknown(flat, "it instantiates subcircuit '" + sub + "', which the netlist does not define");
+                collect_device_saves(def, path.empty() ? name : path + "." + name, out, depth + 1);
+                break;
+            }
+            case 'm':
+                for (const char* k : mos_current_keys(flat, *mos_model_of(card, scope, flat)))
+                    out.push_back("@" + flat + "[" + k + "]");
+                break;
+            case 'j': save({"id", "is", "ig", "igd"}); break;
+            case 'q': save({"ic", "ie", "ib", "is"}); break;
+            case 'd': save({"id"}); break;
+            case 'r': case 'c': case 'l': case 'b': case 'f': case 'g': case 'w': case 's': save({"i"}); break;
+            case 'i': save({"current"}); break;
+            default: break;   // v, e, h, k, a, t, ...: savecurrents saves nothing for them either
+        }
+    }
+}
+
+} // namespace
+
+std::vector<std::string> device_current_saves(const std::string& netlist) {
+    // cards: continuation lines joined, comments and the .control block dropped
+    std::vector<std::string> cards;
+    {
+        std::istringstream in(netlist);
+        std::string line;
+        bool first = true, control = false;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (first) { first = false; continue; }   // the title
+            const auto b = line.find_first_not_of(" \t");
+            if (b == std::string::npos) continue;
+            line = line.substr(b);
+            std::string low = line;
+            std::transform(low.begin(), low.end(), low.begin(), [](unsigned char ch) { return std::tolower(ch); });
+            if (control) { if (low.rfind(".endc", 0) == 0) control = false; continue; }
+            if (low.rfind(".control", 0) == 0) { control = true; continue; }
+            if (line[0] == '*') continue;
+            if (line[0] == '+') {
+                if (cards.empty()) throw std::runtime_error("device_current_saves: a continuation line opens the netlist");
+                cards.back() += " " + line.substr(1);
+                continue;
+            }
+            cards.push_back(line);
+        }
+    }
+    NetlistScope root;
+    std::vector<NetlistScope*> stack{&root};
+    for (const auto& c : cards) {
+        auto t = netlist_tokens(c);
+        if (t.empty()) continue;
+        NetlistScope* cur = stack.back();
+        const std::string& w = t[0];
+        if (w == ".subckt") {
+            if (t.size() < 2) throw std::runtime_error("device_current_saves: a .subckt card names no subcircuit");
+            cur->owned.push_back(std::make_unique<NetlistScope>());
+            NetlistScope* s = cur->owned.back().get();
+            s->parent = cur;
+            cur->subckts[t[1]] = s;
+            stack.push_back(s);
+        } else if (w == ".ends") {
+            if (stack.size() == 1) throw std::runtime_error("device_current_saves: .ends without .subckt");
+            stack.pop_back();
+        } else if (w == ".include" || w == ".inc" || w == ".lib") {
+            device_currents_unknown(c, "the netlist pulls in a file whose devices it cannot see");
+        } else if (w == ".model") {
+            if (t.size() < 3) throw std::runtime_error("device_current_saves: a .model card states no name and type");
+            std::string low = c;
+            std::transform(low.begin(), low.end(), low.begin(), [](unsigned char ch) { return std::tolower(ch); });
+            cur->models[t[1]] = low;
+        } else if (w[0] == '.') {
+            continue;
+        } else {
+            cur->lines.push_back(std::move(t));
+        }
+    }
+    if (stack.size() != 1) throw std::runtime_error("device_current_saves: a .subckt has no .ends");
+    std::vector<std::string> out;
+    collect_device_saves(&root, "", out, 0);
+    return out;
 }
 
 std::string tas_to_ngspice(const json& tasDoc, const PEAS::Fidelity& fidelity) {

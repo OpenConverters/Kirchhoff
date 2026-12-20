@@ -118,6 +118,10 @@ enum class AssemblerErrorReason {
                                        // settle it: the supply's voltage is unknown or not above the printed maximum, or
                                        // the record prints no maximum. fields() = {"stage.ref.<pin>"}, and the record's
                                        // aboveVoltage.maximum when it is absent
+    DeviceCurrentsUnknown,             // DeviceCurrents::SAVED and the netlist holds a device whose terminal currents ngspice's
+                                       // tables are not mapped here (a MOS model level other than 1/2/3/6/9 / BSIM3 / BSIM4, an
+                                       // m-device whose model card is not in the deck, a .include / .lib the deck pulls in);
+                                       // fields() = {the flattened device name}  (ruling 177 of ABT #3049)
     InvalidAssemblyOption              // AssemblyOptions::controllers names no catalogue controller the deck renders, or its
                                        // JSON form is malformed; fields() = {"controllers.<stage>.<component>[.<key>]"}.
                                        // AssemblyOptions::semiconductorStandIns names no semiconductor the deck lowers;
@@ -232,6 +236,21 @@ using LeakageProvider = std::function<std::vector<double>(const nlohmann::json& 
  * dialect has no such option and ignores this.
  */
 enum class DeviceCurrents { SAVED, NOT_SAVED };
+
+/**
+ * @brief The `.save` vectors of every device terminal current in an ngspice netlist (ruling 177 of ABT #3049).
+ *
+ * What DeviceCurrents::SAVED writes instead of `.options savecurrents`. ngspice's savecurrents (inp.c,
+ * inp_savecurrents) saves @m[id] @m[is] @m[ig] @m[ib] for EVERY m-device whatever its model, and a VDMOS has no ib
+ * (vdmos.c asks id, is, ig only); unpatched libngspice then dies in sh_ExecutePerLoop. This walks the netlist the way
+ * ngspice flattens it (device `r1` in instance `x1` of a subcircuit is `r.x1.r1`, nested `r.x1.x2.r1`) and names, per
+ * device, the same vectors savecurrents names, minus the ones the device's ngspice ask table does not offer:
+ * r/c/l/b/f/g/w/s [i], i [current], d [id], q [ic ie ib is], j [id is ig igd], m: VDMOS [id is ig], MOS levels
+ * 1/2/6 [id is ig ib], 3/9 [id is ig ib] (OPU), BSIM3 (8/49) and BSIM4 (14/54) [id]. Anything else throws
+ * AssemblerError(DeviceCurrentsUnknown). Vector names are lower case, as ngspice reports them. The first line is
+ * the title; `.control`..`.endc` is skipped.
+ */
+std::vector<std::string> device_current_saves(const std::string& netlist);
 
 // What the record of a catalogue controller does not hold and the circuit does not show. Nothing here has a default: a
 // value the lowering needs and this does not state is refused by CTAS.

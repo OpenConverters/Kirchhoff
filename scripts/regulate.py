@@ -643,7 +643,9 @@ def attach_simulated_excitations(tas, fidelity, tag="attach"):
     if cpos != -1:
         deck = deck[:cpos]
     deck = _harden_convergence(deck)          # same stiff deck as the bisection sim — harden it too
-    if "savecurrents" not in deck:            # inductor current reads the savecurrents device vector @l[i]
+    # inductor current reads the device vector @l[i]: Kirchhoff's DeviceCurrents::SAVED decks save it with explicit
+    # `.save @dev[key]` lines (ruling 177 of ABT #3049); an older deck without them gets savecurrents
+    if "savecurrents" not in deck and not re.search(r"^\.save @", deck, re.M):
         deck += "\n.options savecurrents\n"
 
     passives = _passive_components(tas)
