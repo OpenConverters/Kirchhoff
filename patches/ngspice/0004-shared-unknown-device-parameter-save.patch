@@ -1,0 +1,245 @@
+From: Kirchhoff (OpenConverters) <noreply@openconverters.com>
+Subject: [PATCH] shared library: no crash on a saved device parameter that never gets a value (VDMOS @m[ib])
+
+Applies to: ngspice-47 (release tarball) after Kirchhoff's patches 0001-0003; src/frontend/inp.c,
+src/frontend/outitf.c and src/sharedspice.c. Kirchhoff applies it at build time
+(cmake/BundledNgspice.cmake, patch -p1 --fuzz=0). Not sent upstream.
+
+Problem
+-------
+`.options savecurrents` adds `.save @m1[id] @m1[is] @m1[ig] @m1[ib]` for every m-device
+(inp.c, inp_savecurrents). A VDMOS has no `ib` output (vdmos.c: id, is, ig). beginPlot()
+(outitf.c) adds a special vector for every `@dev[param]` without checking the parameter
+exists, so @m1[ib] becomes a plot vector of length 0 with a NULL data pointer: getSpecial()
+fails at every point and OUTpD_memory() skips it. In the shared library, sh_ExecutePerLoop()
+(sharedspice.c) then reads `d->v_realdata[veclen]` for EVERY vector, with veclen taken from
+the head of pl_dvecs (the vector created last). When any valid device current is saved after
+@m1[ib] (e.g. `@rs[i]` of a source resistor listed after M1), veclen = 0 and the NULL pointer
+is dereferenced at the first point: SIGSEGV. When @m1[ib] is itself the head, veclen = -1 and
+the callback silently sends nothing for the whole run. The same happens for any vector that
+gets no value at some point (@c1[i] during .ac, the default savecurrents on BSIM/HiSIM m-devices).
+
+Fix
+---
+1. inp.c: savecurrents asks a VDMOS instance (its model card is vdmosn/vdmosp) for id, is, ig only.
+2. outitf.c: addSpecialDesc() refuses, with a warning naming it, a `@dev[param]` whose device has
+   no askable parameter of that name (and that is not a circuit statistic). It is not saved.
+3. sharedspice.c: sh_ExecutePerLoop() takes the point index from the plot's scale vector, and
+   for a vector with no value at that point sends NaN (warned once per plot) instead of
+   indexing past its data.
+
+--- a/src/frontend/inp.c
++++ b/src/frontend/inp.c
+@@ -2412,9 +2412,58 @@
+  * statements to 'wl' for all of their current vectors.
+  */
+ 
++/* TRUE if 'modname' names a VDMOS .model card in the (flat) deck.
++ * By now inp_vdmos_model() has rewritten the type token to 'vdmosn' or 'vdmosp'. */
++static bool
++inp_is_vdmos_model(struct card *deck, const char *modname)
++{
++    for (; deck; deck = deck->nextcard) {
++        char *line = deck->line, *dot, *name, *type;
++        bool found;
++
++        if (!ciprefix(".model", line))
++            continue;
++        dot = gettok(&line);
++        name = gettok(&line);
++        type = gettok(&line);
++        found = name && type && cieq(name, modname) && ciprefix("vdmos", type);
++        tfree(dot);
++        tfree(name);
++        tfree(type);
++        if (found)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++
++/* TRUE if the m-line 'devline' (starting at the instance name) is a VDMOS instance:
++ * its model name is the 4th token after the instance name (d g s model) or, with the
++ * thermal nodes, the 6th (d g s tj tcase model). */
++static bool
++inp_is_vdmos_instance(struct card *deck, char *devline)
++{
++    char *tok[7];
++    int i;
++    bool vdmos = FALSE;
++
++    for (i = 0; i < 7; i++)
++        tok[i] = gettok(&devline);   /* tok[0] is the instance name; NULL past the end */
++    if (tok[4] && inp_is_vdmos_model(deck, tok[4]))
++        vdmos = TRUE;
++    else if (tok[6] && inp_is_vdmos_model(deck, tok[6]))
++        vdmos = TRUE;
++    for (i = 0; i < 7; i++)
++        tfree(tok[i]);
++    return vdmos;
++}
++
++
+ static wordlist *
+ inp_savecurrents(struct card *deck, struct card *options, wordlist *wl, wordlist *controls)
+ {
++    struct card *deckhead = deck;
++
+     wordlist *p;
+ 
+     /* check if option 'savecurrents' is set */
+@@ -2453,6 +2502,15 @@
+ 
+         switch (devline[0]) {
+         case 'm':
++            /* VDMOS has three terminals and no 'ib' output (vdmos.c: id, is, ig only).
++               Asking for @m[ib] creates a vector that never receives a value, which
++               crashed the shared library in sh_ExecutePerLoop(). */
++            if (inp_is_vdmos_instance(deckhead, devline)) {
++                devname = gettok(&devline);
++                newline = tprintf(".save @%s[id] @%s[is] @%s[ig]",
++                                  devname, devname, devname);
++                break;
++            }
+             devname = gettok(&devline);
+             if (strstr(options->line, "savecurrents_bsim3"))
+                 newline = tprintf(".save @%s[id] @%s[ibd] @%s[ibs]",
+--- a/src/frontend/outitf.c
++++ b/src/frontend/outitf.c
+@@ -544,6 +544,37 @@
+     return (OK);
+ }
+ 
++/* Can a special vector '@devname[param]' get a value from this circuit?
++   Mirrors the two lookups getSpecial() makes at every point: an askable
++   instance parameter of the named device (INPaName), else a circuit
++   statistic (if_getstat). Only the parameter table is consulted here, the
++   device is not asked, so this is safe before the first time point. */
++static bool
++specialIsKnown(runDesc *run, char *name, char *devname, char *param)
++{
++    GENinstance *inst = ft_sim->findInstance(run->circuit, devname);
++    struct variable *vv;
++
++    if (inst) {
++        IFdevice *dev = ft_sim->devices[inst->GENmodPtr->GENmodType];
++        int i;
++
++        for (i = 0; i < *(dev->numInstanceParms); i++)
++            if (strcmp(param, dev->instanceParms[i].keyword) == 0 &&
++                (dev->instanceParms[i].dataType & IF_ASK))
++                return TRUE;
++        return FALSE;
++    }
++
++    if ((vv = if_getstat(run->circuit, &name[1])) != NULL) {   /* skip @ sign */
++        free_struct_variable(vv);
++        return TRUE;
++    }
++
++    return FALSE;
++}
++
++
+ /* Initialze memory for the list of all vectors in the current plot.
+    Add a special vector (e.g. @q1[ib]) to this plot */
+ static int
+@@ -553,6 +584,25 @@
+     char *unique, *freeunique;       /* unique char * from back-end */
+     int ret;
+ 
++    freeunique = unique = copy(devname);
++
++    /* unique will be overridden, if it already exists */
++    ret = INPinsertNofree(&unique, ft_curckt->ci_symtab);
++
++    if (ret == E_EXISTS)
++        tfree(freeunique);
++
++    /* Refuse a vector that can never get a value: a device parameter the device
++       does not have (e.g. @m1[ib] on a VDMOS, which has no bulk terminal), or a
++       name that is neither a device nor a circuit statistic. Such a vector stayed
++       at length 0 with no data, and the shared library's per-point callback
++       (sh_ExecutePerLoop) then read through its NULL data pointer. */
++    if (!specialIsKnown(run, name, unique, param)) {
++        fprintf(cp_err, "Warning: %s not saved: no device '%s' with an output parameter '%s'\n",
++                name, devname, param);
++        return (E_BADPARM);
++    }
++
+     if (!run->numData) {
+         /* even if input 0, do a malloc */
+         run->data = TMALLOC(dataDesc, ++meminit);
+@@ -569,15 +619,8 @@
+ 
+     data->name = copy(name);
+ 
+-    freeunique = unique = copy(devname);
+-
+-    /* unique will be overridden, if it already exists */
+-    ret = INPinsertNofree(&unique, ft_curckt->ci_symtab);
+     data->specName = unique;
+ 
+-    if (ret == E_EXISTS)
+-        tfree(freeunique);
+-
+     data->specParamName = copy(param);
+ 
+     data->specIndex = depind;
+--- a/src/sharedspice.c
++++ b/src/sharedspice.c
+@@ -2200,6 +2200,8 @@
+ 
+ static int len = 0;
+ static pvecvaluesall curvecvalsall;
++/* sh_ExecutePerLoop() warned about a vector without a value in this plot */
++static bool novalue_warned = FALSE;
+ 
+ #ifdef olld
+ static pvecvalues* curvecvals;
+@@ -2279,13 +2281,34 @@
+     if (nodatawanted)
+         return 2;
+ 
+-    /* get the data of the last entry to the plot vector */
+-    veclen = pl->pl_dvecs->v_length - 1;
++    /* Get the data of the last entry to the plot vector. The point index is
++       taken from the scale vector (time, frequency, ...), which receives a
++       value at every point; the head of pl_dvecs is simply the vector created
++       last (vec_new() prepends) and may be a device parameter that got no
++       value at this point. */
++    d = pl->pl_scale ? pl->pl_scale : pl->pl_dvecs;
++    veclen = d->v_length - 1;
+     /* safeguard against vectors with 0 length (e.g. @c1[i] during ac simulation) */
+     if (veclen < 0)
+         return 2;
+     curvecvalsall->vecindex = veclen;
+     for (d = pl->pl_dvecs, i = 0; d; d = d->v_next, i++) {
++        /* A vector that has no value at this point (getSpecial() failed for
++           it in OUTpD_memory(), e.g. @c1[i] during ac): its data pointer may be
++           NULL and its length is short, so it must not be indexed with veclen.
++           Report NaN for it, never a number, and say so once per plot. */
++        if (d->v_length <= veclen ||
++            ((d->v_flags & VF_REAL) ? !d->v_realdata : !d->v_compdata)) {
++            if (!novalue_warned) {
++                fprintf(cp_err, "Warning: vector %s has no value at point %d; NaN is sent for it\n",
++                        d->v_name, veclen);
++                novalue_warned = TRUE;
++            }
++            curvecvalsall->vecsa[i]->is_complex = !(d->v_flags & VF_REAL);
++            curvecvalsall->vecsa[i]->creal = NAN;
++            curvecvalsall->vecsa[i]->cimag = (d->v_flags & VF_REAL) ? 0. : NAN;
++            continue;
++        }
+         /* test if real */
+         if (d->v_flags & VF_REAL) {
+             curvecvalsall->vecsa[i]->is_complex = FALSE;
+@@ -2322,6 +2345,7 @@
+         return 2;
+ 
+     cur_run = run;
++    novalue_warned = FALSE;
+ 
+     len = veccount = cur_run->numData;
+ 
