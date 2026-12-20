@@ -415,6 +415,14 @@ struct DisconnectSwitchGateValues {
     double levelAboveSupply = 0.0;   // V
 };
 
+// The part's bootstrap charge pump, modelled in the leaf (CTAS bootstrap_charge_pump, rulings 175, 182): chargeCurrent into
+// bootPin up to the printed V(bootPin) - V(switchNodePin) while the thresholds it names allow it.
+struct BootstrapChargePumpValues {
+    std::string bootPin, switchNodePin;
+    double chargeCurrent = 0.0;                          // A
+    std::vector<std::pair<double, double>> regulation;   // (V(switchNodePin), level), V
+};
+
 // A function of a wired controller pin which the deck does not simulate (CTAS unsimulated_pins, and the disconnect
 // switch's, DisconnectSwitchGate::unsimulated). A pin can have more than one.
 struct UnsimulatedPin {
@@ -426,6 +434,7 @@ struct DerivedControllerValues {
     std::optional<InternalSupplyValues> internalSupply;
     std::optional<EnableInputValues> enableInput;
     std::optional<DisconnectSwitchGateValues> disconnectSwitchGate;
+    std::optional<BootstrapChargePumpValues> bootstrapChargePump;
     std::optional<double> zeroCrossThreshold;           // V, set when the rectifier runs in diode emulation
     std::vector<UnsimulatedPin> unsimulatedPins;
     std::string softStartPin;                           // the wired pin whose soft start the leaf runs (its current, its limit on the

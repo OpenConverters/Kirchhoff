@@ -1163,6 +1163,11 @@ json to_json(const DerivedControllerValues& d) {
                             {"chargeCurrent", d.disconnectSwitchGate->chargeCurrent},
                             {"levelAboveSupply", d.disconnectSwitchGate->levelAboveSupply}}
                      : json(nullptr)},
+                {"bootstrapChargePump", d.bootstrapChargePump
+                     ? json{{"bootPin", d.bootstrapChargePump->bootPin}, {"switchNodePin", d.bootstrapChargePump->switchNodePin},
+                            {"chargeCurrent", d.bootstrapChargePump->chargeCurrent},
+                            {"regulation", d.bootstrapChargePump->regulation}}
+                     : json(nullptr)},
                 {"zeroCrossThreshold", opt(d.zeroCrossThreshold)},
                 {"unsimulatedPins", unsimulated_pins_json(d.unsimulatedPins)},
                 {"synchronousGate", d.synchronousGate
@@ -3429,6 +3434,24 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     for (const auto& [pin, function] : dsg->unsimulated)
                         if (ctlPins.count(pin)) derived->unsimulatedPins.push_back({pin, function});
                 }
+            // The part's bootstrap charge pump (CTAS bootstrap_charge_pump, rulings 175, 182), when the circuit wires its bootstrap
+            // pin. It adds its own ports beside the high-side driver's rail ports on the same pins. The four-switch leaf has none:
+            // CTAS refuses it there (Unsupported), so the flag is set for it too.
+            if (catalogueController)
+                if (const auto bcp = lowering_of(sname, cname, [&] { return CTAS::bootstrap_charge_pump(data); }))
+                    if (ctlPins.count(bcp->bootPin)) {
+                        for (const auto& [pin, port] : bcp->pinPorts) {
+                            if (!ctlPins.count(pin))
+                                throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
+                                                     "TasAssembler: the bootstrap charge pump of controller '" + cname +
+                                                     "' regulates above its pin '" + pin + "', which is not wired");
+                            no_direct_port(port.c_str());
+                            pinAlias[{cname, pin}].push_back(port);
+                        }
+                        ctx.ctas.bootstrapChargePump = true;
+                        derived->bootstrapChargePump = BootstrapChargePumpValues{bcp->bootPin, bcp->switchNodePin,
+                                                                                 bcp->chargeCurrent, bcp->regulation};
+                    }
             // Wired pins whose function is outside normal running and is not simulated: reported, never dropped silently.
             if (catalogueController)
                 for (const auto& [pin, function] : CTAS::unsimulated_pins(data)) {
