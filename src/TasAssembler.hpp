@@ -543,8 +543,9 @@ struct DroppedInitialCondition {
  * One entry per capacitor lowered from its datasheet (an ideal capacitor has no ESR and no entry). ESR_POINTS holds at
  * the switching frequency; ESR_FROM_DF is the maker's dissipation factor at its own test frequency (esrFrequency):
  * the part states no esrPoints, or its curve does not reach the switching frequency. A catalogue dissipation factor
- * is usually a maximum, so that ESR is an upper-side estimate. CONSTANT_DF and CONSTANT_DF_FROM_ESR carry a ceramic's
- * stated loss to the switching frequency at constant dissipation factor; ESR_FROM_IMPEDANCE is a wet electrolytic's
+ * is usually a maximum, so that ESR is an upper-side estimate. CONSTANT_DF carries a ceramic's stated
+ * dissipation factor to the switching frequency at constant DF; ESR_SERIES_PLUS_DF is a ceramic's stated esr split into a
+ * fixed series resistance plus the DF's share, DF / (2 pi f C), at the switching frequency (ruling 174); ESR_FROM_IMPEDANCE is a wet electrolytic's
  * impedance, read where it is clearly resistive. Callers switch on `source`.
  */
 struct CapacitorEsr {

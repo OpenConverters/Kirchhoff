@@ -86,10 +86,10 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(InvalidBehavioralValue) X(UnmodelledOperatingRegion) X(VendorModelValueNotStored) \
     X(NoFrequencySolution) X(AmbiguousFrequencySolution)
 #define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported) X(EsrMissing) X(InvalidValue) \
-    X(EsrFrequencyOutsideCurve) X(InvalidRequest)
+    X(EsrFrequencyOutsideCurve) X(InvalidRequest) X(EsrBelowDissipationFactorShare)
 // Where CAS read a DATASHEET capacitor's ESR: not a refusal, the label of AssemblyReport::capacitorEsr (ABT #3049).
 #define KH_CAS_ESR_SOURCES(X) X(STORED_MODEL_PARAMS) X(ESR_POINTS) X(ESR_FROM_DF) X(SCALAR_ESR) \
-    X(CONSTANT_DF) X(CONSTANT_DF_FROM_ESR) X(ESR_FROM_IMPEDANCE)
+    X(CONSTANT_DF) X(ESR_SERIES_PLUS_DF) X(ESR_FROM_IMPEDANCE)
 // Where a controller's computed frequency lies in its sheet's range: not a refusal, the label of
 // DerivedControllerValues::frequencyRangeStatus (ABT #3049, ruling 50).
 // The slope ramp a peak-current part adds: the label of DerivedControllerValues::slopeRamp.
