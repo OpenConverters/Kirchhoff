@@ -125,8 +125,9 @@ TEST_CASE("Every SAS fit current source and stand-in has its enumerator's name (
     CHECK(kapi::reason_values(static_cast<FC*>(nullptr)).size() == sources.size());
     for (const auto& [source, name] : sources) CHECK(std::string(kapi::reason_name(source)) == name);
     using SI = SAS::SemiconductorStandIn;
-    CHECK(kapi::reason_values(static_cast<SI*>(nullptr)).size() == 1);
+    CHECK(kapi::reason_values(static_cast<SI*>(nullptr)).size() == 2);
     CHECK(std::string(kapi::reason_name(SI::DIODE_FORWARD_POINT)) == "DIODE_FORWARD_POINT");
+    CHECK(std::string(kapi::reason_name(SI::MOSFET_PRINTED_VALUES)) == "MOSFET_PRINTED_VALUES");
 }
 
 TEST_CASE("The reason the SAS diode-card fit added is named", "[api-error][refusal]") {

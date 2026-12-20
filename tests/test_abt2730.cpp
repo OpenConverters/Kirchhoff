@@ -35,6 +35,7 @@
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 
+#include <sstream>
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -2737,7 +2738,24 @@ TEST_CASE("Disconnect switch as a MOSFET from printed values: the controller's 2
     // Simulated: after the supply comes up the controller's 25 uA charges the gate. The source node DS is not
     // fixed in this deck (it moves with the converter's inductor while Qd is off), so the charge splits by what each
     // capacitance sees: 25 uA * dt = (C_gs + 100 pF fixture capacitor) * dV_GS + C_gd(V_DG) * dV_G (drain at Vin).
+    // Device currents are saved for the VDMOS too (explicit .save lines, ruling 177): its [id], never [ib].
+    CHECK(d.find("savecurrents") == std::string::npos);
+    std::string qdId;
+    {
+        std::istringstream lines(d);
+        for (std::string line; std::getline(lines, line);) {
+            if (line.rfind(".save ", 0) != 0) continue;
+            std::istringstream words(line.substr(6));
+            for (std::string v; words >> v;) {
+                if (v.rfind("@m.", 0) != 0 || v.find("qd") == std::string::npos) continue;
+                if (v.find("[ib]") != std::string::npos) FAIL("VDMOS [ib] saved: " << v);
+                if (v.find("[id]") != std::string::npos) qdId = v;
+            }
+        }
+    }
+    REQUIRE(!qdId.empty());
     const auto r = run(d);
+    CHECK(r.vectors.count(qdId) == 1);
     const auto &vcc = vector_of(r, "xctl.vcc"), &dg = vector_of(r, "w_dg"), &ds = vector_of(r, "w_ds"),
                &csw = vector_of(r, "w_csw");
     size_t supply = 0;
