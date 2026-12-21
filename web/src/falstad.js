@@ -2054,13 +2054,31 @@ export function falstadExport(topoId, tas, scopeSet = 'overview') {
   const stim = (tas.simulation?.stimulus ?? [])[0]
   if (stim?.waveform?.type !== 'pwm') throw new Error('TAS has no pwm stimulus (gate drive unknown)')
   const fsw = stim.waveform.frequency
-  const duty = stim.waveform.dutyCycle
-  if (typeof fsw !== 'number' || typeof duty !== 'number') throw new Error('pwm stimulus lacks frequency/dutyCycle')
+  if (typeof fsw !== 'number' || typeof stim.waveform.dutyCycle !== 'number') throw new Error('pwm stimulus lacks frequency/dutyCycle')
+  // What a pwm drive's switch conducts. TAS pwmWaveform reads [phase, phase + dutyCycle) as the COMMANDED interval,
+  // whose turn-on edge is delayed by deadTime (TasAssembler pwm_card): the switch conducts dutyCycle - deadTime*f
+  // from phase + deadTime*f*360. A drive without deadTime states none; a held switch (dutyCycle 0 / 1) has no edge.
+  const conduction = (w) => {
+    const dead = w.deadTime ?? 0
+    if (typeof dead !== 'number' || dead < 0) throw new Error(`pwm stimulus has an invalid deadTime (${dead})`)
+    const phase = w.phase ?? 0
+    if (dead === 0 || w.dutyCycle <= 0 || w.dutyCycle >= 1) return { duty: w.dutyCycle, phase }
+    const deadFrac = dead * w.frequency
+    if (deadFrac >= w.dutyCycle) throw new Error(`pwm stimulus deadTime ${dead} s leaves no on-time`)
+    let p = (phase + deadFrac * 360) % 360
+    if (p < 0) p += 360
+    if (360 - p <= 1e-9 * 360) p = 0   // a phase of -deadTime*f*360 cancels the dead time up to rounding
+    return { duty: w.dutyCycle - deadFrac, phase: p }
+  }
+  const duty = conduction(stim.waveform).duty
   // Per-switch duty map: a multi-switch bridge drives each FET off its OWN stimulus duty, not stim[0]'s.
   const dutyByComp = new Map(), phaseByComp = new Map()
   for (const s of tas.simulation?.stimulus ?? []) {
-    if (s?.waveform?.type === 'pwm' && typeof s.waveform.dutyCycle === 'number') dutyByComp.set(s.component, s.waveform.dutyCycle)
-    if (s?.waveform?.type === 'pwm') phaseByComp.set(s.component, s.waveform.phase ?? 0)
+    if (s?.waveform?.type !== 'pwm') continue
+    if (typeof s.waveform.dutyCycle !== 'number') continue
+    const c = conduction(s.waveform)
+    dutyByComp.set(s.component, c.duty)
+    phaseByComp.set(s.component, c.phase)
   }
 
   // CIAS components (the same set the ngspice deck instantiates)

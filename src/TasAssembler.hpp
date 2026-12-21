@@ -77,6 +77,10 @@ enum class AssemblerErrorReason {
     StimulusReferenceNotFound,   // reference names a component pin, "<stage>.<net>" or node that does not exist;
                                  // fields() = {"simulation.stimulus[i].waveform.reference"}
     InvalidStimulus,             // onLevel == offLevel: not a drive; fields() names both
+    DeadTimeExceedsOnTime,       // a pwm stimulus's deadTime (the delay before its turn-on edge, taken out of the
+                                 // dutyCycle fraction) is at least the commanded on-time dutyCycle / frequency, for
+                                 // 0 < dutyCycle < 1: the switch would never turn on; fields() = {".deadTime",
+                                 // ".dutyCycle"} of simulation.stimulus[i].waveform  (Shannon WP0 B6)
     UnsupportedStimulus,         // a stimulus form the emitter does not lower (an unknown reference kind, a
                                  // "<stage>.<net>" reference in another stage than the stimulus's own; a drive on a
                                  // switch that is not pwm, e.g. constant / pwmSchedule, fields() =

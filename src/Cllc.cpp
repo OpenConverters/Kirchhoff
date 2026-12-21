@@ -1,4 +1,5 @@
 #include "Cllc.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "JsonUtil.hpp"
@@ -719,7 +720,12 @@ json build_cllc_tas(const CllcDesign& d) {
     auto stim = [&](const char* sw, double phaseDeg, double duty) {
         json st; st["stage"] = "cllcCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.operatingFrequency;
-        st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
+        if (duty == 0.0) {   // a gate held off: no edge, no dead time
+            st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
+        } else {             // conducts duty from phaseDeg; the rest of its half period is the dead time before the
+                             // other switch of its leg turns on, stated as the drive's deadTime (DriveTiming.hpp)
+            drive_timing::set_pwm_timing(st["waveform"], duty, phaseDeg, 0.5 - duty, d.operatingFrequency);
+        }
         return st; };
     tas["simulation"]["stimulus"] = d.reverse
         ? json::array({stim("Qa", kLeadPhase, d.switchDuty), stim("Qb", kLeadPhase - 180.0, d.switchDuty),

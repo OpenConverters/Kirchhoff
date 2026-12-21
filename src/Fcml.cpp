@@ -1,4 +1,5 @@
 #include "Fcml.hpp"
+#include "DriveTiming.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
 #include "processors/WaveformProcessor.h"
@@ -421,7 +422,8 @@ json build_fcml_tas(const FcmlCell& c) {
         auto stim = [&](const std::string& sw, double duty, double phase) {
             json st; st["stage"] = "switchingCell"; st["component"] = sw; st["signal"] = "gate";
             st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fs;
-            st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = std::fmod(phase, 360.0); return st; };
+            // conducts duty from phase after the dead time before its turn-on, stated as deadTime (DriveTiming.hpp)
+            drive_timing::set_pwm_timing(st["waveform"], duty, phase, dt, fs); return st; };
         tas["simulation"]["stimulus"].push_back(stim(mainSw, Dk, phi));
         tas["simulation"]["stimulus"].push_back(stim(compSw, 1.0 - Dk - 2.0 * dt, phi + (Dk + dt) * 360.0));
     }

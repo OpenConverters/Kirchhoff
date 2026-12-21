@@ -5,6 +5,7 @@
 #include "KirchhoffConfig.hpp"
 #include "Interleave.hpp"
 #include "Fcml.hpp"
+#include "DriveTiming.hpp"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -344,8 +345,13 @@ json build_boost_tas(const BoostDesign& d) {
         const double dt = d.deadFraction;
         json st2; st2["stage"] = "switchingCell"; st2["component"] = "Q2"; st2["signal"] = "gate";
         st2["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st2["waveform"]); st2["waveform"]["frequency"] = d.switchingFrequency;
-        st2["waveform"]["dutyCycle"] = std::max(0.0, (1.0 - d.dutyCycle) - 2.0 * dt);
-        st2["waveform"]["phase"] = (d.dutyCycle + dt) * 360.0;
+        // Both switches state the dead time before their turn-on (TAS deadTime, DriveTiming.hpp): Q1 conducts
+        // [0, D) after the dead band that ends Q2, Q2 conducts (1-D) - 2*dt from D + dt. A duty that leaves Q2 no
+        // on-time is refused (KirchhoffErrorCode::DEAD_TIME_INFEASIBLE); it used to be clamped to 0.
+        drive_timing::set_pwm_timing(tas["simulation"]["stimulus"][0]["waveform"], d.dutyCycle, 0.0, dt,
+                                     d.switchingFrequency);
+        drive_timing::set_pwm_timing(st2["waveform"], (1.0 - d.dutyCycle) - 2.0 * dt, (d.dutyCycle + dt) * 360.0, dt,
+                                     d.switchingFrequency);
         tas["simulation"]["stimulus"].push_back(st2);
     }
     req::finalize_control_seeds(tas, Topology::BOOST_CONVERTER);  // CTAS seed: topology+fsw for switching controllers

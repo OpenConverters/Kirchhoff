@@ -45,6 +45,12 @@ enum class KirchhoffErrorCode : int {
     // fields(): windingChange (the fraction it still changes by), windingChangeLimit, winding (its index),
     // simulatedTime [s] (the last run's end).
     STEADY_STATE_NOT_REACHED = 11,
+    // A builder's switch drive has no feasible dead time (Shannon WP0 B6): the conduction a switch is given, onFraction
+    // of the period after the dead time before its turn-on, is not positive; the commanded interval onFraction +
+    // deadFraction reaches the whole period (a held switch has no dead time); or deadFraction is negative (the
+    // switches of a leg would overlap, e.g. a bridge's switchDutyFraction above 0.5). It replaces a silent clamp of a
+    // complement's duty to 0 (Buck, Boost, Fsbb). fields(): onFraction, deadFraction, switchingFrequency [Hz].
+    DEAD_TIME_INFEASIBLE = 12,
 };
 
 // The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
@@ -71,6 +77,7 @@ inline const char* to_string(KirchhoffErrorCode code) noexcept {
         case KirchhoffErrorCode::CIRCUIT_CONVERSION_REFUSAL: return "CIRCUIT_CONVERSION_REFUSAL";
         case KirchhoffErrorCode::CAPACITOR_CONVERSION_REFUSAL: return "CAPACITOR_CONVERSION_REFUSAL";
         case KirchhoffErrorCode::STEADY_STATE_NOT_REACHED: return "STEADY_STATE_NOT_REACHED";
+        case KirchhoffErrorCode::DEAD_TIME_INFEASIBLE: return "DEAD_TIME_INFEASIBLE";
     }
     return nullptr;
 }
@@ -95,6 +102,7 @@ public:
         : std::invalid_argument(message), code_(code), required_(0.0), limit_(0.0), maximumTurnsRatio_(0.0),
           fields_(std::move(fields)) {
         if (code != KirchhoffErrorCode::NOT_STEADY_STATE && code != KirchhoffErrorCode::STEADY_STATE_NOT_REACHED &&
+            code != KirchhoffErrorCode::DEAD_TIME_INFEASIBLE &&
             code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
             throw std::logic_error("KirchhoffError: UNCLASSIFIED and the *_REFUSAL codes are api codes, never thrown; "
                                    "a KirchhoffError must carry a real code");

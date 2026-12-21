@@ -1,4 +1,5 @@
 #include "Psfb.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
@@ -455,7 +456,8 @@ json build_psfb_tas(const PsfbDesign& d) {
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "psfbCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-        st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
+        // conducts switchDuty from phaseDeg; the rest of its half period is the leg's dead time (DriveTiming.hpp)
+        drive_timing::set_pwm_timing(st["waveform"], d.switchDuty, phaseDeg, 0.5 - d.switchDuty, d.switchingFrequency);
         return st; };
     tas["simulation"]["stimulus"] = json::array({
         stim("QA", 0.0), stim("QB", 180.0),

@@ -1,4 +1,5 @@
 #include "Dab.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
@@ -451,7 +452,9 @@ json build_dab_tas(const DabDesign& d) {
         auto stimR = [&](const std::string& sw, double phaseDeg) {
             json st; st["stage"] = "dabCell"; st["component"] = sw; st["signal"] = "gate";
             st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-            st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg; return st; };
+            // conducts switchDuty from phaseDeg; the rest of its half period is the leg's dead time (DriveTiming.hpp)
+            drive_timing::set_pwm_timing(st["waveform"], d.switchDuty, phaseDeg, 0.5 - d.switchDuty, d.switchingFrequency);
+            return st; };
         secStim.push_back(stimR(qE, p3 + p2));  secStim.push_back(stimR(qF, 180.0 + p3 + p2));
         secStim.push_back(stimR(qG, 180.0 + p3)); secStim.push_back(stimR(qH, p3));
     }
@@ -556,7 +559,8 @@ json build_dab_tas(const DabDesign& d) {
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "dabCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-        st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
+        // conducts switchDuty from phaseDeg; the rest of its half period is the leg's dead time (DriveTiming.hpp)
+        drive_timing::set_pwm_timing(st["waveform"], d.switchDuty, phaseDeg, 0.5 - d.switchDuty, d.switchingFrequency);
         return st; };
     const double p1 = d.innerPhaseShift1Deg;
     // Primary drives (QA..QD) once; every rail's secondary drives were built alongside its bridge (secStim).

@@ -1,4 +1,5 @@
 #include "Llc.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
@@ -873,7 +874,9 @@ json build_llc_tas(const LlcDesign& d) {
         // and floated ~12% high; KH delivers spec by operating at resonance — an intended improvement). With
         // config.driveAtSwitchingFrequency, fr = switchingFrequency, producing above/below-resonance points.
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fr;
-        st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
+        // Each switch conducts switchDuty from its phase; the rest of its half period is the dead time before the
+        // other switch turns on, stated as the drive's deadTime (DriveTiming.hpp).
+        drive_timing::set_pwm_timing(st["waveform"], d.switchDuty, phaseDeg, 0.5 - d.switchDuty, fr);
         return st; };
     tas["simulation"]["stimulus"] = d.fullBridge
         ? json::array({stim("Q1", 0.0), stim("Q2", 180.0), stim("Q4", 0.0), stim("Q3", 180.0)})

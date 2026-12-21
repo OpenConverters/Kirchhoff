@@ -1,4 +1,5 @@
 #include "Src.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
@@ -855,7 +856,9 @@ json build_src_tas(const SrcDesign& d) {
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "srcCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-        st["waveform"]["dutyCycle"] = d.switchDuty; st["waveform"]["phase"] = phaseDeg;
+        // Each switch conducts switchDuty from its phase; the rest of its half period is the dead time before the
+        // other switch turns on, stated as the drive's deadTime (DriveTiming.hpp).
+        drive_timing::set_pwm_timing(st["waveform"], d.switchDuty, phaseDeg, 0.5 - d.switchDuty, d.switchingFrequency);
         return st; };
     // Full bridge: Q4 repeats Q1's timing and Q3 repeats Q2's, each on its own gate net, referenced to its own source.
     tas["simulation"]["stimulus"] = d.fullBridge

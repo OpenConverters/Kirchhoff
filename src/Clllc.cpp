@@ -1,4 +1,5 @@
 #include "Clllc.hpp"
+#include "DriveTiming.hpp"
 #include "Cllc.hpp"   // two_sided_resonant_operating_point (shared CLLC/CLLLC operating-frequency solve)
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
@@ -697,7 +698,12 @@ json build_clllc_tas(const ClllcDesign& d) {
     auto stim = [&](const char* sw, double phaseDeg, double duty) {
         json st; st["stage"] = "clllcPower"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.operatingFrequency;
-        st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
+        if (duty == 0.0) {   // a gate held off: no edge, no dead time
+            st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
+        } else {             // conducts duty from phaseDeg; the rest of its half period is the dead time before the
+                             // other switch of its leg turns on, stated as the drive's deadTime (DriveTiming.hpp)
+            drive_timing::set_pwm_timing(st["waveform"], duty, phaseDeg, 0.5 - duty, d.operatingFrequency);
+        }
         return st; };
     tas["simulation"]["stimulus"] = d.reverse
         ? json::array({stim("QE", 0.0, d.switchDuty), stim("QF", 180.0, d.switchDuty),

@@ -1,4 +1,5 @@
 #include "ActiveClampFlyback.hpp"
+#include "DriveTiming.hpp"
 #include "processors/WaveformProcessor.h"
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
@@ -816,18 +817,25 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
     }
 
     // Gate drives: Q1 at the solved duty; Qc complementary (dead time either side) or one pulse before Q1.
+    // Q1 turns on d.deadTime after Qc turns off in both modes: Q1 states it as its drive's deadTime (DriveTiming.hpp),
+    // so its commanded interval is [-deadTime, D). The complementary Qc states the dead time before its own turn-on;
+    // the clamp pulse is no complement and states none.
     json q2stim;
+    json* q1stim = nullptr;
     for (auto& s : tas.at("simulation").at("stimulus"))
-        if (s.value("stage", "") == "inverter" && s.value("component", "") == "Q1") q2stim = s;
+        if (s.value("stage", "") == "inverter" && s.value("component", "") == "Q1") { q2stim = s; q1stim = &s; }
     if (q2stim.is_null()) throw std::logic_error("build_active_clamp_flyback_tas: no Q1 gate stimulus");
     q2stim["component"] = "Qc";
+    const double fs = fsw, deadFrac = d.deadTime / T;
     if (comp) {
-        q2stim["waveform"]["dutyCycle"] = 1.0 - d.dutyCycle - 2.0 * d.deadTime / T;
-        q2stim["waveform"]["phase"] = (d.dutyCycle + d.deadTime / T) * 360.0;
+        drive_timing::set_pwm_timing(q2stim["waveform"], 1.0 - d.dutyCycle - 2.0 * deadFrac,
+                                     (d.dutyCycle + deadFrac) * 360.0, deadFrac, fs);
     } else {
         q2stim["waveform"]["dutyCycle"] = d.clampPulse / T;
         q2stim["waveform"]["phase"] = (1.0 - (d.deadTime + d.clampPulse) / T) * 360.0;
     }
+    drive_timing::set_pwm_timing((*q1stim)["waveform"], (*q1stim)["waveform"].at("dutyCycle").get<double>(),
+                                 (*q1stim)["waveform"].value("phase", 0.0), deadFrac, fs);
     tas["simulation"]["stimulus"].push_back(q2stim);
 
     req::finalize_control_seeds(tas, Topology::ACTIVE_CLAMP_FLYBACK_CONVERTER);

@@ -1,4 +1,5 @@
 #include "Lcc.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
@@ -620,7 +621,8 @@ json build_lcc_tas(const LccDesign& d) {
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "lccCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = f;
-        st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg; return st; };
+        // conducts duty from phaseDeg after the dead time, stated as the drive's deadTime (DriveTiming.hpp)
+        drive_timing::set_pwm_timing(st["waveform"], duty, phaseDeg, d.deadTimeFraction, f); return st; };
     if (d.fullBridge)
         tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q4", 0.0), stim("Q3", 180.0), stim("Q2", 180.0)});
     else

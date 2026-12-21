@@ -1,4 +1,5 @@
 #include "Ahb.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "JsonUtil.hpp"
@@ -464,7 +465,7 @@ json build_ahb_tas(const AhbDesign& d) {
     auto stim = [&](const char* sw, double duty, double phaseDeg) {
         json st; st["stage"] = "ahbCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-        st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
+        drive_timing::set_pwm_timing(st["waveform"], duty, phaseDeg, dt, d.switchingFrequency);  // DriveTiming.hpp
         return st; };
     tas["simulation"]["stimulus"] = json::array({
         stim("Q1", D, 0.0),

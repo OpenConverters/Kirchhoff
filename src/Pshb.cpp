@@ -1,4 +1,5 @@
 #include "Pshb.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "JsonUtil.hpp"
@@ -404,10 +405,17 @@ json build_pshb_tas(const PshbDesign& d) {
         json st; st["stage"]="pshbCell"; st["component"]=sw; st["signal"]="gate";
         st["waveform"]["type"]="pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"]=d.switchingFrequency;
         st["waveform"]["dutyCycle"]=duty; st["waveform"]["phase"]=phaseDeg; return st; };
+    // An inner switch conducts 0.5 - dt from its phase after the dt before its turn-on, stated as the drive's deadTime
+    // (DriveTiming.hpp). The outer pair's narrower pulses are the modulation, not a dead time: they state none.
+    auto istim = [&](const char* sw, double phaseDeg){
+        const drive_timing::PwmTiming t = drive_timing::pwm_timing(0.5 - dt, phaseDeg, dt, d.switchingFrequency);
+        json st = stim(sw, t.dutyCycle, t.phase);
+        st["waveform"]["deadTime"] = t.deadTime;
+        return st; };
     tas["simulation"]["stimulus"]=json::array({
         stim("S1", outer, 0.0),
-        stim("S2", 0.5 - dt, 0.0),
-        stim("S3", 0.5 - dt, 180.0),
+        istim("S2", 0.0),
+        istim("S3", 180.0),
         stim("S4", outer, 180.0)});
     req::finalize_control_seeds(tas, Topology::PHASE_SHIFTED_HALF_BRIDGE_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);

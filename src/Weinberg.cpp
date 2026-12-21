@@ -1,4 +1,5 @@
 #include "Weinberg.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "JsonUtil.hpp"
@@ -436,7 +437,10 @@ json build_weinberg_tas(const WeinbergDesign& d) {
         // the channel on through the reverse half and short the output — so drive exactly the diode's
         // window, inset by a dead band on each edge (the body diode covers the edges). (ABT #88)
         const double dead = d.deadFraction;
-        const double srDuty = std::max(0.0, (1.0 - d.switchDuty) - 2.0 * dead);
+        // The SR conducts (1 - D) - 2*dead from (D - 0.5 + dead); the dead band before its turn-on is stated as the
+        // drive's deadTime (DriveTiming.hpp). A window the dead bands close is refused (DEAD_TIME_INFEASIBLE), where it
+        // used to be clamped to 0.
+        const double srOn = (1.0 - d.switchDuty) - 2.0 * dead;
         const double srPhase = (d.switchDuty - 0.5 + dead) * 360.0;
         // The H-bridge drives the primary with the opposite polarity to the push-pull for the same phase,
         // so the secondary half that conducts in each single-conduction window is swapped — default the
@@ -445,7 +449,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
         auto srStim = [&](const char* sw, double phaseDeg) {
             json st; st["stage"] = "weinbergCell"; st["component"] = sw; st["signal"] = "gate";
             st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-            st["waveform"]["dutyCycle"] = srDuty; st["waveform"]["phase"] = phaseDeg; return st; };
+            drive_timing::set_pwm_timing(st["waveform"], srOn, phaseDeg, dead, d.switchingFrequency); return st; };
         stimuli.push_back(srStim("Spos", srPhase + (swap ? 180.0 : 0.0)));
         stimuli.push_back(srStim("Sneg", srPhase + (swap ? 0.0 : 180.0)));
     }

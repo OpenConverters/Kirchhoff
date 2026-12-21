@@ -2,6 +2,7 @@
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
+#include "DriveTiming.hpp"
 #include "ConverterAnalytical.hpp"
 #include <cmath>
 #include <algorithm>
@@ -357,35 +358,42 @@ json build_fsbb_tas(const FsbbDesign& d) {
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
         return st; };
-    auto compl_of = [&](double duty) { return std::max(0.0, (1.0 - duty) - 2.0 * dt); };
+    // A switching leg states the dead time before its turn-on (TAS deadTime, DriveTiming.hpp): pstim takes what the
+    // switch conducts (on, from startDeg). A complement conducts (1 - duty) - 2*dt; one left no on-time is refused
+    // (DEAD_TIME_INFEASIBLE), where it used to be clamped to 0. A statically held leg (1 / 0) has no edge.
+    auto pstim = [&](const char* sw, double on, double startDeg) {
+        const drive_timing::PwmTiming t = drive_timing::pwm_timing(on, startDeg, dt, d.switchingFrequency);
+        json st = stim(sw, t.dutyCycle, t.phase);
+        st["waveform"]["deadTime"] = t.deadTime;
+        return st; };
     if (d.region == "buck") {
         tas["simulation"]["stimulus"] = json::array({
-            stim(bkHS, Dr, 0.0),                                   // buck HS PWM
-            stim(bkLS, compl_of(Dr), (Dr + dt) * 360.0),          // buck LS complementary
+            pstim(bkHS, Dr, 0.0),                                   // buck HS PWM
+            pstim(bkLS, (1.0 - Dr) - 2.0 * dt, (Dr + dt) * 360.0),          // buck LS complementary
             stim(bsHS, 1.0, 0.0),                                  // boost HS static ON (node->delivered)
             stim(bsLS, 0.0, 0.0)});                               // boost LS static OFF
     } else if (d.region == "boost") {
         tas["simulation"]["stimulus"] = json::array({
             stim(bkHS, 1.0, 0.0),                                  // buck HS static ON (source->node)
             stim(bkLS, 0.0, 0.0),                                  // buck LS static OFF
-            stim(bsLS, Dr, 0.0),                                   // boost LS PWM (charge L)
-            stim(bsHS, compl_of(Dr), (Dr + dt) * 360.0)});        // boost HS complementary
+            pstim(bsLS, Dr, 0.0),                                   // boost LS PWM (charge L)
+            pstim(bsHS, (1.0 - Dr) - 2.0 * dt, (Dr + dt) * 360.0)});        // boost HS complementary
     } else if (splitBand) {
         // Phase-shifted split PWM (MKF default). bkHS on [0,t2] (states 1+2), bsLS on [0,t1] (state 1 only);
         // the complements bkLS/bsHS fill the rest with per-leg dead time. Charge (+Vsrc) for t1, mild
         // freewheel (Vsrc−Vdel) for t2−t1, discharge (−Vdel) for 1−t2 — volt-second balanced onto Vdel.
         const double t1 = d.splitBoostDuty, t2 = d.splitBuckDuty;
         tas["simulation"]["stimulus"] = json::array({
-            stim(bkHS, t2, 0.0),
-            stim(bsLS, t1, 0.0),
-            stim(bkLS, compl_of(t2), (t2 + dt) * 360.0),
-            stim(bsHS, compl_of(t1), (t1 + dt) * 360.0)});
+            pstim(bkHS, t2, 0.0),
+            pstim(bsLS, t1, 0.0),
+            pstim(bkLS, (1.0 - t2) - 2.0 * dt, (t2 + dt) * 360.0),
+            pstim(bsHS, (1.0 - t1) - 2.0 * dt, (t1 + dt) * 360.0)});
     } else {   // buckBoost, simultaneous
         tas["simulation"]["stimulus"] = json::array({
-            stim(bkHS, Dr, 0.0),
-            stim(bsLS, Dr, 0.0),
-            stim(bkLS, compl_of(Dr), (Dr + dt) * 360.0),
-            stim(bsHS, compl_of(Dr), (Dr + dt) * 360.0)});
+            pstim(bkHS, Dr, 0.0),
+            pstim(bsLS, Dr, 0.0),
+            pstim(bkLS, (1.0 - Dr) - 2.0 * dt, (Dr + dt) * 360.0),
+            pstim(bsHS, (1.0 - Dr) - 2.0 * dt, (Dr + dt) * 360.0)});
     }
     req::finalize_control_seeds(tas, Topology::FOUR_SWITCH_BUCK_BOOST_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
@@ -583,7 +591,13 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
         json st; st["stage"] = "fsbbCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
         st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = wrap(phaseDeg); return st; };
-    auto compl_of = [&](double duty) { return std::max(0.0, (1.0 - duty) - 2.0 * dt); };
+    // As the single-phase drive: pstim states the dead time before a switching leg's turn-on; a complement that
+    // has no on-time left is refused (DEAD_TIME_INFEASIBLE), no longer clamped to 0.
+    auto pstim = [&](const std::string& sw, double on, double startDeg) {
+        const drive_timing::PwmTiming t = drive_timing::pwm_timing(on, startDeg, dt, d.switchingFrequency);
+        json st = stim(sw, t.dutyCycle, t.phase);
+        st["waveform"]["deadTime"] = t.deadTime;
+        return st; };
     std::vector<json> stimuli;
     for (int k = 1; k <= N; ++k) {
         const double off = 360.0 * static_cast<double>(k - 1) / static_cast<double>(N);
@@ -593,26 +607,26 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
         const std::string bsHS = sfx(d.reverse ? "Q1" : "Q3", k);
         const std::string bsLS = sfx(d.reverse ? "Q2" : "Q4", k);
         if (d.region == "buck") {
-            stimuli.push_back(stim(bkHS, Dr, off));
-            stimuli.push_back(stim(bkLS, compl_of(Dr), (Dr + dt) * 360.0 + off));
+            stimuli.push_back(pstim(bkHS, Dr, off));
+            stimuli.push_back(pstim(bkLS, (1.0 - Dr) - 2.0 * dt, (Dr + dt) * 360.0 + off));
             stimuli.push_back(stim(bsHS, 1.0, off));
             stimuli.push_back(stim(bsLS, 0.0, off));
         } else if (d.region == "boost") {
             stimuli.push_back(stim(bkHS, 1.0, off));
             stimuli.push_back(stim(bkLS, 0.0, off));
-            stimuli.push_back(stim(bsLS, Dr, off));
-            stimuli.push_back(stim(bsHS, compl_of(Dr), (Dr + dt) * 360.0 + off));
+            stimuli.push_back(pstim(bsLS, Dr, off));
+            stimuli.push_back(pstim(bsHS, (1.0 - Dr) - 2.0 * dt, (Dr + dt) * 360.0 + off));
         } else if (splitBand) {
             const double t1 = d.splitBoostDuty, t2 = d.splitBuckDuty;
-            stimuli.push_back(stim(bkHS, t2, off));
-            stimuli.push_back(stim(bsLS, t1, off));
-            stimuli.push_back(stim(bkLS, compl_of(t2), (t2 + dt) * 360.0 + off));
-            stimuli.push_back(stim(bsHS, compl_of(t1), (t1 + dt) * 360.0 + off));
+            stimuli.push_back(pstim(bkHS, t2, off));
+            stimuli.push_back(pstim(bsLS, t1, off));
+            stimuli.push_back(pstim(bkLS, (1.0 - t2) - 2.0 * dt, (t2 + dt) * 360.0 + off));
+            stimuli.push_back(pstim(bsHS, (1.0 - t1) - 2.0 * dt, (t1 + dt) * 360.0 + off));
         } else {   // buckBoost simultaneous
-            stimuli.push_back(stim(bkHS, Dr, off));
-            stimuli.push_back(stim(bsLS, Dr, off));
-            stimuli.push_back(stim(bkLS, compl_of(Dr), (Dr + dt) * 360.0 + off));
-            stimuli.push_back(stim(bsHS, compl_of(Dr), (Dr + dt) * 360.0 + off));
+            stimuli.push_back(pstim(bkHS, Dr, off));
+            stimuli.push_back(pstim(bsLS, Dr, off));
+            stimuli.push_back(pstim(bkLS, (1.0 - Dr) - 2.0 * dt, (Dr + dt) * 360.0 + off));
+            stimuli.push_back(pstim(bsHS, (1.0 - Dr) - 2.0 * dt, (Dr + dt) * 360.0 + off));
         }
     }
     tas["simulation"]["stimulus"] = stimuli;

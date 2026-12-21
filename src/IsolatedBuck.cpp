@@ -1,6 +1,7 @@
 #include "IsolatedBuck.hpp"
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
+#include "DriveTiming.hpp"
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_isolated_buck + excitations_processed/winding_current
 #include "KirchhoffConfig.hpp"
 #include "DutyPin.hpp"
@@ -386,7 +387,8 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
         auto stim = [&](const char* sw, double duty, double phaseDeg) {
             json st; st["stage"] = "flybuckCell"; st["component"] = sw; st["signal"] = "gate";
             st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-            st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
+            // duty / phaseDeg: what the switch conducts; the dead band before its turn-on is stated (DriveTiming.hpp).
+            drive_timing::set_pwm_timing(st["waveform"], duty, phaseDeg, deadFrac, d.switchingFrequency);
             return st; };
         tas["simulation"]["stimulus"] = json::array({
             stim("QS1", d.dutyCycle, 0.0),
@@ -535,7 +537,8 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     auto stim = [&](const char* sw, double duty, double phaseDeg) {
         json st; st["stage"] = "flybuckCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-        st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
+        // duty / phaseDeg: what the switch conducts; the dead band before its turn-on is stated (DriveTiming.hpp).
+        drive_timing::set_pwm_timing(st["waveform"], duty, phaseDeg, deadFrac, d.switchingFrequency);
         return st; };
     tas["simulation"]["stimulus"] = json::array({
         stim("QS1", d.dutyCycle, 0.0),

@@ -1,6 +1,7 @@
 #include "Acf.hpp"
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
+#include "DriveTiming.hpp"
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_active_clamp_forward + excitations_processed/winding_current
 #include "KirchhoffConfig.hpp"
 #include "DutyPin.hpp"
@@ -477,19 +478,22 @@ json build_acf_tas(const AcfDesign& d) {
     // after Q1 turned off, and Q1 turned on hard at Vds ~ Vc.
     const double D = d.dutyCycle;
     const AN::AcfTransitions& tr = solNom.transitions;
-    auto stim = [&](const char* sw, const char* sig, double duty, double phaseDeg) {
+    // duty / phaseDeg: what the switch conducts; deadFrac: the transition before its turn-on, stated as the drive's
+    // deadTime (DriveTiming.hpp). Q1 turns on clampOffToMainOn after Sc turns off, Sc mainOffToClampOn after Q1.
+    auto stim = [&](const char* sw, const char* sig, double duty, double phaseDeg, double deadFrac) {
         json st; st["stage"] = "acfCell"; st["component"] = sw; st["signal"] = sig;
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fsw;
-        st["waveform"]["dutyCycle"] = duty; st["waveform"]["phase"] = phaseDeg;
+        drive_timing::set_pwm_timing(st["waveform"], duty, phaseDeg, deadFrac, fsw);
         return st; };
     // One stimulus per switch: each synchronous rectifier repeats the timing of the primary switch it used to
     // share a gate net with (SRfwd_i with Q1, SRfw_i with Sc), same levels, referenced to its own source.
     const double clampDuty = tr.clampGateInterval * fsw, clampPhase = (D + tr.mainOffToClampOn * fsw) * 360.0;
-    json stims = json::array({stim("Q1", "gate", D, 0.0), stim("Sc", "gate", clampDuty, clampPhase)});
+    const double mainDead = tr.clampOffToMainOn * fsw, clampDead = tr.mainOffToClampOn * fsw;
+    json stims = json::array({stim("Q1", "gate", D, 0.0, mainDead), stim("Sc", "gate", clampDuty, clampPhase, clampDead)});
     for (size_t i = 0; i < nOut; ++i) {
         const std::string sfx = (i == 0) ? std::string() : std::to_string(i + 1);
-        stims.push_back(stim(("SRfwd" + sfx).c_str(), "gate", D, 0.0));
-        stims.push_back(stim(("SRfw" + sfx).c_str(), "gate", clampDuty, clampPhase));
+        stims.push_back(stim(("SRfwd" + sfx).c_str(), "gate", D, 0.0, mainDead));
+        stims.push_back(stim(("SRfw" + sfx).c_str(), "gate", clampDuty, clampPhase, clampDead));
     }
     tas["simulation"]["stimulus"] = stims;
     // Start AT the operating point (the converter view reads one deck run, with no settle loop). Q1 turns on at

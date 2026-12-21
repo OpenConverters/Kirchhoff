@@ -15,6 +15,9 @@
 #include "Src.hpp"
 #include "Vienna.hpp"
 #include "Pfc.hpp"
+#include "Buck.hpp"
+#include "DriveTiming.hpp"
+#include "KirchhoffError.hpp"
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -592,5 +595,181 @@ TEST_CASE("Stimulus: forms the emitter does not lower are refused, never skipped
         st["stage"] = "nowhere";
         const auto e = refusal(with_node_stim(open_pin_comps(), open_pin_conns(), st));
         CHECK(e.reason() == R::StimulusTargetNotFound);
+    }
+}
+
+// TAS pwmWaveform.deadTime (Shannon WP0 B6): the delay before the turn-on edge, taken out of the commanded on-time.
+// The edge into onLevel moves later by deadTime and the on-time shortens by it; the period and levels are unchanged.
+namespace {
+json with_dead_time(json s, double deadTime, double phaseDeg = 0.0) {
+    s["waveform"]["deadTime"] = deadTime;
+    if (phaseDeg != 0.0) s["waveform"]["phase"] = phaseDeg;
+    return s;
+}
+// TD and TON of the one Vstim_pwr_Q1 PULSE card of a deck.
+std::pair<double, double> pulse_td_ton(const std::string& deck) {
+    static const std::regex card(R"(\nVstim_pwr_Q1 \S+ \S+ PULSE\(\S+ \S+ (\S+) 1n 1n (\S+) (\S+)\)\n)");
+    std::smatch m;
+    INFO(deck);
+    REQUIRE(std::regex_search(deck, m, card));
+    return {std::stod(m[1].str()), std::stod(m[2].str())};
+}
+}  // namespace
+
+TEST_CASE("Stimulus drive: a stated deadTime delays the turn-on edge and shortens the on-time",
+          "[stimulus][drive][deadtime]") {
+    const json fromSource{{"kind", "componentPin"}, {"component", "Q1"}, {"pin", "source"}};
+    const json ground{{"kind", "ground"}};
+    SECTION("an active-low drive referenced to a floating pin: TD = deadTime, TON = D*T - deadTime") {
+        const std::string deck =
+            deck_of(deck_doc(pfet_comps(), pfet_conns(), false, with_dead_time(pwm(-8.0, 0.0, fromSource), 200e-9)));
+        INFO(deck);
+        CHECK(pwr_subckt(deck).find("\nVstim_pwr_Q1 g N_Q1_1 PULSE(0 -8 2e-07 1n 1n 4.8e-06 1e-05)\n")
+              != std::string::npos);
+        // V_GS averages -8 V over the shortened on-time: -8 * (0.5 - 0.02) = -3.84 V (without the dead time -4 V).
+        CHECK(avg_diff(run(deck), "xpwr.g", "xpwr.n_q1_1") == Approx(-8.0 * 0.48).margin(0.03));
+    }
+    SECTION("deadTime 0 is the card of a drive that states none") {
+        CHECK(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, with_dead_time(pwm(5.0, 0.0, ground), 0.0)))
+              == deck_of(deck_doc(lowside_comps(), lowside_conns(), true, pwm(5.0, 0.0, ground))));
+    }
+    SECTION("a phase adds to it: 180 degrees + 200 ns starts the edge at 5.2 us") {
+        const auto [td, ton] = pulse_td_ton(
+            deck_of(deck_doc(lowside_comps(), lowside_conns(), true, with_dead_time(pwm(5.0, 0.0, ground), 200e-9, 180.0))));
+        CHECK(td == Approx(5.2e-6).epsilon(1e-9));
+        CHECK(ton == Approx(4.8e-6).epsilon(1e-9));
+    }
+    SECTION("the delay wraps into one period: 350 degrees + 2 us starts the edge at 1.722 us") {
+        const auto [td, ton] = pulse_td_ton(
+            deck_of(deck_doc(lowside_comps(), lowside_conns(), true, with_dead_time(pwm(5.0, 0.0, ground), 2e-6, 350.0))));
+        CHECK(td == Approx(350.0 / 360.0 * 1e-5 + 2e-6 - 1e-5).epsilon(1e-9));
+        CHECK(ton == Approx(3e-6).epsilon(1e-9));
+    }
+    SECTION("a phase of -deadTime/T*360 cancels it: the edge sits at 0, not at the end of the first period") {
+        // The main switch of a complementary pair as the builders write it: duty D + t_d/T, phase -t_d/T*360.
+        const double td0 = 300e-9, T = 1e-5;
+        const auto [td, ton] = pulse_td_ton(deck_of(deck_doc(
+            lowside_comps(), lowside_conns(), true, with_dead_time(pwm(5.0, 0.0, ground, 0.4 + td0 / T), td0, -td0 / T * 360.0))));
+        CHECK(td == Approx(0.0).margin(1e-15));
+        CHECK(ton == Approx(0.4 * T).epsilon(1e-9));
+    }
+    SECTION("duty 1 / 0 stay DC: a held switch has no turn-on edge") {
+        CHECK(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, with_dead_time(pwm(5.0, 0.0, ground, 1.0), 200e-9)))
+                  .find("\nVstim_pwr_Q1 pwr__GATE 0 DC 5\n") != std::string::npos);
+        CHECK(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, with_dead_time(pwm(5.0, 0.0, ground, 0.0), 200e-9)))
+                  .find("\nVstim_pwr_Q1 pwr__GATE 0 DC 0\n") != std::string::npos);
+    }
+}
+
+TEST_CASE("Stimulus drive: a dead time not shorter than the on-time is DeadTimeExceedsOnTime",
+          "[stimulus][drive][deadtime][refusal]") {
+    using R = Kirchhoff::AssemblerErrorReason;
+    const json ground{{"kind", "ground"}};
+    for (const double deadTime : {5e-6, 6e-6}) {   // the on-time is 0.5 / 100 kHz = 5 us
+        INFO("deadTime " << deadTime);
+        const auto e = refusal(deck_doc(lowside_comps(), lowside_conns(), true,
+                                        with_dead_time(pwm(5.0, 0.0, ground), deadTime)));
+        CHECK(e.reason() == R::DeadTimeExceedsOnTime);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[0].waveform.deadTime",
+                                                     "simulation.stimulus[0].waveform.dutyCycle"});
+    }
+    CHECK_NOTHROW(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, with_dead_time(pwm(5.0, 0.0, ground), 4.9e-6))));
+}
+
+// The builders state the dead time before each turn-on (DriveTiming.hpp, Shannon WP0 B6) instead of folding it into
+// duty and phase; the assembler emits the same gate edges as before the move.
+namespace {
+// TD and TON of the PULSE card of one switch's stimulus.
+std::pair<double, double> pulse_of(const std::string& deck, const std::string& card) {
+    const std::regex re("\\n" + card + R"( \S+ \S+ PULSE\(\S+ \S+ (\S+) 1n 1n (\S+) (\S+)\)\n)");
+    std::smatch m;
+    INFO(card << "\n" << deck);
+    REQUIRE(std::regex_search(deck, m, re));
+    return {std::stod(m[1].str()), std::stod(m[2].str())};
+}
+json buck_spec(double deadTimeFraction) {
+    json s;
+    s["designRequirements"]["efficiency"] = 1.0;
+    s["designRequirements"]["inputVoltage"] = {{"minimum", 21.6}, {"nominal", 24.0}, {"maximum", 26.4}};
+    s["designRequirements"]["switchingFrequency"]["nominal"] = 100e3;
+    s["designRequirements"]["outputs"] = json::array({{{"name", "out"}, {"voltage", {{"nominal", 12.0}}}}});
+    s["operatingPoints"] = json::array({{{"inputVoltage", 24.0}, {"outputs", json::array({{{"power", 24.0}}})}}});
+    s["config"]["rectifier"] = "synchronous";
+    s["config"]["deadTimeFraction"] = deadTimeFraction;
+    return s;
+}
+const json& waveform_of(const json& tas, const std::string& comp) {
+    for (const auto& st : tas.at("simulation").at("stimulus"))
+        if (st.at("component") == comp) return st.at("waveform");
+    FAIL("no stimulus for " << comp);
+    throw std::logic_error("unreachable");
+}
+}  // namespace
+
+TEST_CASE("Drive timing: what a switch conducts becomes the commanded interval plus deadTime",
+          "[stimulus][deadtime][builder]") {
+    namespace dt = Kirchhoff::drive_timing;
+    SECTION("a complement conducting 0.68 from 108 degrees after 1 % dead time") {
+        const auto t = dt::pwm_timing(0.68, 108.0, 0.01, 100e3);
+        CHECK(t.dutyCycle == Approx(0.69));
+        CHECK(t.phase == Approx(104.4));
+        CHECK(t.deadTime == Approx(1e-7));
+    }
+    SECTION("a main switch conducting from 0 is commanded from 356.4 degrees (taken into [0, 360))") {
+        CHECK(dt::pwm_timing(0.3, 0.0, 0.01, 100e3).phase == Approx(356.4));
+    }
+    SECTION("no on-time, a full-period command or a negative dead time is DEAD_TIME_INFEASIBLE") {
+        using C = Kirchhoff::KirchhoffErrorCode;
+        for (const auto& [on, dead] : std::vector<std::pair<double, double>>{{0.0, 0.01}, {-0.1, 0.3}, {0.99, 0.01},
+                                                                            {0.52, -0.02}}) {
+            INFO("on " << on << " dead " << dead);
+            try {
+                dt::pwm_timing(on, 0.0, dead, 100e3);
+                FAIL("expected a KirchhoffError");
+            } catch (const Kirchhoff::KirchhoffError& e) {
+                CHECK(e.code() == C::DEAD_TIME_INFEASIBLE);
+                CHECK(e.fields().at("onFraction") == on);
+                CHECK(e.fields().at("deadFraction") == dead);
+                CHECK(e.fields().at("switchingFrequency") == 100e3);
+            }
+        }
+    }
+}
+
+TEST_CASE("Synchronous buck: the stated dead time gives the gate edges the folded one gave",
+          "[stimulus][deadtime][builder][buck]") {
+    const auto d = Kirchhoff::design_buck(buck_spec(0.01));
+    REQUIRE(d.synchronousRectifier);
+    const double D = d.dutyCycle, T = 1.0 / d.switchingFrequency, dtf = 0.01;
+    const json tas = Kirchhoff::build_buck_tas(d);
+    // The TAS states exact complements: Q1 commanded over [-dt, D), Q2 over [D, 1 - dt), each with deadTime dt.
+    const json& q1 = waveform_of(tas, "Q1");
+    const json& q2 = waveform_of(tas, "Q2");
+    CHECK(q1.at("deadTime").get<double>() == Approx(dtf * T));
+    CHECK(q2.at("deadTime").get<double>() == Approx(dtf * T));
+    CHECK(q1.at("dutyCycle").get<double>() + q2.at("dutyCycle").get<double>() == Approx(1.0));
+    CHECK(q2.at("phase").get<double>() == Approx(D * 360.0));
+    // The deck: Q1 on [0, D*T), Q2 on [(D + dt)*T, (1 - dt)*T), as the folded duty and phase gave before.
+    const std::string deck = deck_of(tas);
+    const auto [td1, ton1] = pulse_of(deck, "Vstim_switchingCell_Q1");
+    const auto [td2, ton2] = pulse_of(deck, "Vstim_switchingCell_Q2");
+    CHECK(td1 == Approx(0.0).margin(1e-15));
+    CHECK(ton1 == Approx(D * T).epsilon(1e-9));
+    CHECK(td2 == Approx((D + dtf) * T).epsilon(1e-9));
+    CHECK(ton2 == Approx((1.0 - D - 2.0 * dtf) * T).epsilon(1e-9));
+}
+
+TEST_CASE("Synchronous buck: dead bands that leave the rectifier no on-time are refused, not clamped",
+          "[stimulus][deadtime][builder][buck][refusal]") {
+    // D = 12 / 24 = 0.5 and two dead bands of 0.3: Q2 would conduct 1 - 0.5 - 0.6 < 0. It used to be clamped to a
+    // dutyCycle of 0 (Q2 held off, the body diode rectifying), silently.
+    const auto d = Kirchhoff::design_buck(buck_spec(0.3));
+    try {
+        Kirchhoff::build_buck_tas(d);
+        FAIL("expected a KirchhoffError");
+    } catch (const Kirchhoff::KirchhoffError& e) {
+        CHECK(e.code() == Kirchhoff::KirchhoffErrorCode::DEAD_TIME_INFEASIBLE);
+        CHECK(e.fields().at("onFraction") == Approx(1.0 - d.dutyCycle - 0.6));
+        CHECK(e.fields().at("deadFraction") == 0.3);
     }
 }

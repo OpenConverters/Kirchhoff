@@ -2314,6 +2314,20 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 if (d.on == d.off)
                     throw AssemblerError(AssemblerErrorReason::InvalidStimulus, {at + ".onLevel", at + ".offLevel"},
                                          "TasAssembler: " + at + " has onLevel == offLevel; that is not a drive");
+                // TAS pwmWaveform.deadTime comes out of the commanded on-time dutyCycle / frequency; a held switch
+                // (dutyCycle 0 or 1) has no turn-on edge to delay.
+                {
+                    const double duty = wf.at("dutyCycle").get<double>();
+                    const double onTime = duty / wf.at("frequency").get<double>();
+                    const double deadTime = wf.value("deadTime", 0.0);
+                    if (duty > 0.0 && duty < 1.0 && deadTime >= onTime)
+                        throw AssemblerError(AssemblerErrorReason::DeadTimeExceedsOnTime,
+                                             {at + ".deadTime", at + ".dutyCycle"},
+                                             "TasAssembler: " + at + " states a dead time of " +
+                                                 std::to_string(deadTime) + " s, not shorter than its on-time "
+                                                 "dutyCycle / frequency = " + std::to_string(onTime) +
+                                                 " s: the switch would never turn on");
+                }
                 const json& ref = wf.at("reference");
                 d.kind = ref.value("kind", "");
                 if (d.kind == "node") d.refA = ref.at("node").get<std::string>();
@@ -2348,7 +2362,13 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         c.precision(10);
         const double fs = wf.at("frequency").get<double>();      // schema-required on a pwmWaveform
         const double duty = wf.at("dutyCycle").get<double>();    // schema-required on a pwmWaveform
-        const double period = 1.0 / fs, ton = duty * period;
+        const double period = 1.0 / fs;
+        // TAS pwmWaveform.deadTime: the delay before the turn-on edge (the edge into onLevel), taken out of the
+        // commanded dutyCycle fraction: the edge moves later by deadTime and the on-time shortens by it. Absent
+        // states none (the schema's reading, as for phase). A dead time that leaves no on-time was refused when
+        // the stimuli were read (DeadTimeExceedsOnTime).
+        const double deadTime = wf.value("deadTime", 0.0);
+        const double ton = duty * period - deadTime;
         c << "Vstim_" << stage << "_" << comp << " " << gateNode << " " << refNode << " ";
         if (duty >= 1.0) {
             c << "DC " << d.on << "\n";
@@ -2364,7 +2384,18 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             // start on their periodic orbit) keeps that kick for the whole run. Never without uic: the
             // operating point is solved at t = 0, and a gate already on there shorts its inductor through
             // the switch (12 V / 10 mΩ = 1.2 kA in an interleaved boost, 15 kV on Cout at turn-off).
-            double td = (phaseDeg / 360.0) * period;
+            // The dead time delays the turn-on edge; the delay is taken modulo one period, into [0, period), so
+            // a phase near 360 degrees plus a dead time (or a negative phase that cancels it) stays one edge per
+            // period.
+            double td = (phaseDeg / 360.0) * period + deadTime;
+            if (deadTime > 0.0) {
+                td = std::fmod(td, period);
+                if (td < 0.0) td += period;
+                // A phase of -deadTime/period*360 cancels the dead time (the main switch of a complementary pair,
+                // whose turn-on edge sits at 0): the sum is 0 up to rounding, and a rounding just below 0 must not
+                // become a full period, which would move the edge to the end of the first cycle.
+                if (period - td <= 1e-9 * period) td = 0.0;
+            }
             if (skipsOperatingPoint && td + ton > period) td -= period;
             c << "PULSE(" << d.off << " " << d.on << " " << td << " 1n 1n " << ton << " " << period << ")\n";
             pulseEdges.push_back({td, period});                          // edge into onLevel
