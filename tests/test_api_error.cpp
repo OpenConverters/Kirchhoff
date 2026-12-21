@@ -267,8 +267,8 @@ TEST_CASE("A reason value that is no enumerator is reported, not thrown", "[api-
     CHECK(c.at("data").at("reason").is_null());
     CHECK(c.at("data").at("reasonNumber") == 99);
 
-    const auto bogusCas = static_cast<CAS::CasErrorReason>(7);
+    const auto bogusCas = static_cast<CAS::CasErrorReason>(250);
     const json k = envelope_thrown([&] { throw CAS::CasConversionError(bogusCas, {}, "m"); });
     CHECK(k.at("code") == "CAPACITOR_CONVERSION_REFUSAL");
-    CHECK(k.at("data").at("reasonNumber") == 7);
+    CHECK(k.at("data").at("reasonNumber") == 250);
 }
