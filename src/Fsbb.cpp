@@ -176,6 +176,9 @@ json build_fsbb_tas(const FsbbDesign& d) {
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
     auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const char* p, const char* r, const char* type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -318,8 +321,8 @@ json build_fsbb_tas(const FsbbDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pwmController"),
-        pstage("fsbbCell", "switchingCell", cell, bind("vin", "dcBus"), bind("vout", "pulsatingDc")),
-        pstage("filter", "outputFilter", filt, bind("in", "pulsatingDc"), bind("in", "dcOutput"))});
+        pstage("fsbbCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bind("vout", "pulsatingDc")),
+        pstage("filter", "outputFilter", filt, bind("in", "pulsatingDc"), bindr("in", "rtn", "dcOutput"))});
     // Node names stay tied to the physical rails (Vin, Vout); only the source/load DIRECTION flips (ABT #94).
     // Reverse: the Vout rail sources and the output filter cap moves onto the delivered Vin rail.
     tas["topology"]["interStageConnections"] = d.reverse
@@ -418,6 +421,9 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     auto conn = [](const std::string& name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const std::string& name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
     auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const char* p, const char* r, const char* type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -568,8 +574,8 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pwmController"),
-        pstage("fsbbCell", "switchingCell", cell, bind("vin", "dcBus"), bind("vout", "pulsatingDc")),
-        pstage("filter", "outputFilter", filt, bind("in", "pulsatingDc"), bind("in", "dcOutput"))});
+        pstage("fsbbCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bind("vout", "pulsatingDc")),
+        pstage("filter", "outputFilter", filt, bind("in", "pulsatingDc"), bindr("in", "rtn", "dcOutput"))});
     tas["topology"]["interStageConnections"] = d.reverse
         ? json::array({
             isc("Vout", "externalPort", "input",  {sp("fsbbCell", "vout")}),

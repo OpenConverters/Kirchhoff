@@ -417,6 +417,9 @@ json build_src_tas(const SrcDesign& d) {
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
     auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const char* p, const char* r, const char* type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -839,7 +842,7 @@ json build_src_tas(const SrcDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("llcController"),
-        pstage("srcCell", "switchingCell", cell, bind("vin", "dcBus"), bind("vout", "dcOutput"))});
+        pstage("srcCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bindr("vout", "sgnd", "dcOutput"))});
     std::vector<json> iscs{
         isc("Vin", "externalPort", "input", {sp("srcCell", "vin")}),
         isc("GND", "externalPort", "input", {sp("srcCell", "gnd")}),

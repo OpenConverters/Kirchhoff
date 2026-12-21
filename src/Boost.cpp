@@ -306,6 +306,9 @@ json build_boost_tas(const BoostDesign& d) {
         conn("ret", {pin("Cout", "2"), prt("rtn")})});
 
     auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const char* p, const char* r, const char* type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -323,8 +326,8 @@ json build_boost_tas(const BoostDesign& d) {
       tas["inputs"]["operatingPoints"] = json::array({op}); }
 
     tas["topology"]["stages"] = json::array({
-        pstage("switchingCell", "switchingCell", cell, bind("vin", "dcBus"), bind("vout", "pulsatingDc")),
-        pstage("filter", "outputFilter", filt, bind("in", "pulsatingDc"), bind("in", "dcOutput")),
+        pstage("switchingCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bind("vout", "pulsatingDc")),
+        pstage("filter", "outputFilter", filt, bind("in", "pulsatingDc"), bindr("in", "rtn", "dcOutput")),
         req::control_stage("pwmController")});   // sourced control IC (BOM); skipped in the power deck
     tas["topology"]["interStageConnections"] = json::array({
         isc("Vin", "externalPort", "input", {sp("switchingCell", "vin")}),

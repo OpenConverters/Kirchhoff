@@ -102,6 +102,9 @@ json build_weinberg_tas(const WeinbergDesign& d) {
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
     auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const char* p, const char* r, const char* type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -405,7 +408,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pwmController"),
-        pstage("weinbergCell", "switchingCell", cell, bind("vin", "dcBus"), bind("vout", "dcOutput"))});
+        pstage("weinbergCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bindr("vout", "sgnd", "dcOutput"))});
     tas["topology"]["interStageConnections"] = json::array({
         isc("Vin", "externalPort", "input", {sp("weinbergCell", "vin")}),
         isc("GND", "externalPort", "input", {sp("weinbergCell", "gnd")}),

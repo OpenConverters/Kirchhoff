@@ -492,6 +492,9 @@ json build_flyback_tas(const FlybackDesign& d) {
     // typed terminal bindings (portType) + stage/ISC builders — a powerStage has one input + one output;
     // the isolation stage fans out (outputPorts[]). Defined before the per-output loop that uses them.
     auto bind = [](const char* p, const char* type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const char* p, const char* r, const char* type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const std::string& name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -580,7 +583,7 @@ json build_flyback_tas(const FlybackDesign& d) {
         rectFiltStages.push_back(pstage(rectStage, "outputRectifier", rect,
                                         bind("ac_in", "hfAc"), bind("dc_out", "pulsatingDc")));
         rectFiltStages.push_back(pstage(filtStage, "outputFilter", filt,
-                                        bind("in", "pulsatingDc"), bind("in", "dcOutput")));
+                                        bind("in", "pulsatingDc"), bindr("in", "rtn", "dcOutput")));
 
         outIscs.push_back(isc("sec" + sfx, "wire", "",
                               {sp("transformer", secP.c_str()), sp(rectStage.c_str(), "ac_in")}));
@@ -627,7 +630,7 @@ json build_flyback_tas(const FlybackDesign& d) {
 
     std::vector<json> stages{
         req::control_stage("pwmController"),
-        pstage("inverter", "inverter", inv, bind("dc+", "dcBus"), bind("sw", "hfAc")),
+        pstage("inverter", "inverter", inv, bindr("dc+", "dc-", "dcBus"), bind("sw", "hfAc")),
         istage("transformer", xfmr, bind("pri", "hfAc"), secBinds)};
     for (auto& s : rectFiltStages) stages.push_back(s);
     tas["topology"]["stages"] = stages;

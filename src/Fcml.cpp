@@ -271,6 +271,9 @@ json build_fcml_tas(const FcmlCell& c) {
     auto conn = [](const std::string& name, std::vector<json> eps){ json cn; cn["name"]=name; cn["endpoints"]=eps; return cn; };
     auto comp = [](const std::string& name, json data){ json cc; cc["name"]=name; cc["data"]=data; return cc; };
     auto bind = [](const char* p, const char* t){ json b; b["port"]=p; b["type"]=t; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const char* p, const char* r, const char* type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb){
         json s; s["name"]=name; s["role"]=role; s["circuit"]=brick; s["inputPort"]=inb; s["outputPort"]=outb; return s; };
     auto sp = [](const char* st, const char* po){ json e; e["stage"]=st; e["port"]=po; return e; };
@@ -397,8 +400,8 @@ json build_fcml_tas(const FcmlCell& c) {
       tas["inputs"]["operatingPoints"] = json::array({op}); }
     tas["topology"]["stages"] = json::array({
         req::control_stage("pwmController"),
-        pstage("switchingCell", "switchingCell", cell, bind("vin", "dcBus"), bind("vout", "pulsatingDc")),
-        pstage("filter", "outputFilter", filt, bind("in", "pulsatingDc"), bind("in", "dcOutput"))});
+        pstage("switchingCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bind("vout", "pulsatingDc")),
+        pstage("filter", "outputFilter", filt, bind("in", "pulsatingDc"), bindr("in", "rtn", "dcOutput"))});
     tas["topology"]["interStageConnections"] = json::array({
         isc("Vin", "externalPort", "input", {sp("switchingCell", "vin")}),
         isc("GND", "externalPort", "input", {sp("switchingCell", "gnd"), sp("filter", "rtn")}),

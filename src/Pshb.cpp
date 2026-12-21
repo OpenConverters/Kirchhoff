@@ -138,6 +138,9 @@ json build_pshb_tas(const PshbDesign& d) {
     auto conn = [](const char* name, std::vector<json> eps){ json c; c["name"]=name; c["endpoints"]=eps; return c; };
     auto comp = [](const char* name, json data){ json c; c["name"]=name; c["data"]=data; return c; };
     auto bind = [](const char* p, const char* t){ json b; b["port"]=p; b["type"]=t; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const char* p, const char* r, const char* type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb){
         json s; s["name"]=name; s["role"]=role; s["circuit"]=brick; s["inputPort"]=inb; s["outputPort"]=outb; return s; };
     auto sp = [](const char* st, const char* po){ json e; e["stage"]=st; e["port"]=po; return e; };
@@ -383,8 +386,8 @@ json build_pshb_tas(const PshbDesign& d) {
     // PSHB's larger real-deck node-shunt cap (abt #66) is chosen by the assembler from the deck's declared topology.
     tas["topology"]["stages"]=json::array({
         req::control_stage("pwmController"),
-        pstage("pshbCell","switchingCell",cell,bind("vin","dcBus"),bind("vout","pulsatingDc")),
-        pstage("filter","outputFilter",filt,bind("in","pulsatingDc"),bind("in","dcOutput"))});
+        pstage("pshbCell","switchingCell",cell,bindr("vin","gnd","dcBus"),bind("vout","pulsatingDc")),
+        pstage("filter","outputFilter",filt,bind("in","pulsatingDc"),bindr("in","rtn","dcOutput"))});
     tas["topology"]["interStageConnections"]=json::array({
         isc("Vin","externalPort","input",{sp("pshbCell","vin")}),
         isc("GND","externalPort","input",{sp("pshbCell","gnd")}),

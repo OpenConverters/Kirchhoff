@@ -301,6 +301,9 @@ json build_pfc_tas(const PfcDesign& d) {
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
     auto bind = [](const std::string& p, const std::string& type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const std::string& p, const std::string& r, const std::string& type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -559,7 +562,7 @@ json build_pfc_tas(const PfcDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bind("vout", "dcOutput")),
+        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bindr("vout", "gnd", "dcOutput")),
         req::law_control_stage("pfcControl", ccell, {bind("busP", "pulsatingDc"), bind("nL", "control"),
                                                      bind("vout", "dcOutput"), bind("g", "control")})});
     tas["topology"]["interStageConnections"] = json::array({
@@ -605,6 +608,9 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
     auto bind = [](const std::string& p, const std::string& type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const std::string& p, const std::string& r, const std::string& type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -777,7 +783,7 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bind("vout", "dcOutput")),
+        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bindr("vout", "gnd", "dcOutput")),
         req::law_control_stage("pfcControl", ccell, {bind("acLine", "acLine"), bind("acNeutral", "acLine"),
                                                      bind("nL", "control"), bind("vout", "dcOutput"),
                                                      bind("gHi", "control"), bind("gLo", "control")})});
@@ -814,6 +820,9 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
     auto conn = [](const std::string& name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const std::string& name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
     auto bind = [](const std::string& p, const std::string& type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const std::string& p, const std::string& r, const std::string& type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -983,7 +992,7 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
     }
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bind("vout", "dcOutput")),
+        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bindr("vout", "gnd", "dcOutput")),
         req::law_control_stage("pfcControl", ccell, interleaved_control_ports)});
     std::vector<json> iscs = {
         isc("AcLine", "externalPort", "input", {sp("pfcPower", "acLine")}),
@@ -1032,6 +1041,9 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
     auto conn = [](const char* name, std::vector<json> eps) { json c; c["name"] = name; c["endpoints"] = eps; return c; };
     auto comp = [](const char* name, json data) { json c; c["name"] = name; c["data"] = data; return c; };
     auto bind = [](const std::string& p, const std::string& type) { json b; b["port"] = p; b["type"] = type; return b; };
+    // A binding that also names its return terminal (portBinding.returnPort): the pair is typed.
+    auto bindr = [](const std::string& p, const std::string& r, const std::string& type) {
+        json b; b["port"] = p; b["returnPort"] = r; b["type"] = type; return b; };
     auto pstage = [](const char* name, const char* role, json brick, json inb, json outb) {
         json s; s["name"] = name; s["role"] = role; s["circuit"] = brick;
         s["inputPort"] = inb; s["outputPort"] = outb; return s; };
@@ -1206,7 +1218,7 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pfcController"),
-        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bind("vout", "dcOutput")),
+        pstage("pfcPower", "switchingCell", pcell, bind("acLine", "acLine"), bindr("vout", "gnd", "dcOutput")),
         req::law_control_stage("pfcControl", ccell, {bind("busP", "pulsatingDc"), bind("nL", "control"),
                                                      bind("vout", "dcOutput"), bind("g", "control")})});
     tas["topology"]["interStageConnections"] = json::array({

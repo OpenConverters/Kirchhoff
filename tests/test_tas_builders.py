@@ -161,8 +161,34 @@ CASES = [
     ("zeta", "build_zeta_tas", lambda: P.design_zeta_tas(dc(9, 12, 15, 200000, 12, 24))),
 ]
 
+def terminal_pair_errors(doc):
+    """Every power-stage binding typed dcBus or dcOutput whose port sits on an external net names a returnPort
+    that also sits on an external net, so the converter's terminal pairs are typed in the document (Shannon WP3
+    reads them; no net name is interpreted). Returns (errors, bindings checked)."""
+    topology = doc["topology"]
+    external = {}
+    for net in topology["interStageConnections"]:
+        if net["kind"] == "externalPort":
+            for e in net["endpoints"]:
+                external[(e["stage"], e["port"])] = net["name"]
+    errors, checked = [], 0
+    for st in topology["stages"]:
+        bindings = [st[k] for k in ("inputPort", "outputPort") if k in st] + st.get("outputPorts", [])
+        for b in bindings:
+            if b["type"] not in ("dcBus", "dcOutput") or (st["name"], b["port"]) not in external:
+                continue
+            checked += 1
+            r = b.get("returnPort")
+            if r is None:
+                errors.append(f"{st['name']}.{b['port']} ({b['type']}) states no returnPort")
+            elif (st["name"], r) not in external:
+                errors.append(f"{st['name']}.{b['port']}: returnPort {r} is not on an external net")
+    return errors, checked
+
+
 failures = []
 builders_seen = set()
+pairs_checked = 0
 for label, builder, thunk in CASES:
     builders_seen.add(builder)
     try:
@@ -175,6 +201,9 @@ for label, builder, thunk in CASES:
         doc = json.loads(doc)
     schema_errors = sorted(TAS_VALIDATOR.iter_errors(doc), key=lambda e: list(e.absolute_path))
     topology_errors, _notes = validate_topology.validate_tas(doc)
+    pair_errors, checked = terminal_pair_errors(doc)
+    pairs_checked += checked
+    topology_errors = list(topology_errors) + pair_errors
     if schema_errors or topology_errors:
         failures.append(label)
         print(f"FAIL {label} ({builder}): {len(schema_errors)} schema error(s), "
@@ -186,7 +215,11 @@ for label, builder, thunk in CASES:
     else:
         print(f"ok   {label} ({builder})")
 
-print(f"\n{len(CASES)} case(s), {len(builders_seen)} builder path(s), {len(failures)} failing")
+print(f"\n{len(CASES)} case(s), {len(builders_seen)} builder path(s), {pairs_checked} terminal pair(s), "
+      f"{len(failures)} failing")
+if not pairs_checked:
+    print("FAIL: no terminal pair was checked")
+    sys.exit(1)
 if not CASES:
     print("FAIL: no cases ran")
     sys.exit(1)
