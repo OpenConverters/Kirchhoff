@@ -97,7 +97,8 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // frequency), "ESR_FROM_DF" (the maker's dissipation factor at esrFrequency, because the part has no curve or its
 // curve does not reach the switching frequency), "SCALAR_ESR", "STORED_MODEL_PARAMS", "CONSTANT_DF" (a
 // ceramic's stated DF carried to the switching frequency), "ESR_SERIES_PLUS_DF" (a ceramic's stated esr as a series
-// resistance plus the DF term at the switching frequency), "ESR_FROM_IMPEDANCE" (wet
+// resistance plus the DF term at the switching frequency), "SCALAR_ESR_UNDER_DF_LIMIT" (a ceramic's
+// stated esr held at any frequency, its DF stated only as a maximum; ruling 193), "ESR_FROM_IMPEDANCE" (wet
 // electrolytic: its impedance). esrFrequency null: not stated.
 // And "chipBeads": [{stage, component, dcResistance, dcResistanceSource, sections: [{inductance, resistance}],
 // capacitorPlace, capacitance, impedancePoints, resistanceOnlyPoints, frequencyMin, frequencyMax, impedanceFrequencyMax,

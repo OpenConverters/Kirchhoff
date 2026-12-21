@@ -109,6 +109,7 @@ TEST_CASE("Every CAS ESR source has its enumerator's name (the capacitorEsr labe
     const std::vector<P> expected = {P{ES::STORED_MODEL_PARAMS, "STORED_MODEL_PARAMS"}, P{ES::ESR_POINTS, "ESR_POINTS"},
                                      P{ES::ESR_FROM_DF, "ESR_FROM_DF"}, P{ES::SCALAR_ESR, "SCALAR_ESR"},
                                      P{ES::CONSTANT_DF, "CONSTANT_DF"}, P{ES::ESR_SERIES_PLUS_DF, "ESR_SERIES_PLUS_DF"},
+                                     P{ES::SCALAR_ESR_UNDER_DF_LIMIT, "SCALAR_ESR_UNDER_DF_LIMIT"},   // ruling 193
                                      P{ES::ESR_FROM_IMPEDANCE, "ESR_FROM_IMPEDANCE"}};
     CHECK(kapi::reason_values(static_cast<ES*>(nullptr)).size() == expected.size());
     for (const auto& [source, name] : expected) CHECK(std::string(kapi::reason_name(source)) == name);
@@ -181,6 +182,7 @@ TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and req
     CHECK(S(kapi::reason_name(CR::EsrFrequencyOutsideCurve)) == "EsrFrequencyOutsideCurve");
     CHECK(S(kapi::reason_name(CR::InvalidRequest)) == "InvalidRequest");
     CHECK(S(kapi::reason_name(CR::EsrBelowDissipationFactorShare)) == "EsrBelowDissipationFactorShare");
+    CHECK(S(kapi::reason_name(CR::EsrAboveDissipationFactorLimit)) == "EsrAboveDissipationFactorLimit");   // ruling 193
     using MR = MAS::MasErrorReason;
     CHECK(S(kapi::reason_name(MR::DcResistanceMissing)) == "DcResistanceMissing");
     CHECK(S(kapi::reason_name(MR::LeakageMissing)) == "LeakageMissing");
