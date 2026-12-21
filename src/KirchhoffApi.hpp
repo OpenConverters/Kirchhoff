@@ -214,6 +214,11 @@ KH_API std::string kelvin_load_shard(const std::string& family, const std::strin
 // — and .kidx is served "immutable, 1 year". The version has to be in the URL
 // or a stale shard is served back forever (seen on Faraday after v10 -> v11).
 KH_API unsigned kelvin_shard_format_version();
+// designReqJson is one component's designRequirements seed (a BOM row's). Kelvin receives it without the
+// keys that stay in the TAS as design context (controller topology/switchingFrequency, magnetic
+// isolationSides/insulation/leakageInductance, the mosfet's simulated onResistance/gateThresholdVoltage,
+// the built-in diode maximumForwardVoltage): KelvinRequest.hpp.
+// select_components applies the same to a copy of the TAS.
 KH_API std::string kelvin_select(const std::string& category, const std::string& designReqJson,
                                  const std::string& optionsJson);
 // Kelvin's substitute ranker over spec blocks the caller supplies (no shard, no FS). The blocks are

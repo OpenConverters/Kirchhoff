@@ -222,7 +222,7 @@ json build_forward_tas(const ForwardDesign& d) {
     const double maxTrr     = 0.05 * T;
 
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
-    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn, 125.0);
+    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn);
     auto dpdoc = []() { json j; j["semiconductor"]["diode"] = json::object(); return j; };
     // Demag/reset diode carries the magnetizing reset current (peak ImagPk, Iout/0.7-style margin).
     json ddemag = dpdoc();

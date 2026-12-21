@@ -166,13 +166,13 @@ json build_weinberg_tas(const WeinbergDesign& d) {
     const double maxRdsOnW = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IrmsPri * IrmsPri);
     const double maxVfW    = (ratedVrW < 100.0) ? 0.6 : 1.2;
     const double maxTrrW   = 0.05 / fsw;
-    const json reqSW   = req::mosfet("mainSwitch", ratedVdsW, IpkPri, maxRdsOnW, 125.0);
+    const json reqSW   = req::mosfet("mainSwitch", ratedVdsW, IpkPri, maxRdsOnW);
     const json reqRect = req::diode(ratedVrW, Iout / 0.7, maxVfW, maxTrrW);  // CT full-wave: each carries Iout-avg
     // Synchronous-rectifier MOSFET (ABT #88): replaces a CT-FW freewheel diode with a channel (I^2*Rds vs
     // I*Vf) + its anti-parallel body diode across the dead time. Blocks the same 2*Vout secondary swing and
     // carries the same Iout-avg as the diode it shadows.
     const double srRdsOn  = cfg::rds_on_loss_fraction(d.config) * d.outputPower / std::max(Iout * Iout, 1e-9);
-    const json reqSR      = req::mosfet("synchronousRectifier", ratedVrW, Iout / 0.7, srRdsOn, 125.0);
+    const json reqSR      = req::mosfet("synchronousRectifier", ratedVrW, Iout / 0.7, srRdsOn);
     const json reqSRbody  = req::body_diode(ratedVrW, Iout / 0.7);
 
     // Input coupled inductor L1 (1:1, two windings), K=0.999. winding0=L1a (vin->l1a_mid),

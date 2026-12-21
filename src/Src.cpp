@@ -485,7 +485,7 @@ json build_src_tas(const SrcDesign& d) {
     // tank current (peak ItankPk, rms ItankRms — the same primary current that drives the magnetic).
     const double ratedVdsQ = d.inputVoltageMax / cfg::v_derate_mosfet(d.config);
     const double maxRdsOnQ  = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (ItankRms * ItankRms);
-    const json reqQ = req::mosfet("mainSwitch", ratedVdsQ, ItankPk, maxRdsOnQ, 125.0);
+    const json reqQ = req::mosfet("mainSwitch", ratedVdsQ, ItankPk, maxRdsOnQ);
     // Center-tapped rectifier diodes D1/D2: each non-conducting half is reverse-biased to ~2·Vout, and
     // conducts a rectified half-sine of the reflected tank current (peak IsecPk, avg current Iout).
     // NOT a body diode — an independent output rectifier.

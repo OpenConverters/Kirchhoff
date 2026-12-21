@@ -302,7 +302,7 @@ json build_fcml_tas(const FcmlCell& c) {
     const double ratedVds = vStep / cfg::v_derate_mosfet(c.config);
     json mosfetMain; mosfetMain["semiconductor"]["mosfet"] = json::object();
     mosfetMain["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, ipk,
-        cfg::rds_on_loss_fraction(c.config) * c.outputPower / (irms * irms), 125.0);
+        cfg::rds_on_loss_fraction(c.config) * c.outputPower / (irms * irms));
     json mosfetSync = mosfetMain;
     mosfetSync["inputs"]["designRequirements"]["role"] = "synchronousRectifier";
     auto body = [&]() { json j; j["semiconductor"]["diode"] = json::object();

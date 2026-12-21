@@ -232,7 +232,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
     const double Tsw      = 1.0 / fsw;
     const double maxTrr   = 0.05 * Tsw;
     auto mosfetReq = [&]() { json j = mosfet();
-        j["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn, 125.0); return j; };
+        j["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn); return j; };
     // Center-tapped full-wave output rectifiers Dtop_i/Dbot_i are REAL rectifiers (not FET body diodes):
     // each reverse-blocks the FULL secondary swing 2*Vin/N_i (the non-conducting diode sees both half
     // windings in series, each at Vin/N_i) and carries the inductor current during its half-cycle (~Iout_i).

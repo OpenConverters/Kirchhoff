@@ -264,9 +264,9 @@ json build_acf_tas(const AcfDesign& d) {
     const double maxRdsOnMain  = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IrmsPri * IrmsPri);
     const double maxRdsOnClamp = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IclampRms * IclampRms);
     json mainSw = mosfet();
-    mainSw["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOnMain, 125.0);
+    mainSw["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOnMain);
     json clampSw = mosfet();
-    clampSw["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IclampPk, maxRdsOnClamp, 125.0);
+    clampSw["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IclampPk, maxRdsOnClamp);
     // FET body diode (anti-parallel to the SR): a DEFERRED bodyDiode seed — the fill emits the FET's own
     // intrinsic diode, so the ngspice deck is unchanged, but the seed carries a SAS-valid designRequirements
     // (role bodyDiode) so the TAS validates. Ratings mirror the SR it shadows (blocks Vsec, carries ILout).
@@ -354,7 +354,7 @@ json build_acf_tas(const AcfDesign& d) {
         const double ratedVdsSR  = (d.inputVoltageMax / leg.turnsRatio) / cfg::v_derate_mosfet(d.config);
         const double maxRdsOnSR  = (IrmsLout > 0.0)
             ? cfg::rds_on_loss_fraction(d.config) * leg.power / (IrmsLout * IrmsLout) : maxRdsOnMain;
-        const json reqSR = req::mosfet("mainSwitch", ratedVdsSR, IpkLout, maxRdsOnSR, 125.0);
+        const json reqSR = req::mosfet("mainSwitch", ratedVdsSR, IpkLout, maxRdsOnSR);
         json srfwd = mosfet(); srfwd["inputs"]["designRequirements"] = reqSR;
         json srfw  = mosfet(); srfw["inputs"]["designRequirements"]  = reqSR;
 

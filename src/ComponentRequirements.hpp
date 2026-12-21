@@ -162,8 +162,9 @@ inline std::optional<double> provided_secondary_resonant_capacitance(const json&
 inline constexpr double kIdealSwitchOnResistance = 0.01;   // ohm, MKF SW1 RON
 inline constexpr double kIdealSwitchGateThreshold = 2.5;   // V, MKF SW1 VT (n-channel)
 
-inline json mosfet(const std::string& role, double ratedVds, double ratedId,
-                   double maxRdsOn, double maxTjC) {
+// No maximumJunctionTemperature: a limit is stated only when the user or the design states one, and no
+// design states a junction-temperature limit (ABT #3693; it was a built-in 125 C on every switch).
+inline json mosfet(const std::string& role, double ratedVds, double ratedId, double maxRdsOn) {
     json r;
     r["deviceType"] = "mosfet";
     // Every switch Kirchhoff models is driven source-referenced, gate above source:
@@ -174,7 +175,6 @@ inline json mosfet(const std::string& role, double ratedVds, double ratedId,
     r["ratedDrainSourceVoltage"] = ratedVds;
     r["ratedContinuousDrainCurrent"] = ratedId;
     r["maximumOnResistance"] = maxRdsOn;
-    r["maximumJunctionTemperature"] = maxTjC;
     // The R_DS(on) and V_GS(th) the switch is simulated with until a part is bound (SAS design values; a MOSFET
     // stating neither is refused, there is no default). The builders simulate MKF's ideal switch
     // (.model SW1 SW VT=2.5 VH=0.5 RON=0.01 ROFF=1e6): a design choice of the builders' simulation, stated in

@@ -204,7 +204,7 @@ json build_vienna_tas(const ViennaDesign& d) {
     const double maxVfV    = (ratedVrV < 100.0) ? 0.6 : 1.2;
     const double IfV       = IrmsLV / 0.7;   // rectifier carries the phase (inductor) current, NOT the
                                              // inductor DC offset (≈0 for a line inductor → absurd µA rating)
-    const json reqSWV = req::mosfet("mainSwitch", ratedVdsV, IpkLV, maxRdsOnV, 125.0);
+    const json reqSWV = req::mosfet("mainSwitch", ratedVdsV, IpkLV, maxRdsOnV);
     const json reqDV  = req::diode(ratedVrV, IfV, maxVfV);   // phase rectifier (no trr spec)
 
     json pcell; pcell["name"] = "vienna-power";

@@ -175,7 +175,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
     const double ratedVds = d.inputVoltageMax / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IpriRms * IpriRms);
     json mosfetReq; mosfetReq["semiconductor"]["mosfet"] = json::object();
-    mosfetReq["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpriPk, maxRdsOn, 125.0);
+    mosfetReq["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpriPk, maxRdsOn);
     auto bodyDiode = [&]() { json j; j["semiconductor"]["diode"] = json::object();
         j["inputs"]["designRequirements"] = req::body_diode(d.inputVoltageMax, IpriPk); return j; };
     // Rectifier: the off diode of a centre tap blocks both half-windings (2·Vs); a full bridge or current doubler

@@ -259,10 +259,10 @@ json build_fsbb_tas(const FsbbDesign& d) {
     cell["ports"] = json::array({port("vin"), port("gnd"), port("vout"),
                                  port("g1"), port("g2"), port("g3"), port("g4")});
     cell["components"] = json::array({
-        comp("Q1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn, 125.0))),
-        comp("Q2", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn, 125.0))),
-        comp("Q3", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn, 125.0))),
-        comp("Q4", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn, 125.0))),
+        comp("Q1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn))),
+        comp("Q2", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn))),
+        comp("Q3", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn))),
+        comp("Q4", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn))),
         // D1..D4 are anti-parallel BODY diodes across Q1..Q4 -> requirement-less (carried by the FET).
         comp("D1", diode()),  comp("D2", diode()),  comp("D3", diode()),  comp("D4", diode()),
         comp("L", lind), comp("Csw1", snub()), comp("Csw2", snub()),
@@ -465,7 +465,7 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     const double Vblock   = std::max(d.inputVoltageMax, Vo);
     const double ratedVds = Vblock / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn = cfg::rds_on_loss_fraction(d.config) * powPhase / (IrmsL * IrmsL);
-    const json reqSW = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn, 125.0);
+    const json reqSW = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
     const json reqBodyD = req::body_diode(d.inputVoltage, powPhase / d.inputVoltage);
 
     // Per-leg node snubbers. Csw* are SIM-only dV/dt aids (tagged numerical). Crc*/Rrc* are REAL EMI/ring

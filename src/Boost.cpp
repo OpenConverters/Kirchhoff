@@ -251,14 +251,14 @@ json build_boost_tas(const BoostDesign& d) {
     ind["inputs"] = req::magnetic_inputs(d.inductance, 0.2, /*single winding*/ {}, {"primary"},
         std::nullopt, 25.0, AN::excitations_processed(aopNom, "L1"));
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
-    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn, 125.0);
+    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
     json diode;  diode["semiconductor"]["diode"] = json::object();
     diode["inputs"]["designRequirements"] = req::diode(ratedVr, Iout / 0.7, maxVf, 0.05 * T);
     // Synchronous output rectifier (abt #67): a HIGH-SIDE MOSFET Q2 (drain=vout, source=sw_node) carries
     // the off-time output current through its channel (I^2*Rds, much less than a diode's I*Vf) plus its own
     // body diode D2 across the dead time. Sized like the main switch (blocks Vout, carries the inductor pk).
     json syncFet; syncFet["semiconductor"]["mosfet"] = json::object();
-    syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, IpkL, maxRdsOn, 125.0);
+    syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, IpkL, maxRdsOn);
     json bodyD; bodyD["semiconductor"]["diode"] = json::object();
     bodyD["inputs"]["designRequirements"] = req::body_diode(ratedVds, Iout / 0.7);
     json capd; capd["capacitor"] = json::object();

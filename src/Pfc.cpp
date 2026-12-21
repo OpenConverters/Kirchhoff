@@ -376,7 +376,7 @@ json build_pfc_tas(const PfcDesign& d) {
     // the output-side average current. Size both to the line current envelope (peak->continuous rating).
     const double IfBridge = IavgL / 0.7;   // line-current average with margin
     const double IfBoost  = IavgL / 0.7;   // boost-diode average current (= mean inductor current)
-    const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP, 125.0);
+    const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP);
     const json reqD5 = req::diode(ratedVrBoost, IfBoost, maxVfBoost, 0.05 / d.switchingFrequency);
     const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, maxVfBridge);
 
@@ -666,7 +666,7 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
     const double maxVfD     = (ratedVrD < 100.0) ? 0.6 : 1.2;
     const double IfFast     = IrmsL / 0.7;                       // fast free-wheel diode: inductor current
     const double IfSlow     = (IavgL > 0.0 ? IavgL : IrmsL) / 0.7;  // slow-leg line-return current
-    const json reqSW   = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP, 125.0);
+    const json reqSW   = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP);
     const json reqDfw  = req::diode(ratedVrD, IfFast, maxVfD, 0.05 / d.switchingFrequency);  // fast free-wheel
     const json reqDslow = req::diode(ratedVrD, IfSlow, maxVfD);  // line-freq return (no trr spec)
 
@@ -881,7 +881,7 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
     const double maxVfBridge   = (ratedVrBridge < 100.0) ? 0.6 : 1.2;
     const double IfBridge = N * IavgL / 0.7;   // bridge carries the sum of the phase currents
     const double IfBoost  = IavgL / 0.7;       // per-phase boost-diode average current
-    const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP, 125.0);
+    const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP);
     const json reqD5 = req::diode(ratedVrBoost, IfBoost, maxVfBoost, 0.05 / d.switchingFrequency);
     const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, maxVfBridge);
 
@@ -1104,7 +1104,7 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
     const double maxVfBridge   = (ratedVrBridge < 100.0) ? 0.6 : 1.2;
     const double IfBridge = IavgL / 0.7;
     const double IfD5     = (d.outputPower / d.outputVoltage) / 0.7;   // output-side average current
-    const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP, 125.0);
+    const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP);
     const json reqD5 = req::diode(ratedVrD5, IfD5, maxVfD5, 0.05 / d.switchingFrequency);
     const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, maxVfBridge);
 

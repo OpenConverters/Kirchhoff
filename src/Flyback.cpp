@@ -436,7 +436,7 @@ json build_flyback_tas(const FlybackDesign& d) {
 
     // --- component PEAS docs: discriminator + detailed inputs.designRequirements ---
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
-    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn, 125.0);
+    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn);
 
     std::optional<double> isoV = d.isolationVoltage > 0 ? std::optional<double>(d.isolationVoltage) : std::nullopt;
 

@@ -507,7 +507,7 @@ json build_lcc_tas(const LccDesign& d) {
     const double ratedVds = d.inputVoltageMax / cfg::v_derate_mosfet(d.config);
     json mosfetReq; mosfetReq["semiconductor"]["mosfet"] = json::object();
     mosfetReq["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, iTankPk,
-        cfg::rds_on_loss_fraction(d.config) * d.outputPower / (iTankRms * iTankRms), 125.0);
+        cfg::rds_on_loss_fraction(d.config) * d.outputPower / (iTankRms * iTankRms));
     auto bodyDiode = [&]() { json j; j["semiconductor"]["diode"] = json::object();
         j["inputs"]["designRequirements"] = req::body_diode(d.inputVoltageMax, iTankPk); return j; };
     // Rectifier: each diode blocks the clamp (Vo) and carries the rectified current pulses.

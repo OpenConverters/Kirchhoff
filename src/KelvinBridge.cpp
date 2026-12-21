@@ -4,6 +4,7 @@
 // that links `kirchhoff` gets these, and the WASM/shared-API builds inherit them via the core lib.
 #include "KirchhoffApi.hpp"
 #include "ApiError.hpp"     // guarded(): the api's coded error envelope, the same at every entry point
+#include "KelvinRequest.hpp" // the seed keys that stay in the TAS but are not sent to Kelvin (ABT #3693)
 
 #include <string>
 
@@ -24,7 +25,9 @@ std::string select_components(const std::string& tasJson, const std::string& dat
     return guarded([&] {
         kelvin::api::Engine engine(dataDir, cacheDir, /*quiet=*/true);
         json options = optionsJson.empty() ? json::object() : json::parse(optionsJson);
-        return kelvin::api::select_components(engine, json::parse(tasJson), options).dump();
+        // Kelvin reads the seeds of a COPY without the design-only keys; the caller's TAS is not touched.
+        const json searchTas = kelvin_request::search_tas(json::parse(tasJson));
+        return kelvin::api::select_components(engine, searchTas, options).dump();
     });
 }
 
@@ -58,7 +61,10 @@ unsigned kelvin_shard_format_version() { return kelvin::shard_format_version(); 
 std::string kelvin_select(const std::string& category, const std::string& reqJson,
                           const std::string& optionsJson) {
     try {
-        json req = reqJson.empty() ? json::object() : json::parse(reqJson);
+        // reqJson is one component's designRequirements seed; Kelvin gets it without the keys that are
+        // design context, not part limits (KelvinRequest.hpp).
+        const json seed = reqJson.empty() ? json::object() : json::parse(reqJson);
+        const json req = kelvin_request::search_requirements(kelvin_request::seed_family_of_category(category), seed);
         json options = optionsJson.empty() ? json::object() : json::parse(optionsJson);
         return web_engine().select(category, req, options).dump();
     } catch (const kelvin::NoCandidates& e) {

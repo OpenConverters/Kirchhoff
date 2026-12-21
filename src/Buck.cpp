@@ -237,14 +237,14 @@ json build_buck_tas(const BuckDesign& d) {
     ind["inputs"] = req::magnetic_inputs(L, 0.2, /*single winding*/ {}, {"primary"}, std::nullopt, 25.0,
                                          AN::excitations_processed(aopNom, "L1"));
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
-    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn, 125.0);
+    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
     json diode; diode["semiconductor"]["diode"] = json::object();
     diode["inputs"]["designRequirements"] = req::diode(ratedVds, IdiodeAvg / 0.7, maxVf, 0.05 * T);
     // Synchronous freewheel rectifier (abt #67): a low-side MOSFET Q2 (drain=sw_node, source=gnd) carries
     // the freewheel current through its channel (I^2*Rds, much less than a diode's I*Vf) plus its own body
     // diode D2 across the dead time. Sized like the main switch (blocks Vin, carries the inductor current).
     json syncFet; syncFet["semiconductor"]["mosfet"] = json::object();
-    syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, IpkL, maxRdsOn, 125.0);
+    syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, IpkL, maxRdsOn);
     json bodyD; bodyD["semiconductor"]["diode"] = json::object();
     bodyD["inputs"]["designRequirements"] = req::body_diode(ratedVds, IdiodeAvg / 0.7);
     json capd; capd["capacitor"] = json::object();

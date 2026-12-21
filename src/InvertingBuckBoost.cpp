@@ -138,11 +138,11 @@ json build_inverting_buck_boost_tas(const InvertingBuckBoostDesign& d) {
     ind["inputs"] = req::magnetic_inputs(d.inductance, 0.2, {}, {"primary"}, std::nullopt, 25.0,
                                          AN::excitations_processed(aopNom, "L1"));
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
-    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn, 125.0);
+    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
     json diode; diode["semiconductor"]["diode"] = json::object();
     diode["inputs"]["designRequirements"] = req::diode(ratedVr, iout / 0.7, (ratedVr < 100.0) ? 0.6 : 1.2, 0.05 / fsw);
     json syncFet; syncFet["semiconductor"]["mosfet"] = json::object();
-    syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, IpkL, maxRdsOn, 125.0);
+    syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, IpkL, maxRdsOn);
     json bodyD; bodyD["semiconductor"]["diode"] = json::object();
     bodyD["inputs"]["designRequirements"] = req::body_diode(ratedVr, iout / 0.7);
     json capd; capd["capacitor"] = json::object();

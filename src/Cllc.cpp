@@ -451,12 +451,12 @@ json build_cllc_tas(const CllcDesign& d) {
     // (peak ItankPk, rms ItankRms — the same primary current that drives the magnetic).
     const double ratedVdsPri = d.inputVoltageMax / cfg::v_derate_mosfet(d.config);
     const double maxRdsOnPri  = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (ItankRms * ItankRms);
-    const json reqPri = req::mosfet("mainSwitch", ratedVdsPri, ItankPk, maxRdsOnPri, 125.0);
+    const json reqPri = req::mosfet("mainSwitch", ratedVdsPri, ItankPk, maxRdsOnPri);
     // Secondary SR full-bridge Qa..Qd: each blocks the output rail Vout when off, carries the secondary
     // (reflected) tank current (peak IsecPk, rms IsecRms).
     const double ratedVdsSec = d.outputVoltage / cfg::v_derate_mosfet(d.config);
     const double maxRdsOnSec  = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IsecRms * IsecRms);
-    const json reqSec = req::mosfet("mainSwitch", ratedVdsSec, IsecPk, maxRdsOnSec, 125.0);
+    const json reqSec = req::mosfet("mainSwitch", ratedVdsSec, IsecPk, maxRdsOnSec);
 
     json cr1 = capBrick(d.primaryResonantCapacitance, d.inputVoltage * 2);
     // RESONANT caps set the tank frequency, so they must be sourced CLOSE to nominal — the default fill

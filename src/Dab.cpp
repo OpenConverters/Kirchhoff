@@ -365,7 +365,7 @@ json build_dab_tas(const DabDesign& d) {
     auto portS = [](const std::string& n) { json p; p["name"] = n; return p; };
     auto compS = [](const std::string& n, json data) { json c; c["name"] = n; c["data"] = data; return c; };
     auto connS = [](const std::string& n, std::vector<json> eps) { json c; c["name"] = n; c["endpoints"] = eps; return c; };
-    auto mosfetPri = [&]() { return mosfet(req::mosfet("mainSwitch", ratedVdsPri, IpkTank, maxRdsOnPri, 125.0)); };
+    auto mosfetPri = [&]() { return mosfet(req::mosfet("mainSwitch", ratedVdsPri, IpkTank, maxRdsOnPri)); };
 
     // Ports: primary vin/gnd/vout + primary gates; each EXTRA rail adds its own vout<i> + gateE..H<i>.
     std::vector<json> ports{port("vin"), port("gnd"), port("sgnd"), port("vout"),
@@ -393,7 +393,7 @@ json build_dab_tas(const DabDesign& d) {
             throw std::invalid_argument("build_dab_tas: secondary rail " + std::to_string(i) +
                                         " carries no current — cannot size its bridge (power must be > 0)");
         const double maxRdsOnSec_i = cfg::rds_on_loss_fraction(d.config) * leg.power / (IrmsSec_i * IrmsSec_i);
-        const json mreq = req::mosfet("mainSwitch", ratedVdsSec_i, IpkSec_i, maxRdsOnSec_i, 125.0);
+        const json mreq = req::mosfet("mainSwitch", ratedVdsSec_i, IpkSec_i, maxRdsOnSec_i);
         auto mkSec = [&]() { return mosfet(mreq); };
 
         // per-rail component names

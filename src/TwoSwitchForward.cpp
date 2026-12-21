@@ -192,7 +192,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     const double ratedVrClamp = d.inputVoltageMax / cfg::v_derate_diode(d.config);
     const double maxVfClamp    = (ratedVrClamp < 100.0) ? 0.6 : 1.2;
     const double maxTrr        = 0.05 * T;
-    const auto mreq = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn, 125.0);
+    const auto mreq = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn);
     auto mosfetReq = [&]() { json j = mosfet(); j["inputs"]["designRequirements"] = mreq; return j; };
     auto clampDiode = [&]() { json j = dpdoc();
         j["inputs"]["designRequirements"] = req::diode(ratedVrClamp, ImagPk / 0.7, maxVfClamp, maxTrr); return j; };

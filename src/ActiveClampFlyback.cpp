@@ -731,7 +731,7 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
     const double pout = f.outputPower;
     json q1; q1["semiconductor"]["mosfet"] = json::object();
     q1["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, ipk,
-                                                     cfg::rds_on_loss_fraction(f.config) * pout / (irms * irms), 125.0);
+                                                     cfg::rds_on_loss_fraction(f.config) * pout / (irms * irms));
     // The clamp switch carries the primary current while Qc conducts: the off-interval part of the waveform.
     double clampSq = 0.0, clampPk = 0.0;
     for (std::size_t k = 0; k < ssMin.time.size(); ++k)
@@ -742,7 +742,7 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
     const double clampRms = std::sqrt(clampSq / ssMin.time.size());
     json qc; qc["semiconductor"]["mosfet"] = json::object();
     qc["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, clampPk,
-                                                     cfg::rds_on_loss_fraction(f.config) * pout / (clampRms * clampRms), 125.0);
+                                                     cfg::rds_on_loss_fraction(f.config) * pout / (clampRms * clampRms));
     auto bodyDio = [&](double ratedIf) {
         json j; j["semiconductor"]["diode"] = json::object();
         j["inputs"]["designRequirements"] = req::body_diode(ratedVds, ratedIf); return j; };

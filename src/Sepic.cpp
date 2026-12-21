@@ -189,7 +189,7 @@ json build_sepic_tas(const SepicDesign& d) {
     json mq = mosfet();
     mq["inputs"]["designRequirements"] = req::mosfet("mainSwitch", vSwingRating / cfg::v_derate_mosfet(d.config),
                                                      iout + IL1avg,
-                                                     cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms), 125.0);
+                                                     cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms));
     json md = diode();
     md["inputs"]["designRequirements"] = req::diode(vSwingRating / cfg::v_derate_diode(d.config), iout / 0.7,
                                                     (vSwingRating < 100.0) ? 0.6 : 1.2, 0.05 / fsw);
@@ -198,7 +198,7 @@ json build_sepic_tas(const SepicDesign& d) {
     json syncFet = mosfet();
     syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier",
         vSwingRating / cfg::v_derate_mosfet(d.config), iout + IL1avg,
-        cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms), 125.0);
+        cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms));
     json bodyD = diode();
     bodyD["inputs"]["designRequirements"] = req::body_diode(vSwingRating / cfg::v_derate_diode(d.config), iout / 0.7);
 

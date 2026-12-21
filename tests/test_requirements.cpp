@@ -52,6 +52,8 @@
 #include <catch2/catch_approx.hpp>
 
 #include <chrono>
+#include "KelvinRequest.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -724,6 +726,127 @@ TEST_CASE("magnetic seed complete: all topologies", "[magseed]") {
     for (const auto& t : topologies()) {
         DYNAMIC_SECTION(t.name) { check_magnetic_completeness(t.name); }
     }
+}
+
+// ABT #3693: the part-search request Kirchhoff hands Kelvin per component (api::kelvin_select and the copy
+// api::select_components walks) carries no design-only context key and no built-in limit. Kelvin refuses a
+// key it does not read and gates mosfet maximumJunctionTemperature, diode maximumForwardVoltage /
+// maximumReverseRecoveryTime and capacitor maximumEsr, so a constant written there filters real parts out.
+// The design-only keys must still be in the TAS (MKF, the deck emitter, CTAS read them): the test counts
+// them there, so a corpus that never produced one would fail instead of passing vacuously.
+TEST_CASE("Kelvin part-search request carries no design-only key and no built-in limit (ABT #3693)",
+          "[requirements][kelvinrequest]") {
+    namespace kr = Kirchhoff::kelvin_request;
+    using kr::SeedFamily;
+    const std::map<SeedFamily, std::vector<std::string>> kNotSent = {
+        {SeedFamily::Controller, {"topology", "switchingFrequency"}},
+        {SeedFamily::Magnetic, {"isolationSides", "insulation", "leakageInductance"}},
+        {SeedFamily::Diode, {"maximumForwardVoltage"}},
+        {SeedFamily::Mosfet, {"onResistance", "gateThresholdVoltage"}},
+    };
+    // The keys each Kelvin selector reads (Kelvin src/Requirements.cpp check_keys, ABT #3693) plus the labels
+    // it accepts everywhere (name, role, deviceType). Kelvin refuses any other key, so the request may carry
+    // nothing outside this set.
+    const std::set<std::string> kLabels = {"name", "role", "deviceType"};
+    const std::map<SeedFamily, std::set<std::string>> kKelvinReads = {
+        {SeedFamily::Mosfet, {"ratedDrainSourceVoltage", "ratedContinuousDrainCurrent", "maximumOnResistance",
+                              "channel", "maximumJunctionTemperature"}},
+        {SeedFamily::Diode, {"ratedReverseVoltage", "ratedForwardCurrent", "maximumForwardVoltage",
+                             "maximumReverseRecoveryTime"}},
+        {SeedFamily::Capacitor, {"capacitance", "ratedVoltage", "minimumRippleCurrent", "maximumEsr"}},
+        {SeedFamily::Magnetic, {"magnetizingInductance", "inductance", "desiredInductance", "peakCurrent",
+                                "maximumCurrent", "rmsCurrent", "ratedCurrent", "turnsRatios"}},
+        {SeedFamily::Controller, {"category"}},
+    };
+    // The category each family is searched under (web/src/kh.js KIND_TO_CATEGORY, mcp/server.py).
+    const std::map<SeedFamily, std::string> kCategory = {
+        {SeedFamily::Mosfet, "mosfet"}, {SeedFamily::Diode, "diode"}, {SeedFamily::Capacitor, "capacitor"},
+        {SeedFamily::Magnetic, "magnetic"}, {SeedFamily::Controller, "controller"},
+    };
+    std::map<std::string, int> inTas;       // design-only key -> seeds of the corpus carrying it in the TAS
+    std::map<SeedFamily, int> seeds;        // family -> seeds checked
+    for (const auto& t : topologies()) {
+        json fx = load_fixture(t.name);
+        json di = kirchhoff_inputs(fx.at("inputs"));
+        if (kDualOutput.count(t.name)) {
+            const json& des = fx.at("design");
+            json os; os["name"] = "vsec"; os["voltage"]["nominal"] = des.at("secondaryVoltage").get<double>();
+            di["designRequirements"]["outputs"].push_back(os);
+            json osp; osp["power"] = des.at("secondaryPower").get<double>();
+            di["operatingPoints"][0]["outputs"].push_back(osp);
+        }
+        const json tas = t.build(di).tas;
+        const json searchTas = kr::search_tas(tas);
+        const auto& stages = tas.at("topology").at("stages");
+        for (size_t si = 0; si < stages.size(); ++si) {
+            const json& st = stages.at(si);
+            if (!st.contains("circuit") || !st.at("circuit").is_object()) continue;
+            const auto& comps = st.at("circuit").at("components");
+            for (size_t ci = 0; ci < comps.size(); ++ci) {
+                const json& data = comps.at(ci).at("data");
+                if (!data.contains("inputs") || !data.at("inputs").contains("designRequirements")) continue;
+                const json& seed = data.at("inputs").at("designRequirements");
+                const SeedFamily fam = kr::seed_family_of_component(data);
+                if (fam == SeedFamily::Other) continue;
+                ++seeds[fam];
+                const std::string where = t.name + " " + comps.at(ci).value("name", std::string());
+                INFO(where);
+                // kelvin_select resolves the family from the category; it must be the component's own.
+                CHECK(kr::seed_family_of_category(kCategory.at(fam)) == fam);
+                const json req = kr::search_requirements(kr::seed_family_of_category(kCategory.at(fam)), seed);
+                // the TAS walker's copy carries the same request
+                CHECK(searchTas.at("topology").at("stages").at(si).at("circuit").at("components").at(ci)
+                          .at("data").at("inputs").at("designRequirements") == req);
+                // no built-in junction-temperature limit, neither in the TAS nor in the request
+                CHECK_FALSE(seed.contains("maximumJunctionTemperature"));
+                CHECK_FALSE(req.contains("maximumJunctionTemperature"));
+                if (const auto it = kNotSent.find(fam); it != kNotSent.end())
+                    for (const auto& key : it->second) {
+                        if (seed.contains(key)) ++inTas[key];
+                        CHECK_FALSE(req.contains(key));
+                    }
+                // only keys Kelvin reads
+                for (auto it = req.begin(); it != req.end(); ++it) {
+                    INFO("request key " << it.key());
+                    CHECK((kLabels.count(it.key()) || kKelvinReads.at(fam).count(it.key())));
+                }
+                // everything else reaches Kelvin unchanged
+                for (auto it = seed.begin(); it != seed.end(); ++it) {
+                    const auto ns = kNotSent.find(fam);
+                    const bool dropped = ns != kNotSent.end() &&
+                        std::find(ns->second.begin(), ns->second.end(), it.key()) != ns->second.end();
+                    if (!dropped) CHECK(req.at(it.key()) == it.value());
+                }
+            }
+        }
+    }
+    // premise: every family and every design-only key occurs in the corpus, so the checks above ran on it
+    for (const auto& [fam, cat] : kCategory) { INFO(cat); CHECK(seeds[fam] > 0); }
+    // (insulation is written only when a design states an isolation voltage, which no fixture does: it is
+    // covered by the next test case on the builder that writes it)
+    for (const auto& [fam, keys] : kNotSent)
+        for (const auto& key : keys) {
+            if (key == "insulation") continue;
+            INFO(key << " in the TAS seeds");
+            CHECK(inTas[key] > 0);
+        }
+}
+
+TEST_CASE("Kelvin part-search request drops a stated magnetic insulation (ABT #3693)",
+          "[requirements][kelvinrequest]") {
+    namespace kr = Kirchhoff::kelvin_request;
+    const json exc = Kirchhoff::req::winding_excitation("triangular", 100e3, 2.0, 1.2, 1.0, 2.0, 0.4,
+                                                        400.0, 250.0, 0.0, 800.0);
+    const json in = Kirchhoff::req::magnetic_inputs(100e-6, 0.1, {4.0}, {"primary", "secondary"}, 1500.0, 25.0,
+                                                    {exc, exc});
+    const json& seed = in.at("designRequirements");
+    REQUIRE(seed.contains("insulation"));       // premise: the builder wrote it
+    REQUIRE(seed.contains("isolationSides"));
+    const json req = kr::search_requirements(kr::seed_family_of_category("magnetic"), seed);
+    CHECK_FALSE(req.contains("insulation"));
+    CHECK_FALSE(req.contains("isolationSides"));
+    CHECK(req.at("magnetizingInductance") == seed.at("magnetizingInductance"));
+    CHECK(req.at("turnsRatios") == seed.at("turnsRatios"));
 }
 
 // ABT #49: duty-derived secondary turns ratios emitted as {maximum} ceilings across the forward family +
