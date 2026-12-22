@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "conduction.hpp"
 #include "Buck.hpp"
 #include "Boost.hpp"
 #include "Fcml.hpp"
@@ -144,7 +145,9 @@ TEST_CASE("FCML TAS: N-1 pairs, N-2 flying capacitors, phase-shifted complementa
             for (int k = 1; k < n; ++k) {
                 const auto& mainSw = stim.at(2 * (k - 1));
                 CHECK(mainSw.at("component") == std::string(c.boost ? "QL" : "QH") + std::to_string(k));
-                CHECK_THAT(mainSw.at("waveform").at("phase").get<double>() + 1e-9, WithinRel((k - 1) * 360.0 / (n - 1) + 1e-9, 1e-9));
+                // Where the switch starts conducting (conduction.hpp), not its commanded phase: the dead time sits before it.
+                CHECK_THAT(conduction(mainSw.at("waveform")).startFraction * 360.0 + 1e-9,
+                           WithinRel((k - 1) * 360.0 / (n - 1) + 1e-9, 1e-9));
             }
             CHECK(tas.at("simulation").contains("initialConditions") == c.boost);
         }

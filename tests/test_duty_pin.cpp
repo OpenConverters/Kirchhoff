@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 #include "KirchhoffApi.hpp"
+#include "conduction.hpp"
 #include "Psfb.hpp"
 #include "IsolatedBuck.hpp"
 #include "ConverterAnalytical.hpp"
@@ -79,11 +80,9 @@ std::string refusal(const std::string& topology, const json& s) {
     return out;
 }
 
+// The fraction of the period the switch conducts (conduction.hpp: the commanded duty less its stated dead time).
 double stimulus_duty(const json& result, const std::string& component) {
-    for (const auto& st : result.at("tas").at("simulation").at("stimulus"))
-        if (st.at("component") == component) return st.at("waveform").at("dutyCycle").get<double>();
-    FAIL("no stimulus for " << component);
-    return -1.0;
+    return stimulus_conduction(result.at("tas"), component).onFraction;
 }
 
 // The duty the model ran the switch at, as diagnostics reports it: the analytical solver's exact duty for the
@@ -112,7 +111,8 @@ TEST_CASE("Customer ACF at a pinned duty of 0.5 runs the deck and the model at 0
     for (const double vin : {24.0, 74.5, 125.0}) {
         CAPTURE(vin);
         const json r = process("acf", customer_acf(vin, json{{"forcedDutyCycle", 0.5}}));
-        CHECK(stimulus_duty(r, "Q1") == 0.5);
+        // The stimulus stores the commanded duty 0.5 + deadTime*f; taking the dead time back off is exact to an ulp.
+        CHECK_THAT(stimulus_duty(r, "Q1"), WithinAbs(0.5, 1e-12));
         CHECK_THAT(analytical_primary_duty(r), WithinAbs(0.5, 1e-9));
         const json& d = r.at("diagnostics");
         CHECK(d.at("forcedDutyCycle").get<double>() == 0.5);
@@ -646,14 +646,6 @@ TEST_CASE("Phase-shifted bridges report the effective duty: the phase fraction l
 TEST_CASE("Resonant and dual-active bridges report the 50 % square-wave duty", "[duty-pin][resonant]") {
     for (const std::string topology : {"llc", "cllc", "clllc", "src", "dab", "lcc"}) {
         CAPTURE(topology);
-        if (topology == "lcc") {
-            // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171). The LCC
-            // design solved at 400 V does not solve at the 380 V end of its 380-420 V range (solve_lcc refuses it).
-            const std::string out = refusal(topology, spec(380.0, 400.0, 420.0, 400.0, {{48.0, 500.0}}, 100e3,
-                                                           json::object(), json::object()));
-            CHECK_THAT(out, Catch::Matchers::ContainsSubstring("cannot be evaluated at the input voltage 380 V"));
-            continue;
-        }
         const json r = process(topology, spec(380.0, 400.0, 420.0, 400.0, {{48.0, 500.0}}, 100e3, json::object(),
                                               json::object()));
         CHECK(analytical_primary_duty(r) == 0.5);

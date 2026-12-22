@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include "KirchhoffApi.hpp"
+#include "conduction.hpp"
 #include "KirchhoffConfig.hpp"
 #include "Forward.hpp"
 #include "TwoSwitchForward.hpp"
@@ -62,11 +63,9 @@ json process(const std::string& topology, const json& s) {
     return json::parse(out);
 }
 
+// The fraction of the period the switch conducts (conduction.hpp: the commanded duty less its stated dead time).
 double stimulus_duty(const json& tas, const std::string& component) {
-    for (const auto& st : tas.at("simulation").at("stimulus"))
-        if (st.at("component") == component) return st.at("waveform").at("dutyCycle").get<double>();
-    FAIL("no stimulus for " << component);
-    return -1.0;
+    return stimulus_conduction(tas, component).onFraction;
 }
 
 const json& component(const json& tas, const std::string& name) {
@@ -580,13 +579,9 @@ TEST_CASE("Active-clamp forward: both dead times let the node swing; the clamp v
         const json r = process("acf", web_spec(vin));
         const json& tas = r.at("tas");
         double dQ1 = -1.0, dSc = -1.0, phSc = -1.0, vClampIc = -1.0;
-        for (const auto& st : tas.at("simulation").at("stimulus")) {
-            if (st.at("component") == "Q1") dQ1 = st.at("waveform").at("dutyCycle").get<double>();
-            if (st.at("component") == "Sc") {
-                dSc = st.at("waveform").at("dutyCycle").get<double>();
-                phSc = st.at("waveform").at("phase").get<double>() / 360.0;
-            }
-        }
+        dQ1 = stimulus_conduction(tas, "Q1").onFraction;
+        dSc = stimulus_conduction(tas, "Sc").onFraction;
+        phSc = stimulus_conduction(tas, "Sc").startFraction;   // Sc's turn-on edge
         for (const auto& ic : tas.at("simulation").at("initialConditions"))
             if (ic.value("node", "") == "acfCell.clamp_node") vClampIc = ic.at("voltage").get<double>();
         REQUIRE(dQ1 > 0.0);
@@ -661,9 +656,7 @@ TEST_CASE("Active-clamp forward: a stated dead time keeps its edges; the clamp v
         const json r = process("acf", s);
         const json& tas = r.at("tas");
         const double dQ1 = stimulus_duty(tas, "Q1"), dSc = stimulus_duty(tas, "Sc");
-        double phSc = -1.0;
-        for (const auto& st : tas.at("simulation").at("stimulus"))
-            if (st.at("component") == "Sc") phSc = st.at("waveform").at("phase").get<double>() / 360.0;
+        const double phSc = stimulus_conduction(tas, "Sc").startFraction;   // Sc's turn-on edge
         CHECK_THAT(phSc - dQ1, WithinRel(designDead, 1e-9));
         CHECK_THAT(1.0 - (phSc + dSc), WithinRel(designDead, 1e-9));
         const double vcModel = acf_model_vc(r, vin);
@@ -705,9 +698,7 @@ TEST_CASE("Active-clamp forward: a swing short of the reset voltage turns Sc on 
     const json& tas = r.at("tas");
     const double D = stimulus_duty(tas, "Q1");
     REQUIRE(D > 0.0);
-    double phSc = -1.0;
-    for (const auto& st : tas.at("simulation").at("stimulus"))
-        if (st.at("component") == "Sc") phSc = st.at("waveform").at("phase").get<double>() / 360.0;
+    const double phSc = stimulus_conduction(tas, "Sc").startFraction;   // Sc's turn-on edge
     REQUIRE(phSc > D);
     INFO("Q1-off -> Sc-on dead time " << (phSc - D) * T << " s");
 
