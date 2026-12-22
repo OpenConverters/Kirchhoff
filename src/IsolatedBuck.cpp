@@ -372,7 +372,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
 
         tas["topology"]["stages"] = json::array({
             req::control_stage("pwmController"),
-            pstage("flybuckCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bindr("vout", "sgnd", "dcOutput"))});
+            pstage("flybuckCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bindr("vout", "gnd", "dcOutput"))});
         std::vector<json> iscs{
             isc("Vin", "externalPort", "input", {sp("flybuckCell", "vin")}),
             isc("GND", "externalPort", "input", {sp("flybuckCell", "gnd")}),
@@ -524,7 +524,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("pwmController"),
-        pstage("flybuckCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bindr("vout", "sgnd", "dcOutput"))});
+        pstage("flybuckCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bindr("vout", "gnd", "dcOutput"))});
     tas["topology"]["interStageConnections"] = json::array({
         isc("Vin", "externalPort", "input", {sp("flybuckCell", "vin")}),
         isc("GND", "externalPort", "input", {sp("flybuckCell", "gnd")}),

@@ -163,8 +163,8 @@ CASES = [
 
 def terminal_pair_errors(doc):
     """Every power-stage binding typed dcBus or dcOutput whose port sits on an external net names a returnPort
-    that also sits on an external net, so the converter's terminal pairs are typed in the document (Shannon WP3
-    reads them; no net name is interpreted). Returns (errors, bindings checked)."""
+    that also sits on an external net on the same side of the isolation barrier, so the converter's terminal pairs
+    are typed in the document (Shannon WP3 reads them; no net name is interpreted). Returns (errors, bindings checked)."""
     topology = doc["topology"]
     external = {}
     for net in topology["interStageConnections"]:
@@ -183,7 +183,53 @@ def terminal_pair_errors(doc):
                 errors.append(f"{st['name']}.{b['port']} ({b['type']}) states no returnPort")
             elif (st["name"], r) not in external:
                 errors.append(f"{st['name']}.{b['port']}: returnPort {r} is not on an external net")
+            elif not same_side(topology, (st["name"], b["port"]), (st["name"], r)):
+                errors.append(f"{st['name']}.{b['port']}: returnPort {r} is on the other side of the isolation barrier")
     return errors, checked
+
+
+def same_side(topology, terminal_a, terminal_b):
+    """Whether two stage terminals are joined by a DC path through the power stages: a net, one winding of a
+    magnetic, a resistor, or a semiconductor between its power pins. Windings are not joined to each other, and a
+    capacitor is no DC path, so the two sides of a transformer stay apart."""
+    parent = {}
+
+    def root(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            x = parent[x]
+        return x
+
+    def join(nodes):
+        for n in nodes[1:]:
+            parent[root(n)] = root(nodes[0])
+
+    for net in topology["interStageConnections"]:
+        join([("port", e["stage"], e["port"]) for e in net["endpoints"]])
+    for st in topology["stages"]:
+        if st["role"] == "control":
+            continue
+        name = st["name"]
+        family = {c["name"]: c["data"] for c in st["circuit"]["components"]}
+        for conn in st["circuit"]["connections"]:
+            join([("port", name, e["port"]) if "port" in e else ("pin", name, e["component"], e["pin"])
+                  for e in conn["endpoints"]])
+        paths = {}
+        for conn in st["circuit"]["connections"]:
+            for e in conn["endpoints"]:
+                if "port" in e:
+                    continue
+                data, pin = family[e["component"]], e["pin"]
+                if "magnetic" in data:
+                    key = pin.rsplit("_", 1)[0]
+                elif "resistor" in data or ("semiconductor" in data and pin != "gate"):
+                    key = ""
+                else:
+                    continue
+                paths.setdefault((e["component"], key), []).append(("pin", name, e["component"], pin))
+        for pins in paths.values():
+            join(pins)
+    return root(("port", *terminal_a)) == root(("port", *terminal_b))
 
 
 failures = []
