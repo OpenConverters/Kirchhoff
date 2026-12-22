@@ -269,6 +269,9 @@ analytical::LccLoadedState unit_gain(const Normalised& t, double f) {
 // below M (the input range asks for more gain than the tank has).
 double frequency_for_gain(const Normalised& t, double M, double fStart, double fFloor, const char* who) {
     double fHi = fStart, mHi = unit_gain(t, fHi).clampVoltage;
+    // The start frequency already gives M: the corner the turns ratio was sized at (the operating point's input
+    // equal to the range's minimum or maximum). Neither search below moves then, and its interpolation is 0/0.
+    if (std::fabs(mHi - M) < 1e-7 * M) return fStart;
     if (mHi > M) {   // need a higher frequency: step up until the gain falls below M
         double fLo = fHi, mLo = mHi;
         for (int k = 0; k < 60 && mHi > M; ++k) { fLo = fHi; mLo = mHi; fHi *= 1.05; mHi = unit_gain(t, fHi).clampVoltage; }

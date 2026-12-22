@@ -124,6 +124,34 @@ TEST_CASE("LCC design: gain at fs, frequency range across Vin, ZVS; contradictio
     CHECK_THROWS(Kirchhoff::design_lcc(spec(kVin, kVout, kPower, kFsw, {{"resonanceRatio", 0.9}})));
 }
 
+TEST_CASE("LCC design at an end of its own input range: that end runs at the spec frequency", "[lcc][design][rangeEnd]") {
+    // The turns ratio is sized at the operating point; when that point is the range's minimum or maximum, the gain the
+    // end needs is the gain at fs itself. 380, 400 and 420 V hit it exactly in floating point; 390 V does not.
+    for (const char* side : {"secondary", "primary"}) {
+        for (const double vin : {380.0, 390.0, 400.0, 420.0}) {
+            CAPTURE(side, vin);
+            json atMin = spec(kVin, kVout, kPower, kFsw, {{"parallelCapacitorSide", side}});
+            atMin["designRequirements"]["inputVoltage"] = {{"minimum", vin}, {"nominal", vin + 20}, {"maximum", vin + 40}};
+            atMin["operatingPoints"][0]["inputVoltage"] = vin;
+            const auto dMin = Kirchhoff::design_lcc(atMin);
+            CHECK(dMin.frequencyAtMinimumInput == kFsw);
+            CHECK(dMin.frequencyAtMaximumInput > kFsw);
+
+            json atMax = atMin;
+            atMax["designRequirements"]["inputVoltage"] = {{"minimum", vin - 40}, {"nominal", vin - 20}, {"maximum", vin}};
+            const auto dMax = Kirchhoff::design_lcc(atMax);
+            CHECK(dMax.frequencyAtMaximumInput == kFsw);
+            CHECK(dMax.frequencyAtMinimumInput < kFsw);
+
+            json single = atMin;
+            single["designRequirements"]["inputVoltage"] = {{"nominal", vin}};
+            const auto dOne = Kirchhoff::design_lcc(single);
+            CHECK(dOne.frequencyAtMinimumInput == kFsw);
+            CHECK(dOne.frequencyAtMaximumInput == kFsw);
+        }
+    }
+}
+
 TEST_CASE("LCC TAS: Cp on the side asked for, the bridge asked for", "[lcc][tas]") {
     for (const char* side : {"secondary", "primary"})
         for (const char* bridge : {"halfBridge", "fullBridge"}) {
