@@ -473,7 +473,7 @@ struct DerivedControllerValues {
     std::vector<CircuitComponentValue> senseFilterResistors;  // series resistors from the CS pin to the shunt
     std::optional<double> currentSenseGain;             // R_i = internalGain x R_shunt, V/A
     // voltageModePWM part form (CTAS c9bf2fb): the ramp as printed.
-    std::string rampKind;                               // "fixed" / "inputFeedForward" ("" when not voltage mode)
+    std::string rampKind;                               // "fixed" / "inputFeedForward" / "rampPin" ("" when not voltage mode)
     std::optional<double> rampAmplitude;                // fixed: V
     std::optional<double> rampFractionOfInput;          // inputFeedForward: ramp = fraction x V(inputPin, ground)
     std::string rampInputPin;

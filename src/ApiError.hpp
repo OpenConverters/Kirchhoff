@@ -85,7 +85,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \
     X(InvalidBehavioralValue) X(UnmodelledOperatingRegion) X(VendorModelValueNotStored) \
-    X(NoFrequencySolution) X(AmbiguousFrequencySolution)
+    X(NoFrequencySolution) X(AmbiguousFrequencySolution) X(UnprintedBehaviour)
 #define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported) X(EsrMissing) X(InvalidValue) \
     X(EsrFrequencyOutsideCurve) X(InvalidRequest) X(EsrBelowDissipationFactorShare) \
     X(EsrAboveDissipationFactorLimit)

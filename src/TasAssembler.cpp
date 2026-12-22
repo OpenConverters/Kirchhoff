@@ -1421,6 +1421,15 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         // Another controller's sync output that drives the pin instead (ABT #3049): the part runs at that controller's
         // clock. Empty when the pin carries its own R_T / C_T.
         std::string syncStage, syncController, syncPin;
+        // programming resistorPair (CTAS 428f8d0, frequencyEquation onOffTimeR): the resistor from each time pin to the
+        // controller's ground (UCC2897A RON / ROFF, LM25037 RT1 / RT2); onPin / offPin are the record's pins.
+        std::string onPin, offPin;
+        std::optional<double> onResistance, offResistance;
+        // oscillator.pinSelection (CTAS 428f8d0): the selection pin and its tie; unprogrammed when the programming pin is
+        // open or on the controller's ground (the selected setting's fixedFrequency).
+        std::string selectPin;
+        std::optional<CTAS::CtasContext::StrapTie> selectTie;
+        bool unprogrammed = false;
     };
     // Does any controller of the design have a wired sync output?
     const bool hasSyncOutput = std::any_of(deckData.begin(), deckData.end(), [&](const auto& e) {
@@ -1469,14 +1478,96 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         const json& osc = di.at("electrical").at("oscillator");
         OscillatorTiming t;
         t.programming = osc.value("programming", "");
+        // The controller's ground nets (pins[] functions ground / agnd / pgnd, and node 0): the far end of a resistor that
+        // programs a time, and the level a selection pin tied there reads as low.
+        auto ground_nets = [&]() {
+            std::set<std::string> g{"0"};
+            for (const char* fn : {"ground", "agnd", "pgnd"})
+                for (const auto& p : controller_pins_of(data, fn))
+                    if (const std::string n = deckNets.net_of(sname, cname, p); !n.empty()) g.insert(n);
+            return g;
+        };
+        if (t.programming == "resistorPair") {
+            const std::optional<CTAS::OnOffTimeOscillator> o =
+                lowering_of(sname, cname, [&] { return CTAS::on_off_time_oscillator(data); });
+            if (!o) return std::nullopt;
+            const std::set<std::string> gnets = ground_nets();
+            // Exactly one resistor from the pin to the controller's ground: its value is that time's R.
+            auto time_resistor = [&](const std::string& pin) -> double {
+                const std::string pnet = deckNets.net_of(sname, cname, pin);
+                if (pnet.empty())
+                    throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
+                                         "TasAssembler: the oscillator time pin '" + pin + "' of controller '" + cname +
+                                         "' is not wired in its brick");
+                std::vector<DeckNets::Terminal> found;
+                for (const auto& term : deckNets.terminals_on(pnet)) {
+                    if (term.stage == sname && term.component == cname) continue;
+                    const json& nd = *deckData.at({term.stage, term.component});
+                    if (!nd.is_object() || !nd.contains("resistor")) continue;
+                    for (const auto& [rp, rn] : deckNets.pins_of(term.stage, term.component))
+                        if (rp != term.pin && gnets.count(rn)) found.push_back(term);
+                }
+                if (found.size() > 1)
+                    throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, {cname + "." + pin},
+                                         "TasAssembler: several resistors run from the oscillator time pin '" + pin +
+                                         "' of controller '" + cname + "' to its ground");
+                if (found.empty())
+                    throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, {cname + "." + pin},
+                                         "TasAssembler: no resistor runs from the oscillator time pin '" + pin +
+                                         "' of controller '" + cname + "' to its ground");
+                const DeckNets::Terminal& term = found.front();
+                const json& nd = *deckData.at({term.stage, term.component});
+                const PEAS::Fidelity nf = infer_fidelity(term.component, nd, fidelity);
+                const std::optional<double> v = lowering_of(term.stage, term.component, [&] {
+                    return passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance"); });
+                if (!v)
+                    throw AssemblerError(AssemblerErrorReason::MissingField, {term.stage + "." + term.component + ".resistance"},
+                                         "TasAssembler: resistor '" + term.component + "' has no single resistance");
+                return *v;
+            };
+            t.onPin = o->on.pin;
+            t.offPin = o->off.pin;
+            t.pin = o->on.pin;
+            t.onResistance = time_resistor(o->on.pin);
+            t.offResistance = time_resistor(o->off.pin);
+            return t;
+        }
         if (t.programming != "resistor" && t.programming != "capacitor" && t.programming != "resistorCapacitor")
             return std::nullopt;
+        // oscillator.pinSelection: the selection pin's tie picks the setting (to the controller's ground = low, to its
+        // vin / vcc supply = high); a pin on any other net, or not wired, cannot be read.
+        if (const std::optional<std::string> sp =
+                lowering_of(sname, cname, [&] { return CTAS::oscillator_selection_pin(data); })) {
+            t.selectPin = *sp;
+            const std::string snet = deckNets.net_of(sname, cname, *sp);
+            if (snet.empty())
+                throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + *sp},
+                                     "TasAssembler: the oscillator selection pin '" + *sp + "' of controller '" + cname +
+                                     "' is not wired in its brick");
+            const bool low = ground_nets().count(snet) > 0;
+            bool high = false;
+            for (const char* fn : {"vin", "vcc"})
+                for (const auto& p : controller_pins_of(data, fn))
+                    if (deckNets.net_of(sname, cname, p) == snet) high = true;
+            if (low == high)
+                throw AssemblerError(AssemblerErrorReason::ModeSelectLevelUnknown, {sname + "." + cname + "." + *sp},
+                                     "TasAssembler: the oscillator selection pin '" + *sp + "' of controller '" + cname +
+                                     "' sits on a net that is " + (low ? "both a ground and a supply" :
+                                     "neither its ground nor a vin / vcc pin") + ", so its level cannot be told");
+            t.selectTie = low ? CTAS::CtasContext::StrapTie::AnalogGround : CTAS::CtasContext::StrapTie::BiasSupply;
+        }
         if (!osc.contains("programmingPin"))
             throw AssemblerError(AssemblerErrorReason::MissingField, {"electrical.oscillator.programmingPin"},
                                  "TasAssembler: controller '" + cname + "' is " + t.programming +
                                  "-programmed and states no oscillator programmingPin");
         t.pin = osc.at("programmingPin").get<std::string>();
         const std::string pnet = deckNets.net_of(sname, cname, t.pin);
+        // With a pin selection, a programming pin left open or tied to the ground runs the setting's fixedFrequency
+        // (LM5141 Table 1; CTAS refuses a setting that states none).
+        if (t.selectTie && (pnet.empty() || ground_nets().count(pnet))) {
+            t.unprogrammed = true;
+            return t;
+        }
         if (pnet.empty())
             throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + t.pin},
                                  "TasAssembler: the oscillator programming pin '" + t.pin + "' of "
@@ -2020,6 +2111,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // the driving controller. Never an assumed phase.
     auto oscillator_context = [&](const std::string& sname, const std::string& cname, const OscillatorTiming& t, CTAS::CtasContext& c,
                                   std::vector<std::string>& chain) {
+        c.oscillatorSelectTie = t.selectTie;
+        c.timingPinUnprogrammed = t.unprogrammed;
+        c.onTimeResistance = t.onResistance;
+        c.offTimeResistance = t.offResistance;
         if (t.syncController.empty()) {
             c.timingResistance = t.resistance;
             c.timingCapacitance = t.capacitance;
@@ -2593,6 +2688,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             }
             if (const auto timing = oscillator_timing(sname, cname, data)) {
                 consumedPins.insert({cname, timing->pin});
+                for (const std::string& p : {timing->offPin, timing->selectPin})   // resistorPair / pinSelection
+                    if (!p.empty()) consumedPins.insert({cname, p});
                 derived->oscillatorProgramming = timing->programming;
                 std::vector<std::string> chain{sname + "." + cname};
                 oscillator_context(sname, cname, *timing, ctx.ctas, chain);
@@ -3024,9 +3121,18 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 }
                 if (const std::optional<CTAS::RampSetting> ramp =
                         lowering_of(sname, cname, [&] { return CTAS::ramp_setting(data); })) {
-                    derived->rampKind = ramp->kind == CTAS::RampSetting::Kind::Fixed ? "fixed" : "inputFeedForward";
+                    derived->rampKind = ramp->kind == CTAS::RampSetting::Kind::Fixed ? "fixed"
+                                      : ramp->kind == CTAS::RampSetting::Kind::RampPin ? "rampPin" : "inputFeedForward";
                     if (ramp->kind == CTAS::RampSetting::Kind::Fixed) derived->rampAmplitude = ramp->amplitude;
-                    else {
+                    else if (ramp->kind == CTAS::RampSetting::Kind::RampPin) {
+                        // The design's own ramp network on the RAMP pin (LM25037): the leaf compares V(pin, AGND) with
+                        // COMP and discharges the pin in the clock's off time.
+                        if (!ctlPins.count(ramp->pin))
+                            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + ramp->pin},
+                                                 "TasAssembler: the ramp pin '" + ramp->pin + "' of controller '" +
+                                                 cname + "' is not wired");
+                        wire_to_analog_ground(ramp->pin, "rampP", "rampM");
+                    } else {
                         derived->rampFractionOfInput = ramp->fractionOfInput;
                         derived->rampInputPin = ramp->inputPin;
                         if (!ctlPins.count(ramp->inputPin))
@@ -3162,9 +3268,19 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                                    ? levels->output.sourcePin : levels->output.pin;
                     if (ctlPins.count(outPin)) wiredGatePins.push_back(outPin);
                 } else {
-                    for (const auto& p : controller_pins_of(data, "gate")) if (ctlPins.count(p)) wiredGatePins.push_back(p);
+                    // Both single-output gate-drive roles (Alf ruling 206, CTAS validate.py GATE_DRIVE_ROLES: LM5026 /
+                    // LM25037 / UCC28C45 list theirs as pwmOutput). gateHighSide / gateLowSide / syncRectifierGate are
+                    // one output of a pair, which only gateDrive.outputLevels (synchronous_gate_drive) assigns.
+                    for (const char* fn : {"gate", "pwmOutput"})
+                        for (const auto& p : controller_pins_of(data, fn)) if (ctlPins.count(p)) wiredGatePins.push_back(p);
                 }
-                if (!wiredGatePins.empty() && beh.contains("controlScheme")
+                // DRAFT outputArrangement (ruling 205 item 4 of ABT #3049): an alternating pair has no single "gate"; its
+                // outputs are the leaf's gateA / gateB (levels is its first entry, named for gateA), wired below.
+                const std::optional<CTAS::AlternatingGateDrive> alternating =
+                    lowering_of(sname, cname, [&] { return CTAS::alternating_gate_drive(data); });
+                const std::optional<CTAS::ActiveClampGateDrive> activeClamp =
+                    lowering_of(sname, cname, [&] { return CTAS::active_clamp_gate_drive(data); });
+                if (!alternating && !wiredGatePins.empty() && beh.contains("controlScheme")
                     && singleGate.count(beh.at("controlScheme").get<std::string>())) {
                     no_direct_port("gate");
                     for (const auto& p : wiredGatePins) {
@@ -3192,8 +3308,67 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     for (const auto& [pin, port] : levels->pinPorts) {
                         if (port == "gate") continue;   // the output pin, wired above
                         wire_gate_drive_pin(pin, port);
+                        if (port == "gateA" || port == "gateASink") {   // an alternating output, not a level pin
+                            gateNets.push_back(ctlPins.at(pin));
+                            continue;
+                        }
                         derived->gateDrivePins.push_back(pin);
                     }
+                }
+                // The second output of the arrangement: its output pin -> gateB / gateClamp, its rails -> that port's
+                // DrvHigh / DrvLow / DrvSupply / DrvRef (level pins like the first output's).
+                // A programmed time reads the resistor from the record's pin to one of its configurations' far ends
+                // (absent = the analog ground): exactly one resistor, on exactly one configuration.
+                auto programmed = [&](const CTAS::TimingProgramming& t) -> CTAS::CtasContext::ProgrammedTiming {
+                    if (!ctlPins.count(t.pin))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + t.pin},
+                                             "TasAssembler: the time of controller '" + cname + "' is programmed on its pin '" +
+                                             t.pin + "', which is not wired");
+                    const std::string agndNet = ground(GroundRole::Analog).first;
+                    std::vector<std::pair<size_t, DeckNets::Terminal>> found;
+                    for (size_t i = 0; i < t.configurations.size(); ++i) {
+                        const std::string& fe = t.configurations[i].farEndPin;
+                        if (!fe.empty() && !ctlPins.count(fe)) continue;   // that far end is not wired: not this one
+                        for (const auto& term : passives_on(ctlPins.at(t.pin), "resistor"))
+                            for (const auto& [rp, rn] : deckNets.pins_of(term.stage, term.component)) {
+                                if (rp == term.pin) continue;
+                                if (fe.empty() ? (rn == agndNet || rn == "0") : rn == ctlPins.at(fe)) found.push_back({i, term});
+                            }
+                    }
+                    std::vector<std::string> fields{sname + "." + cname + "." + t.pin};
+                    if (found.size() > 1)
+                        throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, fields,
+                                             "TasAssembler: several resistors program the pin '" + t.pin + "' of controller '" +
+                                             cname + "'");
+                    if (found.empty())
+                        throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, fields,
+                                             "TasAssembler: no resistor runs from the pin '" + t.pin + "' of controller '" +
+                                             cname + "' to a far end its record states");
+                    const DeckNets::Terminal& term = found.front().second;
+                    const std::optional<double> v = lowering_of(term.stage, term.component, [&] {
+                        return passive_value(term.component, *deckData.at({term.stage, term.component}), "resistor"); });
+                    if (!v)
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {term.stage + "." + term.component + ".resistance"},
+                                             "TasAssembler: resistor '" + term.component + "' has no single resistance");
+                    consumedPins.insert({cname, t.pin});
+                    return {found.front().first, *v};
+                };
+                auto wire_second = [&](const CTAS::GateDriveLevels& g, const std::string& outPort) {
+                    for (const auto& [pin, port] : g.pinPorts) {
+                        wire_gate_drive_pin(pin, port);
+                        if (port == outPort || port == outPort + "Sink") gateNets.push_back(ctlPins.at(pin));
+                        else derived->gateDrivePins.push_back(pin);
+                    }
+                };
+                if (alternating) {
+                    wire_second(alternating->b, "gateB");
+                    if (alternating->forcedOffProgramming)
+                        ctx.ctas.forcedOffProgramming = programmed(*alternating->forcedOffProgramming);
+                }
+                if (activeClamp) {
+                    wire_second(activeClamp->clamp, "gateClamp");
+                    if (activeClamp->delayProgramming)
+                        ctx.ctas.clampDelayProgramming = programmed(*activeClamp->delayProgramming);
                 }
                 // A high-side / low-side pair (CTAS gateSync): the other output is the synchronous rectifier's gate.
                 if (const std::optional<CTAS::SynchronousGateDrive> sync =
@@ -3221,7 +3396,8 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     }
                 }
             }
-            for (const char* gp : {"gate", "gateSink", "gateSync", "gateSyncSink", "gateA", "gateB", "gA", "gB", "gE", "gF", "gG", "gH"})
+            for (const char* gp : {"gate", "gateSink", "gateSync", "gateSyncSink", "gateA", "gateASink", "gateB", "gateBSink",
+                                   "gateClamp", "gateClampSink", "gA", "gB", "gE", "gF", "gG", "gH"})
                 if (!netOf(cname, gp).empty()) gateNets.push_back(deckNets.net_of(sname, cname, gp));
             // The internal error amplifier (Alf 2026-12-02): when the brick wires the part's feedback pin, the leaf models
             // the amplifier from electrical.errorAmplifier, FB -> fb (inverting input), COMP -> comp (output, the
@@ -3387,6 +3563,16 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                             pinAlias[{cname, p}].push_back("ss");
                             ctx.ctas.softStart = true;
                             derived->softStartPin = p;
+                            // A resistive charge (CTAS 428f8d0: TPS40210 430 kohm from BP) reads its source pin: port ssSrc.
+                            if (!ss->chargeSourcePin.empty()) {
+                                if (!ctlPins.count(ss->chargeSourcePin))
+                                    throw AssemblerError(AssemblerErrorReason::MissingField,
+                                                         {sname + "." + cname + "." + ss->chargeSourcePin},
+                                                         "TasAssembler: the soft start of controller '" + cname + "' charges "
+                                                         "from its pin '" + ss->chargeSourcePin + "', which is not wired");
+                                no_direct_port("ssSrc");
+                                pinAlias[{cname, ss->chargeSourcePin}].push_back("ssSrc");
+                            }
                         }
                     pinAlias[{cname, fbWired}].push_back("fb");
                     if (ctlPins.count(compPins.front())) pinAlias[{cname, compPins.front()}].push_back("comp");
@@ -3461,6 +3647,103 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                                                  "supply pin '" + p + "', nothing in the circuit charges that net from the "
                                                  "converter's input, and the record states no regulator that drives it");
                     }
+            }
+            // Controller gaps 1-8 (CTAS 428f8d0) read from the circuit around a one-gate / gate-pair catalogue controller.
+            if (catalogueController && !fourSwitch) {
+                // A two-resistor divider onto `pin`: the one resistor from the pin to a net `top` accepts and the one to the
+                // analog ground; {R_top, R_bottom}. Any other resistor on the pin's net makes the ratio unreadable.
+                auto divider_on = [&](const std::string& pin, const std::function<bool(const std::string&)>& top,
+                                      const std::string& what) -> std::pair<double, double> {
+                    const std::string agndNet = ground(GroundRole::Analog).first;
+                    std::vector<DeckNets::Terminal> ups, downs, others;
+                    for (const auto& t : passives_on(ctlPins.at(pin), "resistor"))
+                        for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component)) {
+                            if (rp == t.pin) continue;
+                            if (rn == agndNet || rn == "0") downs.push_back(t);
+                            else if (top(rn)) ups.push_back(t);
+                            else others.push_back(t);
+                        }
+                    const std::vector<std::string> f{sname + "." + cname + "." + pin};
+                    if (ups.size() > 1 || downs.size() > 1 || !others.empty())
+                        throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, f,
+                                             "TasAssembler: the " + what + " pin '" + pin + "' of controller '" + cname +
+                                             "' carries resistors other than one divider, so its ratio cannot be read");
+                    if (ups.empty() || downs.empty())
+                        throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, f,
+                                             "TasAssembler: no two-resistor divider sets the " + what + " pin '" + pin +
+                                             "' of controller '" + cname + "'");
+                    auto value = [&](const DeckNets::Terminal& t) {
+                        const std::optional<double> v = lowering_of(t.stage, t.component, [&] {
+                            return passive_value(t.component, *deckData.at({t.stage, t.component}), "resistor"); });
+                        if (!v)
+                            throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
+                                                 "TasAssembler: resistor '" + t.component + "' has no single resistance");
+                        return *v;
+                    };
+                    return {value(ups.front()), value(downs.front())};
+                };
+                // dutyCycleClamp pinRatio (LM5026 DCL): D_max = fraction V(pin) / V(referencePin). The pin tied to the
+                // reference pin: ratio 1; a divider from the reference pin to the analog ground: R_low / (R_high + R_low).
+                if (const auto dcl = lowering_of(sname, cname, [&] { return CTAS::duty_cycle_clamp(data); })) {
+                    if (!ctlPins.count(dcl->pin) || !ctlPins.count(dcl->referencePin))
+                        throw AssemblerError(AssemblerErrorReason::MissingField,
+                                             {sname + "." + cname + "." + (ctlPins.count(dcl->pin) ? dcl->referencePin : dcl->pin)},
+                                             "TasAssembler: the duty-cycle clamp of controller '" + cname + "' reads its "
+                                             "pins '" + dcl->pin + "' and '" + dcl->referencePin + "', and one is not wired");
+                    const std::string refNet = ctlPins.at(dcl->referencePin);
+                    if (ctlPins.at(dcl->pin) == refNet) {
+                        ctx.ctas.dutyClampPinRatio = 1.0;
+                    } else {
+                        const auto [rh, rl] = divider_on(dcl->pin, [&](const std::string& n) { return n == refNet; },
+                                                         "duty-cycle clamp");
+                        ctx.ctas.dutyClampPinRatio = rl / (rh + rl);
+                    }
+                    consumedPins.insert({cname, dcl->pin});
+                }
+                // lineDutyLimiter (LM5026 UVLO): the leaf follows V(pin, AGND) (ports lineP / lineM); CTAS refuses an
+                // operating range whose pin voltage leaves the printed rows. That range is the divider from the
+                // converter's input times the design's input voltages (designRequirements min / nominal / max and every
+                // operating point's).
+                if (const auto ldl = lowering_of(sname, cname, [&] { return CTAS::line_duty_limiter(data); })) {
+                    if (!ctlPins.count(ldl->pin))
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {sname + "." + cname + "." + ldl->pin},
+                                             "TasAssembler: the line duty limiter of controller '" + cname + "' reads its "
+                                             "pin '" + ldl->pin + "', which is not wired");
+                    std::set<std::string> vinNets;
+                    for (const auto& p : controller_pins_of(data, "vin")) if (ctlPins.count(p)) vinNets.insert(ctlPins.at(p));
+                    const auto [rh, rl] = divider_on(ldl->pin, [&](const std::string& n) {
+                        return deckNets.is_power_input(n) || vinNets.count(n) > 0; }, "line duty limiter");
+                    const json& in = tasDoc.at("inputs");
+                    std::vector<double> vins;
+                    const json& dv = in.at("designRequirements").at("inputVoltage");
+                    if (dv.is_number()) vins.push_back(dv.get<double>());
+                    else for (const char* k : {"minimum", "nominal", "maximum"}) if (dv.contains(k)) vins.push_back(dv.at(k).get<double>());
+                    if (in.contains("operatingPoints"))
+                        for (const auto& op : in.at("operatingPoints"))
+                            if (op.contains("inputVoltage")) vins.push_back(op.at("inputVoltage").get<double>());
+                    if (vins.empty())
+                        throw AssemblerError(AssemblerErrorReason::MissingField, {"inputs.designRequirements.inputVoltage"},
+                                             "TasAssembler: the design states no input voltage for the line duty limiter");
+                    const double k = rl / (rh + rl);
+                    const auto [lo, hi] = std::minmax_element(vins.begin(), vins.end());
+                    ctx.ctas.lineLimiterPinVoltage = CTAS::CtasContext::VoltageRange{k * *lo, k * *hi};
+                    wire_to_analog_ground(ldl->pin, "lineP", "lineM");
+                }
+                // electrical.lineUvlo (a second run gate beside the enable pin) and electrical.disable (active high), each on
+                // the pin its block names, against the analog ground (ports lineUvlo / lineUvloRef, dis / disRef). The
+                // enable loop below skips a pin read here (TPS40210 DIS/EN is listed as an enable pin).
+                for (const bool inverted : {false, true}) {
+                    const std::optional<CTAS::EnableInput> g = lowering_of(sname, cname, [&] {
+                        return inverted ? CTAS::disable_input(data) : CTAS::line_uvlo_input(data); });
+                    if (!g || !ctlPins.count(g->pin)) continue;
+                    const std::string port = inverted ? "dis" : "lineUvlo", ref = port + "Ref";
+                    no_direct_port(port.c_str());
+                    no_direct_port(ref.c_str());
+                    pinAlias[{cname, g->pin}].push_back(port);
+                    for (const auto& gp : ground(GroundRole::Analog).second) pinAlias[{cname, gp}].push_back(ref);
+                    (inverted ? ctx.ctas.disableInput : ctx.ctas.lineUvloInput) = true;
+                    consumedPins.insert({cname, g->pin});
+                }
             }
             // The enable / line-UVLO pin (CTAS enable_input, ABT #2730): the circuit's divider on it holds the gates off.
             // consumedPins: an enable pin the record also names as its mode pin was read above.
