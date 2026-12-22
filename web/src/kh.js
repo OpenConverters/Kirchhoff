@@ -443,8 +443,16 @@ export function createKirchhoff({
     return _kelvinShards.get(category)
   }
 
-  // Given a BOM row's kind + its designRequirements (+ converter context for controllers/HV FETs),
-  // return a Kelvin SelectionResult ({candidates, rejections, ...}) or {error:'NoCandidates',...}.
+  // The Kelvin search requirements for component `ref` of a TAS Kirchhoff designed: its seed without the
+  // keys that stay in the TAS for the simulation (KelvinRequest.hpp, ABT #3693). This is what the part
+  // drawer sends to selectCandidates; the raw seed is not a Kelvin request.
+  function kelvinSeedRequest(tas, ref) {
+    return callJson('kelvin_seed_request', JSON.stringify(tas), ref)
+  }
+
+  // Given a BOM row's kind + the Kelvin requirements (kelvinSeedRequest for a designed component; forwarded
+  // to Kelvin untouched, so a key Kelvin does not read is refused) (+ converter context for controllers/HV
+  // FETs), return a Kelvin SelectionResult ({candidates, rejections, ...}) or {error:'NoCandidates',...}.
   // Cap any single manufacturer at 20% of the candidate list so the ranked Pareto spans many vendors
   // (Kelvin's diversity policy — apply_mfr_policy; without it e.g. a flyback cap list comes back all
   // Panasonic). Kelvin defaults to no cap to stay parity-locked, so the consumer opts in here.
@@ -537,7 +545,7 @@ export function createKirchhoff({
     loadEngine, processConverter, topologyWaveforms, componentWaveforms, realizeTas, extractOperatingPoint,
     mainMagneticInputs, enrichMagneticWaveforms, designMagneticInOpenMagnetics, suggestMagneticsInOpenMagnetics,
     bindMagnetic, generateNetlist, simulateNgspice, runNgspiceAc, emiFilterInsertionLoss,
-    kelvinCategoryFor, selectCandidates, bindPart, crossReference,
+    kelvinCategoryFor, kelvinSeedRequest, selectCandidates, bindPart, crossReference,
     // Stop the worker (and with it the WASM heap). Pending calls reject; a later call starts a fresh worker.
     terminate() {
       if (!worker) return

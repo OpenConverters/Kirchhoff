@@ -1388,7 +1388,10 @@ def select_candidates(kind: str, requirements: dict, context: dict | None = None
     Args:
         kind: 'MOSFET', 'Diode', 'Capacitor', 'Resistor', 'Controller', 'IGBT',
             'BJT', 'Varistor', 'Inductor' or 'Transformer'.
-        requirements: that component's designRequirements block.
+        requirements: the limits to rank against, forwarded to Kelvin untouched
+            (a key Kelvin does not read is refused, not ignored). Kirchhoff's own
+            seeds also carry simulation values; kh.kelvin_seed_request(tas, ref)
+            gives the request for a component of a designed TAS.
         context: optional {switchingFrequency, inputVoltage, topology,
             maxManufacturerFraction, manufacturerAllowlist}.
     """

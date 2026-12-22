@@ -214,13 +214,19 @@ KH_API std::string kelvin_load_shard(const std::string& family, const std::strin
 // — and .kidx is served "immutable, 1 year". The version has to be in the URL
 // or a stale shard is served back forever (seen on Faraday after v10 -> v11).
 KH_API unsigned kelvin_shard_format_version();
-// designReqJson is one component's designRequirements seed (a BOM row's). Kelvin receives it without the
-// keys that stay in the TAS as design context (controller topology/switchingFrequency, magnetic
-// isolationSides/insulation/leakageInductance, the mosfet's simulated onResistance/gateThresholdVoltage,
-// the built-in diode maximumForwardVoltage): KelvinRequest.hpp.
-// select_components applies the same to a copy of the TAS.
+// designReqJson is the caller's requirements block. It is forwarded to Kelvin UNTOUCHED: a key Kelvin does
+// not read is refused by Kelvin (UNKNOWN_FIELD), never dropped here (ABT #3693). To search for a component
+// of a Kirchhoff TAS, pass kelvin_seed_request's result, not the raw seed.
 KH_API std::string kelvin_select(const std::string& category, const std::string& designReqJson,
                                  const std::string& optionsJson);
+// The Kelvin search requirements Kirchhoff builds from the seed of component `ref` in a TAS it designed: the
+// seed without the keys that stay in the TAS for the simulation and the other consumers (controller
+// topology/switchingFrequency, magnetic isolationSides/insulation/leakageInductance, the mosfet's simulated
+// onResistance/gateThresholdVoltage, the diode's built-in maximumForwardVoltage and rule-of-thumb
+// maximumReverseRecoveryTime, the capacitor's rule-of-thumb maximumEsr): KelvinRequest.hpp.
+// select_components builds the same request for every seed of the TAS it walks. Refuses an unknown ref or a
+// component without a designRequirements seed.
+KH_API std::string kelvin_seed_request(const std::string& tasJson, const std::string& ref);
 // Kelvin's substitute ranker over spec blocks the caller supplies (no shard, no FS). The blocks are
 // CrossRef.hpp's flat ones, and every candidate needs `lifecycle_status` (null when its record states
 // none): a kelvin_select candidate is not one. A refusal comes back as "Exception: ...".

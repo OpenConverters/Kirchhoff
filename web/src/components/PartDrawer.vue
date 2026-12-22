@@ -17,7 +17,7 @@ const emit = defineEmits(['close', 'bound', 'bound-magnetic', 'magnetic-model'])
 
 // Sourcing, binding and the OpenMagnetics handoff all run on the app's engine instance.
 const kh = useKirchhoff()
-const { selectCandidates, bindPart, mainMagneticInputs, enrichMagneticWaveforms, designMagneticInOpenMagnetics, suggestMagneticsInOpenMagnetics } = kh
+const { kelvinSeedRequest, selectCandidates, bindPart, mainMagneticInputs, enrichMagneticWaveforms, designMagneticInOpenMagnetics, suggestMagneticsInOpenMagnetics } = kh
 
 const rows = computed(() => requirementRows(props.part?.requirements))
 
@@ -79,7 +79,11 @@ async function findParts() {
     const ctx = onlyMfr.value
       ? { ...props.context, manufacturerAllowlist: [onlyMfr.value], maxManufacturerFraction: 1 }
       : props.context
-    const r = await selectCandidates(props.part.kind, props.part.requirements, ctx)
+    // Kelvin gets the request Kirchhoff builds from this component's seed, not the raw seed: the seed also
+    // carries simulation values (ideal-switch R_DS(on), rule-of-thumb trr/ESR, ...) that are not part limits.
+    if (!props.tas) throw new Error('no design loaded to source parts for')
+    const requirements = await kelvinSeedRequest(props.tas, props.part.ref)
+    const r = await selectCandidates(props.part.kind, requirements, ctx)
     if (r.error === 'NoCandidates') { result.value = r; state.value = 'empty' }
     else { result.value = r; state.value = 'ok' }
     // Vendor dropdown ← Kelvin's manufacturer FACET: every vendor with a fitting part (the full

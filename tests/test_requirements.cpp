@@ -53,6 +53,7 @@
 
 #include <chrono>
 #include "KelvinRequest.hpp"
+#include "KirchhoffApi.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -728,12 +729,13 @@ TEST_CASE("magnetic seed complete: all topologies", "[magseed]") {
     }
 }
 
-// ABT #3693: the part-search request Kirchhoff hands Kelvin per component (api::kelvin_select and the copy
-// api::select_components walks) carries no design-only context key and no built-in limit. Kelvin refuses a
-// key it does not read and gates mosfet maximumJunctionTemperature, diode maximumForwardVoltage /
-// maximumReverseRecoveryTime and capacitor maximumEsr, so a constant written there filters real parts out.
-// The design-only keys must still be in the TAS (MKF, the deck emitter, CTAS read them): the test counts
-// them there, so a corpus that never produced one would fail instead of passing vacuously.
+// ABT #3693: the part-search request Kirchhoff builds for Kelvin from its OWN seeds (api::kelvin_seed_request,
+// which the browser's part drawer sends, and the copy api::select_components walks) carries no design-only
+// context key, no built-in limit and no rule-of-thumb limit. Kelvin refuses a key it does not read and gates
+// mosfet maximumJunctionTemperature, diode maximumForwardVoltage / maximumReverseRecoveryTime and capacitor
+// maximumEsr, so a constant or a rule-of-thumb fraction written there filters real parts out.
+// The design-only keys must still be in the TAS (MKF, the deck emitter, CTAS, the simulation read them): the
+// test counts them there, so a corpus that never produced one would fail instead of passing vacuously.
 TEST_CASE("Kelvin part-search request carries no design-only key and no built-in limit (ABT #3693)",
           "[requirements][kelvinrequest]") {
     namespace kr = Kirchhoff::kelvin_request;
@@ -741,8 +743,9 @@ TEST_CASE("Kelvin part-search request carries no design-only key and no built-in
     const std::map<SeedFamily, std::vector<std::string>> kNotSent = {
         {SeedFamily::Controller, {"topology", "switchingFrequency"}},
         {SeedFamily::Magnetic, {"isolationSides", "insulation", "leakageInductance"}},
-        {SeedFamily::Diode, {"maximumForwardVoltage"}},
+        {SeedFamily::Diode, {"maximumForwardVoltage", "maximumReverseRecoveryTime"}},
         {SeedFamily::Mosfet, {"onResistance", "gateThresholdVoltage"}},
+        {SeedFamily::Capacitor, {"maximumEsr"}},
     };
     // The keys each Kelvin selector reads (Kelvin src/Requirements.cpp check_keys, ABT #3693) plus the labels
     // it accepts everywhere (name, role, deviceType). Kelvin refuses any other key, so the request may carry
@@ -758,8 +761,7 @@ TEST_CASE("Kelvin part-search request carries no design-only key and no built-in
                                 "maximumCurrent", "rmsCurrent", "ratedCurrent", "turnsRatios"}},
         {SeedFamily::Controller, {"category"}},
     };
-    // The category each family is searched under (web/src/kh.js KIND_TO_CATEGORY, mcp/server.py).
-    const std::map<SeedFamily, std::string> kCategory = {
+    const std::map<SeedFamily, std::string> kFamilyName = {
         {SeedFamily::Mosfet, "mosfet"}, {SeedFamily::Diode, "diode"}, {SeedFamily::Capacitor, "capacitor"},
         {SeedFamily::Magnetic, "magnetic"}, {SeedFamily::Controller, "controller"},
     };
@@ -777,6 +779,7 @@ TEST_CASE("Kelvin part-search request carries no design-only key and no built-in
         }
         const json tas = t.build(di).tas;
         const json searchTas = kr::search_tas(tas);
+        const std::string tasJson = tas.dump();
         const auto& stages = tas.at("topology").at("stages");
         for (size_t si = 0; si < stages.size(); ++si) {
             const json& st = stages.at(si);
@@ -789,11 +792,12 @@ TEST_CASE("Kelvin part-search request carries no design-only key and no built-in
                 const SeedFamily fam = kr::seed_family_of_component(data);
                 if (fam == SeedFamily::Other) continue;
                 ++seeds[fam];
-                const std::string where = t.name + " " + comps.at(ci).value("name", std::string());
-                INFO(where);
-                // kelvin_select resolves the family from the category; it must be the component's own.
-                CHECK(kr::seed_family_of_category(kCategory.at(fam)) == fam);
-                const json req = kr::search_requirements(kr::seed_family_of_category(kCategory.at(fam)), seed);
+                const std::string ref = comps.at(ci).at("name").get<std::string>();
+                INFO(t.name << " " << ref << " (" << kFamilyName.at(fam) << ")");
+                // The request the part drawer sends (api::kelvin_seed_request, by ref through the string api).
+                const std::string reqStr = Kirchhoff::api::kelvin_seed_request(tasJson, ref);
+                REQUIRE(reqStr.rfind("Exception", 0) != 0);
+                const json req = json::parse(reqStr);
                 // the TAS walker's copy carries the same request
                 CHECK(searchTas.at("topology").at("stages").at(si).at("circuit").at("components").at(ci)
                           .at("data").at("inputs").at("designRequirements") == req);
@@ -815,13 +819,17 @@ TEST_CASE("Kelvin part-search request carries no design-only key and no built-in
                     const auto ns = kNotSent.find(fam);
                     const bool dropped = ns != kNotSent.end() &&
                         std::find(ns->second.begin(), ns->second.end(), it.key()) != ns->second.end();
-                    if (!dropped) CHECK(req.at(it.key()) == it.value());
+                    if (!dropped) {
+                        INFO("seed key " << it.key());
+                        REQUIRE(req.contains(it.key()));
+                        CHECK(req.at(it.key()) == it.value());
+                    }
                 }
             }
         }
     }
     // premise: every family and every design-only key occurs in the corpus, so the checks above ran on it
-    for (const auto& [fam, cat] : kCategory) { INFO(cat); CHECK(seeds[fam] > 0); }
+    for (const auto& [fam, name] : kFamilyName) { INFO(name); CHECK(seeds[fam] > 0); }
     // (insulation is written only when a design states an isolation voltage, which no fixture does: it is
     // covered by the next test case on the builder that writes it)
     for (const auto& [fam, keys] : kNotSent)
@@ -842,11 +850,51 @@ TEST_CASE("Kelvin part-search request drops a stated magnetic insulation (ABT #3
     const json& seed = in.at("designRequirements");
     REQUIRE(seed.contains("insulation"));       // premise: the builder wrote it
     REQUIRE(seed.contains("isolationSides"));
-    const json req = kr::search_requirements(kr::seed_family_of_category("magnetic"), seed);
+    const json req = kr::seed_request(kr::SeedFamily::Magnetic, seed);
     CHECK_FALSE(req.contains("insulation"));
     CHECK_FALSE(req.contains("isolationSides"));
     CHECK(req.at("magnetizingInductance") == seed.at("magnetizingInductance"));
     CHECK(req.at("turnsRatios") == seed.at("turnsRatios"));
+}
+
+TEST_CASE("kelvin_seed_request refuses a ref the TAS does not have (ABT #3693)", "[requirements][kelvinrequest]") {
+    const json tas = json::parse(R"({"topology":{"stages":[{"circuit":{"components":[]}}]}})");
+    const std::string r = Kirchhoff::api::kelvin_seed_request(tas.dump(), "Q1");
+    CHECK(r.rfind("Exception", 0) == 0);
+}
+
+// ABT #3693: a requirements block a CALLER writes (browser selectCandidates, Python kelvin_select, the MCP
+// select_candidates) reaches Kelvin exactly as written, every key included: an unknown key and the keys
+// Kirchhoff leaves out of its OWN seed requests alike. Kelvin, not Kirchhoff, refuses a key it does not read
+// (UNKNOWN_FIELD). The selector is replaced by a recorder, because the request Kelvin receives is not
+// observable otherwise. Each input is written in nlohmann's dump order, so the comparison is byte for byte.
+TEST_CASE("kelvin_select forwards the caller's requirements untouched (ABT #3693)",
+          "[requirements][kelvinrequest]") {
+    const std::vector<std::pair<std::string, std::string>> kCalls = {
+        {"diode", R"({"maximumForwardVoltage":0.45,"maximumReverseRecoveryTime":3.5e-08,"notAKelvinKey":{"x":[1,2]},"ratedForwardCurrent":2.0,"ratedReverseVoltage":100.0})"},
+        {"capacitor", R"({"capacitance":{"minimum":1e-05},"maximumEsr":0.02,"notAKelvinKey":"kept","ratedVoltage":63.0})"},
+        {"mosfet", R"({"gateThresholdVoltage":2.5,"maximumJunctionTemperature":150.0,"notAKelvinKey":true,"onResistance":0.01,"ratedDrainSourceVoltage":100.0})"},
+        {"magnetic", R"({"insulation":{"insulationType":"reinforced"},"isolationSides":["primary","secondary"],"leakageInductance":{"maximum":1e-06},"magnetizingInductance":{"nominal":0.0001},"notAKelvinKey":null})"},
+        {"controller", R"({"category":"switchingController","notAKelvinKey":1,"switchingFrequency":100000.0,"topology":"flyback"})"},
+    };
+    const std::string kOptions = R"({"maxCandidates":3,"notAKelvinOption":"kept"})";
+    for (const auto& [category, reqStr] : kCalls) {
+        INFO(category << " " << reqStr);
+        REQUIRE(json::parse(reqStr).dump() == reqStr);   // premise: the input is in dump order
+        std::string gotCategory, gotReq, gotOptions;
+        const std::string out = Kirchhoff::api::detail::kelvin_select_via(
+            [&](const std::string& cat, const json& req, const json& options) {
+                gotCategory = cat;
+                gotReq = req.dump();
+                gotOptions = options.dump();
+                return json{{"candidates", json::array()}};
+            },
+            category, reqStr, kOptions);
+        CHECK(out == R"({"candidates":[]})");
+        CHECK(gotCategory == category);
+        CHECK(gotReq == reqStr);
+        CHECK(gotOptions == kOptions);
+    }
 }
 
 // ABT #49: duty-derived secondary turns ratios emitted as {maximum} ceilings across the forward family +

@@ -4,7 +4,7 @@
 // that links `kirchhoff` gets these, and the WASM/shared-API builds inherit them via the core lib.
 #include "KirchhoffApi.hpp"
 #include "ApiError.hpp"     // guarded(): the api's coded error envelope, the same at every entry point
-#include "KelvinRequest.hpp" // the seed keys that stay in the TAS but are not sent to Kelvin (ABT #3693)
+#include "KelvinRequest.hpp" // the request Kirchhoff builds from its own seeds; caller requests pass through (ABT #3693)
 
 #include <string>
 
@@ -25,7 +25,8 @@ std::string select_components(const std::string& tasJson, const std::string& dat
     return guarded([&] {
         kelvin::api::Engine engine(dataDir, cacheDir, /*quiet=*/true);
         json options = optionsJson.empty() ? json::object() : json::parse(optionsJson);
-        // Kelvin reads the seeds of a COPY without the design-only keys; the caller's TAS is not touched.
+        // The TAS's seeds are Kirchhoff's own: Kelvin reads a COPY whose seeds are the requests Kirchhoff builds
+        // from them (KelvinRequest.hpp); the caller's TAS is not touched.
         const json searchTas = kelvin_request::search_tas(json::parse(tasJson));
         return kelvin::api::select_components(engine, searchTas, options).dump();
     });
@@ -58,15 +59,15 @@ std::string kelvin_load_shard(const std::string& family, const std::string& shar
 
 unsigned kelvin_shard_format_version() { return kelvin::shard_format_version(); }
 
-std::string kelvin_select(const std::string& category, const std::string& reqJson,
-                          const std::string& optionsJson) {
+namespace detail {
+std::string kelvin_select_via(const KelvinSelectFn& select, const std::string& category,
+                              const std::string& reqJson, const std::string& optionsJson) {
     try {
-        // reqJson is one component's designRequirements seed; Kelvin gets it without the keys that are
-        // design context, not part limits (KelvinRequest.hpp).
-        const json seed = reqJson.empty() ? json::object() : json::parse(reqJson);
-        const json req = kelvin_request::search_requirements(kelvin_request::seed_family_of_category(category), seed);
-        json options = optionsJson.empty() ? json::object() : json::parse(optionsJson);
-        return web_engine().select(category, req, options).dump();
+        // The caller's requirements reach Kelvin as written: a key Kelvin does not read is Kelvin's to refuse
+        // (ABT #3693). Kirchhoff's own seeds are reduced to a request by kelvin_seed_request, not here.
+        const json req = reqJson.empty() ? json::object() : json::parse(reqJson);
+        const json options = optionsJson.empty() ? json::object() : json::parse(optionsJson);
+        return select(category, req, options).dump();
     } catch (const kelvin::NoCandidates& e) {
         return json{{"error", "NoCandidates"},
                     {"category", e.category},
@@ -76,6 +77,20 @@ std::string kelvin_select(const std::string& category, const std::string& reqJso
     } catch (...) {
         return current_exception_error();
     }
+}
+}  // namespace detail
+
+std::string kelvin_select(const std::string& category, const std::string& reqJson,
+                          const std::string& optionsJson) {
+    return detail::kelvin_select_via(
+        [](const std::string& cat, const json& req, const json& options) {
+            return web_engine().select(cat, req, options);
+        },
+        category, reqJson, optionsJson);
+}
+
+std::string kelvin_seed_request(const std::string& tasJson, const std::string& ref) {
+    return guarded([&] { return kelvin_request::seed_request_for(json::parse(tasJson), ref).dump(); });
 }
 
 std::string cross_reference_string(const std::string& category, const std::string& originalJson,

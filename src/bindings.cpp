@@ -660,9 +660,17 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
                                                           options.dump()));
           },
           py::arg("category"), py::arg("requirements"), py::arg("options") = json::object(),
-          "Rank one family's parts against a component's design requirements →\n"
-          "SelectionResult, or {error:'NoCandidates', rejections, ...}. Candidates carry\n"
-          "the record's byte span, not the full envelope.");
+          "Rank one family's parts against the caller's requirements (forwarded to Kelvin\n"
+          "untouched: a key Kelvin does not read is refused) → SelectionResult, or\n"
+          "{error:'NoCandidates', rejections, ...}. Candidates carry the record's byte span,\n"
+          "not the full envelope. For a component of a Kirchhoff TAS pass kelvin_seed_request.");
+    m.def("kelvin_seed_request",
+          [unwrap](const json& tas, const std::string& ref) {
+              return unwrap(Kirchhoff::api::kelvin_seed_request(tas.dump(), ref));
+          },
+          py::arg("tas"), py::arg("ref"),
+          "The Kelvin search requirements Kirchhoff builds from component `ref`'s seed in a TAS\n"
+          "it designed (the seed without the keys that stay in the TAS for the simulation).");
 
     m.def("design_magnetic_inputs",
           [unwrap](const std::string& topology, const json& spec) {
