@@ -83,8 +83,9 @@ enum class AssemblerErrorReason {
                                  // ".dutyCycle"} of simulation.stimulus[i].waveform  (Shannon WP0 B6)
     UnsupportedStimulus,         // a stimulus form the emitter does not lower (an unknown reference kind, a
                                  // "<stage>.<net>" reference in another stage than the stimulus's own; a drive on a
-                                 // switch that is not pwm, e.g. constant / pwmSchedule, fields() =
-                                 // {"simulation.stimulus[i].waveform.type"}; a node stimulus whose waveform is not
+                                 // switch that is not pwm, e.g. constant / pwmSchedule / event, fields() =
+                                 // {"simulation.stimulus[i].waveform.type"}; a stimulus limited to some operating
+                                 // points, fields() = {"simulation.stimulus[i].operatingPoints"}; a node stimulus whose waveform is not
                                  // constant, or whose reference is a top-level node)
     StimulusTargetNotFound,      // a node stimulus (TAS nodeStimulus, signal voltage; ruling 167 of ABT #3049) names a
                                  // net that is no connection of its stage, a component pin that neither a connection

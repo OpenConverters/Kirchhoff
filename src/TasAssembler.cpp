@@ -1408,8 +1408,21 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     std::set<double> controllerFrequencies;
     bool deckHasRealComponent = false;   // any real part (DATASHEET semi OR MKF_MODEL magnetic) -> gets rshunt
     bool deckHasPwmStimulus = false;
-    for (const auto& st : sim.value("stimulus", json::array()))
-        if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm") deckHasPwmStimulus = true;
+    {
+        const json stimuli = sim.value("stimulus", json::array());
+        for (size_t i = 0; i < stimuli.size(); ++i) {
+            const json& st = stimuli.at(i);
+            // A deck is one operating point (operatingPoints[0]) and the assembler has no selection of drives by
+            // point: read as if the field were absent, one switch would get several drives.
+            if (st.contains("operatingPoints")) {
+                const std::string at = "simulation.stimulus[" + std::to_string(i) + "].operatingPoints";
+                throw AssemblerError(AssemblerErrorReason::UnsupportedStimulus, {at},
+                                     "TasAssembler: " + at + " limits a stimulus to some operating points; the "
+                                     "emitter lowers only stimuli that apply at every one");
+            }
+            if (st.contains("waveform") && st.at("waveform").value("type", "") == "pwm") deckHasPwmStimulus = true;
+        }
+    }
     // The operating point's ambient (degC), which a thermistor's resistance depends on. Absent -> unset, and a
     // thermistor throws (RAS) rather than assume 25 degC.
     std::optional<double> ambient;

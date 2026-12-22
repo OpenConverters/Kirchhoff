@@ -562,6 +562,20 @@ TEST_CASE("Stimulus: forms the emitter does not lower are refused, never skipped
         CHECK(e.reason() == R::UnsupportedStimulus);
         CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[0].waveform.type"});
     }
+    SECTION("an event drive on a switch is UnsupportedStimulus") {
+        json st{{"stage", "pwr"}, {"component", "Q1"}, {"signal", "gate"}, {"waveform", json{{"type", "event"}}}};
+        const auto e = refusal(deck_doc(lowside_comps(), lowside_conns(), true, st));
+        CHECK(e.reason() == R::UnsupportedStimulus);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[0].waveform.type"});
+    }
+    SECTION("a drive limited to some operating points is UnsupportedStimulus") {
+        json st = pwm(5.0, 0.0, kGround);
+        CHECK_NOTHROW(deck_of(deck_doc(lowside_comps(), lowside_conns(), true, st)));
+        st["operatingPoints"] = json::array({"full_load"});
+        const auto e = refusal(deck_doc(lowside_comps(), lowside_conns(), true, st));
+        CHECK(e.reason() == R::UnsupportedStimulus);
+        CHECK(e.fields() == std::vector<std::string>{"simulation.stimulus[0].operatingPoints"});
+    }
     SECTION("a pwm waveform on a node stimulus is UnsupportedStimulus") {
         json st = node_stim(pin_target("R3", "2"), 0.33, kGround);
         st["waveform"] = pwm(5.0, 0.0, kGround).at("waveform");
