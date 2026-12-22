@@ -1112,6 +1112,50 @@ TEST_CASE("A PEAS family without a lowering is UnsupportedFamily, located on the
     CHECK(env.at("data").at("component") == "S2");
 }
 
+// Census 2026-12-22 (PMP20093: Bourns CRM2010-JW-7R5ELF states terminalFinish 'tin', a PEAS value newer than this
+// build's PEAS pin): a component document the family converter's generated structs reject is the typed refusal
+// ComponentNotSchemaConformant, located on the component, never the generated parser's untyped runtime_error. Checked
+// only where the converter parses: the same record forced to REQUIREMENTS is not read as a part, so it is not refused.
+// TEST INPUT: RAS/examples/01_resistor_crcw0603.json, added between two ground pins (no effect on the deck's circuit);
+// 'notAFinish' is in no version of the terminalFinish enum, so the premise holds whatever the pins become.
+TEST_CASE("A component its family's generated structs reject is ComponentNotSchemaConformant, located on it",
+          "[abt3049][schemaconformance]") {
+    auto with_rx = [](const std::string& finish) {
+        json t = crossstage_rt_deck();
+        json rx = psma_file("RAS/examples/01_resistor_crcw0603.json");
+        rx.erase("outputs");
+        if (!finish.empty()) rx["resistor"]["manufacturerInfo"]["datasheetInfo"]["part"]["terminalFinish"] = finish;
+        for (auto& s : t["topology"]["stages"]) {
+            if (s["name"] != "ctl") continue;
+            s["circuit"]["components"].push_back(comp("Rx", rx));
+            for (auto& n : s["circuit"]["connections"])
+                if (n["name"] == "gnd") {
+                    n["endpoints"].push_back({{"component", "Rx"}, {"pin", "1"}});
+                    n["endpoints"].push_back({{"component", "Rx"}, {"pin", "2"}});
+                }
+        }
+        return t;
+    };
+    // Control: a finish the pinned enum has assembles.
+    CHECK_NOTHROW(assemble(with_rx("matteTin")));
+    const json bad = with_rx("notAFinish");
+    const auto e = assembler_error(bad);
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::ComponentNotSchemaConformant);
+    CHECK(e.fields() == std::vector<std::string>{"resistor"});
+    CHECK(location_of<Kirchhoff::AssemblerError>([&] { assemble(bad); }) == StageRef{"ctl", "Rx"});
+    const json env = api_envelope(bad, R"({"origin":"REQUIREMENTS"})");
+    INFO(env.dump());
+    CHECK(env.at("code") == "ASSEMBLER_REFUSAL");
+    CHECK(env.at("data").at("reason") == "ComponentNotSchemaConformant");
+    CHECK(env.at("data").at("component") == "Rx");
+    CHECK(env.at("data").at("stage") == "ctl");
+    // The converter reads a REQUIREMENTS resistor's designRequirements only, so the part's finish is not parsed.
+    PEAS::Fidelity req = kReq;
+    req.componentOrigins["Rx"] = PEAS::Fidelity::Origin::REQUIREMENTS;
+    Kirchhoff::AssemblyReport report;
+    CHECK_NOTHROW(Kirchhoff::tas_to_ngspice(bad, req, Kirchhoff::AssemblyOptions{}, report));
+}
+
 // ---------------------------------------------------------------------------------------------- ABT #3049, sync input
 
 // Rulings 35 / 40 (Alf 2026-12-12): a controller whose oscillator programming pin has no R_T takes its clock from the

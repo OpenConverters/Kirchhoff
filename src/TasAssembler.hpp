@@ -133,10 +133,17 @@ enum class AssemblerErrorReason {
                                        // tables are not mapped here (a MOS model level other than 1/2/3/6/9 / BSIM3 / BSIM4, an
                                        // m-device whose model card is not in the deck, a .include / .lib the deck pulls in);
                                        // fields() = {the flattened device name}  (ruling 177 of ABT #3049)
-    InvalidAssemblyOption              // AssemblyOptions::controllers names no catalogue controller the deck renders, or its
+    InvalidAssemblyOption,             // AssemblyOptions::controllers names no catalogue controller the deck renders, or its
                                        // JSON form is malformed; fields() = {"controllers.<stage>.<component>[.<key>]"}.
                                        // AssemblyOptions::semiconductorStandIns names no semiconductor the deck lowers;
                                        // fields() = {"semiconductorStandIns.<component>"}
+    ComponentNotSchemaConformant       // a component document does not parse into the typed structs its family converter
+                                       // reads it through, which are generated from the schema copies this build pins
+                                       // (deps/RAS, deps/CAS, deps/SAS + deps/PEAS); typically a record using an enum
+                                       // value added to the schemas after those pins. fields() = {the document path that
+                                       // failed, e.g. "resistor", "inputs.designRequirements", "semiconductor.mosfet"};
+                                       // located on the component. Checked for every component before any lowering
+                                       // (EmbeddedSchema.hpp).
 };
 
 class AssemblerError : public std::runtime_error {

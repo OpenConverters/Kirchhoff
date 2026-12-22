@@ -11,6 +11,7 @@
 #include "LoweringRequests.hpp"
 #include "KirchhoffConfig.hpp"
 #include "CatalogueResolver.hpp"
+#include "EmbeddedSchema.hpp"     // ComponentNotSchemaConformant
 #include "NgspiceRunner.hpp"   // kNgspiceMatrixSolverOption
 #include "DimensionJson.hpp"   // PEAS::resolve_dimensional_values — canonical {nominal,min,max} resolver
 
@@ -1316,6 +1317,29 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     const json& stages = topo.at("stages");
     const json interStage = topo.value("interStageConnections", json::array());
     const json sim = tasDoc.value("simulation", json::object());
+
+    // --- 0. every component document parses into the generated structs its family converter will read it through ---
+    // Before any lowering, so a document the build's schema pins reject is ONE typed refusal located on the component
+    // (ComponentNotSchemaConformant), wherever in the assembly that component would first be read, instead of the
+    // generated parser's untyped runtime_error escaping from whichever lowering reached it first.
+    for (const auto& st : stages) {
+        const json* circuit = st.contains("circuit") && st.at("circuit").is_object() ? &st.at("circuit") : nullptr;
+        if (!circuit) continue;
+        const std::string sname = st.at("name").get<std::string>();
+        for (const auto& c : circuit->value("components", json::array())) {
+            if (!c.contains("data") || !c.at("data").is_object()) continue;
+            const std::string cname = c.at("name").get<std::string>();
+            const json& data = c.at("data");
+            if (auto bad = embedded_schema_rejection(data, infer_fidelity(cname, data, fidelity)))
+                lowering_of(sname, cname, [&]() -> void {
+                    throw AssemblerError(AssemblerErrorReason::ComponentNotSchemaConformant, {bad->path},
+                                         "TasAssembler: component '" + cname + "' of stage '" + sname + "': its '" +
+                                             bad->path + "' does not conform to the schemas this Kirchhoff build pins "
+                                             "(the generated parser says: " + bad->detail + "); a record newer than the "
+                                             "pins needs the pins advanced");
+                });
+        }
+    }
 
     // --- 1. inter-stage groups: (stage,port) -> group name; group -> {kind,direction,nodeName} ---
     std::map<std::pair<std::string, std::string>, std::string> groupOf;
