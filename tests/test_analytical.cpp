@@ -133,16 +133,22 @@ TEST_CASE("analytical Vout matches the SPICE deck (in-process)", "[analytical][n
 }
 
 // ABT #80 — flyback conduction-mode variant: CCM (default) / DCM / BCM / QRM size the magnetizing
-// inductance at or below the CCM–DCM boundary. DCM = 0.6·critical, BCM/QRM = critical.
+// inductance at or below the CCM–DCM boundary. BCM = critical at the operating point; DCM = critical at Vin_min over
+// the transformer's 10 % inductance tolerance (ABT #3881).
 TEST_CASE("design_flyback conduction modes size L at/below the critical boundary", "[analytical][design][flyback]") {
     using Kirchhoff::design_flyback;
     auto withMode = [](const char* m) { json s = spec_for(48, 12, 24); s["config"]["mode"] = m; return design_flyback(s); };
     auto dcm = withMode("dcm");
     auto bcm = withMode("bcm");
     auto qrm = withMode("qrm");
-    // DCM sits solidly below the boundary; DCM = 0.6·BCM by construction.
+    // DCM sits below the boundary: a transformer 10 % above its nominal inductance is exactly at the boundary at the
+    // minimum input voltage, full load.  Lcrit(Vin) = Vin²·Vor² / (2·P·fsw·(Vin + Vor)²)  (efficiency 1).
     CHECK(dcm.magnetizingInductance < bcm.magnetizingInductance);
-    CHECK(dcm.magnetizingInductance == Catch::Approx(0.6 * bcm.magnetizingInductance).epsilon(1e-6));
+    {
+        const double vin = dcm.inputVoltageMin, vor = dcm.turnsRatio * (dcm.outputVoltage + dcm.diodeDrop);
+        const double critical = std::pow(vin * vor / (vin + vor), 2) / (2.0 * dcm.outputPower * dcm.switchingFrequency);
+        CHECK(dcm.magnetizingInductance == Catch::Approx(critical / 1.10).epsilon(1e-6));
+    }
     // QRM = boundary conduction + a first-valley idle t_v = π·√(Lm·Cres): the idle steals volt-seconds,
     // so t_on (and with it Lm ∝ t_on²) lands BELOW the zero-idle BCM boundary, and the cycle timing
     // closes exactly: t_on + t_reset + t_v = T (t_reset = Vin·t_on/Vor from volt-second balance).

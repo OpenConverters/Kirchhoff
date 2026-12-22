@@ -150,12 +150,25 @@ TEST_CASE("two-switch flyback in ngspice: delivers Vout, clamps at the rails, pr
                           Case{"120V dcm", 120, 12, 24, 100e3, {{"mode", "dcm"}}}}) {
         INFO("case: " << c.name);
         const json sp = spec(c.vin, c.vout, c.power, c.fsw, c.config);
-        const auto d = Kirchhoff::design_two_switch_flyback(sp);
-        const json tas = Kirchhoff::build_two_switch_flyback_tas(d);
-        const Sim s = simulate(tas, d, "sw_node");
+        auto d = Kirchhoff::design_two_switch_flyback(sp);
+        json tas = Kirchhoff::build_two_switch_flyback_tas(d);
+        Sim s = simulate(tas, d, "sw_node");
+        // DCM is regulated here, as a controller would, before anything is checked: at a fixed duty its output swings
+        // about 1 V with the phase in which the idle-time ringing of the switch node is caught at turn-on (11.1 to
+        // 12.1 V over a sweep of the inductance). The delivered power goes with D², so the output goes with D.
+        if (d.mode == "dcm") {
+            const double designed = d.dutyCycle;
+            for (int k = 0; k < 6 && std::abs(s.vout / c.vout - 1.0) > 0.03; ++k) {
+                d.dutyCycle *= c.vout / s.vout;
+                tas = Kirchhoff::build_two_switch_flyback_tas(d);
+                s = simulate(tas, d, "sw_node");
+            }
+            std::cerr << "[tsfly " << c.name << "] duty regulated from " << designed << " to " << d.dutyCycle << "\n";
+        }
         // Baseline: the single-switch flyback with the same transformer, scored the same way.
         json fsp = sp; fsp["config"]["maxDutyCycle"] = 0.45;
-        const auto fd = Kirchhoff::design_flyback(fsp);
+        auto fd = Kirchhoff::design_flyback(fsp);
+        fd.dutyCycle = d.dutyCycle;   // the same duty (already equal unless DCM was regulated above)
         const json ftas = Kirchhoff::build_flyback_tas(fd);
         const Sim fs = simulate(ftas, fd, "");
         auto peak = [](const std::vector<double>& v) { return *std::max_element(v.begin(), v.end()); };

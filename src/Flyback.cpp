@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include "IdealGateDrive.hpp"
 
 namespace Kirchhoff {
@@ -25,6 +26,10 @@ namespace Kirchhoff {
 using nlohmann::json;
 
 namespace {
+// The tolerance the transformer's magnetizing inductance is ordered with (its designRequirements), and so the one the
+// discontinuous mode must survive.
+constexpr double kMagnetizingInductanceTolerance = 0.1;
+
 double nominal(const json& j, const std::string& what) {
     try { return PEAS::resolve_dimensional_values(j); }
     catch (const std::exception&) { throw std::runtime_error("flyback design: no nominal/min/max for " + what); }
@@ -110,12 +115,16 @@ FlybackDesign design_flyback(const json& tasInputs) {
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         voltsSeconds / rippleRatio / centerPrimaryRamp);
 
-    // Conduction mode (ABT #80): CCM (default) sizes L for continuous magnetizing current; DCM/BCM size L
-    // at/below the CCM–DCM boundary so the magnetizing current resets each cycle; QRM is boundary
-    // conduction PLUS a first-valley idle (below). A pinned magnetic (della-Pollock Pass 2) always wins.
-    // analytical_flyback already renders DCM vs CCM from L vs its own critical inductance, and the ngspice
-    // deck uses d.dutyCycle + d.magnetizingInductance — so the mode flows to the design values, the
-    // analytical waveforms AND the simulation from this one knob.
+    // Conduction mode (ABT #80), config.mode. CCM (default) keeps the ripple-sized inductance above. The other three
+    // hold over the WHOLE input range (ABT #3881), at full load, with the power of every rail:
+    //   dcm - fixed frequency. The boundary inductance is smallest at Vin_min, so L is sized there: the largest one
+    //         for which a transformer at the top of its inductance tolerance still reaches zero current each cycle.
+    //   bcm - the switch turns on when the magnetizing current reaches zero, so L is fixed and the FREQUENCY follows
+    //         the input voltage: the declared one at the operating point, lower at Vin_min, higher at Vin_max.
+    //   qrm - bcm plus a first-valley idle t_v = pi*sqrt(Lm*Cr) (Lm rings on the drain-node capacitance Cr).
+    // config.minimumSwitchingFrequency (bcm, qrm; ABT #3882): the frequency never falls below it; if it would at
+    // Vin_min, L is reduced until it does not, and the frequency at the operating point ends above the declared one.
+    // A pinned inductance wins over the sizing; bcm and qrm then run at the frequency IT gives, not the declared one.
     const std::string mode = cfg::get_str(d.config, "mode", "ccm");
     if (mode != "ccm" && mode != "dcm" && mode != "bcm" && mode != "qrm")
         throw std::runtime_error("design_flyback: unknown conduction mode '" + mode +
@@ -123,52 +132,106 @@ FlybackDesign design_flyback(const json& tasInputs) {
     d.mode = mode;
     d.resonantCapacitance = 0.0;
     d.valleyDeadTime = 0.0;
-    // CCM–DCM boundary (critical) inductance at the OPERATING point (Basso 2nd ed. p.747) — the same
-    // formula analytical_flyback uses, evaluated at the operating Vin (not the min-Vin design corner).
-    const double auxV = n * (d.outputVoltage + d.diodeDrop);
-    const double Lcrit = (d.outputPower > 0.0)
-        ? d.efficiency * d.inputVoltage * d.inputVoltage * auxV * auxV
-            / (2.0 * d.outputPower * d.switchingFrequency
-               * (d.inputVoltage + auxV) * (auxV + d.efficiency * d.inputVoltage))
-        : 0.0;
-    if (!req::provided_inductance(dr)) {
-        if (mode == "ccm") {
-            // keep the ripple-sized CCM inductance above
-        } else if (mode == "dcm") {
-            d.magnetizingInductance = 0.6 * Lcrit;                 // solidly discontinuous
-        } else if (mode == "bcm") {
-            d.magnetizingInductance = Lcrit;                        // critical: conduction fills the period
-        } else { // qrm
-            // Quasi-resonant (first-valley switching) at the declared fsw: boundary conduction plus a
-            // half-resonant-period idle t_v = π·√(Lm·Cr) during which the drain rings on Lm·Cr and the
-            // switch turns on at the first valley (Vds = Vin − Vor). Cycle timing at the operating point:
-            //     T = t_on + t_reset + t_v,   t_reset = Vin·t_on/Vor      (volt-second balance)
-            // with full energy transfer per cycle (DCM-family energy balance):
-            //     Pin = ½·Lm·Ipk²·fsw,  Ipk = Vin·t_on/Lm   ⇒   Lm = Vin²·t_on²/(2·Pin·T).
-            // Substituting Lm into t_v makes t_v ∝ t_on, so t_on solves in closed form:
-            //     t_on = T / (1 + Vin/Vor + π·Vin·√(Cr/(2·Pin·T))).
-            const double Cr  = cfg::qr_resonant_cap(d.config);
-            const double T   = 1.0 / d.switchingFrequency;
-            const double Pin = d.outputPower / d.efficiency;
-            const double tOn = T / (1.0 + d.inputVoltage / auxV
-                                        + M_PI * d.inputVoltage * std::sqrt(Cr / (2.0 * Pin * T)));
-            d.magnetizingInductance = d.inputVoltage * d.inputVoltage * tOn * tOn / (2.0 * Pin * T);
-            d.resonantCapacitance   = Cr;
-            d.valleyDeadTime        = M_PI * std::sqrt(d.magnetizingInductance * Cr);
+    const bool variableFrequency = (mode == "bcm" || mode == "qrm");
+    const auto pinnedInductance = req::provided_inductance(dr);
+    const double totalPin = totalOutputPower / d.efficiency;
+    // CCM-DCM boundary (critical) inductance (Basso 2nd ed. p.747), the formula analytical_flyback uses.
+    const double auxV = d.turnsRatio * (d.outputVoltage + d.diodeDrop);   // the ratio in use, pinned or derived
+    auto criticalInductance = [&](double vin, double fsw) {
+        return d.efficiency * vin * vin * auxV * auxV
+               / (2.0 * totalOutputPower * fsw * (vin + auxV) * (auxV + d.efficiency * vin));
+    };
+    if (mode != "ccm" && !(totalOutputPower > 0.0))
+        throw std::invalid_argument("design_flyback: mode '" + mode + "' is sized at full load; the output power must be > 0");
+    // Quasi-resonant (first valley) cycle at an input voltage and a frequency:
+    //     T = t_on + t_reset + t_v,   t_reset = Vin*t_on/Vor      (volt-second balance)
+    // with full energy transfer per cycle:
+    //     Pin = 1/2*Lm*Ipk^2*fsw,  Ipk = Vin*t_on/Lm   =>   Lm = Vin^2*t_on^2/(2*Pin*T).
+    // Substituting Lm into t_v makes t_v proportional to t_on, so t_on solves in closed form:
+    //     t_on = T / (1 + Vin/Vor + pi*Vin*sqrt(Cr/(2*Pin*T))).
+    const double Cr = (mode == "qrm") ? cfg::qr_resonant_cap(d.config) : 0.0;
+    auto valleyInductance = [&](double vin, double fsw) {
+        const double T = 1.0 / fsw;
+        const double tOn = T / (1.0 + vin / auxV + M_PI * vin * std::sqrt(Cr / (2.0 * totalPin * T)));
+        return vin * vin * tOn * tOn / (2.0 * totalPin * T);
+    };
+    auto boundaryInductance = [&](double vin, double fsw) {
+        return (mode == "qrm") ? valleyInductance(vin, fsw) : criticalInductance(vin, fsw);
+    };
+    // The inverse: the frequency a bcm / qrm flyback with inductance L runs at.
+    auto boundaryFrequency = [&](double vin, double L) {
+        // The boundary inductance is proportional to 1/fsw. (A hair below it, so analytical_flyback's L < critical
+        // test puts every input voltage on the same side whatever the rounding.)
+        if (mode == "bcm") return criticalInductance(vin, 1.0) / L * (1.0 - 1e-9);
+        // b*t_on^2 = T = a*t_on + t_v
+        const double a = 1.0 + vin / auxV, b = vin * vin / (2.0 * totalPin * L), tv = M_PI * std::sqrt(L * Cr);
+        const double tOn = (a + std::sqrt(a * a + 4.0 * b * tv)) / (2.0 * b);
+        return 1.0 / (b * tOn * tOn);
+    };
+
+    std::optional<double> minimumFrequency;
+    if (d.config.contains("minimumSwitchingFrequency")) {
+        if (!d.config.at("minimumSwitchingFrequency").is_number())
+            throw std::invalid_argument("design_flyback: config.minimumSwitchingFrequency must be a number (Hz)");
+        minimumFrequency = d.config.at("minimumSwitchingFrequency").get<double>();
+        if (!(*minimumFrequency > 0.0))
+            throw std::invalid_argument("design_flyback: config.minimumSwitchingFrequency must be > 0");
+        if (!variableFrequency)
+            throw std::invalid_argument("Minimum Switching Frequency: a '" + mode + "' flyback runs at one fixed "
+                                        "frequency. Use it with the boundary or the quasi-resonant mode.");
+        if (!pinnedInductance && !(*minimumFrequency <= d.switchingFrequency))
+            throw std::invalid_argument("Minimum Switching Frequency: " + std::to_string(*minimumFrequency) +
+                                        " Hz is above the Switching Frequency, " +
+                                        std::to_string(d.switchingFrequency) + " Hz.");
+    }
+
+    if (mode == "dcm") {
+        if (!pinnedInductance)
+            d.magnetizingInductance = criticalInductance(vinMin, d.switchingFrequency) / (1.0 + kMagnetizingInductanceTolerance);
+    } else if (variableFrequency) {
+        bool declaredFrequencyHolds = false;
+        if (!pinnedInductance) {
+            d.magnetizingInductance = boundaryInductance(d.inputVoltage, d.switchingFrequency);
+            declaredFrequencyHolds = true;
+            if (minimumFrequency) {
+                const double limit = boundaryInductance(vinMin, *minimumFrequency);
+                if (limit < d.magnetizingInductance) {
+                    d.magnetizingInductance = limit;
+                    declaredFrequencyHolds = false;
+                }
+            }
+        }
+        if (!declaredFrequencyHolds) d.switchingFrequency = boundaryFrequency(d.inputVoltage, d.magnetizingInductance);
+        if (mode == "qrm") {
+            d.resonantCapacitance = Cr;
+            d.valleyDeadTime      = M_PI * std::sqrt(d.magnetizingInductance * Cr);
         }
     }
-    if (mode == "qrm" && d.resonantCapacitance == 0.0) {
-        // Pinned magnetic: the boundary solve above was skipped, but the valley timing is still defined
-        // by the pinned Lm against the drain-node capacitance.
-        d.resonantCapacitance = cfg::qr_resonant_cap(d.config);
-        d.valleyDeadTime      = M_PI * std::sqrt(d.magnetizingInductance * d.resonantCapacitance);
-    }
-    // Operating-point duty: DCM/BCM/QRM follow the energy-balance duty D = sqrt(2·Pin·L·fsw)/Vin; CCM keeps
-    // the voltage-ratio duty computed above. (For QRM this lands exactly on t_on/T from the solve above:
-    // √(2·Pin·Lm·fsw)/Vin = t_on·fsw by construction.)
+    d.switchingFrequencyAtMinimumInput = variableFrequency ? boundaryFrequency(vinMin, d.magnetizingInductance) : d.switchingFrequency;
+    d.switchingFrequencyAtMaximumInput = variableFrequency ? boundaryFrequency(vinMax, d.magnetizingInductance) : d.switchingFrequency;
+    if (minimumFrequency && pinnedInductance && d.switchingFrequencyAtMinimumInput < *minimumFrequency * (1.0 - 1e-6))
+        throw std::invalid_argument("Minimum Switching Frequency: with the given inductance the frequency falls to " +
+                                    std::to_string(d.switchingFrequencyAtMinimumInput) + " Hz at the minimum input "
+                                    "voltage. Lower the inductance or the Minimum Switching Frequency.");
+
+    // Duty: DCM/BCM/QRM follow the energy balance D = sqrt(2*Pin*L*fsw)/Vin; CCM keeps the voltage-ratio duty above.
+    // (For QRM this lands exactly on t_on/T of the cycle above, by construction.)
+    auto energyDuty = [&](double vin, double fsw) {
+        return std::sqrt(2.0 * totalPin * d.magnetizingInductance * fsw) / vin;
+    };
+    const auto forcedDuty = cfg::forced_duty_cycle(d.config);
     if (mode != "ccm") {
-        const double Pin = d.outputPower / d.efficiency;
-        const double dEnergy = std::sqrt(2.0 * Pin * d.magnetizingInductance * d.switchingFrequency) / d.inputVoltage;
+        // A pinned inductance above the boundary runs in continuous conduction, where the energy-balance duty does
+        // not hold. (With a pinned duty the regime is checked at that duty, below.)
+        if (mode == "dcm" && !forcedDuty) {
+            const double limit = criticalInductance(vinMin, d.switchingFrequency);
+            if (!(d.magnetizingInductance <= limit * (1.0 + 1e-9)))
+                throw std::invalid_argument("Magnetizing Inductance: " + std::to_string(d.magnetizingInductance * 1e6) +
+                                            " uH leaves discontinuous conduction at the minimum input voltage, where "
+                                            "it must stay below " + std::to_string(limit * 1e6) + " uH. Lower the "
+                                            "inductance or choose the continuous mode.");
+        }
+        const double dEnergy = energyDuty(d.inputVoltage, d.switchingFrequency);
         if (!(dEnergy > 0.0 && dEnergy < 0.99))
             throw std::runtime_error("design_flyback: " + mode + " duty out of range (" +
                                      std::to_string(dEnergy) + ") at this operating point");
@@ -180,10 +243,13 @@ FlybackDesign design_flyback(const json& tasInputs) {
     // One design over the whole input range (ABT #2160): the output capacitors hold the 1 % ripple at the
     // range's worst corner, the largest duty, i.e. Vin_min — the same duty law as the operating point above,
     // evaluated at Vin_min. A spec without a range (Vin_min = the operating Vin) gives the operating duty.
-    const double worstDuty = (mode == "ccm")
-        ? Vor / (vinMin + Vor)
-        : std::sqrt(2.0 * (d.outputPower / d.efficiency) * d.magnetizingInductance * d.switchingFrequency) / vinMin;
-    d.outputCapacitance = iout * worstDuty / (d.switchingFrequency * 0.01 * d.outputVoltage);
+    // CCM: the capacitor carries the load while the switch conducts. DCM/BCM/QRM: the rectifier current is a triangle
+    // from Ips to zero in t_reset, and the capacitor stores the part above the load current, (Ips - Io)^2*t_reset/(2*Ips),
+    // Ips = 2*Io*T/t_reset  ->  Io*T*(1 - t_reset/(2*T))^2; largest at Vin_min, where the period is longest.
+    const double fswWorst = d.switchingFrequencyAtMinimumInput;
+    const double worstDuty = (mode == "ccm") ? Vor / (vinMin + Vor) : energyDuty(vinMin, fswWorst);
+    const double chargeFraction = (mode == "ccm") ? worstDuty : std::pow(1.0 - 0.5 * worstDuty * vinMin / auxV, 2);
+    d.outputCapacitance = iout * chargeFraction / (fswWorst * 0.01 * d.outputVoltage);
     d.inputCapacitance = 10e-6;
 
     // Per-output legs (multi-output: N isolated secondaries, ABT #86). All secondaries see the same
@@ -207,7 +273,7 @@ FlybackDesign design_flyback(const json& tasInputs) {
             double ni = Vor0 / (leg.voltage + leg.diodeDrop);
             ni = std::round(ni * 100.0) / 100.0;
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);
-            leg.outputCapacitance = iout_i * worstDuty / (d.switchingFrequency * 0.01 * leg.voltage);
+            leg.outputCapacitance = iout_i * chargeFraction / (fswWorst * 0.01 * leg.voltage);
         }
         leg.loadResistance = leg.voltage * leg.voltage / leg.power;
         d.outputs.push_back(leg);
@@ -219,14 +285,21 @@ FlybackDesign design_flyback(const json& tasInputs) {
         d.outputCapacitance = d.outputs[0].outputCapacitance;
     }
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives the switch at exactly that duty;
-    // the rails it delivers into the requested loads become the result (DutyPin.hpp). A quasi-resonant flyback
-    // has no free duty: its on-time ends where the valley timing puts it.
-    if (const auto forcedDuty = cfg::forced_duty_cycle(d.config)) {
-        if (mode == "qrm")
-            throw std::invalid_argument("Duty Cycle: a quasi-resonant flyback sets its own on-time (it turns on at "
-                                        "the first valley), so its duty cannot be pinned. Choose another mode or "
-                                        "leave the Duty Cycle empty.");
+    // the rails it delivers into the requested loads become the result (DutyPin.hpp). A boundary or quasi-resonant
+    // flyback has no free duty: its on-time ends where the zero crossing or the valley puts the next turn-on.
+    if (forcedDuty) {
+        if (variableFrequency)
+            throw std::invalid_argument(std::string("Duty Cycle: a ") + (mode == "qrm" ? "quasi-resonant" : "boundary") +
+                                        " flyback sets its own on-time (it turns on at the " +
+                                        (mode == "qrm" ? "first valley" : "zero crossing of the magnetizing current") +
+                                        "), so its duty cannot be pinned. Choose another mode or leave the Duty Cycle empty.");
         duty_pin::pin_flyback(d, *forcedDuty, "Flyback");
+        // On the rails that duty delivers, the magnetizing current must still reset within the off-time.
+        const double vorDelivered = d.turnsRatio * (d.outputVoltage + d.diodeDrop);
+        if (mode == "dcm" && !(d.dutyCycle * (1.0 + d.inputVoltage / vorDelivered) <= 1.0 + 1e-6))
+            throw std::invalid_argument("Duty Cycle: with this inductance a duty of " + std::to_string(*forcedDuty) +
+                                        " runs in continuous conduction. Lower the inductance or the Duty Cycle, or "
+                                        "choose the continuous mode.");
     }
     return d;
 }
@@ -411,7 +484,7 @@ json build_flyback_tas(const FlybackDesign& d) {
             worstIouts[i] = d.requestedPowers[i] / d.requestedVoltages[i];
         }
     const MAS::OperatingPoint aopWorst = AN::analytical_flyback(d.inputVoltageMin, worstVouts, worstIouts,
-                                                               ratios, fsw, Lm, d.diodeDrop, d.efficiency,
+                                                               ratios, d.switchingFrequencyAtMinimumInput, Lm, d.diodeDrop, d.efficiency,
                                                                rippleNaN, d.resonantCapacitance);
     const MAS::OperatingPoint aopNom   = AN::analytical_flyback(d.inputVoltage,    Vouts, iouts,
                                                                ratios, fsw, Lm, d.diodeDrop, d.efficiency,
@@ -441,7 +514,7 @@ json build_flyback_tas(const FlybackDesign& d) {
     std::optional<double> isoV = d.isolationVoltage > 0 ? std::optional<double>(d.isolationVoltage) : std::nullopt;
 
     json mag; mag["magnetic"] = json::object();
-    mag["inputs"] = req::magnetic_inputs(Lm, 0.1, ratios, isoSides, isoV, 25.0, AN::excitations_processed(aopNom, "T1"));
+    mag["inputs"] = req::magnetic_inputs(Lm, kMagnetizingInductanceTolerance, ratios, isoSides, isoV, 25.0, AN::excitations_processed(aopNom, "T1"));
 
     json capCin; capCin["capacitor"] = json::object();
     capCin["inputs"]["designRequirements"] = req::capacitor(
@@ -612,6 +685,10 @@ json build_flyback_tas(const FlybackDesign& d) {
     dreq["inputType"] = "dc";
     dreq["inputVoltage"] = {{"minimum", d.inputVoltageMin}, {"nominal", d.inputVoltage}, {"maximum", d.inputVoltageMax}};
     dreq["switchingFrequency"]["nominal"] = d.switchingFrequency;
+    if (d.mode == "bcm" || d.mode == "qrm") {   // the range the frequency covers over the input voltage, at full load
+        dreq["switchingFrequency"]["minimum"] = d.switchingFrequencyAtMinimumInput;
+        dreq["switchingFrequency"]["maximum"] = d.switchingFrequencyAtMaximumInput;
+    }
     if (d.isolationVoltage > 0) dreq["isolationVoltage"] = d.isolationVoltage;
     dreq["outputs"] = json::array();
     json opDoc; opDoc["name"] = "full_load"; opDoc["inputVoltage"] = d.inputVoltage; opDoc["ambientTemperature"] = 25.0;

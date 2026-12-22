@@ -158,7 +158,7 @@ operating point, so a spec evaluated at Vin_min and at Vin_max gives the same pa
 
 | topology | part | sized at |
 |---|---|---|
-| flyback, two_switch_flyback, active_clamp_flyback | output capacitors `Cout_i` | the worst duty, Vin_min (CCM D = Vor/(Vin_min+Vor); DCM D = √(2·Pin·L·fs)/Vin_min) |
+| flyback, two_switch_flyback, active_clamp_flyback | output capacitors `Cout_i` | the charge at Vin_min: CCM Io·D/fs, D = Vor/(Vin_min+Vor); DCM/BCM/QRM Io·(1−t_reset·fs/2)²/fs, with fs the frequency at Vin_min |
 | boost (single, FCML), weinberg | output capacitor | the duty at Vin_min; interleaved boost evaluates its ripple corners at {minimum, range nominal, maximum} |
 | forward, two_switch_forward, acf | output inductors `Lout_i` | **Lout_i = Vout_i·(1−D)/(fs·rippleRatio·Iout_i)**, the ripple ratio (`inductorRippleRatio`, 0.4) relative to the output current, D = the switch duty at the worst ripple corner Vin_max (forward/2sw: n·(Vout+Vd)/Vin_max; acf: (Vout+Vd)·n/Vin_max). Every rail uses the one switch duty. Forward/2sw cap the duty-derived n at the range NOMINAL, not at the operating point |
 | sepic, zeta, cuk | second inductor L2, coupling capacitor (cuk also the isolated C1b and the transformer Lm) | the larger of the formula at Vin_min and at Vin_max |
@@ -289,6 +289,15 @@ output inductor, transfer Vo·n = Vin·D, ABT #87),
 bridge factor 1.0, vs the half-bridge's split-cap ±Vin/2, 0.5; **any other value throws**, ABT #91),
 `deadTimeFraction`, `commandedDuty`, `operatingDutyCycle`, `maxDutyCycle`, `dabPhaseShiftDeg`,
 `qualityFactor`, `inductanceRatio`, `gainHeadroom`, `driveAtSwitchingFrequency`.
+
+**Flyback conduction mode** — `mode` (flyback; two_switch_flyback without `qrm`): `"ccm"` (default) | `"dcm"` |
+`"bcm"` | `"qrm"`; any other value throws. The mode holds over the whole input range at full load:
+`dcm` sizes the inductance at Vin_min so that a transformer at the top of its 10 % tolerance is exactly at the
+boundary; `bcm` and `qrm` run at a frequency that follows the input voltage, the declared one at
+`operatingPoints[0]`. The TAS states the range in `designRequirements.switchingFrequency.minimum` / `maximum`.
+A pinned inductance sets that frequency; in `dcm`, one that leaves the mode at Vin_min throws.
+`minimumSwitchingFrequency` [Hz] (bcm, qrm; throws in the other two): the inductance is reduced until the frequency
+at Vin_min, full load, is not below it. `forcedDutyCycle` throws in `bcm` and `qrm`.
 
 **Switch-timing pins ("I know the design I want", ABT #2134).** Absent = the topology derives the timing.
 Present but malformed = **throws** (never ignored).
