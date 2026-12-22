@@ -191,6 +191,10 @@ KH_API std::string main_magnetic_inputs(const std::string& tasJson, const std::s
 // Returns {"components":[{ref,family,kind?,filled,mpn?|deferred?|error?,selection?}]} — the same
 // candidate lists KH shows in PartDrawer and HS feeds to its LLM chooser. Body diodes, numerical
 // aids, magnetics (→ MKF), and already-bound parts are deferred.
+// Kelvin searches each seed's request (kelvin_seed_request), which leaves out the keys that stay in the TAS for
+// the simulation. Every component of the result carries "notSent": [{"key", "reason"}] listing the keys of its
+// seed that were left out, reason one of KirchhoffContext / RuleOfThumb (KelvinRequest.hpp NotSentReason);
+// [] when none. A limit hand-written into the TAS under one of those names is reported there, not dropped.
 KH_API std::string select_components(const std::string& tasJson, const std::string& dataDir,
                                      const std::string& cacheDir, const std::string& optionsJson);
 

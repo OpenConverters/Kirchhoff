@@ -1283,6 +1283,22 @@ def select_parts(tas: dict | None = None, data_dir: str | None = None, options: 
 
     So the model gets a BOM it can read, and the picker — whose own tool calls do
     not pass through the model at all — asks for envelopes when a bind needs one.
+
+    KEYS NOT SENT TO KELVIN. Each component's search request is its TAS seed minus
+    the keys that stay in the TAS for the simulation. Every line carries
+    `notSent`: [{"key": ..., "reason": ...}] with the seed keys left out, the
+    same structure kh.select_components returns per component. `reason` is a
+    fixed enum:
+      * KirchhoffContext: design context or a simulation-model value
+        (controller topology/switchingFrequency, magnetic isolationSides /
+        insulation / leakageInductance, MOSFET onResistance /
+        gateThresholdVoltage);
+      * RuleOfThumb: a limit Kirchhoff derives from a built-in value or fraction
+        (diode maximumForwardVoltage, maximumReverseRecoveryTime; capacitor
+        maximumEsr).
+    A TAS cannot say who wrote a key, so a limit you hand-wrote under one of
+    these names is not searched on: it is listed here instead of dropped. Search
+    on it with select_candidates, which forwards requirements untouched.
     """
     tas = _resolve_tas(tas, tas_ref)
     if max_candidates < 1:
@@ -1337,11 +1353,14 @@ def select_parts(tas: dict | None = None, data_dir: str | None = None, options: 
                 "kind": c.get("family") or c.get("kind") or "",
                 "candidates": [_candidate(cand, envelope=include_envelopes)
                                for cand in candidates[:max_candidates]]}
+        # Keys of this component's seed that were not searched on, with their reason (always present
+        # in the engine's result; [] when none). Kept even when empty so every line has the same shape.
+        line["notSent"] = c["notSent"]
         notes = c.get("error") or (c.get("deferred") if isinstance(c.get("deferred"), str) else "")
         if notes:
             line["notes"] = str(notes)
         bom_lines.append({k: v for k, v in line.items() if v not in ("", [], None)
-                          or k in ("mpn", "manufacturer")})
+                          or k in ("mpn", "manufacturer", "notSent")})
     diagnostics = [f"{c.get('ref')}: {c.get('error') or c.get('deferred')}"
                    for c in components
                    if not c.get("filled") and (c.get("error") or c.get("deferred"))]

@@ -27,8 +27,13 @@ std::string select_components(const std::string& tasJson, const std::string& dat
         json options = optionsJson.empty() ? json::object() : json::parse(optionsJson);
         // The TAS's seeds are Kirchhoff's own: Kelvin reads a COPY whose seeds are the requests Kirchhoff builds
         // from them (KelvinRequest.hpp); the caller's TAS is not touched.
-        const json searchTas = kelvin_request::search_tas(json::parse(tasJson));
-        return kelvin::api::select_components(engine, searchTas, options).dump();
+        const json tas = json::parse(tasJson);
+        const json searchTas = kelvin_request::search_tas(tas);
+        json result = kelvin::api::select_components(engine, searchTas, options);
+        // Every key left out is listed per component with its reason (notSent), so a limit hand-written into
+        // the TAS under one of those names is never dropped without notice.
+        kelvin_request::annotate_not_sent(result, tas);
+        return result.dump();
     });
 }
 

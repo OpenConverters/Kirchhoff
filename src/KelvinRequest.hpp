@@ -37,6 +37,8 @@
 #include <nlohmann/json.hpp>
 
 #include <functional>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -64,14 +66,43 @@ inline SeedFamily seed_family_of_component(const json& data) {
     return SeedFamily::Other;
 }
 
+// Why a seed key is not sent to Kelvin. A fixed enum: callers decide on it, never on a message.
+//   KirchhoffContext — design context or a simulation-model value another consumer of the TAS reads
+//                      (controller topology/frequency, magnetic isolation/insulation/leakage, the ideal
+//                      switch's R_DS(on)/V_GS(th)).
+//   RuleOfThumb      — a limit the builders derive from a built-in value or fraction, not one the design
+//                      states (the diode's built-in V_F, trr = 5 % of the period, the capacitor ESR budgets).
+// A TAS seed cannot say who wrote a key, so a limit hand-written into a TAS under one of these names is left
+// out too; select_components reports every left-out key per component (`notSent`) so that is never silent.
+enum class NotSentReason { KirchhoffContext, RuleOfThumb };
+
+inline const char* not_sent_reason_name(NotSentReason reason) {
+    switch (reason) {
+        case NotSentReason::KirchhoffContext: return "KirchhoffContext";
+        case NotSentReason::RuleOfThumb: return "RuleOfThumb";
+    }
+    throw std::logic_error("not_sent_reason_name: value outside NotSentReason");
+}
+
+struct NotSentKey {
+    const char* key;
+    NotSentReason reason;
+};
+
 // The seed keys of `family` that stay in the TAS but are not sent to Kelvin (see the header comment).
-inline const std::vector<std::string>& design_only_keys(SeedFamily family) {
-    static const std::vector<std::string> kNone;
-    static const std::vector<std::string> kController{"topology", "switchingFrequency"};
-    static const std::vector<std::string> kMagnetic{"isolationSides", "insulation", "leakageInductance"};
-    static const std::vector<std::string> kMosfet{"onResistance", "gateThresholdVoltage"};
-    static const std::vector<std::string> kDiode{"maximumForwardVoltage", "maximumReverseRecoveryTime"};
-    static const std::vector<std::string> kCapacitor{"maximumEsr"};
+inline const std::vector<NotSentKey>& not_sent_keys(SeedFamily family) {
+    using R = NotSentReason;
+    static const std::vector<NotSentKey> kNone;
+    static const std::vector<NotSentKey> kController{{"topology", R::KirchhoffContext},
+                                                     {"switchingFrequency", R::KirchhoffContext}};
+    static const std::vector<NotSentKey> kMagnetic{{"isolationSides", R::KirchhoffContext},
+                                                   {"insulation", R::KirchhoffContext},
+                                                   {"leakageInductance", R::KirchhoffContext}};
+    static const std::vector<NotSentKey> kMosfet{{"onResistance", R::KirchhoffContext},
+                                                 {"gateThresholdVoltage", R::KirchhoffContext}};
+    static const std::vector<NotSentKey> kDiode{{"maximumForwardVoltage", R::RuleOfThumb},
+                                                {"maximumReverseRecoveryTime", R::RuleOfThumb}};
+    static const std::vector<NotSentKey> kCapacitor{{"maximumEsr", R::RuleOfThumb}};
     switch (family) {
         case SeedFamily::Controller: return kController;
         case SeedFamily::Magnetic: return kMagnetic;
@@ -83,12 +114,22 @@ inline const std::vector<std::string>& design_only_keys(SeedFamily family) {
     return kNone;
 }
 
+// The keys of `seed` left out of its Kelvin request: [{"key": <name>, "reason": <NotSentReason name>}], in
+// table order. Empty when the seed carries none.
+inline json not_sent_report(SeedFamily family, const json& seed) {
+    json out = json::array();
+    if (!seed.is_object()) return out;
+    for (const auto& k : not_sent_keys(family))
+        if (seed.contains(k.key)) out.push_back({{"key", k.key}, {"reason", not_sent_reason_name(k.reason)}});
+    return out;
+}
+
 // The Kelvin search requirements Kirchhoff builds from one of its seeds: the seed without its family's
 // design-only keys. Only for a Kirchhoff seed; a caller's request goes to Kelvin untouched.
 inline json seed_request(SeedFamily family, const json& seed) {
     if (!seed.is_object()) return seed;   // Kelvin refuses a non-object itself, with its own reason
     json out = seed;
-    for (const auto& key : design_only_keys(family)) out.erase(key);
+    for (const auto& k : not_sent_keys(family)) out.erase(k.key);
     return out;
 }
 
@@ -112,6 +153,43 @@ inline json search_tas(const json& tas) {
         }
     }
     return out;
+}
+
+// Adds `notSent` (not_sent_report) to every component of a select_components result, from the seed of the TAS
+// component with the same ref. Throws if a component whose seed had keys left out has no entry in the result:
+// a left-out key must always be reported.
+inline void annotate_not_sent(json& result, const json& tas) {
+    if (!result.is_object() || !result.contains("components") || !result.at("components").is_array())
+        throw std::logic_error("select_components: Kelvin's result has no components[]");
+    std::map<std::string, json> reports;   // ref -> report, for every TAS component with a seed
+    if (tas.is_object() && tas.contains("topology") && tas.at("topology").is_object() &&
+        tas.at("topology").contains("stages"))
+        for (const auto& stage : tas.at("topology").at("stages")) {
+            if (!stage.contains("circuit") || !stage.at("circuit").is_object() ||
+                !stage.at("circuit").contains("components"))
+                continue;
+            for (const auto& comp : stage.at("circuit").at("components")) {
+                if (!comp.is_object() || !comp.contains("name") || !comp.at("name").is_string()) continue;
+                if (!comp.contains("data") || !comp.at("data").is_object()) continue;
+                const json& data = comp.at("data");
+                if (!data.contains("inputs") || !data.at("inputs").is_object() ||
+                    !data.at("inputs").contains("designRequirements"))
+                    continue;
+                reports[comp.at("name").get<std::string>()] =
+                    not_sent_report(seed_family_of_component(data), data.at("inputs").at("designRequirements"));
+            }
+        }
+    std::set<std::string> reported;
+    for (auto& c : result.at("components")) {
+        const std::string ref = c.value("ref", std::string());
+        const auto it = reports.find(ref);
+        c["notSent"] = it == reports.end() ? json::array() : it->second;
+        reported.insert(ref);
+    }
+    for (const auto& [ref, report] : reports)
+        if (!report.empty() && !reported.count(ref))
+            throw std::logic_error("select_components: component '" + ref +
+                                   "' had requirement keys left out of its Kelvin request but no entry in the result");
 }
 
 // The Kelvin search requirements for the component `ref` of a Kirchhoff TAS (the request the part drawer

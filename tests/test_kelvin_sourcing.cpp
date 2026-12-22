@@ -189,3 +189,43 @@ TEST_CASE("kelvin sourcing: the Midcom flyback transformer 750811248 binds and s
     }
     CHECK(masRefused);
 }
+
+// ABT #3693: select_components leaves the keys that stay in the TAS for the simulation out of Kelvin's
+// request, and a TAS cannot say who wrote a key. So a limit hand-written into the TAS under one of those names
+// (here a capacitor's maximumEsr) is not searched on, and it must be REPORTED: the component's result lists it
+// under notSent with the fixed reason RuleOfThumb. Every component carries notSent (an array, [] when none).
+TEST_CASE("kelvin sourcing: a hand-written maximumEsr is reported as notSent RuleOfThumb (ABT #3693)",
+          "[kelvin][notsent]") {
+    const std::string dir = data_dir();
+    REQUIRE_FALSE(dir.empty());                                         // this check must not skip silently
+    REQUIRE(std::ifstream(dir + "/capacitors.ndjson").good());
+
+    std::string tasStr = kapi::design_tas("flyback", kFlybackSpec);
+    REQUIRE_FALSE(is_exception(tasStr));
+    json tas = json::parse(tasStr);
+    std::string capRef;
+    for (auto& stage : tas.at("topology").at("stages")) {
+        if (!stage.contains("circuit") || !stage.at("circuit").is_object()) continue;
+        for (auto& comp : stage.at("circuit").at("components"))
+            if (capRef.empty() && comp.at("data").contains("capacitor") &&
+                comp.at("data").contains("inputs") && comp.at("data").at("inputs").contains("designRequirements")) {
+                comp["data"]["inputs"]["designRequirements"]["maximumEsr"] = 0.123;   // the user's limit
+                capRef = comp.at("name").get<std::string>();
+            }
+    }
+    REQUIRE_FALSE(capRef.empty());                                      // premise: the flyback has a capacitor
+
+    const std::string resStr = kapi::select_components(tas.dump(), dir, "", R"({"topology":"flyback"})");
+    REQUIRE_FALSE(is_exception(resStr));
+    const json res = json::parse(resStr);
+    bool found = false;
+    for (const auto& c : res.at("components")) {
+        INFO(c.value("ref", std::string()));
+        REQUIRE(c.contains("notSent"));
+        REQUIRE(c.at("notSent").is_array());
+        if (c.value("ref", std::string()) != capRef) continue;
+        found = true;
+        CHECK(c.at("notSent") == json::parse(R"([{"key":"maximumEsr","reason":"RuleOfThumb"}])"));
+    }
+    CHECK(found);
+}
