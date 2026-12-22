@@ -421,6 +421,9 @@ target_compile_definitions(test_abt3541 PRIVATE KH_PSMA_ROOT="${PSMA_ROOT}")
 add_executable(test_abt3543 tests/test_abt3543.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_abt3543 PRIVATE kirchhoff Catch2::Catch2WithMain)
 target_compile_definitions(test_abt3543 PRIVATE KH_CTAS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/deps/CTAS")
+add_executable(test_ctas_gaps1221 tests/test_ctas_gaps1221.cpp src/KirchhoffApi.cpp)
+target_link_libraries(test_ctas_gaps1221 PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_ctas_gaps1221 PRIVATE KH_CTAS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/deps/CTAS")
 
 # The api's coded error envelope: every family reason enumerator crosses by name; the report never throws.
 add_executable(test_api_error tests/test_api_error.cpp)

@@ -151,6 +151,12 @@ TEST_CASE("The reasons the CTAS polynomialRC oscillator equation added are named
     CHECK(std::string(kapi::reason_name(C::AmbiguousFrequencySolution)) == "AmbiguousFrequencySolution");
 }
 
+TEST_CASE("The reason CTAS 428f8d0 added for a behaviour only drawn (UCC28610 cascode flyback) is named",
+          "[api-error][refusal][abt3049]") {
+    using C = CTAS::CtasConversionReason;
+    CHECK(std::string(kapi::reason_name(C::UnprintedBehaviour)) == "UnprintedBehaviour");
+}
+
 TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and request, MAS DATASHEET) are named",
           "[api-error][refusal]") {
     // SAS 115c826 + dadb580 (JunctionTemperatureNotStated) + 3f5f30f (InvalidValue) + aca0f6e (CossModelNotStated,
