@@ -45,35 +45,34 @@ std::string parse_configuration(const json& spec) {
     return cfg;
 }
 
-// The single most demanding DM attenuation requirement: the impedance point forcing the lowest LC
-// cutoff fc = f/10^(A/40), where A = 20·log10(Z/Rload). Satisfying it satisfies every other point on
-// the 40 dB/dec slope. Falls back to (switchingFrequency, 40 dB) when there are no impedance points.
-// SHARED by propose_dmc_design and design_dmc's LC branch so the proposed filter and the designed
-// inductance requirement can never drift apart. Throws when neither an impedance point nor a switching
-// frequency yields a target frequency (no silent fallback, per the no-fallbacks rule).
-struct DmcFilterTarget { double frequency; double attenuationDb; double cutoffFrequency; };
-
-DmcFilterTarget dmc_filter_target(double loadImpedance,
-                                  const std::vector<MAS::ImpedanceAtFrequency>& impedancePoints,
-                                  double switchingFrequency) {
-    double targetFrequency = switchingFrequency;
-    double targetAttenuation = 40.0;
-    double lowestRequiredCutoff = std::numeric_limits<double>::max();
-    for (const auto& pt : impedancePoints) {
-        const double f = pt.get_frequency();
-        const double atten = 20.0 * std::log10(pt.get_impedance().get_magnitude() / loadImpedance);
-        const double requiredCutoff = f / std::pow(10.0, atten / 40.0);
-        if (requiredCutoff < lowestRequiredCutoff) {
-            lowestRequiredCutoff = requiredCutoff;
-            targetFrequency = f;
-            targetAttenuation = atten;
+// The attenuation the filter must reach, as stated: every targetAttenuation entry, and every impedance point's
+// 20·log10(Z/Rload) (0 dB when Z is below the load). Empty when the spec states neither.
+std::vector<DmcAttenuationTarget> stated_targets(const json& spec, double loadImpedance,
+                                                 const std::vector<MAS::ImpedanceAtFrequency>& impedancePoints) {
+    std::vector<DmcAttenuationTarget> targets;
+    for (const auto& pt : impedancePoints)
+        targets.push_back({pt.get_frequency(),
+                           std::max(0.0, 20.0 * std::log10(pt.get_impedance().get_magnitude() / loadImpedance))});
+    if (spec.contains("targetAttenuation")) {
+        if (spec.at("targetAttenuation").empty()) throw std::invalid_argument("DMC: targetAttenuation is empty");
+        for (const auto& item : spec.at("targetAttenuation")) {
+            const DmcAttenuationTarget t{item.at("frequency").get<double>(), item.at("attenuation").get<double>()};
+            if (!(t.frequency > 0) || !(t.attenuationDb >= 0))
+                throw std::invalid_argument("DMC: a targetAttenuation entry needs frequency > 0 and attenuation >= 0 dB");
+            targets.push_back(t);
         }
     }
-    if (!(targetFrequency > 0))
-        throw std::invalid_argument(
-            "dmc_filter_target: needs a target frequency — supply minimumImpedance[] or switchingFrequency");
-    const double cutoffFrequency = targetFrequency / std::pow(10.0, targetAttenuation / 40.0);
-    return {targetFrequency, targetAttenuation, cutoffFrequency};
+    return targets;
+}
+
+// The target that asks for the largest L·C. The filter that meets it meets every other one.
+// SHARED by propose_dmc_design and design_dmc so the proposed filter and the designed inductance
+// requirement can never drift apart.
+DmcAttenuationTarget most_demanding(const std::vector<DmcAttenuationTarget>& targets) {
+    return *std::max_element(targets.begin(), targets.end(), [](const auto& a, const auto& b) {
+        return dmc_required_inductance(a.attenuationDb, a.frequency, 1.0) <
+               dmc_required_inductance(b.attenuationDb, b.frequency, 1.0);
+    });
 }
 
 // The smallest inductance whose own reactance meets the impedance requirement the DMC hands the
@@ -94,12 +93,13 @@ double dmc_impedance_inductance(const std::vector<MAS::ImpedanceAtFrequency>& im
 
 }  // namespace
 
-// ═══ dmc_required_inductance — ported verbatim from MKF calculate_required_inductance (:549) ═════════
+// ═══ dmc_required_inductance — the inductance that reaches the attenuation with this capacitance ═════════
 
 double dmc_required_inductance(double targetAttenuationDb, double frequencyHz, double capacitanceF) {
-    // A = 40·log10(f/fc) → fc = f / 10^(A/40); fc = 1/(2π√LC) → L = 1/(4π²fc²C).
-    const double cutoffFrequency = frequencyHz / std::pow(10.0, targetAttenuationDb / 40.0);
-    return 1.0 / (4.0 * M_PI * M_PI * cutoffFrequency * cutoffFrequency * capacitanceF);
+    // The LC low-pass attenuates by |1 − ω²LC| (the load only adds to it), so above its resonance
+    // ω²LC = 1 + 10^(A/20). The 40·log10(f/fc) slope drops the 1 and lands short of A (19.1 dB for 20).
+    const double omega = 2.0 * M_PI * frequencyHz;
+    return (1.0 + std::pow(10.0, targetAttenuationDb / 20.0)) / (omega * omega * capacitanceF);
 }
 
 // ═══ design_dmc — ported from MKF DifferentialModeChoke(json) ctor (:14) + process_design_requirements
@@ -174,29 +174,16 @@ DmcDesign design_dmc(const json& spec) {
     // and the excitation simulated at 6.6 µH (8.9 A pk-pk ripple) belonged to no compliant choke.
     // With no cap the choke IS the whole filter, so the impedance bound alone stands.
     d.computedInductance = chokeOnlyInductance;
-    if (d.filterCapacitance && (!d.impedancePoints.empty() || d.switchingFrequency > 0)) {
-        const double loadImpedance = d.inputVoltage / d.operatingCurrent;
-        const DmcFilterTarget target =
-            dmc_filter_target(loadImpedance, d.impedancePoints, d.switchingFrequency);
+    // An attenuation is required only where the spec states one (impedance points, targetAttenuation).
+    d.attenuationTargets = stated_targets(spec, d.inputVoltage / d.operatingCurrent, d.impedancePoints);
+    if (spec.contains("targetAttenuation") && !d.filterCapacitance)
+        throw std::invalid_argument("design_dmc: targetAttenuation needs filterCapacitance — the LC filter's "
+                                    "cutoff (L with that C) is what delivers the attenuation");
+    if (d.filterCapacitance && !d.attenuationTargets.empty()) {
+        const DmcAttenuationTarget target = most_demanding(d.attenuationTargets);
         d.computedInductance = std::max(
             d.computedInductance,
             dmc_required_inductance(target.attenuationDb, target.frequency, *d.filterCapacitance));
-    }
-
-    // MAS differentialModeChoke.targetAttenuation: each {frequency, attenuation dB} target sizes the LC filter's
-    // inductance with the given filterCapacitance (the same LC-cutoff law as above); the strictest one wins.
-    if (spec.contains("targetAttenuation")) {
-        if (!d.filterCapacitance)
-            throw std::invalid_argument("design_dmc: targetAttenuation needs filterCapacitance — the LC filter's "
-                                        "cutoff (L with that C) is what delivers the attenuation");
-        bool any = false;
-        for (const auto& item : spec.at("targetAttenuation")) {
-            const double L = dmc_required_inductance(item.at("attenuation").get<double>(),
-                                                     item.at("frequency").get<double>(), *d.filterCapacitance);
-            d.computedInductance = std::max(d.computedInductance, L);
-            any = true;
-        }
-        if (!any) throw std::invalid_argument("design_dmc: targetAttenuation is empty");
     }
 
     if (spec.contains("minimumInductance")) {
@@ -275,26 +262,28 @@ json propose_dmc_design(const json& spec) {
 
     const double loadImpedance = d.inputVoltage / d.operatingCurrent;
 
-    // Target frequency + attenuation: the MOST DEMANDING impedance requirement — the point whose
-    // required attenuation A = 20·log10(Z/Rload) forces the lowest LC cutoff fc = f/10^(A/40).
-    // Satisfying it satisfies every other point on the 40 dB/dec slope. (Deviates from MKF, which
-    // took minImpedance->front() — an order-dependent pick that could propose a filter missing the
-    // user's harder requirement.) Falls back to the switching frequency at a default 40 dB. Shared
-    // with design_dmc via dmc_filter_target so the proposed and designed inductances stay identical.
-    const DmcFilterTarget target = dmc_filter_target(loadImpedance, d.impedancePoints, d.switchingFrequency);
+    // The most demanding stated requirement; satisfying it satisfies every other one. (Deviates from MKF, which
+    // took minImpedance->front() — an order-dependent pick.) Without a requirement there is nothing to size for.
+    d.attenuationTargets = stated_targets(spec, loadImpedance, d.impedancePoints);
+    if (d.attenuationTargets.empty())
+        throw std::invalid_argument(
+            "propose_dmc_design: no attenuation is required — supply targetAttenuation[] {frequency, attenuation} "
+            "or minimumImpedance[] {frequency, impedance}");
+    const DmcAttenuationTarget target = most_demanding(d.attenuationTargets);
     const double targetAttenuation = target.attenuationDb;
-    double cutoffFrequency = target.cutoffFrequency;
+    // The L·C the requirement needs.
+    const double inductanceTimesCapacitance = dmc_required_inductance(targetAttenuation, target.frequency, 1.0);
 
     // Choose a practical capacitance (MKF :700-714): default via a 470 µH target inductance, clamped
     // to [100 nF, 10 µF], overridden by an explicit filterCapacitance.
     double capacitance = spec.value("filterCapacitance", 0.0);
     if (capacitance <= 0) {
         const double targetInductance = 470e-6;
-        capacitance = 1.0 / (4.0 * M_PI * M_PI * cutoffFrequency * cutoffFrequency * targetInductance);
+        capacitance = inductanceTimesCapacitance / targetInductance;
         capacitance = std::min(std::max(capacitance, 100e-9), 10e-6);
     }
 
-    double inductance = 1.0 / (4.0 * M_PI * M_PI * cutoffFrequency * cutoffFrequency * capacitance);
+    double inductance = inductanceTimesCapacitance / capacitance;
 
     // The proposed choke must also meet the impedance requirement design_dmc puts in the MAS
     // designRequirements (minimumImpedance, enforced by the MagneticAdviser on the choke alone):
@@ -308,18 +297,17 @@ json propose_dmc_design(const json& spec) {
     // only lowers the cutoff, so the attenuation target is still met (cutoffFrequency below reports
     // the realised pair).
     if (const double impedanceInductance = dmc_impedance_inductance(d.impedancePoints);
-        impedanceInductance > inductance) {
+        impedanceInductance > inductance)
         inductance = impedanceInductance;
-        cutoffFrequency = 1.0 / (2.0 * M_PI * std::sqrt(inductance * capacitance));
-    }
 
     if (spec.contains("minimumInductance")) {
         const double minL = spec.at("minimumInductance").get<double>();
         if (minL > inductance) {
+            capacitance *= inductance / minL;   // the same L·C
             inductance = minL;
-            capacitance = 1.0 / (4.0 * M_PI * M_PI * cutoffFrequency * cutoffFrequency * inductance);
         }
     }
+    const double cutoffFrequency = 1.0 / (2.0 * M_PI * std::sqrt(inductance * capacitance));
 
     // Peak current for saturation sizing: explicit, else operatingCurrent × (1 + 0.40) margin (MKF
     // resolve_peak_current(0.40), :732).

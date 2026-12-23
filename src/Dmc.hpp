@@ -25,6 +25,12 @@
 
 namespace Kirchhoff {
 
+// An attenuation the DMC filter must reach at a frequency.
+struct DmcAttenuationTarget {
+    double frequency = 0.0;       // [Hz]
+    double attenuationDb = 0.0;
+};
+
 // The resolved DMC design (analog of CmcDesign). Scalars SI.
 struct DmcDesign {
     double inputVoltage = 0.0;         // resolved mains voltage scalar [V]
@@ -40,6 +46,8 @@ struct DmcDesign {
     int numberOfWindings = 1;          // derived from configuration (1/2/3/4)
     std::optional<double> peakCurrent; // explicit winding peak; else derived from operatingCurrent
     std::vector<MAS::ImpedanceAtFrequency> impedancePoints;  // resolved Z(f) requirements (may be empty)
+    // The attenuations the spec states (impedance points as 20·log10(Z/Rload), targetAttenuation entries); may be empty.
+    std::vector<DmcAttenuationTarget> attenuationTargets;
     std::optional<double> minimumInductance;  // direct L bound (advanced mode)
     std::optional<double> filterCapacitance;  // the LC filter cap the design pairs with (from propose)
     // Diagnostics (the calculate_dmc_inputs `dmcDiagnostics` block).
@@ -49,8 +57,8 @@ struct DmcDesign {
     double computedImpedanceAtMinFreq = 0.0;
 };
 
-// LC filter transfer function |H| ≈ 1/|1−ω²LC|; for f ≫ fc: attenuation ≈ 40·log10(f/fc). Inverse:
-// fc = f / 10^(A/40), L = 1/(4π²fc²C). Public for unit tests (mirrors MKF's static).
+// The inductance with which an LC low-pass of this capacitance attenuates by targetAttenuationDb at frequencyHz:
+// attenuation = 20·log10|1−ω²LC|, so L = (1 + 10^(A/20))/(ω²C). Public for unit tests.
 double dmc_required_inductance(double targetAttenuationDb, double frequencyHz, double capacitanceF);
 
 // Parse the wizard spec (flat DmcWizard payload: configuration, inputVoltage, operatingCurrent,

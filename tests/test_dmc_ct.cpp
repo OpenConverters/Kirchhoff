@@ -11,6 +11,7 @@
 #include "CurrentTransformer.hpp"
 #include "ChokeDesign.hpp"
 #include "KirchhoffApi.hpp"
+#include "NgspiceRunner.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -225,13 +226,15 @@ TEST_CASE("build_dmc_inputs: MKF-parity design requirements", "[dmc][inputs]") {
 }
 
 TEST_CASE("dmc_required_inductance + propose_dmc_design synthesize a consistent LC pair", "[dmc][propose]") {
-    // L = 1/(4π²fc²C) with fc = f/10^(A/40).
+    // The filter attenuates by |1 − ω²LC|: L = (1 + 10^(A/20))/(ω²C) (Alf 2026-12-23; was the 40 dB/dec slope).
     const double L = Kirchhoff::dmc_required_inductance(40.0, 100000.0, 1e-6);
-    const double fc = 100000.0 / std::pow(10.0, 40.0 / 40.0);
+    const double fc = 100000.0 / std::sqrt(1.0 + std::pow(10.0, 40.0 / 20.0));
     CHECK(L == Approx(1.0 / (4.0 * M_PI * M_PI * fc * fc * 1e-6)));
 
     json spec = dmc_spec();
     spec.erase("minimumImpedance");   // help mode: no impedance target yet
+    CHECK_THROWS(Kirchhoff::propose_dmc_design(spec));   // no requirement stated: nothing to size for
+    spec["targetAttenuation"] = json::array({{{"frequency", 100000.0}, {"attenuation", 40.0}}});
     json p = Kirchhoff::propose_dmc_design(spec);
     CHECK(p["inductance"].get<double>() > 0.0);
     CHECK(p["capacitance"].get<double>() > 0.0);
@@ -254,7 +257,7 @@ TEST_CASE("propose_dmc_design targets the MOST DEMANDING impedance point, not th
     json p = Kirchhoff::propose_dmc_design(spec);
     const double expectedAtten = 20.0 * std::log10(5000.0 / 28.75);
     CHECK(p["targetAttenuation_dB"].get<double>() == Approx(expectedAtten).epsilon(1e-6));
-    const double expectedCutoff = 500000.0 / std::pow(10.0, expectedAtten / 40.0);
+    const double expectedCutoff = 500000.0 / std::sqrt(1.0 + std::pow(10.0, expectedAtten / 20.0));
     CHECK(p["cutoffFrequency"].get<double>() == Approx(expectedCutoff).epsilon(1e-6));
     // The proposed LC pair meets BOTH points on the 40 dB/dec slope.
     const double fc = p["cutoffFrequency"].get<double>();
@@ -395,6 +398,48 @@ TEST_CASE("api::simulate_dmc_waveforms + verify_dmc_attenuation run the LC decks
         CHECK(r["passed"].get<bool>());
         CHECK(r["message"].get<std::string>().find("kHz") != std::string::npos);
     }
+}
+
+TEST_CASE("a proposed DMC filter reaches the attenuation asked for, and the check is strict", "[dmc][propose][verify][ngspice]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice"); return; }
+    for (double attenuation : {6.0, 20.0, 40.0, 60.0})
+        for (double frequency : {150e3, 1e6})
+            for (double current : {0.5, 20.0}) {
+                INFO(attenuation << " dB at " << frequency << " Hz, " << current << " A");
+                json spec = dmc_spec();
+                spec.erase("minimumImpedance");
+                spec["operatingCurrent"] = current;
+                spec["targetAttenuation"] = json::array({{{"frequency", frequency}, {"attenuation", attenuation}}});
+                const json p = Kirchhoff::propose_dmc_design(spec);
+                const double L = p.at("inductance").get<double>();
+                spec["filterCapacitance"] = p.at("capacitance");
+                const Kirchhoff::DmcDesign d = Kirchhoff::design_dmc(spec);
+                CHECK(d.computedInductance == Approx(L));
+
+                const json rows = Kirchhoff::verify_dmc_attenuation(d, L, 0.0);
+                REQUIRE(rows.size() == 1);
+                CHECK(rows[0].at("simulated").get<bool>());
+                CHECK(rows[0].at("requiredAttenuation").get<double>() == Approx(attenuation));
+                CHECK(rows[0].at("measuredAttenuation").get<double>() >= attenuation);
+                // The simulator and the formula agree to a hundredth of a dB or so.
+                CHECK(rows[0].at("measuredAttenuation").get<double>() ==
+                      Approx(rows[0].at("theoreticalAttenuation").get<double>()).margin(0.02));
+                CHECK(rows[0].at("passed").get<bool>());
+                // Below the requirement is a fail, however close (the check used to pass at 90 % of the dB). At 20 A the
+                // load's own damping adds attenuation, and the smaller choke can still meet it.
+                if (current < 1.0) CHECK_FALSE(Kirchhoff::verify_dmc_attenuation(d, 0.9 * L, 0.0)[0].at("passed").get<bool>());
+            }
+}
+
+TEST_CASE("the DMC check refuses when no attenuation is required, and a stated inductance is not raised",
+          "[dmc][design][verify]") {
+    json spec = dmc_spec();
+    spec.erase("minimumImpedance");
+    spec["minimumInductance"] = 10e-6;
+    spec["filterCapacitance"] = 1e-6;
+    const Kirchhoff::DmcDesign d = Kirchhoff::design_dmc(spec);
+    CHECK(d.computedInductance == Approx(10e-6));   // was raised for an attenuation nobody asked for
+    CHECK_THROWS(Kirchhoff::verify_dmc_attenuation(d, 10e-6, 0.0));
 }
 
 TEST_CASE("api::generate_dmc_ngspice_circuit returns the LC deck as netlist text", "[dmc][api][netlist]") {

@@ -81,15 +81,35 @@ std::string dmc_deck(double inductance, double filterCap, double frequency,
     return c.str();
 }
 
-// DM attenuation (dB) from the AC components (DC-subtracted peaks) of noise_src vs filter_out.
-double dm_attenuation(const std::vector<double>& vin, const std::vector<double>& vout) {
-    if (vin.empty() || vout.empty()) return 0.0;
-    const double vinAvg = std::accumulate(vin.begin(), vin.end(), 0.0) / vin.size();
-    const double voutAvg = std::accumulate(vout.begin(), vout.end(), 0.0) / vout.size();
-    double vinAc = 0.0, voutAc = 0.0;
-    for (double x : vin) vinAc = std::max(vinAc, std::abs(x - vinAvg));
-    for (double x : vout) voutAc = std::max(voutAc, std::abs(x - voutAvg));
-    return (voutAc > 0 && vinAc > 0) ? 20.0 * std::log10(vinAc / voutAc) : 0.0;
+// Amplitude of a captured waveform's component at `frequency`, over the last whole periods of the record. What is left
+// of the filter's own ring-down (at its cutoff) is not at that frequency; a peak reading took it for passed noise.
+double amplitude_at(const std::vector<double>& time, const std::vector<double>& v, double frequency) {
+    if (time.size() < 2 || time.size() != v.size())
+        throw std::runtime_error("dmc simulation: the run returned no usable waveform");
+    const double periods = std::floor((time.back() - time.front()) * frequency * (1.0 + 1e-9));
+    if (periods < 1.0) throw std::runtime_error("dmc simulation: less than one period of the test frequency was captured");
+    const double start = time.back() - periods / frequency, omega = 2.0 * M_PI * frequency;
+    double mean = 0.0, c = 0.0, s = 0.0;
+    for (int pass = 0; pass < 2; ++pass) {   // the mean first (the DC bus), then the component of the rest
+        for (std::size_t i = 1; i < time.size(); ++i) {
+            if (time[i] <= start) continue;
+            const double t0 = std::max(time[i - 1], start), dt = time[i] - t0;
+            if (!(dt > 0.0)) continue;
+            const double v0 = v[i - 1] + (v[i] - v[i - 1]) * (t0 - time[i - 1]) / (time[i] - time[i - 1]);
+            if (pass == 0) { mean += 0.5 * (v0 + v[i]) * dt * frequency / periods; continue; }
+            c += 0.5 * ((v0 - mean) * std::cos(omega * t0) + (v[i] - mean) * std::cos(omega * time[i])) * dt;
+            s += 0.5 * ((v0 - mean) * std::sin(omega * t0) + (v[i] - mean) * std::sin(omega * time[i])) * dt;
+        }
+    }
+    return 2.0 * frequency / periods * std::hypot(c, s);
+}
+
+// DM attenuation (dB) at the test frequency, noise_src against filter_out.
+double dm_attenuation(const NgspiceRunResult& r, double frequency) {
+    const double vin = amplitude_at(r.time, vec_of(r, "noise_src"), frequency);
+    const double vout = amplitude_at(r.time, vec_of(r, "filter_out"), frequency);
+    if (!(vin > 0) || !(vout > 0)) throw std::runtime_error("dmc simulation: no signal at the test frequency");
+    return 20.0 * std::log10(vin / vout);
 }
 
 // The frequencies to test: the spec impedance points, else the switching-frequency harmonics.
@@ -97,11 +117,11 @@ double dm_attenuation(const std::vector<double>& vin, const std::vector<double>&
 // switching content (the silent lineFrequency substitute MKF's require_input existed to prevent).
 std::vector<double> test_frequencies(const DmcDesign& d) {
     std::vector<double> f;
-    for (const auto& pt : d.impedancePoints) f.push_back(pt.get_frequency());
+    for (const auto& target : d.attenuationTargets) f.push_back(target.frequency);
     if (f.empty()) {
         if (d.switchingFrequency <= 0)
             throw std::invalid_argument(
-                "dmc simulation: no impedance points and no switchingFrequency — nothing defines "
+                "dmc simulation: no attenuation requirement and no switchingFrequency — nothing defines "
                 "the test frequencies");
         f = {d.switchingFrequency, d.switchingFrequency * 2, d.switchingFrequency * 5};
     }
@@ -157,7 +177,7 @@ json simulate_dmc_waveforms(const DmcDesign& d, double inductance, double capaci
         std::vector<double> inductorVoltageRaw(dmcIn.size());
         for (size_t i = 0; i < dmcIn.size(); ++i) inductorVoltageRaw[i] = dmcIn[i] - dmcOut[i];
         // The attenuation is measured over the WHOLE steady-state window (every captured period)...
-        const double attenuation = dm_attenuation(inputVoltage, outputVoltage);
+        const double attenuation = dm_attenuation(r, frequency);
         // ...but the waveforms are returned as ONE canonical period rebased to t = 0 (SimWindow.hpp). The
         // raw window was 20 periods starting mid-simulation, which the wizard handed to MKF as one period
         // of `frequency`: MKF's sampler rejected it ("Error while sampling waveform in point: 0").
@@ -203,34 +223,28 @@ std::string generate_dmc_ngspice_netlist(const DmcDesign& d, double inductance, 
 }
 
 // ═══ verify_dmc_attenuation — MKF verify_attenuation (:572). Required attenuation per impedance point
-// (20·log10(Z/Rload)); theoretical LC attenuation (40·log10(f/fc)); measured from ngspice ON THE SAME
-// FILTER (resolved L + C); pass if ≥ 0.9·required. A row whose ngspice run failed (or a build without
+// (20·log10(Z/Rload)) and per targetAttenuation entry; theoretical LC attenuation (|1 − ω²LC + jωL/Rload|); measured
+// from ngspice ON THE SAME FILTER (resolved L + C); pass if it reaches the requirement. Throws when the spec states
+// no requirement. A row whose ngspice run failed (or a build without
 // libngspice) judges on the theoretical value but SAYS so: simulated:false, measuredAttenuation:null,
 // and a message that never claims "Measured" for a number that wasn't. ═══════════════════════════════
 
 json verify_dmc_attenuation(const DmcDesign& d, double inductance, double capacitance) {
     const double filterCap = resolve_filter_capacitance(d, inductance, capacitance);
     const double loadImpedance = d.inputVoltage / d.operatingCurrent;
+    if (d.attenuationTargets.empty())
+        throw std::invalid_argument(
+            "verify_dmc_attenuation: no attenuation is required — supply targetAttenuation[] {frequency, attenuation} "
+            "or minimumImpedance[] {frequency, impedance}");
 
-    // Test points: (frequency, required attenuation). From impedance points, else fsw harmonics
-    // (test_frequencies already threw if neither exists).
-    std::vector<std::pair<double, double>> testPoints;
-    for (const auto& pt : d.impedancePoints) {
-        const double z = pt.get_impedance().get_magnitude();
-        testPoints.push_back({pt.get_frequency(), std::max(0.0, 20.0 * std::log10(z / loadImpedance))});
-    }
-    if (testPoints.empty()) {
-        const std::vector<double> f = test_frequencies(d);
-        testPoints = {{f[0], 20.0}, {f[1], 30.0}, {f[2], 40.0}};
-    }
-
-    const double cutoffFrequency = 1.0 / (2.0 * M_PI * std::sqrt(inductance * filterCap));
     const bool ngspiceAvailable = ngspice_in_process_available();
 
     json results = json::array();
-    for (const auto& [frequency, requiredAttenuation] : testPoints) {
-        const double theoretical = (frequency > cutoffFrequency)
-            ? 40.0 * std::log10(frequency / cutoffFrequency) : 0.0;
+    for (const auto& [frequency, requiredAttenuation] : d.attenuationTargets) {
+        // |Vin/Vout| of L into C ∥ Rload: |1 − ω²LC + jωL/Rload|.
+        const double omega = 2.0 * M_PI * frequency;
+        const double theoretical = 20.0 * std::log10(std::hypot(1.0 - omega * omega * inductance * filterCap,
+                                                                omega * inductance / loadImpedance));
         std::optional<double> measured;
         std::string simFailure;
         if (ngspiceAvailable) {
@@ -239,7 +253,7 @@ json verify_dmc_attenuation(const DmcDesign& d, double inductance, double capaci
             if (r.success) {
                 r.drop_samples_before(
                     dmc_settle_time(inductance, filterCap, d.inputVoltage / d.operatingCurrent));
-                measured = dm_attenuation(vec_of(r, "noise_src"), vec_of(r, "filter_out"));
+                measured = dm_attenuation(r, frequency);
             } else {
                 simFailure = "ngspice run failed: " + r.error;
             }
@@ -247,7 +261,7 @@ json verify_dmc_attenuation(const DmcDesign& d, double inductance, double capaci
             simFailure = "built without libngspice";
         }
         const double effective = measured ? *measured : theoretical;
-        const bool passed = effective >= requiredAttenuation * 0.9;   // 10% margin
+        const bool passed = effective >= requiredAttenuation;
         std::ostringstream msg;
         msg.setf(std::ios::fixed); msg.precision(1);
         msg << "At " << (frequency / 1e3) << " kHz: Required " << requiredAttenuation << " dB, ";
