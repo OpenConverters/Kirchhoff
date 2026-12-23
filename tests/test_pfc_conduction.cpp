@@ -250,7 +250,9 @@ TEST_CASE("PFC CrM / DCM / small pinned L: boost-inductor current against each m
     // expectedL: the inductance the design must carry for the case to be the one described above.
     const Case cases[] = {{"crm", "crm", 0.0, 284.4e-6},
                           {"transition", "transition", 0.0, 284.4e-6},
-                          {"dcm", "dcm", 0.0, 216.9e-6},
+                          // Pinned: the design this comparison was written for. The one sized for the whole 85-265 V
+                          // line (46.26 uH) has on-times too short for this output's sampling grid.
+                          {"dcm", "dcm", 216.9e-6, 216.9e-6},
                           {"iknow250uH", "ccm", 250e-6, 250e-6}};
     for (const Case& c : cases) {
         INFO("case " << c.name);
@@ -305,6 +307,27 @@ TEST_CASE("PFC CrM / DCM / small pinned L: boost-inductor current against each m
         std::printf("%-11s L=%.1f uH  closed pk/mean/rms %.4f/%.4f/%.4f  apex %.4f  sampled pk/mean/rms/min %.4f/%.4f/%.4f/%.4g"
                     "  P %.2f W\n", c.name, d.boostInductance * 1e6, cf.peak, cf.mean, cf.rms, apex, st.peak, st.mean,
                     st.rms, st.min, energy / (s.t.back() - s.t.front()));
+    }
+}
+
+TEST_CASE("PFC DCM: one inductor stays discontinuous over the whole line range", "[pfc][conduction]") {
+    // As the web wizard does: designed once over 85-265 V, then run at each line voltage with that inductor. A part at
+    // the top of its tolerance (read from the TAS) must still sit in the mode, and no margin is wasted beyond that.
+    for (const char* variant : {"boost", "totemPole", "interleaved"}) {
+        INFO("variant " << variant);
+        const Kirchhoff::PfcDesign design = Kirchhoff::design_pfc(web_pfc_spec("dcm", 0.0, variant));
+        const double top = 1.2 * design.boostInductance;   // ordered at +-20 %
+        auto at = [&](double L, double vrms) {
+            json s = web_pfc_spec("dcm", L, variant);
+            s["operatingPoints"][0]["inputVoltage"] = vrms;
+            return Kirchhoff::design_pfc(s);
+        };
+        for (double vrms : {85.0, 175.0, 265.0})
+            for (double L : {design.boostInductance, top * (1.0 - 1e-9)}) {
+                INFO("line " << vrms << " V, L " << L);
+                CHECK_NOTHROW(Kirchhoff::build_pfc_tas(at(L, vrms)));
+            }
+        CHECK_THROWS_AS(Kirchhoff::build_pfc_tas(at(1.001 * top, 265.0)), std::invalid_argument);
     }
 }
 
@@ -476,7 +499,7 @@ TEST_CASE("PFC deck: each conduction mode's controller reproduces its closed-for
     REQUIRE(Kirchhoff::ngspice_in_process_available());
     struct Case { const char* name; const char* mode; double pinnedL; double expectedL; Kirchhoff::PfcCurrentLaw law; };
     const Case cases[] = {{"crm", "crm", 0.0, 284.4e-6, Kirchhoff::PfcCurrentLaw::CRITICAL},
-                          {"dcm", "dcm", 0.0, 216.9e-6, Kirchhoff::PfcCurrentLaw::DISCONTINUOUS},
+                          {"dcm", "dcm", 0.0, 46.26e-6, Kirchhoff::PfcCurrentLaw::DISCONTINUOUS},
                           {"iknow250uH", "ccm", 250e-6, 250e-6, Kirchhoff::PfcCurrentLaw::AVERAGE_CURRENT}};
     for (const Case& c : cases) {
         INFO("case " << c.name);

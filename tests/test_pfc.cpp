@@ -218,7 +218,17 @@ TEST_CASE("PFC conduction mode drives the boost-inductor sizing (CCM/DCM/CrM/Tra
     const double ripple = 0.30;                       // kRippleFraction
 
     const double Lccm_ref = vpeak * D / (ripple * iPeak * fsw);
-    const double Ldcm_ref = vpeak * vpeak * D * D / (2.0 * pin * fsw);
+    // DCM: one on-time tOn for the whole line cycle. Input power = tOn^2/(2*L*Tsw)*<v^2*Vo'/(Vo'-v)>, and at the line peak
+    // tOn*Vo'/(Vo'-Vpk) may last one period at most; the inductor is ordered 20 % below that limit's inductance.
+    const double vo = vout;   // no diode drop is stated
+    double shape = 0.0;
+    const int cycles = static_cast<int>(std::lround(fsw / fline));
+    for (int k = 0; k < cycles; ++k) {
+        const double v = vpeak * std::fabs(std::sin(2.0 * 3.14159265358979323846 * (k + 0.5) / cycles));
+        shape += v * v * vo / (vo - v) / cycles;
+    }
+    const double onDuty = (vo - vpeak) / vo;
+    const double Ldcm_ref = shape * onDuty * onDuty / (2.0 * pin * fsw) / 1.2;
     const double Lcrm_ref = vpeak * D / (2.0 * iPeak * fsw);
 
     auto L_of = [&](const char* mode) {

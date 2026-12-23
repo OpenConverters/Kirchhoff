@@ -1056,6 +1056,18 @@ double pfc_discontinuous_on_time(double inputVoltageRms,
                                  double diodeVoltageDrop,
                                  bool bipolar);
 
+// The largest boost inductance with which that single on-time still lets the current return to zero within a
+// switching period at the line peak: pfc_discontinuous_on_time accepts it and refuses anything larger. Falls towards
+// both ends of a wide line range (low line: little voltage; high line: little left to reset the inductor with).
+double pfc_discontinuous_inductance_limit(double inputVoltageRms,
+                                          double outputVoltage,
+                                          double outputPower,
+                                          double lineFrequency,
+                                          double switchingFrequency,
+                                          double efficiency,
+                                          double diodeVoltageDrop,
+                                          bool bipolar);
+
 // The power stage behind the PFC input inductor.
 //   * BOOST — boost, bridgeless, semi-bridgeless, totem-pole and every interleaved boost leg: the inductor
 //     discharges into the bus at Vin − (Vout + Vd), so Vout must exceed the line peak and D = 1 − |Vin|/(Vout + Vd).

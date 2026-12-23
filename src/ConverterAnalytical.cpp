@@ -4990,6 +4990,49 @@ PfcConductionMode pfc_conduction_mode(const std::string& mode) {
                                 "' (expected ccm | dcm | crm | transition)");
 }
 
+// The mean over a line cycle of Vin^2*(Vout+Vd)/(Vout+Vd-|Vin|): with one on-time tOn, a discontinuous cycle averages
+// |Vin|*tOn^2*(Vout+Vd)/(2*L*Tsw*(Vout+Vd-|Vin|)), so the line-cycle input power is tOn^2/(2*L*Tsw) times this mean. Taken
+// over the switching-cycle midpoints (the line voltage of a cycle is the one at its midpoint, floored at 5 % of the
+// peak for the bipolar cell as in analytical_pfc).
+static double pfc_discontinuous_power_shape(double vinPeak, double vOutPlusDrop, double lineFrequency, double Tsw,
+                                            bool bipolar) {
+    const double omegaLine = 2.0 * M_PI * lineFrequency;
+    double shapeSum = 0.0;
+    size_t shapeCount = 0;
+    for (size_t k = 0; (static_cast<double>(k) + 0.5) * Tsw < 1.0 / lineFrequency; ++k, ++shapeCount) {
+        const double s = std::sin(omegaLine * ((static_cast<double>(k) + 0.5) * Tsw));
+        double vinAbsInst = vinPeak * std::abs(bipolar ? s : std::abs(s));
+        if (bipolar && vinAbsInst < vinPeak * 0.05) vinAbsInst = vinPeak * 0.05;
+        shapeSum += vinAbsInst * vinAbsInst * vOutPlusDrop / (vOutPlusDrop - vinAbsInst);
+    }
+    if (shapeCount == 0 || !(shapeSum > 0.0))
+        throw std::logic_error("pfc_discontinuous_power_shape: no switching cycle inside the line period");
+    return shapeSum / static_cast<double>(shapeCount);
+}
+
+double pfc_discontinuous_inductance_limit(double inputVoltageRms,
+                                          double outputVoltage,
+                                          double outputPower,
+                                          double lineFrequency,
+                                          double switchingFrequency,
+                                          double efficiency,
+                                          double diodeVoltageDrop,
+                                          bool bipolar) {
+    if (!(inputVoltageRms > 0) || !(outputPower > 0) || !(lineFrequency > 0) || !(switchingFrequency > lineFrequency) ||
+        !(efficiency > 0 && efficiency <= 1.0))
+        throw std::invalid_argument("pfc_discontinuous_inductance_limit: inputVoltageRms, outputPower, lineFrequency "
+                                    "must be > 0, switchingFrequency > lineFrequency, efficiency in (0, 1]");
+    const double vinPeak = inputVoltageRms * std::sqrt(2.0), vOutPlusDrop = outputVoltage + diodeVoltageDrop;
+    if (!(vOutPlusDrop > vinPeak))
+        throw std::invalid_argument("pfc_discontinuous_inductance_limit: an output of " + std::to_string(outputVoltage) +
+                                    " V is not above the " + std::to_string(vinPeak) + " V peak of a " +
+                                    std::to_string(inputVoltageRms) + " V RMS line");
+    // The longest cycle is at the line peak: tOn*(Vout+Vd)/(Vout+Vd-Vpk) = Tsw, with tOn^2 = 2*L*Tsw*Pin/shape.
+    const double Tsw = 1.0 / switchingFrequency, dutyPeak = (vOutPlusDrop - vinPeak) / vOutPlusDrop;
+    return Tsw * dutyPeak * dutyPeak * pfc_discontinuous_power_shape(vinPeak, vOutPlusDrop, lineFrequency, Tsw, bipolar)
+           * efficiency / (2.0 * outputPower);
+}
+
 double pfc_discontinuous_on_time(double inputVoltageRms,
                                  double outputVoltage,
                                  double outputPower,
@@ -5010,22 +5053,8 @@ double pfc_discontinuous_on_time(double inputVoltageRms,
     const double L      = boostInductance;
     const double pinAvg = outputPower / efficiency;
     const double Tsw    = 1.0 / switchingFrequency;
-    const double omegaLine = 2.0 * M_PI * lineFrequency;
-    // A cycle averages |Vin|·tOn²·(Vout+Vd)/(2·L·Tsw·(Vout+Vd−|Vin|)), so the line-cycle input power is
-    // tOn²/(2·L·Tsw)·<Vin²·(Vout+Vd)/(Vout+Vd−|Vin|)>, averaged here over the switching-cycle midpoints (the
-    // line voltage of a cycle is the one at its midpoint, floored at 5 % of the peak for the bipolar cell as in
-    // analytical_pfc).
-    double shapeSum = 0.0;
-    size_t shapeCount = 0;
-    for (size_t k = 0; (static_cast<double>(k) + 0.5) * Tsw < 1.0 / lineFrequency; ++k, ++shapeCount) {
-        const double s = std::sin(omegaLine * ((static_cast<double>(k) + 0.5) * Tsw));
-        double vinAbsInst = vinPeakMin * std::abs(bipolar ? s : std::abs(s));
-        if (bipolar && vinAbsInst < vinPeakMin * 0.05) vinAbsInst = vinPeakMin * 0.05;
-        shapeSum += vinAbsInst * vinAbsInst * vOutPlusDrop / (vOutPlusDrop - vinAbsInst);
-    }
-    if (shapeCount == 0 || !(shapeSum > 0.0))
-        throw std::logic_error("pfc_discontinuous_on_time: no switching cycle inside the line period");
-    const double tOn = std::sqrt(2.0 * L * Tsw * pinAvg / (shapeSum / static_cast<double>(shapeCount)));
+    const double shape  = pfc_discontinuous_power_shape(vinPeakMin, vOutPlusDrop, lineFrequency, Tsw, bipolar);
+    const double tOn = std::sqrt(2.0 * L * Tsw * pinAvg / shape);
     // The longest cycle is at the line peak, where the diode conducts longest.
     const double longestCycle = tOn * vOutPlusDrop / (vOutPlusDrop - vinPeakMin);
     if (longestCycle > Tsw)

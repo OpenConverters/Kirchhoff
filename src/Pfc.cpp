@@ -6,7 +6,9 @@
 #include "ConverterAnalytical.hpp"
 #include "CurrentSenseFilter.hpp"
 #include "IdealGateDrive.hpp"
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <vector>
 #include <stdexcept>
@@ -22,6 +24,7 @@ constexpr double kSenseResistance   = 0.1;     // input-current sense [Ω]
 constexpr double kRippleFraction    = 0.30;    // hysteretic current ripple as a fraction of peak iL
 constexpr double kOutputCapacitance = 220e-6;  // bus cap
 constexpr double kPi                = 3.14159265358979323846;
+constexpr double kInductanceTolerance = 0.2;  // tolerance every PFC inductor is ordered with
 // Zero-current detector threshold of the CrM latch, as a fraction of the local line-current reference (the
 // boost diode holds the current at zero once it gets there, so the switch turns on within a few ns of it).
 // 1 %. It was 0.1 % while CIAS's TDAS latch held an analog V(q): the switch's own turn-off released the reset
@@ -192,7 +195,7 @@ PfcDesign design_pfc(const json& tasInputs) {
     d.referenceGain = d.senseResistance / (rEmulOperating * d.numberOfPhases);
 
     // ── Conduction mode drives the boost-inductor sizing (MKF PowerFactorCorrection::calculate_inductance_
-    // ccm/dcm/crcm, :171/205/218). Every formula evaluates at the line-voltage peak (the worst case). For
+    // ccm/dcm/crcm, :171/205/218). CCM and CrM evaluate at the peak of the nominal line voltage. For
     // an INTERLEAVED PFC each of the N phases carries 1/N of the line current, so the per-phase inductor is
     // sized to the per-phase power/current (MKF per_phase_power :163); N = 1 for boost/totem-pole.
     // Duty at the line peak: boost-class D = 1 − Vpk/Vout; buck-boost-class (SEPIC/Ćuk) D = Vout/(Vout+Vpk).
@@ -228,10 +231,17 @@ PfcDesign design_pfc(const json& tasInputs) {
         // ΔiL = ripple·iLpeak; L = Vpk·D / (ΔiL·fsw) ≡ the original Vpk·(Vout−Vpk)/(ΔiL·fsw·Vout).
         d.boostInductance = vpeak * dutyPeak / (ripple * iPeakPhase * d.switchingFrequency);
     } else if (d.mode == "dcm") {
-        // L = Vpk²·D² / (2·Pin·fsw)  (MKF calculate_inductance_dcm :214). Smaller L → deep ripple, the
-        // inductor fully de-energises each cycle.
-        d.boostInductance = vpeak * vpeak * dutyPeak * dutyPeak
-                            / (2.0 * pinPhase * d.switchingFrequency);
+        // One inductor over the whole line range: the limit at which the current still returns to zero in every
+        // switching cycle is lowest at an end of the range, so L is the lower of the two, less the tolerance the
+        // inductor is ordered with (a part at its top still sits in the mode).
+        const json& line = dr.at("inputVoltage");
+        double limit = std::numeric_limits<double>::max();
+        for (double vrms : {PEAS::resolve_dimensional_values(line, PEAS::DimensionalValues::MINIMUM),
+                            PEAS::resolve_dimensional_values(line, PEAS::DimensionalValues::MAXIMUM), d.inputVoltageRms})
+            limit = std::min(limit, Kirchhoff::analytical::pfc_discontinuous_inductance_limit(
+                vrms, d.outputVoltage, d.outputPower / d.numberOfPhases, d.lineFrequency, d.switchingFrequency,
+                d.efficiency, req::analytical_rectifier_drop(d.config), d.bipolar));
+        d.boostInductance = limit / (1.0 + kInductanceTolerance);
     } else {   // "crm" || "transition" — boundary conduction (MKF calculate_inductance_crcm :229)
         // L = Vpk·D / (2·iLpeak·fsw): the boundary where ΔiL = 2·iLpeak (the valley just touches zero).
         d.boostInductance = vpeak * dutyPeak / (2.0 * iPeakPhase * d.switchingFrequency);
@@ -318,7 +328,7 @@ json build_pfc_tas(const PfcDesign& d) {
         j["inputs"]["designRequirements"]["capacitance"]["nominal"] = c;
         j["inputs"]["designRequirements"]["ratedVoltage"] = vr; return j; };
     auto indBrick = [&](double L, const json& excitation) { json j; j["magnetic"] = json::object();
-        j["inputs"] = req::magnetic_inputs(L, 0.2, /*single winding*/ {}, {"primary"},
+        j["inputs"] = req::magnetic_inputs(L, kInductanceTolerance, /*single winding*/ {}, {"primary"},
             std::nullopt, 25.0, {excitation}); return j; };
     auto resBrick = [&](double r, double powerW = -1.0) { json j; j["resistor"] = json::object();
         auto& dr = j["inputs"]["designRequirements"];
@@ -625,7 +635,7 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
         j["inputs"]["designRequirements"]["capacitance"]["nominal"] = c;
         j["inputs"]["designRequirements"]["ratedVoltage"] = vr; return j; };
     auto indBrick = [&](double L, const json& excitation) { json j; j["magnetic"] = json::object();
-        j["inputs"] = req::magnetic_inputs(L, 0.2, /*single winding*/ {}, {"primary"},
+        j["inputs"] = req::magnetic_inputs(L, kInductanceTolerance, /*single winding*/ {}, {"primary"},
             std::nullopt, 25.0, {excitation}); return j; };
     auto resBrick = [&](double r, double powerW = -1.0) { json j; j["resistor"] = json::object();
         auto& dr = j["inputs"]["designRequirements"];
@@ -837,7 +847,7 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
         j["inputs"]["designRequirements"]["capacitance"]["nominal"] = c;
         j["inputs"]["designRequirements"]["ratedVoltage"] = vr; return j; };
     auto indBrick = [&](double L, const json& excitation) { json j; j["magnetic"] = json::object();
-        j["inputs"] = req::magnetic_inputs(L, 0.2, /*single winding*/ {}, {"primary"},
+        j["inputs"] = req::magnetic_inputs(L, kInductanceTolerance, /*single winding*/ {}, {"primary"},
             std::nullopt, 25.0, {excitation}); return j; };
     auto resBrick = [&](double r, double powerW = -1.0) { json j; j["resistor"] = json::object();
         auto& dr = j["inputs"]["designRequirements"];
@@ -1058,7 +1068,7 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
         j["inputs"]["designRequirements"]["capacitance"]["nominal"] = c;
         j["inputs"]["designRequirements"]["ratedVoltage"] = vr; return j; };
     auto indBrick = [&](double L, const json& excitation) { json j; j["magnetic"] = json::object();
-        j["inputs"] = req::magnetic_inputs(L, 0.2, /*single winding*/ {}, {"primary"},
+        j["inputs"] = req::magnetic_inputs(L, kInductanceTolerance, /*single winding*/ {}, {"primary"},
             std::nullopt, 25.0, {excitation}); return j; };
     auto resBrick = [&](double r, double powerW = -1.0) { json j; j["resistor"] = json::object();
         auto& dr = j["inputs"]["designRequirements"];
