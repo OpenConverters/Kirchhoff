@@ -234,6 +234,7 @@ json build_cuk_tas(const CukDesign& d) {
         const double iL2Pk = iout + dIL2 / 2.0, iL2Rms = std::sqrt(iout * iout + dIL2 * dIL2 / 12.0);
         w12.push_back(req::winding_excitation("triangular", fsw, iL2Pk, iL2Rms, iout, dIL2, d.dutyCycle,
                                               vSwing, vSwing / std::sqrt(3.0), 0.0, vSwing));   // winding 1 = L2
+        AN::declare_model_duty("L12", AN::ModelDuty{d.dutyCycle, std::nullopt});   // written inline: no captured point
         L12["magnetic"] = json::object();
         L12["inputs"] = req::magnetic_inputs(d.inductanceL1, 0.2, /*1:1*/ {1.0}, {"primary", "secondary"},
             std::nullopt, 25.0, w12);

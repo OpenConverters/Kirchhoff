@@ -162,6 +162,7 @@ json build_sepic_tas(const SepicDesign& d) {
         const double iL2Pk = iout + dIL2 / 2.0, iL2Rms = std::sqrt(iout * iout + dIL2 * dIL2 / 12.0);
         w12.push_back(req::winding_excitation("triangular", fsw, iL2Pk, iL2Rms, iout, dIL2, d.dutyCycle,
                                               vSwing, vSwing / std::sqrt(3.0), 0.0, vSwing));   // winding 1 = L2
+        AN::declare_model_duty("L12", AN::ModelDuty{d.dutyCycle, std::nullopt});   // written inline: no captured point
         L12["magnetic"] = json::object();
         L12["inputs"] = req::magnetic_inputs(d.inductanceL1, 0.2, /*1:1*/ {1.0}, {"primary", "secondary"},
             std::nullopt, 25.0, w12);
@@ -275,6 +276,20 @@ json build_sepic_tas(const SepicDesign& d) {
         st2["waveform"]["phase"] = (d.dutyCycle + dt) * 360.0;
         tas["simulation"]["stimulus"].push_back(st2);
     }
+    // Start from the state the converter repeats just before Q1 turns on, the rectifier still conducting: the output
+    // charged, node B a drop above it, node A higher by the coupling capacitor's Vin, both inductors at the valley of
+    // their ripple. From rest this lossless circuit rings for thousands of periods; stated in full, this state is what
+    // the extractor solves the steady state from (it samples at the same instant).
+    { const double onVoltSeconds = d.inputVoltage * d.dutyCycle / fsw;   // across L1, and through Cs across L2
+      const double valley1 = iout * d.dutyCycle / (1.0 - d.dutyCycle) - 0.5 * onVoltSeconds / d.inductanceL1;
+      const double valley2 = iout - 0.5 * onVoltSeconds / d.inductanceL2;
+      auto winding = [&](const char* component, int index, double current) {
+          json ic; ic["stage"] = "sepicCell"; ic["component"] = component; ic["winding"] = index; ic["current"] = current; return ic; };
+      json vo; vo["node"] = "Vout"; vo["voltage"] = d.outputVoltage;
+      json vb; vb["node"] = "sepicCell.nodeB"; vb["voltage"] = d.outputVoltage + d.diodeDrop;
+      json va; va["node"] = "sepicCell.nodeA"; va["voltage"] = d.inputVoltage + d.outputVoltage + d.diodeDrop;
+      tas["simulation"]["initialConditions"] = json::array({vo, va, vb, winding(d.coupledInductor ? "L12" : "L1", 0, valley1),
+          d.coupledInductor ? winding("L12", 1, valley2) : winding("L2", 0, valley2)}); }
     req::finalize_control_seeds(tas, Topology::SEPIC_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
     wire_controller_seeds(tas);

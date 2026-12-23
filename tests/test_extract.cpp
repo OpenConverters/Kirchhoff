@@ -814,3 +814,43 @@ TEST_CASE("PFC honours a pinned inductance (the web wizard's \"I know the design
         "pfc", spec(R"KH(,"magnetizingInductance":{"nominal":0})KH"), "analytical");
     CHECK(bad.rfind("Exception:", 0) == 0);
 }
+
+// The wizards' run: a few periods of simulation asked for, the engine extends it until the converter repeats itself.
+namespace {
+json dc_dc_spec(double vin) {
+    json s;
+    s["designRequirements"]["efficiency"] = 0.9;
+    s["designRequirements"]["inputVoltage"] = {{"minimum", 9.0}, {"nominal", 12.5}, {"maximum", 16.0}};
+    s["designRequirements"]["switchingFrequency"]["nominal"] = 250e3;
+    s["designRequirements"]["outputs"] = json::array({{{"name", "out"}, {"voltage", {{"nominal", 12.0}}}, {"regulation", "voltage"}}});
+    s["operatingPoints"] = json::array({{{"inputVoltage", vin}, {"outputs", json::array({{{"power", 12.0}}})}}});
+    s["config"] = {{"tranStopTime", 7.0 / 250e3}};
+    return s;
+}
+}  // namespace
+
+TEST_CASE("SEPIC: the simulation reaches steady state at every input voltage", "[extract][sepic]") {
+    for (const char* rectifier : {"diode", "synchronous"})
+        for (double vin : {9.0, 12.5, 16.0}) {
+            INFO(rectifier << " Vin " << vin);
+            json s = dc_dc_spec(vin);
+            s["config"]["rectifier"] = rectifier;
+            const std::string out = Kirchhoff::api::process_converter("sepic", s.dump(), "ngspice");
+            INFO(out.substr(0, 400));
+            REQUIRE(out.rfind("Exception", 0) != 0);
+        }
+}
+
+TEST_CASE("SEPIC, Cuk, Zeta: the coupled inductor is designed and simulated", "[extract][coupled]") {
+    for (const char* topology : {"sepic", "cuk", "zeta"})
+        for (const char* engine : {"analytical", "ngspice"}) {
+            INFO(topology << " " << engine);
+            json s = dc_dc_spec(12.5);
+            s["config"]["coupledInductor"] = true;
+            const std::string out = Kirchhoff::api::process_converter(topology, s.dump(), engine);
+            INFO(out.substr(0, 400));
+            REQUIRE(out.rfind("Exception", 0) != 0);
+            const json r = json::parse(out);
+            CHECK(r.at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").size() == 2);
+        }
+}
