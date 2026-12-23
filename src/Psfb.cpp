@@ -63,13 +63,16 @@ PsfbDesign design_psfb(const json& tasInputs) {
 
     const double Vin = d.inputVoltage, Vo = d.outputVoltage, Fs = d.switchingFrequency;
     const double Io = d.outputPower / Vo;
+    // One transformer for the whole input range: the stated duty is the one at the LOWEST input voltage, where the
+    // converter needs the most; every other voltage runs at the smaller phase shift that gives the same output (below).
     const double Dcmd = cfg::get(d.config, "commandedDuty", kCommandedDuty);
+    const double largestDuty = cfg::get(d.config, "maximumPhaseShift", 1.0);   // ratio of the half period
+    const double vSizing = vinMin;
     // MAS maximumPhaseShift (ratio of the half period): the commanded phase shift must not exceed it.
     if (d.config.contains("maximumPhaseShift") && Dcmd > cfg::get(d.config, "maximumPhaseShift", 1.0))
         throw std::invalid_argument("design_psfb: the commanded phase shift (duty " + std::to_string(Dcmd) +
                                     ") exceeds maximumPhaseShift " +
                                     std::to_string(cfg::get(d.config, "maximumPhaseShift", 1.0)));
-    d.commandedDuty = Dcmd;
     // Rectifier variant (FB default — MKF's CT deck is a fake CT; Kirchhoff's CT uses two REAL secondary
     // half-windings so it delivers full Vout). Selected from the config override; no schema change.
     d.rectifierType = parse_rectifier_type(cfg::get_str(d.config, "rectifierType", "fullBridge"),
@@ -83,8 +86,8 @@ PsfbDesign design_psfb(const json& tasInputs) {
 
     // Series (resonant + leakage) inductor Lr: the smaller of a 2 uH default and the value giving
     // <= 2% duty loss at rated load (MKF Psfb::process_design_requirements).
-    double nSeed = etaConv * Vin * Dcmd / (Vo + Vdtot);
-    double LrCap = (Io > 0) ? 0.02 * std::max(nSeed, 0.1) * Vin / (4.0 * Io * Fs) : 2e-6;
+    double nSeed = etaConv * vSizing * Dcmd / (Vo + Vdtot);
+    double LrCap = (Io > 0) ? 0.02 * std::max(nSeed, 0.1) * vSizing / (4.0 * Io * Fs) : 2e-6;
     double Lr = std::min(2e-6, LrCap);
     Lr = std::max(Lr, 1e-7);
     // della-Pollock / MKF AdvancedPsfb: a pinned Lr (desiredSeriesInductance in designRequirements,
@@ -102,17 +105,14 @@ PsfbDesign design_psfb(const json& tasInputs) {
     }
     d.seriesInductance = Lr;
 
-    // Iterate turns ratio n with duty-cycle-loss correction: Deff = Dcmd - 4*Lr*Io*Fs/(n*Vin),
-    // n = Vin*Deff/(Vo + 2*Vd). Converges in a few steps as Deff stabilizes (Sabate 1990).
-    double n = nSeed, Deff = Dcmd;
-    for (int it = 0; it < 8; ++it) {
-        double dcl = 4.0 * Lr * Io * Fs / (n * Vin);
-        Deff = std::max(0.0, Dcmd - dcl);
-        double nNew = (Deff > 1e-3) ? etaConv * Vin * Deff / (Vo + Vdtot) : n;
-        if (std::abs(nNew - n) < 1e-3 * std::max(n, 1.0)) { n = nNew; break; }
-        n = nNew;
-    }
-    d.effectiveDuty = Deff;
+    // Turns ratio with the duty Lr takes to reverse the current: Dcmd = Deff + 4*Lr*Io*Fs/(n*V) (Sabate 1990) and
+    // n = eta*V*Deff/(Vo + Vd), solved for n (the larger root, the one that tends to nSeed without Lr).
+    const double lostDuty = 4.0 * Lr * Io * Fs / (nSeed * vSizing);
+    if (lostDuty > 0.25 * Dcmd && !req::provided_turns_ratio(dr, 0))
+        throw std::invalid_argument("design_psfb: a series inductance of " + std::to_string(Lr * 1e6) + " uH takes too much of "
+                                    "the phase shift to reverse the current: the output cannot be reached at the lowest input "
+                                    "voltage with any turns ratio");
+    double n = 0.5 * nSeed * (1.0 + std::sqrt(std::max(0.0, 1.0 - 4.0 * lostDuty / Dcmd)));
     // CURRENT_DOUBLER delivers ~half the winding-reflected voltage (the two inductors each conduct half
     // the period), so the turns ratio must be halved to hit the same Vo. cdOutputFactor (~0.5) is
     // documented + config-overridable (rectifier conduction nudges the realized factor slightly).
@@ -120,11 +120,29 @@ PsfbDesign design_psfb(const json& tasInputs) {
         n *= cfg::get(d.config, "cdOutputFactor", 0.5);
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
-    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(std::round(n * 100.0) / 100.0);
+    // Two decimals; downwards where rounding up would ask for more than the largest phase shift.
+    double rounded = std::round(n * 100.0) / 100.0;
+    if (rounded * Dcmd > n * largestDuty) rounded = std::floor(n * 100.0) / 100.0;
+    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(rounded);
+    // The phase shift that delivers Vo through that transformer at an input voltage: the effective duty the ratio needs,
+    // plus the share of the period Lr takes to reverse the current.
+    const double nWinding = d.rectifierType == RectifierType::CurrentDoubler
+        ? d.turnsRatio / cfg::get(d.config, "cdOutputFactor", 0.5) : d.turnsRatio;
+    auto effectiveDutyAt = [&](double v) { return nWinding * (Vo + Vdtot) / (etaConv * v); };
+    auto commandedDutyAt = [&](double v) { return effectiveDutyAt(v) + 4.0 * Lr * Io * Fs / (nWinding * v); };
+    if (commandedDutyAt(vSizing) > largestDuty * (1.0 + 1e-9))   // 1e-9: floating-point rounding only
+        throw std::invalid_argument("design_psfb: with a turns ratio of " + std::to_string(d.turnsRatio) + " the output of " +
+                                    std::to_string(Vo) + " V needs a phase shift of " + std::to_string(commandedDutyAt(vSizing)) +
+                                    " of the half period at the lowest input voltage, above the maximum of " +
+                                    std::to_string(largestDuty) + ". Lower the turns ratio or raise the minimum input voltage.");
+    const double Deff = effectiveDutyAt(Vin);
+    d.effectiveDuty = Deff;
+    d.commandedDuty = commandedDutyAt(Vin);
+    const double lowestDeff = effectiveDutyAt(vinMax);   // the output ripple is largest there
     // Output inductor: Lo = Vo*(1 - Deff)/(2*Fs * ripple * Io). The full-bridge secondary delivers TWO
     // power pulses per switching period, so the output filter sees ripple at 2*Fs — sizing at Fs oversized
     // Lo by 2x for the target ripple ratio.
-    d.outputInductance = Vo * (1.0 - Deff) / (2.0 * Fs * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io);
+    d.outputInductance = Vo * (1.0 - lowestDeff) / (2.0 * Fs * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io);
     // MAS outputInductance (0 = let the design size it): an explicit output filter inductance is used as given.
     if (d.config.contains("outputInductance") && cfg::get(d.config, "outputInductance", 0.0) != 0.0) {
         d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
@@ -142,7 +160,7 @@ PsfbDesign design_psfb(const json& tasInputs) {
     // The dead time and the Lr commutation both nibble at the delivered duty, but the anti-parallel
     // body diodes carry the freewheel during dead time so the net effect is small; empirically the
     // uncompensated phi lands the simulated Vout within ~1% of MKF (verified at the 48->12V/24W point).
-    d.phaseDeg = 180.0 * Dcmd;
+    d.phaseDeg = 180.0 * d.commandedDuty;
     d.loadResistance = Vo * Vo / d.outputPower;
     d.outputCapacitance = 100e-6;    // matches MKF PSFB (Cout=100u)
     return d;

@@ -1115,12 +1115,12 @@ TEST_CASE("rectifier drop: the design's Vf is the bound part's fitted card at Io
     CHECK(st.source == Kirchhoff::RectifierDropSource::STATED_DROP);
     CHECK(st.voltage == 0.7);
 
-    // The design sizes n with it: 2Vd of the bound card -> n 2.30; the ideal seed -> n 2.40.
+    // The design sizes n with it, at the lowest input (45.6 V): 2Vd of the bound card -> n 2.18; the ideal seed -> n 2.28.
     json dib = di; dib["config"]["rectifierDiode"] = rectifier_binding(parts.diode);
     const auto db = Kirchhoff::design_psfb(dib);
     const auto d0 = Kirchhoff::design_psfb(di);
-    CHECK(db.turnsRatio == Catch::Approx(2.30).margin(1e-12));
-    CHECK(d0.turnsRatio == Catch::Approx(2.40).margin(1e-12));
+    CHECK(db.turnsRatio == Catch::Approx(2.18).margin(1e-12));
+    CHECK(d0.turnsRatio == Catch::Approx(2.28).margin(1e-12));
 }
 
 TEST_CASE("rectifier drop: an unresolvable binding is refused, typed (ABT #3480)", "[rectdrop]") {

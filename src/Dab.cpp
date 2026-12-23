@@ -95,16 +95,20 @@ DabDesign design_dab(const json& tasInputs) {
     d.inputVoltageMin = vinMin;
     d.inputVoltageMax = vinMax;
 
-    const double Vin = d.inputVoltage, Vo = d.outputVoltage, Fs = d.switchingFrequency;
+    // One converter for the whole input range: the ratio matches the bridges at the NOMINAL input, and the stated (or
+    // default) phase shift is the one at the LOWEST input, where the rated power needs the most.
+    const double vinNominal = PEAS::resolve_dimensional_values(iv);
+    const double Vo = d.outputVoltage, Fs = d.switchingFrequency;
     // Stated efficiency: the tank carries the INPUT power Pout/η (sizes Lr and Lm).
     const double P = d.outputPower / req::conversion_efficiency(dr);
     const double D3 = d3deg * M_PI / 180.0;
 
     // 1. Turns ratio N = V1_nom / V2_nom (MKF rounds to 2 decimals).
-    double N = Vin / Vo;
+    double N = vinNominal / Vo;
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
     d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(std::round(N * 100.0) / 100.0);
+    N = d.turnsRatio;
     // 2. Series inductance L for the rated power at D3 = 25° (default) — UNLESS the caller pinned it.
     // della-Pollock / MKF AdvancedDab: a pinned Lr (desiredSeriesInductance in designRequirements, or
     // config["seriesInductance"]) fixes the tank and the rest of the stage sizes around THAT value
@@ -123,17 +127,17 @@ DabDesign design_dab(const json& tasInputs) {
     } else if (d1deg == 0.0 && d2deg == 0.0) {
         //    SPS: L = N·V1·V2·D3·(π−|D3|) / (2π²·Fs·P).  (MKF Dab::compute_series_inductance — the exact ideal
         //    SPS power, not FHA.) With minimal dead time (above) the open-loop output lands on spec.
-        d.seriesInductance = N * Vin * Vo * D3 * (M_PI - std::abs(D3)) / (2.0 * M_PI * M_PI * Fs * P);
+        d.seriesInductance = N * vinMin * Vo * D3 * (M_PI - std::abs(D3)) / (2.0 * M_PI * M_PI * Fs * P);
     } else {
         //    EPS/DPS/TPS: the SPS closed form no longer holds — size L from the general power model (same tank
         //    kernel analytical_dab emits) so the design still delivers P at the chosen (D1, D2, D3).
         d.seriesInductance = Kirchhoff::analytical::dab_series_inductance_for_power(
-            Vin, Vo, N, D3, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs, P);
+            vinMin, Vo, N, D3, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs, P);
     }
 
     // 3. Magnetizing inductance: max(Vin²/(1.2·Fs·P), 10·L) — 30% magnetizing-ripple target, floored
     //    at 10× the series inductance (MKF Dab::process_design_requirements step 4).
-    double LmFromCurrent = Vin * Vin / (1.2 * Fs * P);
+    double LmFromCurrent = vinMax * vinMax / (1.2 * Fs * P);   // the ripple is largest at Vin_max
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         std::max(LmFromCurrent, 10.0 * d.seriesInductance));
 
@@ -148,7 +152,28 @@ DabDesign design_dab(const json& tasInputs) {
             std::to_string(d.seriesInductance) + ") < magnetizingInductance (" +
             std::to_string(d.magnetizingInductance) + ") for a real coupling coefficient");
 
+    // The phase shift at the operating input: the stated one at the lowest input, elsewhere the one that carries the
+    // rated power through that series inductance. The power rises with the shift up to 90 degrees.
     d.phaseShiftDeg = d3deg;
+    const bool shiftSizedTheInductor = !pinnedLr && d.inputVoltage == vinMin;
+    const bool openLoopAsStated = config.contains("dabPhaseShiftDeg") && vinMin == vinMax;
+    if (!shiftSizedTheInductor && !openLoopAsStated) {
+        auto inductanceFor = [&](double phase) {   // the series inductance that carries P at this shift
+            return (d1deg == 0.0 && d2deg == 0.0)
+                ? N * d.inputVoltage * Vo * phase * (M_PI - phase) / (2.0 * M_PI * M_PI * Fs * P)
+                : Kirchhoff::analytical::dab_series_inductance_for_power(
+                      d.inputVoltage, Vo, N, phase, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs, P); };
+        double low = 0.0, high = 0.5 * M_PI;
+        if (inductanceFor(high) < d.seriesInductance)
+            throw std::invalid_argument("design_dab: with a series inductance of " + std::to_string(d.seriesInductance * 1e6) +
+                                        " uH the rated power cannot be transferred at an input of " +
+                                        std::to_string(d.inputVoltage) + " V, not even at a phase shift of 90 degrees");
+        while (high - low > 1e-12) {
+            const double mid = 0.5 * (low + high);
+            (inductanceFor(mid) < d.seriesInductance ? low : high) = mid;
+        }
+        d.phaseShiftDeg = high * 180.0 / M_PI;
+    }
     d.innerPhaseShift1Deg = d1deg;
     d.innerPhaseShift2Deg = d2deg;
     d.switchDuty = cfg::get(config, "switchDutyFraction", kSwitchDuty);
@@ -173,7 +198,7 @@ DabDesign design_dab(const json& tasInputs) {
             leg.turnsRatio = d.turnsRatio;             // preserve the pinned/rounded main ratio exactly
             leg.outputCapacitance = d.outputCapacitance;
         } else {
-            double ni = std::round((Vin / leg.voltage) * 100.0) / 100.0;   // same N = V1_nom/V2_i rule as rail 0
+            double ni = std::round((vinNominal / leg.voltage) * 100.0) / 100.0;   // same N = V1_nom/V2_i rule as rail 0
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);
             leg.outputCapacitance = cfg::get(config, "outputCapacitance", 100e-6);
         }

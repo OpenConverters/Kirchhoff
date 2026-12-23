@@ -55,13 +55,16 @@ PshbDesign design_pshb(const json& tasInputs) {
 
     const double Vo = d.outputVoltage, Fs = d.switchingFrequency, Io = d.outputPower / Vo;
     const double Vhb = 0.5 * d.inputVoltage;     // split-cap half bus
+    // One transformer for the whole input range: the stated duty is the one at the LOWEST input voltage, where the
+    // converter needs the most; every other voltage runs at the smaller phase shift that gives the same output (below).
     const double Dcmd = cfg::get(d.config, "commandedDuty", kCommandedDuty);
+    const double largestDuty = cfg::get(d.config, "maximumPhaseShift", 1.0);   // ratio of the half period
+    const double vSizing = 0.5 * vinMin;
     // MAS maximumPhaseShift (ratio of the half period): the commanded phase shift must not exceed it.
     if (d.config.contains("maximumPhaseShift") && Dcmd > cfg::get(d.config, "maximumPhaseShift", 1.0))
         throw std::invalid_argument("design_pshb: the commanded phase shift (duty " + std::to_string(Dcmd) +
                                     ") exceeds maximumPhaseShift " +
                                     std::to_string(cfg::get(d.config, "maximumPhaseShift", 1.0)));
-    d.commandedDuty = Dcmd;
     // Rectifier variant (FB default). Selected from the config override; no schema change.
     d.rectifierType = parse_rectifier_type(cfg::get_str(d.config, "rectifierType", "fullBridge"),
                                            RectifierType::FullBridge);
@@ -70,8 +73,8 @@ PshbDesign design_pshb(const json& tasInputs) {
                                  "(PSHB variants: fullBridge, centerTapped, currentDoubler)");
     const double Vdtot = rectifier_path_diodes(d.rectifierType) * req::rectifier_drop(d.config, Io);
 
-    double nSeed = etaConv * Vhb * Dcmd / (Vo + Vdtot);
-    double Lr = std::min(2e-6, (Io > 0) ? 0.02 * std::max(nSeed, 0.1) * Vhb / (4.0 * Io * Fs) : 2e-6);
+    double nSeed = etaConv * vSizing * Dcmd / (Vo + Vdtot);
+    double Lr = std::min(2e-6, (Io > 0) ? 0.02 * std::max(nSeed, 0.1) * vSizing / (4.0 * Io * Fs) : 2e-6);
     Lr = std::max(Lr, 1e-7);
     // Pinned Lr (desiredSeriesInductance / config["seriesInductance"]) overrides the duty-loss-capped
     // default; the turns-ratio iteration sizes around the pinned value (ABT #100 P3, mirrors PSFB/DAB).
@@ -87,24 +90,41 @@ PshbDesign design_pshb(const json& tasInputs) {
     }
     d.seriesInductance = Lr;
 
-    double n = nSeed, Deff = Dcmd;
-    for (int it = 0; it < 8; ++it) {
-        double dcl = 4.0 * Lr * Io * Fs / (n * Vhb);
-        Deff = std::max(0.0, Dcmd - dcl);
-        double nNew = (Deff > 1e-3) ? etaConv * Vhb * Deff / (Vo + Vdtot) : n;
-        if (std::abs(nNew - n) < 1e-3 * std::max(n, 1.0)) { n = nNew; break; }
-        n = nNew;
-    }
-    d.effectiveDuty = Deff;
+    // Turns ratio with the duty Lr takes to reverse the current: Dcmd = Deff + 4*Lr*Io*Fs/(n*V) (Sabate 1990) and
+    // n = eta*V*Deff/(Vo + Vd), solved for n (the larger root, the one that tends to nSeed without Lr).
+    const double lostDuty = 4.0 * Lr * Io * Fs / (nSeed * vSizing);
+    if (lostDuty > 0.25 * Dcmd && !req::provided_turns_ratio(dr, 0))
+        throw std::invalid_argument("design_pshb: a series inductance of " + std::to_string(Lr * 1e6) + " uH takes too much of "
+                                    "the phase shift to reverse the current: the output cannot be reached at the lowest input "
+                                    "voltage with any turns ratio");
+    double n = 0.5 * nSeed * (1.0 + std::sqrt(std::max(0.0, 1.0 - 4.0 * lostDuty / Dcmd)));
     // CURRENT_DOUBLER delivers ~half the winding-reflected voltage, so halve n to hit the same Vo.
     if (d.rectifierType == RectifierType::CurrentDoubler)
         n *= cfg::get(d.config, "cdOutputFactor", 0.5);
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
-    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(std::round(n * 100.0) / 100.0);
+    // Two decimals; downwards where rounding up would ask for more than the largest phase shift.
+    double rounded = std::round(n * 100.0) / 100.0;
+    if (rounded * Dcmd > n * largestDuty) rounded = std::floor(n * 100.0) / 100.0;
+    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(rounded);
+    // The phase shift that delivers Vo through that transformer at an input voltage: the effective duty the ratio needs,
+    // plus the share of the period Lr takes to reverse the current.
+    const double nWinding = d.rectifierType == RectifierType::CurrentDoubler
+        ? d.turnsRatio / cfg::get(d.config, "cdOutputFactor", 0.5) : d.turnsRatio;
+    auto effectiveDutyAt = [&](double v) { return nWinding * (Vo + Vdtot) / (etaConv * v); };
+    auto commandedDutyAt = [&](double v) { return effectiveDutyAt(v) + 4.0 * Lr * Io * Fs / (nWinding * v); };
+    if (commandedDutyAt(vSizing) > largestDuty * (1.0 + 1e-9))   // 1e-9: floating-point rounding only
+        throw std::invalid_argument("design_pshb: with a turns ratio of " + std::to_string(d.turnsRatio) + " the output of " +
+                                    std::to_string(Vo) + " V needs a phase shift of " + std::to_string(commandedDutyAt(vSizing)) +
+                                    " of the half period at the lowest input voltage, above the maximum of " +
+                                    std::to_string(largestDuty) + ". Lower the turns ratio or raise the minimum input voltage.");
+    const double Deff = effectiveDutyAt(Vhb);
+    d.effectiveDuty = Deff;
+    d.commandedDuty = commandedDutyAt(Vhb);
+    const double lowestDeff = effectiveDutyAt(0.5 * vinMax);   // the output ripple is largest there
     // 2*Fs: the NPC bridge secondary delivers two power pulses per switching period, so the output filter
     // ripples at 2*Fs — sizing at Fs oversized Lo by 2x for the target ripple ratio.
-    d.outputInductance = Vo * (1.0 - Deff) / (2.0 * Fs * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io);
+    d.outputInductance = Vo * (1.0 - lowestDeff) / (2.0 * Fs * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io);
     // MAS outputInductance (0 = let the design size it): an explicit output filter inductance is used as given.
     if (d.config.contains("outputInductance") && cfg::get(d.config, "outputInductance", 0.0) != 0.0) {
         d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
@@ -123,7 +143,7 @@ PshbDesign design_pshb(const json& tasInputs) {
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         std::max((ImTarget > 0) ? Vhb * Deff / (4.0 * Fs * ImTarget) : 20.0 * Lr, 20.0 * Lr));
     d.splitCapacitance = 470e-6;
-    d.phaseDeg = 180.0 * Dcmd;
+    d.phaseDeg = 180.0 * d.commandedDuty;
     d.switchDuty = 0.5;
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
     d.loadResistance = Vo * Vo / d.outputPower;

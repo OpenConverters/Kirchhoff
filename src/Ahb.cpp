@@ -62,12 +62,16 @@ AhbDesign design_ahb(const json& tasInputs) {
 
     const double Vo = d.outputVoltage, Fs = d.switchingFrequency, Tsw = 1.0 / Fs;
     const double Io = d.outputPower / Vo;
-    const double D = cfg::get(d.config, "operatingDutyCycle", kDuty);
-    d.dutyCycle = D;
-    // MAS asymmetricHalfBridge.maximumDutyCycle: the commanded Q1 duty must not exceed it.
-    if (d.config.contains("maximumDutyCycle") && D > cfg::get(d.config, "maximumDutyCycle", 0.5))
-        throw std::invalid_argument("design_ahb: operating duty " + std::to_string(D) + " exceeds maximumDutyCycle " +
-                                    std::to_string(cfg::get(d.config, "maximumDutyCycle", 0.5)));
+    // One transformer for the whole input range: the stated duty is the one at the LOWEST input voltage, where the
+    // converter needs the most; every other voltage runs at the smaller duty that gives the same output (below).
+    const double dutyAtMinimumInput = cfg::get(d.config, "operatingDutyCycle", kDuty);
+    if (!(dutyAtMinimumInput > 0.0 && dutyAtMinimumInput < 1.0))
+        throw std::invalid_argument("design_ahb: operatingDutyCycle must be between 0 and 1; got " + std::to_string(dutyAtMinimumInput));
+    // MAS asymmetricHalfBridge.maximumDutyCycle: the Q1 duty must not exceed it at any input voltage.
+    const double largestDuty = cfg::get(d.config, "maximumDutyCycle", 1.0);
+    if (dutyAtMinimumInput > largestDuty)
+        throw std::invalid_argument("design_ahb: operating duty " + std::to_string(dutyAtMinimumInput) + " exceeds maximumDutyCycle " +
+                                    std::to_string(largestDuty));
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
     // Rectifier variant (FB default). AHB's 4th MAS variant, AHB_FLYBACK, is an ACTIVE-CLAMP FLYBACK — not
     // one of the shared forward-rectifier enum values (ABT #87), so it is detected here as an AHB-local flag
@@ -85,44 +89,74 @@ AhbDesign design_ahb(const json& tasInputs) {
                                      "(AHB variants: fullBridge, centerTapped, currentDoubler, ahbFlyback)");
     }
 
+    // The output (and rectifier drop) the winding must supply per volt of input, Vwinding = gain(D)*eta*Vin/n.
+    const double ahbFactor = (!d.ahbFlyback && d.rectifierType == RectifierType::CurrentDoubler)
+        ? cfg::get(d.config, "cdOutputFactor", 0.5) : 1.0;   // CD delivers ~half the reflected voltage
+    const double vWinding = Vo + (d.ahbFlyback ? req::rectifier_drop(d.config, Io)
+                                               : rectifier_path_diodes(d.rectifierType) * req::rectifier_drop(d.config, Io));
     double n;
     if (d.ahbFlyback) {
         // AHB_FLYBACK transfer. The active-clamp AHB primary sees a bipolar, magnitude-reduced voltage
         // (±(1-D)Vin / D·Vin about the Cb clamp), so the single-diode energy-transfer output follows
         // Vo·n = Vin·D (verified against ngspice across turns ratios — NOT the textbook flyback D/(1-D)).
         // KH turnsRatio is Np/Ns, so n = Vin·D/(Vo+Vd), one rectifier diode in the path.
-        const double Vd = req::rectifier_drop(d.config, Io);
-        n = etaConv * d.inputVoltage * D / (Vo + Vd);
+        n = etaConv * vinMin * dutyAtMinimumInput / vWinding;
     } else {
         // Path diodes set the drop compensation: FB stacks two (Vo+2Vd); CT/CD conduct through one (Vo+Vd).
-        const double Vdtot = rectifier_path_diodes(d.rectifierType) * req::rectifier_drop(d.config, Io);
-        // Turns ratio at NOMINAL Vin so the open-loop deck delivers Vo: Vo + Vdtot = 2*D*(1-D)*Vin_nom/n.
-        n = etaConv * 2.0 * D * (1.0 - D) * d.inputVoltage / (Vo + Vdtot);
-        if (d.rectifierType == RectifierType::CurrentDoubler)
-            n *= cfg::get(d.config, "cdOutputFactor", 0.5);   // CD delivers ~half the reflected voltage
+        // Turns ratio at the lowest Vin: Vo + Vdtot = 2*D*(1-D)*Vin_min/n.
+        n = etaConv * 2.0 * dutyAtMinimumInput * (1.0 - dutyAtMinimumInput) * vinMin / vWinding * ahbFactor;
     }
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
-    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(std::round(n * 100.0) / 100.0);
+    // Two decimals; downwards where rounding up would ask for more than the largest duty.
+    auto gainAt = [&](double duty) { return d.ahbFlyback ? duty : 2.0 * duty * (1.0 - duty); };
+    const double gainLimit = d.ahbFlyback ? largestDuty : gainAt(std::min(largestDuty, 0.5));
+    double rounded = std::round(n * 100.0) / 100.0;
+    if (rounded * gainAt(dutyAtMinimumInput) > n * gainLimit) rounded = std::floor(n * 100.0) / 100.0;
+    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(rounded);
     n = d.turnsRatio;
+    // The duty that delivers Vo through that transformer at an input voltage: gain(D) = n*Vwinding/(eta*Vin), with
+    // gain = D (flyback variant) or 2*D*(1-D), which peaks at 1/2 (D = 0.5): the root on the stated duty's side.
+    auto dutyAt = [&](double vin) {
+        const double gain = n * vWinding / (etaConv * vin * ahbFactor);
+        const double reachable = d.ahbFlyback ? 1.0 : 0.5;
+        if (!(gain <= reachable * (1.0 + 1e-9)))   // 1e-9: floating-point rounding only
+            throw std::invalid_argument("design_ahb: with a turns ratio of " + std::to_string(n) + " the output of " +
+                                        std::to_string(Vo) + " V cannot be reached at an input of " + std::to_string(vin) +
+                                        " V (the converter gives at most " +
+                                        std::to_string(reachable * etaConv * vin * ahbFactor / n - (vWinding - Vo)) +
+                                        " V). Lower the turns ratio or raise the minimum input voltage.");
+        if (d.ahbFlyback) return gain;
+        const double half = 0.5 * std::sqrt(std::max(0.0, 1.0 - 2.0 * gain));
+        return dutyAtMinimumInput > 0.5 ? 0.5 + half : 0.5 - half;
+    };
+    const double D = dutyAt(d.inputVoltage);
+    d.dutyCycle = D;
+    const double highestDuty = std::max(dutyAt(vinMin), dutyAt(vinMax));
+    if (highestDuty > largestDuty * (1.0 + 1e-9))
+        throw std::invalid_argument("design_ahb: with a turns ratio of " + std::to_string(n) + " the output needs a duty of " +
+                                    std::to_string(highestDuty) + ", above the maximumDutyCycle of " + std::to_string(largestDuty));
 
     if (d.ahbFlyback) {
         // Energy-storage magnetizing inductance: the flyback stores E in Lm each cycle. Size Lm so the
         // magnetizing ripple is a fraction of the primary average current (Ipri_avg = Pin/(Vin·D)). No
         // output inductor — the flyback rectifier feeds Cout directly.
         const double Pin = d.outputPower / d.efficiency;
-        const double IpriAvg = Pin / std::max(d.inputVoltage * D, 1e-6);
+        const double onVolts = n * vWinding / etaConv;            // Vin*D, the same at every input voltage
+        const double IpriAvg = Pin / std::max(onVolts, 1e-6);
         const double ripple = cfg::get(d.config, "magnetizingRippleRatio", 0.4);
         d.magnetizingInductance = req::provided_inductance(dr).value_or(
-            d.inputVoltage * D * Tsw / std::max(ripple * IpriAvg, 1e-3));
+            onVolts * Tsw / std::max(ripple * IpriAvg, 1e-3));
         d.outputInductance = 0.0;   // flyback: no output inductor
     } else {
         // Magnetizing inductance for ZVS assist: target Im_pk = 10% of reflected load current, at Vin_max.
         const double ImTarget = std::max(0.10 * Io / n, 1e-3);
         d.magnetizingInductance = req::provided_inductance(dr).value_or(
-            (1.0 - D) * vinMax * D * Tsw / (2.0 * ImTarget));
+            (1.0 - dutyAt(vinMax)) * vinMax * dutyAt(vinMax) * Tsw / (2.0 * ImTarget));
         // Output inductor (CCM): Lo = Vo*(1 - 2*D*(1-D))/(ripple*Io*Fs).
-        d.outputInductance = Vo * (1.0 - 2.0 * D * (1.0 - D)) / (cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io * Fs);
+        // The ripple is largest where the gain is smallest, at Vin_max.
+        const double Dhigh = dutyAt(vinMax);
+        d.outputInductance = Vo * (1.0 - 2.0 * Dhigh * (1.0 - Dhigh)) / (cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io * Fs);
         // MAS asymmetricHalfBridge.outputInductance: an explicit output filter inductance is used as given.
         if (d.config.contains("outputInductance")) {
             d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
@@ -133,12 +167,13 @@ AhbDesign design_ahb(const json& tasInputs) {
         throw std::invalid_argument("design_ahb: the ahbFlyback rectifier feeds Cout directly — it has no output "
                                     "inductor, so outputInductance cannot be honoured");
 
-    // DC-blocking cap sized for <=5% ripple of V_Cb=(1-D)*Vin (Cb = Ipri_pk*D/(Fs*dVCb)).
-    const double dILm = (1.0 - D) * vinMax * D * Tsw / d.magnetizingInductance;
+    // DC-blocking cap sized for <=5% ripple of V_Cb=(1-D)*Vin (Cb = Ipri_pk*D/(Fs*dVCb)), worst at Vin_min (largest D).
+    const double Dlow = dutyAt(vinMin);
+    const double dILm = (1.0 - Dlow) * vinMin * Dlow * Tsw / d.magnetizingInductance;
     const double IpriPk = Io / n + dILm / 2.0;
-    const double VCb = (1.0 - D) * d.inputVoltage;
+    const double VCb = (1.0 - Dlow) * vinMin;
     const double dVCb = std::max(0.05 * VCb, 1e-3);
-    d.dcBlockingCapacitance = IpriPk * D / (Fs * dVCb);
+    d.dcBlockingCapacitance = IpriPk * Dlow / (Fs * dVCb);
     // MAS asymmetricHalfBridge.dcBlockingCapacitance: an explicit Cb is used as given.
     if (d.config.contains("dcBlockingCapacitance")) {
         d.dcBlockingCapacitance = cfg::get(d.config, "dcBlockingCapacitance", 0.0);

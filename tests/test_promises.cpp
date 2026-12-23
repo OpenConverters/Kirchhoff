@@ -2,6 +2,8 @@
 // voltage a switch or a diode is bought for, and the output ripple the capacitor is sized for.
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/matchers/catch_matchers_exception.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
@@ -9,10 +11,14 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "Ahb.hpp"
 #include "Cuk.hpp"
+#include "Dab.hpp"
 #include "Flyback.hpp"
 #include "IsolatedBuckBoost.hpp"
 #include "KirchhoffConfig.hpp"
+#include "Psfb.hpp"
+#include "Pshb.hpp"
 #include "Sepic.hpp"
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
@@ -193,4 +199,76 @@ TEST_CASE("SEPIC: the output capacitor holds the ripple it is sized for over the
         CHECK(ripple <= 0.01 * 12.0);
         if (vin == kVinMin) CHECK_THAT(ripple, WithinRel(0.01 * 12.0, 0.01));   // and no larger capacitor than that
     }
+}
+
+// One converter covers the input range: the same transformer and inductors at every input voltage, and the output stays
+// where it was asked. The designs' equations leave out the dead time, two per period, so the output may be off by as much
+// as that share of the period moves it, and by no more.
+namespace {
+template <class Design> void check_same_parts(const Design& a, const Design& b) {
+    CHECK(a.turnsRatio == b.turnsRatio);
+    CHECK_THAT(a.magnetizingInductance, WithinRel(b.magnetizingInductance, 1e-12));
+}
+}  // namespace
+
+TEST_CASE("asymmetric half bridge: one transformer holds the output over the input range", "[promises][ahb]") {
+    for (const char* rectifier : {"fullBridge", "ahbFlyback"}) {
+        const auto lowest = Kirchhoff::design_ahb(spec(kVinMin, {{12.0, 24.0}}, {{"rectifierType", rectifier}}));
+        for (double vin : {kVinMin, kVinNom, kVinMax}) {
+            INFO(rectifier << " Vin " << vin);
+            const auto d = Kirchhoff::design_ahb(spec(vin, {{12.0, 24.0}}, {{"rectifierType", rectifier}}));
+            check_same_parts(d, lowest);
+            CHECK(d.outputInductance == lowest.outputInductance);
+            CHECK(d.dcBlockingCapacitance == lowest.dcBlockingCapacitance);
+            const double D = d.dutyCycle, dead = 2.0 * d.deadFraction;
+            // Vo = D*Vin/n for the flyback variant, 2*D*(1-D)*Vin/n for the others: relative change per change of D.
+            const double sensitivity = d.ahbFlyback ? 1.0 / D : (1.0 - 2.0 * D) / (D * (1.0 - D));
+            const double vout = simulate(Kirchhoff::build_ahb_tas(d), d.loadResistance * d.outputCapacitance).mean("v(Vout)");
+            CHECK_THAT(vout, WithinRel(12.0, sensitivity * dead));
+        }
+    }
+}
+
+TEST_CASE("phase-shifted bridges: one transformer holds the output over the input range", "[promises][psfb][pshb]") {
+    const auto check = [](auto design, auto build, auto deadShare) {
+        const auto lowest = design(spec(kVinMin, {{12.0, 24.0}}));
+        for (double vin : {kVinMin, kVinNom, kVinMax}) {
+            INFO("Vin " << vin);
+            const auto d = design(spec(vin, {{12.0, 24.0}}));
+            check_same_parts(d, lowest);
+            CHECK(d.seriesInductance == lowest.seriesInductance);
+            CHECK(d.outputInductance == lowest.outputInductance);
+            const double vout = simulate(build(d), d.loadResistance * d.outputCapacitance).mean("v(Vout)");
+            CHECK_THAT(vout, WithinRel(12.0, deadShare(d) / d.commandedDuty));
+        }
+    };
+    SECTION("full bridge") {
+        check(Kirchhoff::design_psfb, Kirchhoff::build_psfb_tas, [](const auto& d) { return 2.0 * (0.5 - d.switchDuty); });
+    }
+    SECTION("half bridge") {   // its outer switches also conduct 0.005 of the period longer than commanded (ABT #3572)
+        check(Kirchhoff::design_pshb, Kirchhoff::build_pshb_tas, [](const auto& d) { return 2.0 * (d.deadFraction + 0.005); });
+    }
+}
+
+TEST_CASE("dual active bridge: one transformer and inductor hold the output over the input range", "[promises][dab]") {
+    const auto lowest = Kirchhoff::design_dab(spec(kVinMin, {{12.0, 24.0}}));
+    CHECK_THAT(lowest.phaseShiftDeg, WithinRel(25.0, 1e-9));   // the design's shift, where the power needs the most
+    for (double vin : {kVinMin, kVinNom, kVinMax}) {
+        INFO("Vin " << vin);
+        const auto d = Kirchhoff::design_dab(spec(vin, {{12.0, 24.0}}));
+        check_same_parts(d, lowest);
+        CHECK(d.seriesInductance == lowest.seriesInductance);
+        const double phi = d.phaseShiftDeg / 180.0;
+        const double sensitivity = (1.0 - 2.0 * phi) / (phi * (1.0 - phi));   // the power goes with phi*(1 - phi)
+        const double vout = simulate(Kirchhoff::build_dab_tas(d), d.loadResistance * d.outputCapacitance).mean("v(Vout)");
+        CHECK_THAT(vout, WithinRel(12.0, sensitivity * 2.0 * 2.0 * (0.5 - d.switchDuty)));   // in half periods
+    }
+}
+
+TEST_CASE("bridges: a ratio that cannot reach the output at the lowest input is refused", "[promises][ahb][psfb][pshb]") {
+    const json s = with_ratio(spec(kVinNom, {{12.0, 24.0}}), 2.9);
+    CHECK_NOTHROW(Kirchhoff::design_psfb(with_ratio(s, 2.0)));
+    CHECK_THROWS_WITH(Kirchhoff::design_psfb(s), Catch::Matchers::ContainsSubstring("lowest input voltage"));
+    CHECK_THROWS_WITH(Kirchhoff::design_pshb(s), Catch::Matchers::ContainsSubstring("lowest input voltage"));
+    CHECK_THROWS_WITH(Kirchhoff::design_ahb(s), Catch::Matchers::ContainsSubstring("cannot be reached"));
 }

@@ -142,7 +142,8 @@ TEST_CASE("schema: AHB input-voltage step adds a transient operating point, expl
     REQUIRE(ops.size() == 2);
     const double off0 = ops.at(0).at("excitationsPerWinding").at(0).at("current").at("processed").at("offset").get<double>();
     const double off1 = ops.at(1).at("excitationsPerWinding").at(0).at("current").at("processed").at("offset").get<double>();
-    CHECK(off1 - off0 == Catch::Approx(0.4 * 20.0 / 100e3 / (2.0 * d.magnetizingInductance)));
+    // The stated 0.4 is the duty at the lowest input (95 V); at 100 V the design runs a smaller one.
+    CHECK(off1 - off0 == Catch::Approx(d.dutyCycle * 20.0 / 100e3 / (2.0 * d.magnetizingInductance)));
     s["config"]["maximumDutyCycle"] = 0.3;
     CHECK_THROWS_WITH(Kirchhoff::design_ahb(s), ContainsSubstring("maximumDutyCycle"));
 }
