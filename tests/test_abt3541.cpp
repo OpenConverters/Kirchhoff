@@ -886,3 +886,108 @@ TEST_CASE("A variable-frequency controller's sync output clocks no other control
     CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::SynchronizationSourceClockless);
     CHECK(e.fields() == std::vector<std::string>{"pwr.U2.FA/SD", "pwr.U1.SYNCOUT"});
 }
+
+// ---------------------------------------------------------------------------------------------- ruling 216
+// Ruling 216 of ABT #3049 (CTAS 20179c7): the circuit context read around a constant-on-time part.
+// TEST INPUTS: LM5017 with a logic mode pin MODE (pins[] += {10, MODE, modeSelect}) whose levels select the ripple source
+// (controlLaw.rippleSource 'selectedByModePin'), shaped after CTAS examples/lm5161-q1-cot-fpwm-ripple.json (SNVSAF9A
+// Table 2) but with forcedPwm at both levels (LM5017 prints no zero-cross limit, which auto light load needs): low
+// {forcedPwm, internalEmulated}, high {from 3 V, forcedPwm, external}; openLevel as each case states.
+namespace {
+json mode_part(const std::string& openLevel) {
+    json u1 = lm5017();
+    u1["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"].push_back({{"pin", "10"}, {"name", "MODE"}, {"function", "modeSelect"}});
+    electrical(u1)["modePin"] = {{"pin", "MODE"},
+                                 {"levels", {{{"logicLevel", "low"}, {"lightLoad", "forcedPwm"}, {"rippleSource", "internalEmulated"}},
+                                             {{"logicLevel", "high"}, {"fromVoltage", {{"minimum", 3.0}}}, {"lightLoad", "forcedPwm"},
+                                              {"rippleSource", "external"}}}}};
+    if (!openLevel.empty()) electrical(u1)["modePin"]["openLevel"] = openLevel;
+    control_law(u1)["rippleSource"] = "selectedByModePin";
+    return u1;
+}
+}  // namespace
+
+TEST_CASE("A logic mode pin: the level the circuit puts on it, open read through the record's openLevel",
+          "[abt3541][abt3049][ruling216][modepin]") {
+    using L = CTAS::CtasContext::ModePinLevel;
+    // MODE on VIN: high, the external (output) ripple; the deck lowers as cot_deck does.
+    {
+        json t = cot_deck(mode_part(""));
+        for (auto& c : cot_conns(t))
+            if (c["name"] == "vin") c["endpoints"].push_back({{"component", "U1"}, {"pin", "MODE"}});
+        const auto rep = assemble(t);
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& v = rep.derivedControllerValues.front();
+        REQUIRE(v.modePinLevel);
+        CHECK(*v.modePinLevel == L::High);
+        CHECK(Kirchhoff::to_json(v).at("modePinLevel") == "High");
+    }
+    // MODE not wired, and the record prints no openLevel: CTAS refuses on the field it needs.
+    {
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(cot_deck(mode_part(""))); });
+        CHECK(e.reason() == R::MissingDatasheetField);
+        CHECK(e.missing() == std::vector<std::string>{"manufacturerInfo.datasheetInfo.electrical.modePin.openLevel"});
+    }
+    // MODE not wired, openLevel high: Open, read as high.
+    {
+        const auto rep = assemble(cot_deck(mode_part("high")));
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& v = rep.derivedControllerValues.front();
+        REQUIRE(v.modePinLevel);
+        CHECK(*v.modePinLevel == L::Open);
+        CHECK(Kirchhoff::to_json(v).at("modePinLevel") == "Open");
+    }
+}
+
+// TEST INPUT: LM5017 with a TPS62821-style on-time law (SLUSC27 p9 Eq. 1: t_on = k V_OUT / V_IN, no output-sense pin, V_OUT
+// from the regulation setpoint), k = 3.333 us (f = 1 / k = 300 kHz), and R_ON taken out of the circuit: V_OUT is V_REF x
+// the feedback divider, 1.225 x (30.8k + 10k) / 10k = 4.998 V.
+namespace {
+json setpoint_deck() {
+    json u1 = lm5017();
+    control_law(u1)["onTimeLaw"] = {{"form", "outputOverInput"}, {"k", 3.333e-6}, {"inputPin", "VIN"},
+                                    {"outputVoltageFrom", "regulationSetpoint"}};
+    json t = cot_deck(u1);
+    json comps = json::array(), conns = json::array();
+    for (const auto& c : cot_comps(t)) if (c["name"] != "RON") comps.push_back(c);
+    for (auto c : cot_conns(t)) {
+        if (c["name"] == "ron") continue;
+        json eps = json::array();
+        for (const auto& e : c["endpoints"]) if (e.value("component", "") != "RON") eps.push_back(e);
+        c["endpoints"] = eps;
+        conns.push_back(c);
+    }
+    cot_comps(t) = comps;
+    cot_conns(t) = conns;
+    return t;
+}
+}  // namespace
+
+TEST_CASE("An on-time law reading V_OUT from the regulation setpoint: V_REF x the feedback divider, never the declared output",
+          "[abt3541][abt3049][ruling216][setpoint]") {
+    {
+        const auto rep = assemble(setpoint_deck());
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& v = rep.derivedControllerValues.front();
+        REQUIRE(v.regulatedOutputVoltage);
+        CHECK(*v.regulatedOutputVoltage == Approx(1.225 * (30.8e3 + 10e3) / 10e3).epsilon(1e-12));
+        CHECK(Kirchhoff::to_json(v).at("regulatedOutputVoltage").get<double>() == Approx(1.225 * 4.08).epsilon(1e-12));
+        REQUIRE(v.switchingFrequency);
+        CHECK(*v.switchingFrequency == Approx(1.0 / 3.333e-6).epsilon(1e-12));
+    }
+    // Rbot taken out: one resistor to the output and none to the IC's ground: the setpoint cannot be read.
+    {
+        json t = setpoint_deck();
+        json comps = json::array();
+        for (const auto& c : cot_comps(t)) if (c["name"] != "Rbot") comps.push_back(c);
+        cot_comps(t) = comps;
+        for (auto& c : cot_conns(t)) {
+            json eps = json::array();
+            for (const auto& e : c["endpoints"]) if (e.value("component", "") != "Rbot") eps.push_back(e);
+            c["endpoints"] = eps;
+        }
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(t); });
+        CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::RegulatedOutputVoltageUnknown);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB"});
+    }
+}

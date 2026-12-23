@@ -2816,3 +2816,73 @@ TEST_CASE("Disconnect switch as a MOSFET from printed values: the controller's 2
     // Without the gate-drain atom the same charge would leave this residual: the check sees C_gd.
     CHECK(std::abs((2.975e-9 + 100e-12) * (vgs1 - vgs0) - 25e-6 * 20e-6) > 0.1 * 25e-6 * 20e-6);
 }
+
+// ---------------------------------------------------------------------------------------------- ruling 216
+// Ruling 216 of ABT #3049 (CTAS 20179c7). TEST INPUTS: the LM3478 part with LM5140-Q1's fixed-only pin selection (CTAS
+// examples/lm5140-q1-fixed-pin-selected.json: OSC low 440 kHz, high 2.2 MHz; no programming pin) moved onto FA/SD, and R_T
+// taken out of the circuit: the tie of FA/SD is the whole circuit context of the clock.
+namespace {
+json fixed_select_deck(const std::string& onNet) {
+    json u = lm3478_part(1.0);
+    json osc = psma_file("CTAS/examples/lm5140-q1-fixed-pin-selected.json");
+    osc = osc.at("controller").at("manufacturerInfo").at("datasheetInfo").at("electrical").at("oscillator");
+    osc["pinSelection"]["pin"] = "FA/SD";
+    electrical(u)["oscillator"] = osc;
+    json t = lowside_deck(u, {10.0});
+    json& c = stage_of(t, "ctl")["circuit"];
+    json comps = json::array(), conns = json::array();
+    for (const auto& x : c["components"]) if (x["name"] != "RT") comps.push_back(x);
+    for (auto x : c["connections"]) {
+        if (x["name"] == "fa") continue;
+        json eps = json::array();
+        for (const auto& e : x["endpoints"]) if (e.value("component", "") != "RT") eps.push_back(e);
+        x["endpoints"] = eps;
+        conns.push_back(x);
+    }
+    c["components"] = comps;
+    c["connections"] = conns;
+    if (!onNet.empty()) net_of(c, onNet)["endpoints"].push_back({{"component", "U1"}, {"pin", "FA/SD"}});
+    return t;
+}
+}  // namespace
+
+TEST_CASE("A fixed-only pin selection: the tie of its pin picks the printed frequency", "[abt3049][ruling216][pinselection]") {
+    using Tie = CTAS::CtasContext::StrapTie;
+    for (const auto& [onNet, tie, name, f] : std::vector<std::tuple<std::string, Tie, std::string, double>>{
+             {"gnd", Tie::AnalogGround, "AnalogGround", 440e3}, {"vsup", Tie::BiasSupply, "BiasSupply", 2.2e6}}) {
+        INFO("FA/SD on " << onNet);
+        const auto v = only_derived(assemble(fixed_select_deck(onNet)));
+        CHECK(v.oscillatorProgramming == "fixed");
+        REQUIRE(v.oscillatorSelectTie);
+        CHECK(*v.oscillatorSelectTie == tie);
+        CHECK(Kirchhoff::to_json(v).at("oscillatorSelectTie") == name);
+        REQUIRE(v.switchingFrequency);
+        CHECK(*v.switchingFrequency == Approx(f).epsilon(1e-12));
+        CHECK_FALSE(v.timingResistor);
+        CHECK_FALSE(v.frequencyRangeStatus);   // a printed fixed frequency: no equation, no range to check
+    }
+    // On a net that is neither its ground nor its supply (the error divider): the level cannot be told.
+    const auto e = assembler_error(fixed_select_deck("err"));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::ModeSelectLevelUnknown);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.FA/SD"});
+    // Not wired at all.
+    const auto u = assembler_error(fixed_select_deck(""));
+    CHECK(u.reason() == Kirchhoff::AssemblerErrorReason::MissingField);
+    CHECK(u.fields() == std::vector<std::string>{"U1.FA/SD"});
+}
+
+// TEST INPUT: LM3478 with TPS23730's kind of printed equation and no range (SLVSE09 p25 prints f = k / R with no valid
+// range: validRange {notPrinted: true}); here inverseROffset k 2.2e10, r0 5740 at R_T 40 kohm = 481 kHz.
+TEST_CASE("An oscillator equation printed with no range is computed and labelled FrequencyRangeNotPrinted",
+          "[abt3049][ruling216][frequencyAccuracy]") {
+    json u = lm3478_part(1.0);
+    electrical(u)["oscillator"] = {{"programming", "resistor"}, {"programmingPin", "FA/SD"},
+                                   {"frequencyEquation", {{"form", "inverseROffset"}, {"k", 2.2e10}, {"r0", 5740.0},
+                                                          {"validRange", {{"notPrinted", true}}}}}};
+    const auto v = only_derived(assemble(lowside_deck(u, {10.0})));
+    REQUIRE(v.switchingFrequency);
+    CHECK(*v.switchingFrequency == Approx(2.2e10 / (40e3 + 5740.0)).epsilon(1e-12));
+    REQUIRE(v.frequencyRangeStatus);
+    CHECK(*v.frequencyRangeStatus == CTAS::FrequencyRangeStatus::FrequencyRangeNotPrinted);
+    CHECK(Kirchhoff::to_json(v).at("frequencyRangeStatus") == "FrequencyRangeNotPrinted");
+}

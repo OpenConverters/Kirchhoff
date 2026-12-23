@@ -90,6 +90,11 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // "Within", "OutsideRecommendedRange" (outside the sheet's range by less than its own printed frequency tolerance), or
 // "FrequencyRangeNotPrinted" (the sheet prints the equation but no range: computed, never checked; ruling 216);
 // null: no such clock (a bomOnlyControllers entry has the key only when that controller's clock was read).
+// derivedControllerValues[] also carries the circuit context ruling 216 reads: "oscillatorSelectTie" (a
+// CTAS::CtasContext::StrapTie name, "AnalogGround" / "BiasSupply": the tie of an oscillator.pinSelection pin),
+// "modePinLevel" ("Low" / "High" / "Open": the level the circuit puts on a logic electrical.modePin) and
+// "regulatedOutputVoltage" (V_REF x the feedback divider, V, for an on-time law whose V_OUT is the regulation
+// setpoint); null when not read.
 // And "droppedInitialConditions": [{node, field, voltage, reason}] -- each node voltage the assembler's .ic rule did
 // not state (reason is a Kirchhoff::InitialConditionDropReason name, today only "NoMatrixDiagonal": the node owns no
 // diagonal matrix entry, which the KLU solver needs for an .ic).

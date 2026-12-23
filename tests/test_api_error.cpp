@@ -146,6 +146,18 @@ TEST_CASE("Every CTAS frequency range status has its enumerator's name (the freq
     for (const auto& [status, name] : expected) CHECK(std::string(kapi::reason_name(status)) == name);
 }
 
+TEST_CASE("The circuit-context labels of ruling 216 are named", "[api-error][ruling216]") {
+    using T = CTAS::CtasContext::StrapTie;
+    using L = CTAS::CtasContext::ModePinLevel;
+    CHECK(kapi::reason_values(static_cast<T*>(nullptr)).size() == 2);
+    CHECK(std::string(kapi::reason_name(T::AnalogGround)) == "AnalogGround");
+    CHECK(std::string(kapi::reason_name(T::BiasSupply)) == "BiasSupply");
+    CHECK(kapi::reason_values(static_cast<L*>(nullptr)).size() == 3);
+    CHECK(std::string(kapi::reason_name(L::Low)) == "Low");
+    CHECK(std::string(kapi::reason_name(L::High)) == "High");
+    CHECK(std::string(kapi::reason_name(L::Open)) == "Open");
+}
+
 TEST_CASE("The reasons SAS 78aeae7 and CIAS 1fa284e added for an integratedDriver MOSFET are named",
           "[api-error][refusal][ruling216]") {
     CHECK(std::string(kapi::reason_name(SAS::SasErrorReason::IntegratedDriverNoGate)) == "IntegratedDriverNoGate");

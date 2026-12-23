@@ -135,6 +135,8 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         bind_reasons("AssemblerErrorReason", static_cast<Kirchhoff::AssemblerErrorReason*>(nullptr));
         bind_reasons("CtasConversionReason", static_cast<CTAS::CtasConversionReason*>(nullptr));
         bind_reasons("FrequencyRangeStatus", static_cast<CTAS::FrequencyRangeStatus*>(nullptr));   // derivedControllerValues[]
+        bind_reasons("StrapTie", static_cast<CTAS::CtasContext::StrapTie*>(nullptr));   // derivedControllerValues[].oscillatorSelectTie
+        bind_reasons("ModePinLevel", static_cast<CTAS::CtasContext::ModePinLevel*>(nullptr));   // derivedControllerValues[].modePinLevel
         bind_reasons("SlopeRampKind", static_cast<CTAS::SlopeRamp::Kind*>(nullptr));   // derivedControllerValues[].slopeRamp.kind
         bind_reasons("UnsimulatedFunction", static_cast<CTAS::UnsimulatedFunction*>(nullptr));   // derivedControllerValues[].unsimulatedPins
         bind_reasons("CasErrorReason", static_cast<CAS::CasErrorReason*>(nullptr));
@@ -335,6 +337,8 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "timing R/C give lies outside the sheet's range by less than its own printed frequency tolerance,\n"
           "'FrequencyRangeNotPrinted' when the sheet prints the equation but no range (computed, not checked).\n"
           "A bomOnlyControllers entry has it only when that controller's clock was read.\n"
+          "derivedControllerValues[] also has 'oscillatorSelectTie' (a StrapTie name), 'modePinLevel' (a ModePinLevel\n"
+          "name) and 'regulatedOutputVoltage' (V_REF x the feedback divider, V); null when not read.\n"
           "'droppedInitialConditions': [{'node', 'field', 'voltage', 'reason'}], each node voltage the .ic rule\n"
           "did not state; reason is the Kirchhoff InitialConditionDropReason name ('NoMatrixDiagonal').\n"
           "'capacitorEsr': [{'stage', 'component', 'esr', 'source', 'esrFrequency', 'switchingFrequency'}], the ESR\n"

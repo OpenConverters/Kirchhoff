@@ -81,7 +81,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(SynchronizationSourceAmbiguous) X(SynchronizationLoop) X(SynchronizationSourceClockless) \
     X(SynchronizationFrequencyUnknown) X(SlaveErrorAmplifierNotModelled) \
     X(ErrorAmplifierDisableUndetermined) X(DeviceCurrentsUnknown) X(InvalidAssemblyOption) \
-    X(ComponentNotSchemaConformant)
+    X(ComponentNotSchemaConformant) X(RegulatedOutputVoltageUnknown)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \
@@ -101,6 +101,10 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_CTAS_UNSIMULATED_FUNCTIONS(X) X(OverloadRestart) X(SyncOutput) X(InrushCurrentLimit) \
     X(DisconnectCircuitBreaker) X(DisconnectSwitchOnDetection)
 #define KH_CTAS_FREQUENCY_RANGE_STATUSES(X) X(Within) X(OutsideRecommendedRange) X(FrequencyRangeNotPrinted)
+// The circuit context ruling 216 reads around a catalogue controller (derivedControllerValues[].oscillatorSelectTie /
+// .modePinLevel): not refusals, the labels of what the circuit ties a selection / mode pin to.
+#define KH_CTAS_STRAP_TIES(X) X(AnalogGround) X(BiasSupply)
+#define KH_CTAS_MODE_PIN_LEVELS(X) X(Low) X(High) X(Open)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
     X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \
     X(CossCurveStartsAbove1V) X(CossCurveInvalid) X(BodyDiodeCurveMissing) X(BodyDiodeCurveInvalid) X(DiodeCurveMissing) \
@@ -155,6 +159,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 KH_DEFINE_REASON_TABLE(Kirchhoff::AssemblerErrorReason, KH_ASSEMBLER_REASONS)
 KH_DEFINE_REASON_TABLE(CTAS::CtasConversionReason, KH_CTAS_REASONS)
 KH_DEFINE_REASON_TABLE(CTAS::FrequencyRangeStatus, KH_CTAS_FREQUENCY_RANGE_STATUSES)
+KH_DEFINE_REASON_TABLE(CTAS::CtasContext::StrapTie, KH_CTAS_STRAP_TIES)
+KH_DEFINE_REASON_TABLE(CTAS::CtasContext::ModePinLevel, KH_CTAS_MODE_PIN_LEVELS)
 KH_DEFINE_REASON_TABLE(CTAS::SlopeRamp::Kind, KH_CTAS_SLOPE_RAMP_KINDS)
 KH_DEFINE_REASON_TABLE(CTAS::UnsimulatedFunction, KH_CTAS_UNSIMULATED_FUNCTIONS)
 KH_DEFINE_REASON_TABLE(CAS::CasErrorReason, KH_CAS_REASONS)

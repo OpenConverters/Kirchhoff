@@ -138,13 +138,19 @@ enum class AssemblerErrorReason {
                                        // JSON form is malformed; fields() = {"controllers.<stage>.<component>[.<key>]"}.
                                        // AssemblyOptions::semiconductorStandIns names no semiconductor the deck lowers;
                                        // fields() = {"semiconductorStandIns.<component>"}
-    ComponentNotSchemaConformant       // a component document does not parse into the typed structs its family converter
+    ComponentNotSchemaConformant,      // a component document does not parse into the typed structs its family converter
                                        // reads it through, which are generated from the schema copies this build pins
                                        // (deps/RAS, deps/CAS, deps/SAS + deps/PEAS); typically a record using an enum
                                        // value added to the schemas after those pins. fields() = {the document path that
                                        // failed, e.g. "resistor", "inputs.designRequirements", "semiconductor.mosfet"};
                                        // located on the component. Checked for every component before any lowering
                                        // (EmbeddedSchema.hpp).
+    RegulatedOutputVoltageUnknown      // ruling 216: a constant-on-time law reads V_OUT from the circuit's regulation
+                                       // setpoint (CTAS onTimeLaw.outputVoltageFrom 'regulationSetpoint'), and the circuit
+                                       // does not give it as V_REF x the feedback divider: the part wires no single feedback
+                                       // pin, or its pin carries other than nothing / one resistor to the IC's ground and one
+                                       // to another net, or the bottom resistor is not > 0 ohm. fields() =
+                                       // {"stage.ref.<FB pin>"} (each feedback pin when none or several are wired)
 };
 
 class AssemblerError : public std::runtime_error {
@@ -462,10 +468,19 @@ struct DerivedControllerValues {
     std::string component;                              // the controller's ref
     std::optional<double> switchingFrequency;           // Hz, the clock the lowered leaf runs at (none: no clock)
     // Where that clock, computed from the timing R / C, lies in the sheet's range. OutsideRecommendedRange: outside it by
-    // less than the part's own printed frequency tolerance (ABT #3049, ruling 50). Unset: no clock, or one not computed
+    // less than the part's own printed frequency tolerance (ABT #3049, ruling 50). FrequencyRangeNotPrinted: the sheet
+    // prints the equation but no frequency range, so the clock is computed and labelled, never checked (ruling 216).
+    // Unset: no clock, or one not computed
     // from a timing R / C (fixed, synchronised, stated by a behavioural block).
     std::optional<CTAS::FrequencyRangeStatus> frequencyRangeStatus;
     std::string oscillatorProgramming;                  // electrical.oscillator.programming ("" when not read)
+    // The circuit context ruling 216 reads from the circuit around the part (CTAS CtasContext): the tie of the
+    // oscillator.pinSelection pin (every pinSelection, the fixed-only one included), the level the circuit puts on a
+    // logic electrical.modePin (tied low / high, or open), and the output the circuit regulates (V_REF x the feedback
+    // divider, V) for an on-time law whose V_OUT is outputVoltageFrom 'regulationSetpoint'. Unset: not read.
+    std::optional<CTAS::CtasContext::StrapTie> oscillatorSelectTie;
+    std::optional<CTAS::CtasContext::ModePinLevel> modePinLevel;
+    std::optional<double> regulatedOutputVoltage;
     std::optional<CircuitComponentValue> timingResistor;
     std::optional<CircuitComponentValue> timingCapacitor;
     std::string currentSensePin;                        // controlLaw.currentSense.pin ("" for an ideal block)

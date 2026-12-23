@@ -1047,6 +1047,14 @@ static json range_status_json(const std::optional<CTAS::FrequencyRangeStatus>& s
     if (!name) throw std::logic_error("range_status_json: unknown CTAS::FrequencyRangeStatus enumerator");
     return json(name);
 }
+// An optional circuit-context label (StrapTie, ModePinLevel) as its enumerator name; null when unset.
+template <class E>
+static json label_json(const std::optional<E>& v, const char* what) {
+    if (!v) return json(nullptr);
+    const char* name = api::reason_name(*v);
+    if (!name) throw std::logic_error(std::string("label_json: unknown ") + what + " enumerator");
+    return json(name);
+}
 
 // The printed slope ramp, with the fields its kind has (SI: V, A, V/V, V/s, V ohm / s).
 static json slope_ramp_json(const CTAS::SlopeRamp& r) {
@@ -1121,6 +1129,9 @@ json to_json(const DerivedControllerValues& d) {
                 {"switchingFrequency", opt(d.switchingFrequency)},
                 {"frequencyRangeStatus", range_status_json(d.frequencyRangeStatus)},
                 {"oscillatorProgramming", str(d.oscillatorProgramming)},
+                {"oscillatorSelectTie", label_json(d.oscillatorSelectTie, "CTAS::CtasContext::StrapTie")},
+                {"modePinLevel", label_json(d.modePinLevel, "CTAS::CtasContext::ModePinLevel")},
+                {"regulatedOutputVoltage", opt(d.regulatedOutputVoltage)},
                 {"timingResistor", comp(d.timingResistor)}, {"timingCapacitor", comp(d.timingCapacitor)},
                 {"currentSensePin", str(d.currentSensePin)}, {"internalGain", opt(d.internalGain)},
                 {"shuntPlacement", str(d.shuntPlacement)}, {"shuntReferencePin", str(d.shuntReferencePin)},
@@ -1500,6 +1511,37 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 for (const auto& o : sync_outputs_on(sname, cname, n)) out.push_back(o);
         return out;
     };
+    // oscillator.pinSelection (CTAS 428f8d0, 20179c7): the selection pin and the setting its tie picks: on one of the
+    // controller's ground nets (pins[] ground / agnd / pgnd, or node 0) = low = AnalogGround, on the net of one of its
+    // vin / vcc pins = high = BiasSupply. nullopt when the record has no pinSelection. A pin not wired: MissingField; on
+    // any other net, or on both: ModeSelectLevelUnknown. Read for every pinSelection, the fixed-only one included.
+    struct SelectTie { std::string pin; CTAS::CtasContext::StrapTie tie; };
+    auto oscillator_select_tie = [&](const std::string& sname, const std::string& cname,
+                                     const json& data) -> std::optional<SelectTie> {
+        const std::optional<std::string> sp =
+            lowering_of(sname, cname, [&] { return CTAS::oscillator_selection_pin(data); });
+        if (!sp) return std::nullopt;
+        const std::string snet = deckNets.net_of(sname, cname, *sp);
+        if (snet.empty())
+            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + *sp},
+                                 "TasAssembler: the oscillator selection pin '" + *sp + "' of controller '" + cname +
+                                 "' is not wired in its brick");
+        std::set<std::string> grounds{"0"};
+        for (const char* fn : {"ground", "agnd", "pgnd"})
+            for (const auto& p : controller_pins_of(data, fn))
+                if (const std::string n = deckNets.net_of(sname, cname, p); !n.empty()) grounds.insert(n);
+        const bool low = grounds.count(snet) > 0;
+        bool high = false;
+        for (const char* fn : {"vin", "vcc"})
+            for (const auto& p : controller_pins_of(data, fn))
+                if (deckNets.net_of(sname, cname, p) == snet) high = true;
+        if (low == high)
+            throw AssemblerError(AssemblerErrorReason::ModeSelectLevelUnknown, {sname + "." + cname + "." + *sp},
+                                 "TasAssembler: the oscillator selection pin '" + *sp + "' of controller '" + cname +
+                                 "' sits on a net that is " + (low ? "both a ground and a supply" :
+                                 "neither its ground nor a vin / vcc pin") + ", so its level cannot be told");
+        return SelectTie{*sp, low ? CTAS::CtasContext::StrapTie::AnalogGround : CTAS::CtasContext::StrapTie::BiasSupply};
+    };
     // requireLaw: only a controller with a control law (the one the deck renders); false also reads the
     // oscillator of a catalogue controller without one, whose clock is still the design's switching frequency (ABT
     // #3539, ruling 20 of ABT #3049).
@@ -1569,29 +1611,20 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             t.offResistance = time_resistor(o->off.pin);
             return t;
         }
+        // A fixed-only pin selection (CTAS 20179c7, LM5140-Q1 OSC: every setting a printed fixedFrequency, no
+        // programming pin): the selection pin's tie is the whole circuit context of the clock.
+        if (t.programming == "fixed") {
+            const std::optional<SelectTie> sel = oscillator_select_tie(sname, cname, data);
+            if (!sel) return std::nullopt;
+            t.selectPin = sel->pin;
+            t.selectTie = sel->tie;
+            return t;
+        }
         if (t.programming != "resistor" && t.programming != "capacitor" && t.programming != "resistorCapacitor")
             return std::nullopt;
-        // oscillator.pinSelection: the selection pin's tie picks the setting (to the controller's ground = low, to its
-        // vin / vcc supply = high); a pin on any other net, or not wired, cannot be read.
-        if (const std::optional<std::string> sp =
-                lowering_of(sname, cname, [&] { return CTAS::oscillator_selection_pin(data); })) {
-            t.selectPin = *sp;
-            const std::string snet = deckNets.net_of(sname, cname, *sp);
-            if (snet.empty())
-                throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + *sp},
-                                     "TasAssembler: the oscillator selection pin '" + *sp + "' of controller '" + cname +
-                                     "' is not wired in its brick");
-            const bool low = ground_nets().count(snet) > 0;
-            bool high = false;
-            for (const char* fn : {"vin", "vcc"})
-                for (const auto& p : controller_pins_of(data, fn))
-                    if (deckNets.net_of(sname, cname, p) == snet) high = true;
-            if (low == high)
-                throw AssemblerError(AssemblerErrorReason::ModeSelectLevelUnknown, {sname + "." + cname + "." + *sp},
-                                     "TasAssembler: the oscillator selection pin '" + *sp + "' of controller '" + cname +
-                                     "' sits on a net that is " + (low ? "both a ground and a supply" :
-                                     "neither its ground nor a vin / vcc pin") + ", so its level cannot be told");
-            t.selectTie = low ? CTAS::CtasContext::StrapTie::AnalogGround : CTAS::CtasContext::StrapTie::BiasSupply;
+        if (const std::optional<SelectTie> sel = oscillator_select_tie(sname, cname, data)) {
+            t.selectPin = sel->pin;
+            t.selectTie = sel->tie;
         }
         if (!osc.contains("programmingPin"))
             throw AssemblerError(AssemblerErrorReason::MissingField, {"electrical.oscillator.programmingPin"},
@@ -1921,10 +1954,80 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         }
         return v;
     };
+    // The output a converter IC regulates, relative to its own ground, as the circuit sets it (ruling 216: CTAS
+    // onTimeLaw.outputVoltageFrom 'regulationSetpoint', CtasContext::regulatedOutputVoltage): V_REF x the divider on its
+    // one wired feedback pin (pins[] function feedback), V_REF (R_top + R_bottom) / R_bottom with exactly one resistor from
+    // FB to one of the IC's ground nets (pins[] ground / agnd / pgnd, or node 0) and one to any other net; or V_REF itself
+    // when FB sits on an output terminal's net with no resistor on it. Capacitors on FB (a feed-forward or injection
+    // capacitor) do not set the DC level and are not read. V_REF is the record's electrical.referenceVoltage (MissingField
+    // when it is not printed). Anything else is RegulatedOutputVoltageUnknown: never a default, never the design's
+    // requirement in its place.
+    auto regulation_setpoint = [&](const std::string& sname, const std::string& cname, const json& data) -> double {
+        const std::map<std::string, std::string> ownPins = deckNets.pins_of(sname, cname);
+        const std::vector<std::string> fbPins = controller_pins_of(data, "feedback");
+        std::vector<std::string> wired;
+        for (const auto& p : fbPins) if (ownPins.count(p)) wired.push_back(p);
+        if (wired.size() != 1) {
+            std::vector<std::string> f;
+            for (const auto& p : (wired.empty() ? fbPins : wired)) f.push_back(sname + "." + cname + "." + p);
+            if (f.empty()) f.push_back("manufacturerInfo.datasheetInfo.pins");
+            throw AssemblerError(AssemblerErrorReason::RegulatedOutputVoltageUnknown, f,
+                                 "TasAssembler: controller '" + cname + "' reads V_OUT from its regulation setpoint and wires " +
+                                 std::to_string(wired.size()) + " feedback pins; the setpoint is read from exactly one");
+        }
+        const std::string fbPin = wired.front(), fbNet = ownPins.at(fbPin);
+        const std::vector<std::string> f{sname + "." + cname + "." + fbPin};
+        std::set<std::string> grounds{"0"};
+        for (const char* fn : {"ground", "agnd", "pgnd"})
+            for (const auto& p : controller_pins_of(data, fn))
+                if (const auto it = ownPins.find(p); it != ownPins.end()) grounds.insert(it->second);
+        if (grounds.count(fbNet))
+            throw AssemblerError(AssemblerErrorReason::RegulatedOutputVoltageUnknown, f,
+                                 "TasAssembler: the feedback pin '" + fbPin + "' of controller '" + cname + "' sits on its "
+                                 "ground net, so it regulates no output");
+        std::vector<double> ups, downs;
+        for (const auto& t : deckNets.terminals_on(fbNet)) {
+            if (t.stage == sname && t.component == cname) continue;
+            const json& d = *deckData.at({t.stage, t.component});
+            if (!d.is_object() || !d.contains("resistor")) continue;
+            std::string other;
+            for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component)) if (rp != t.pin) other = rn;
+            const std::optional<double> r = lowering_of(t.stage, t.component, [&] {
+                return passive_atom_value(RAS::ras_to_cias(d, infer_fidelity(t.component, d, fidelity)), "resistor",
+                                          "resistance");
+            });
+            if (!r)
+                throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
+                                     "TasAssembler: resistor '" + t.component + "' on the feedback pin of controller '" +
+                                     cname + "' has no single resistance");
+            (grounds.count(other) ? downs : ups).push_back(*r);
+        }
+        const json& ctl = data.at("controller");
+        const json::json_pointer vp("/manufacturerInfo/datasheetInfo/electrical/referenceVoltage");
+        auto vref = [&]() -> double {
+            if (!ctl.contains(vp))
+                throw AssemblerError(AssemblerErrorReason::MissingField,
+                                     {"manufacturerInfo.datasheetInfo.electrical.referenceVoltage"},
+                                     "TasAssembler: controller '" + cname + "' reads V_OUT from its regulation setpoint, "
+                                     "and the record prints no reference voltage");
+            return PEAS::resolve_dimensional_values(ctl.at(vp));
+        };
+        if (ups.empty() && downs.empty() && !deckNets.outputs_on(fbNet).empty()) return vref();
+        if (ups.size() == 1 && downs.size() == 1 && downs.front() > 0.0)
+            return vref() * (ups.front() + downs.front()) / downs.front();
+        throw AssemblerError(AssemblerErrorReason::RegulatedOutputVoltageUnknown, f,
+                             "TasAssembler: the feedback pin '" + fbPin + "' of controller '" + cname + "' carries " +
+                             std::to_string(ups.size()) + " resistors to other nets and " + std::to_string(downs.size()) +
+                             " to its ground; the regulation setpoint is read from one of each (bottom > 0 ohm), or from "
+                             "a pin on an output with none");
+    };
     // The steady-state frequency of a converter IC's timing law at the voltages the IC sees (ruling 20).
     auto part_law_frequency = [&](const json& brick, const std::string& sname, const std::string& cname,
                                   const json& data, CTAS::CtasContext c) -> std::optional<double> {
         if (const auto lt = law_timing(brick, cname, data)) c.lawProgrammingResistance = lt->resistance;
+        // outputOverInputAtSwitchingFrequency runs at the fixed oscillator the selection pin's tie picks (ruling 216).
+        if (!c.oscillatorSelectTie)
+            if (const auto sel = oscillator_select_tie(sname, cname, data)) c.oscillatorSelectTie = sel->tie;
         const LawVoltages v = law_voltages(sname, cname, data);
         return CTAS::steady_state_switching_frequency(data, c, v.input, v.output);
     };
@@ -2724,10 +2827,11 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 derived->component = cname;
             }
             if (const auto timing = oscillator_timing(sname, cname, data)) {
-                consumedPins.insert({cname, timing->pin});
+                if (!timing->pin.empty()) consumedPins.insert({cname, timing->pin});   // empty: fixed-only selection
                 for (const std::string& p : {timing->offPin, timing->selectPin})   // resistorPair / pinSelection
                     if (!p.empty()) consumedPins.insert({cname, p});
                 derived->oscillatorProgramming = timing->programming;
+                derived->oscillatorSelectTie = timing->selectTie;
                 std::vector<std::string> chain{sname + "." + cname};
                 oscillator_context(sname, cname, *timing, ctx.ctas, chain);
                 if (!timing->syncController.empty())
@@ -3223,60 +3327,88 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     consumedPins.insert({cname, lt->pin});
                     ctx.ctas.lawProgrammingResistance = lt->resistance;
                 }
+                // An on-time law whose V_OUT is outputVoltageFrom 'regulationSetpoint' (ruling 216, TPS62821: no
+                // output-sense pin): the output the circuit regulates, V_REF x the feedback divider, read from the real
+                // circuit (CtasContext::regulatedOutputVoltage). RegulatedOutputVoltageUnknown when it cannot be read.
+                if (const json* law = controller_law(data); law && law->contains("onTimeLaw")
+                                                             && law->at("onTimeLaw").contains("outputVoltageFrom"))
+                    derived->regulatedOutputVoltage = ctx.ctas.regulatedOutputVoltage = regulation_setpoint(sname, cname, data);
                 const json& di = data.at("controller").at("manufacturerInfo").at("datasheetInfo");
                 // electrical.modePin, the logic form (the strapped form states the pin's sourceCurrent: four-switch, above).
                 if (di.contains("electrical") && di.at("electrical").contains("modePin")
                     && !di.at("electrical").at("modePin").contains("sourceCurrent")) {
                     const json& ms = di.at("electrical").at("modePin");
                     const std::string mp = ms.at("pin").get<std::string>();
+                    // The level the circuit puts on the pin (ruling 216, CtasContext::modePinLevel): Low / High from its
+                    // tie (directly or through 0 ohm straps) to the controller's ground or its vin / vcc; Open when the
+                    // pin is not wired or nothing else sits on its net. CTAS reads it where a level selects the light-load
+                    // mode or the ripple source (controlLaw.rippleSource 'selectedByModePin').
                     const auto mit = ctlPins.find(mp);
-                    if (mit == ctlPins.end())
-                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + mp},
-                                             "TasAssembler: the mode-select pin '" + mp + "' of controller '" + cname +
-                                             "' is not wired");
-                    std::set<std::string> groundNets{"0"}, supplyNets;
-                    for (const auto& g : groundSet) if (ctlPins.count(g)) groundNets.insert(ctlPins.at(g));
-                    for (const char* fn : {"vin", "vcc"})
-                        for (const auto& hp : controller_pins_of(data, fn)) if (ctlPins.count(hp)) supplyNets.insert(ctlPins.at(hp));
-                    // The pin's net and every net a 0 ohm strap joins to it, as far as the first ground or supply.
-                    bool low = false, high = false;
-                    std::set<std::string> seen{mit->second};
-                    std::vector<std::string> queue{mit->second};
-                    for (size_t qi = 0; qi < queue.size(); ++qi) {
-                        const std::string net = queue[qi];
-                        if (groundNets.count(net)) low = true;
-                        if (supplyNets.count(net)) high = true;
-                        if (groundNets.count(net) || supplyNets.count(net)) continue;
-                        for (const auto& t : deckNets.terminals_on(net)) {
-                            const json& d = *deckData.at({t.stage, t.component});
-                            if (!d.is_object() || !d.contains("resistor")) continue;
-                            const std::optional<double> r = lowering_of(t.stage, t.component, [&] {
-                                return passive_value(t.component, d, "resistor"); });
-                            if (!r)
-                                throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
-                                                     "TasAssembler: resistor '" + t.stage + "." + t.component + "' on the mode-select "
-                                                     "pin of controller '" + cname + "' has no single resistance");
-                            if (*r != 0.0) continue;
-                            for (const auto& [pin, pn] : deckNets.pins_of(t.stage, t.component))
-                                if (seen.insert(pn).second) queue.push_back(pn);
+                    bool open = mit == ctlPins.end();
+                    if (!open && mit->second != "0") {
+                        open = true;
+                        for (const auto& t : deckNets.terminals_on(mit->second))
+                            if (!(t.stage == sname && t.component == cname && t.pin == mp)) open = false;
+                    }
+                    CTAS::CtasContext::ModePinLevel pinLevel = CTAS::CtasContext::ModePinLevel::Open;
+                    if (!open) {
+                        std::set<std::string> groundNets{"0"}, supplyNets;
+                        for (const auto& g : groundSet) if (ctlPins.count(g)) groundNets.insert(ctlPins.at(g));
+                        for (const char* fn : {"vin", "vcc"})
+                            for (const auto& hp : controller_pins_of(data, fn)) if (ctlPins.count(hp)) supplyNets.insert(ctlPins.at(hp));
+                        // The pin's net and every net a 0 ohm strap joins to it, as far as the first ground or supply.
+                        bool low = false, high = false;
+                        std::set<std::string> seen{mit->second};
+                        std::vector<std::string> queue{mit->second};
+                        for (size_t qi = 0; qi < queue.size(); ++qi) {
+                            const std::string net = queue[qi];
+                            if (groundNets.count(net)) low = true;
+                            if (supplyNets.count(net)) high = true;
+                            if (groundNets.count(net) || supplyNets.count(net)) continue;
+                            for (const auto& t : deckNets.terminals_on(net)) {
+                                const json& d = *deckData.at({t.stage, t.component});
+                                if (!d.is_object() || !d.contains("resistor")) continue;
+                                const std::optional<double> r = lowering_of(t.stage, t.component, [&] {
+                                    return passive_value(t.component, d, "resistor"); });
+                                if (!r)
+                                    throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
+                                                         "TasAssembler: resistor '" + t.stage + "." + t.component + "' on the mode-select "
+                                                         "pin of controller '" + cname + "' has no single resistance");
+                                if (*r != 0.0) continue;
+                                for (const auto& [pin, pn] : deckNets.pins_of(t.stage, t.component))
+                                    if (seen.insert(pn).second) queue.push_back(pn);
+                            }
                         }
+                        if (low == high)
+                            throw AssemblerError(AssemblerErrorReason::ModeSelectLevelUnknown, {sname + "." + cname + "." + mp},
+                                                 "TasAssembler: the mode-select pin '" + mp + "' of controller '" + cname +
+                                                 "' sits on a net that is " + (low ? "both a ground and a supply" :
+                                                 "neither its ground nor a vin / vcc pin") + ", so its level cannot be told");
+                        pinLevel = low ? CTAS::CtasContext::ModePinLevel::Low : CTAS::CtasContext::ModePinLevel::High;
                     }
-                    if (low == high)
-                        throw AssemblerError(AssemblerErrorReason::ModeSelectLevelUnknown, {sname + "." + cname + "." + mp},
-                                             "TasAssembler: the mode-select pin '" + mp + "' of controller '" + cname +
-                                             "' sits on a net that is " + (low ? "both a ground and a supply" :
-                                             "neither its ground nor a vin / vcc pin") + ", so its level cannot be told");
-                    for (const auto& level : ms.at("levels")) {
-                        if (level.at("logicLevel").get<std::string>() != (low ? "low" : "high")) continue;
-                        const std::string mode = level.at("lightLoad").get<std::string>();
-                        if (mode == "autoLightLoad") ctx.ctas.lightLoadMode = CTAS::CtasContext::LightLoadMode::AutoLightLoad;
-                        else if (mode == "forcedPwm") ctx.ctas.lightLoadMode = CTAS::CtasContext::LightLoadMode::ForcedPwm;
+                    ctx.ctas.modePinLevel = pinLevel;
+                    derived->modePinLevel = pinLevel;
+                    // The light-load mode of that level, which the zero-cross wiring below reads: a tied pin's level, an
+                    // open pin's modePin.openLevel when the sheet prints it. An open pin on a sheet that prints none
+                    // leaves it to CTAS, which refuses it (MissingDatasheetField modePin.openLevel) where the level is
+                    // read. CTAS also checks that the light-load mode and modePinLevel name the same level.
+                    std::string logic;
+                    if (pinLevel == CTAS::CtasContext::ModePinLevel::Low) logic = "low";
+                    else if (pinLevel == CTAS::CtasContext::ModePinLevel::High) logic = "high";
+                    else if (ms.contains("openLevel") && ms.at("openLevel").is_string()) logic = ms.at("openLevel").get<std::string>();
+                    if (!logic.empty()) {
+                        for (const auto& level : ms.at("levels")) {
+                            if (level.value("logicLevel", "") != logic || !level.contains("lightLoad")) continue;
+                            const std::string mode = level.at("lightLoad").get<std::string>();
+                            if (mode == "autoLightLoad") ctx.ctas.lightLoadMode = CTAS::CtasContext::LightLoadMode::AutoLightLoad;
+                            else if (mode == "forcedPwm") ctx.ctas.lightLoadMode = CTAS::CtasContext::LightLoadMode::ForcedPwm;
+                        }
+                        if (!ctx.ctas.lightLoadMode)
+                            throw AssemblerError(AssemblerErrorReason::MissingField,
+                                                 {"manufacturerInfo.datasheetInfo.electrical.modePin.levels"},
+                                                 "TasAssembler: the record of controller '" + cname + "' states no light-load "
+                                                 "mode for the " + logic + " level of its mode pin '" + mp + "'");
                     }
-                    if (!ctx.ctas.lightLoadMode)
-                        throw AssemblerError(AssemblerErrorReason::MissingField,
-                                             {"manufacturerInfo.datasheetInfo.electrical.modePin.levels"},
-                                             "TasAssembler: the record of controller '" + cname + "' states no light-load "
-                                             "mode for the " + (low ? "low" : "high") + " level of its mode pin '" + mp + "'");
                     consumedPins.insert({cname, mp});
                 }
                 for (const auto& tp : controller_pins_of(data, "thermalPad")) {
