@@ -176,6 +176,13 @@ TEST_CASE("The reason CTAS 428f8d0 added for a behaviour only drawn (UCC28610 ca
     CHECK(std::string(kapi::reason_name(C::UnprintedBehaviour)) == "UnprintedBehaviour");
 }
 
+TEST_CASE("The reasons CTAS 3560f0f added for a strapped configuration pin are named",
+          "[api-error][refusal][ruling218]") {
+    using C = CTAS::CtasConversionReason;
+    CHECK(std::string(kapi::reason_name(C::StrapNotListed)) == "StrapNotListed");
+    CHECK(std::string(kapi::reason_name(C::AmbiguousStrap)) == "AmbiguousStrap");
+}
+
 TEST_CASE("The reasons PSMA wp0a2 added (SAS curves and request, CAS ESR and request, MAS DATASHEET) are named",
           "[api-error][refusal]") {
     // SAS 115c826 + dadb580 (JunctionTemperatureNotStated) + 3f5f30f (InvalidValue) + aca0f6e (CossModelNotStated,
