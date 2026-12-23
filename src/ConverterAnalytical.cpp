@@ -181,8 +181,9 @@ void declare_model_duty(const std::string& component, const ModelDuty& duty) {
     if (!(duty.dutyCycle >= 0.0 && duty.dutyCycle <= 1.0))
         throw std::runtime_error("declare_model_duty: the model duty " + std::to_string(duty.dutyCycle) +
                                  " of " + component + " is not a duty cycle");
-    if (declared_model_duty(component))
-        throw std::runtime_error("declare_model_duty: " + component + " already has a declared duty");
+    // Building another design replaces the duty of the one before: the last build is the one read, as for the captures.
+    for (auto& [name, declared] : declared_duty_registry())
+        if (name == component) { declared = duty; return; }
     declared_duty_registry().emplace_back(component, duty);
 }
 

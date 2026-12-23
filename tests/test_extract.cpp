@@ -14,6 +14,7 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "Kirchhoff.hpp"
+#include "ConverterAnalytical.hpp"
 #include "KirchhoffApi.hpp"
 #include "KirchhoffError.hpp"
 
@@ -853,4 +854,17 @@ TEST_CASE("SEPIC, Cuk, Zeta: the coupled inductor is designed and simulated", "[
             const json r = json::parse(out);
             CHECK(r.at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").size() == 2);
         }
+}
+
+TEST_CASE("Two designs built one after the other: the second one's duty is the one read", "[extract][coupled]") {
+    json s = dc_dc_spec(9.0);
+    s["config"]["coupledInductor"] = true;
+    Kirchhoff::build_sepic_tas(Kirchhoff::design_sepic(s));
+    s["operatingPoints"][0]["inputVoltage"] = 16.0;
+    const auto second = Kirchhoff::design_sepic(s);
+    Kirchhoff::build_sepic_tas(second);
+    const auto declared = Kirchhoff::analytical::declared_model_duty("L12");
+    REQUIRE(declared.has_value());
+    CHECK(declared->dutyCycle == second.dutyCycle);
+    Kirchhoff::analytical::clear_captured_operating_points();
 }
