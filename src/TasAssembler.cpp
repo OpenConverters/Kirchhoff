@@ -1114,6 +1114,20 @@ static json unsimulated_pins_json(const std::vector<UnsimulatedPin>& pins) {
     return out;
 }
 
+// The straps read on a controller's configuration pins (ruling 218): [{pin, kind (enumerator name), resistor | null}].
+static json configuration_straps_json(const std::vector<DerivedControllerValues::ConfigurationStrap>& straps) {
+    json out = json::array();
+    for (const auto& s : straps) {
+        const char* kind = api::reason_name(s.kind);
+        if (!kind) throw std::logic_error("configuration_straps_json: unknown CTAS::ConfigurationStrap::Kind enumerator");
+        out.push_back(json{{"pin", s.pin}, {"kind", kind},
+                           {"resistor", s.resistor ? json{{"stage", s.resistor->stage}, {"component", s.resistor->component},
+                                                          {"value", s.resistor->value}}
+                                                   : json(nullptr)}});
+    }
+    return out;
+}
+
 json to_json(const DerivedControllerValues& d) {
     auto opt = [](const std::optional<double>& v) { return v ? json(*v) : json(nullptr); };
     auto comp = [](const std::optional<CircuitComponentValue>& c) {
@@ -1132,6 +1146,7 @@ json to_json(const DerivedControllerValues& d) {
                 {"oscillatorSelectTie", label_json(d.oscillatorSelectTie, "CTAS::CtasContext::StrapTie")},
                 {"modePinLevel", label_json(d.modePinLevel, "CTAS::CtasContext::ModePinLevel")},
                 {"regulatedOutputVoltage", opt(d.regulatedOutputVoltage)},
+                {"configurationStraps", configuration_straps_json(d.configurationStraps)},
                 {"timingResistor", comp(d.timingResistor)}, {"timingCapacitor", comp(d.timingCapacitor)},
                 {"currentSensePin", str(d.currentSensePin)}, {"internalGain", opt(d.internalGain)},
                 {"shuntPlacement", str(d.shuntPlacement)}, {"shuntReferencePin", str(d.shuntReferencePin)},
@@ -2021,10 +2036,26 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                              " to its ground; the regulation setpoint is read from one of each (bottom > 0 ohm), or from "
                              "a pin on an output with none");
     };
+    // The strap on each electrical.configurationPins pin (Alf ruling 218), read from the circuit (assigned below, after
+    // supply_voltage_floor, which it needs).
+    std::function<std::vector<DerivedControllerValues::ConfigurationStrap>(const std::string&, const std::string&,
+                                                                           const json&)> configuration_straps;
+    auto straps_context = [](const std::vector<DerivedControllerValues::ConfigurationStrap>& read) {
+        std::map<std::string, CTAS::ConfigurationStrap> out;
+        for (const auto& r : read) {
+            CTAS::ConfigurationStrap s;
+            s.kind = r.kind;
+            if (r.resistor) s.resistance = r.resistor->value;
+            out[r.pin] = s;
+        }
+        return out;
+    };
     // The steady-state frequency of a converter IC's timing law at the voltages the IC sees (ruling 20).
     auto part_law_frequency = [&](const json& brick, const std::string& sname, const std::string& cname,
                                   const json& data, CTAS::CtasContext c) -> std::optional<double> {
         if (const auto lt = law_timing(brick, cname, data)) c.lawProgrammingResistance = lt->resistance;
+        // A configuration pin's strap selects the row whose switching frequency / on-time law is in force (ruling 218).
+        if (c.configurationStraps.empty()) c.configurationStraps = straps_context(configuration_straps(sname, cname, data));
         // outputOverInputAtSwitchingFrequency runs at the fixed oscillator the selection pin's tie picks (ruling 216).
         if (!c.oscillatorSelectTie)
             if (const auto sel = oscillator_select_tie(sname, cname, data)) c.oscillatorSelectTie = sel->tie;
@@ -2158,6 +2189,111 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (!floor || least > *floor) floor = least;
         }
         return floor;
+    };
+    // electrical.configurationPins (CTAS e71d7b6, Alf ruling 218): what the circuit puts on each configuration pin, the
+    // strap CTAS selects the printed row by. The part reads the pin at start-up, so a rail counts by the level it is known
+    // to hold before the converter runs (supply_voltage_floor). Per pin, in record order:
+    //   not wired, or alone on its net                                   -> Open
+    //   on the analog ground (agnd pins, else ground, else pgnd) / node 0 -> TiedLow
+    //   on a supply rail (a converter input, a bias regulator's output, an output terminal, one of the part's vin / vcc
+    //   pins) whose least level is >= the record's tiedHigh threshold for the pin -> TiedHigh; level not known, no
+    //   threshold printed, or below it                                   -> StrapLevelUnknown
+    //   exactly one resistor to the analog ground, nothing else on the net -> ResistorToGround, the resistor's nominal
+    //   anything else (a divider, a resistor to a rail, several resistors, a capacitor beside it) -> UnsupportedStrap
+    // Never a default: a strap that cannot be read is refused here, and one that matches no printed row is refused by CTAS
+    // (StrapNotListed / AmbiguousStrap).
+    configuration_straps = [&](const std::string& sname, const std::string& cname,
+                               const json& data) -> std::vector<DerivedControllerValues::ConfigurationStrap> {
+        using Kind = CTAS::ConfigurationStrap::Kind;
+        std::vector<DerivedControllerValues::ConfigurationStrap> out;
+        const std::vector<std::string> pins = lowering_of(sname, cname, [&] { return CTAS::configuration_pins(data); });
+        if (pins.empty()) return out;
+        const std::map<std::string, std::string> own = deckNets.pins_of(sname, cname);
+        std::set<std::string> analogGround{"0"};
+        for (const char* fn : {"agnd", "ground", "pgnd"}) {
+            const std::vector<std::string> gp = controller_pins_of(data, fn);
+            for (const auto& p : gp) if (const auto it = own.find(p); it != own.end()) analogGround.insert(it->second);
+            if (!gp.empty()) break;
+        }
+        std::set<std::string> ownSupplies;
+        for (const char* fn : {"vin", "vcc"})
+            for (const auto& p : controller_pins_of(data, fn)) if (const auto it = own.find(p); it != own.end()) ownSupplies.insert(it->second);
+        const json& cps = data.at("controller").at("manufacturerInfo").at("datasheetInfo").at("electrical").at("configurationPins");
+        for (const std::string& pin : pins) {
+            const std::string field = sname + "." + cname + "." + pin;
+            DerivedControllerValues::ConfigurationStrap r;
+            r.pin = pin;
+            const auto nit = own.find(pin);
+            std::vector<DeckNets::Terminal> others;
+            if (nit != own.end() && nit->second != "0")
+                for (const auto& t : deckNets.terminals_on(nit->second))
+                    if (!(t.stage == sname && t.component == cname && t.pin == pin)) others.push_back(t);
+            if (nit == own.end() || (nit->second != "0" && others.empty())) {
+                r.kind = Kind::Open;
+            } else if (analogGround.count(nit->second)) {
+                r.kind = Kind::TiedLow;
+            } else if (const std::string& net = nit->second;
+                       deckNets.is_converter_input(net) || !bias_supplies_on(net).empty() || !deckNets.outputs_on(net).empty()
+                       || ownSupplies.count(net)) {
+                // The printed tiedHigh threshold for this pin (the lowest pin voltage read high), at its largest stated
+                // bound: a rail is high only when its least level clears it.
+                std::optional<double> threshold;
+                std::string blockPath;
+                for (size_t i = 0; i < cps.size(); ++i) {
+                    if (cps.at(i).value("pin", json()) != pin) continue;
+                    blockPath = "manufacturerInfo.datasheetInfo.electrical.configurationPins[" + std::to_string(i) + "]";
+                    for (const auto& row : cps.at(i).value("settings", json::array())) {
+                        if (!row.contains("strap") || row.at("strap").value("kind", "") != "tiedHigh"
+                            || !row.at("strap").contains("threshold"))
+                            continue;
+                        const double th = PEAS::resolve_dimensional_values(row.at("strap").at("threshold"),
+                                                                           PEAS::DimensionalValues::MAXIMUM);
+                        if (!threshold || th > *threshold) threshold = th;
+                    }
+                }
+                if (!threshold)
+                    throw AssemblerError(AssemblerErrorReason::StrapLevelUnknown, {field, blockPath},
+                                         "TasAssembler: the configuration pin '" + pin + "' of controller '" + cname +
+                                         "' is tied to a supply rail, and the record prints no tiedHigh threshold for it");
+                const std::optional<double> level = supply_voltage_floor(net, {});
+                if (!level)
+                    throw AssemblerError(AssemblerErrorReason::StrapLevelUnknown, {field},
+                                         "TasAssembler: the configuration pin '" + pin + "' of controller '" + cname +
+                                         "' is tied to the rail '" + net + "', whose level before the part starts is not known");
+                if (!(*level >= *threshold))
+                    throw AssemblerError(AssemblerErrorReason::StrapLevelUnknown, {field},
+                                         "TasAssembler: the configuration pin '" + pin + "' of controller '" + cname +
+                                         "' is tied to the rail '" + net + "' (at least " + std::to_string(*level) +
+                                         " V), below its tiedHigh threshold " + std::to_string(*threshold) + " V");
+                r.kind = Kind::TiedHigh;
+            } else {
+                bool single = others.size() == 1;
+                const DeckNets::Terminal* t = single ? &others.front() : nullptr;
+                const json* d = t ? deckData.at({t->stage, t->component}) : nullptr;
+                if (single) single = d->is_object() && d->contains("resistor");
+                if (single) {
+                    bool toGround = false;
+                    for (const auto& [rp, rn] : deckNets.pins_of(t->stage, t->component))
+                        if (rp != t->pin && analogGround.count(rn)) toGround = true;
+                    single = toGround;
+                }
+                if (!single)
+                    throw AssemblerError(AssemblerErrorReason::UnsupportedStrap, {field},
+                                         "TasAssembler: the configuration pin '" + pin + "' of controller '" + cname +
+                                         "' carries " + std::to_string(others.size()) + " other terminals on its net; a "
+                                         "strap is read only as the analog ground, a supply rail, nothing, or exactly one "
+                                         "resistor to the analog ground");
+                const std::optional<double> v = lowering_of(t->stage, t->component, [&] {
+                    return passive_value(t->component, *d, "resistor"); });
+                if (!v)
+                    throw AssemblerError(AssemblerErrorReason::MissingField, {t->stage + "." + t->component + ".resistance"},
+                                         "TasAssembler: resistor '" + t->component + "' has no single resistance");
+                r.kind = Kind::ResistorToGround;
+                r.resistor = CircuitComponentValue{t->stage, t->component, *v};
+            }
+            out.push_back(r);
+        }
+        return out;
     };
     // Can anything charge a supply net from the converter's input while nothing switches yet? A path from a converter
     // input or another part's bias regulator through resistors, windings, diodes (anode to cathode) or any other part
@@ -3411,6 +3547,11 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     }
                     consumedPins.insert({cname, mp});
                 }
+                // electrical.configurationPins (Alf ruling 218): the strap on each pin is circuit context, not a port.
+                derived->configurationStraps = configuration_straps(sname, cname, data);
+                ctx.ctas.configurationStraps = straps_context(derived->configurationStraps);
+                for (const auto& r : derived->configurationStraps)
+                    if (ctlPins.count(r.pin)) consumedPins.insert({cname, r.pin});
                 for (const auto& tp : controller_pins_of(data, "thermalPad")) {
                     const auto tit = ctlPins.find(tp);
                     if (tit == ctlPins.end()) continue;

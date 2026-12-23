@@ -991,3 +991,125 @@ TEST_CASE("An on-time law reading V_OUT from the regulation setpoint: V_REF x th
         CHECK(e.fields() == std::vector<std::string>{"pwr.U1.FB"});
     }
 }
+
+// ---------------------------------------------------------------------------------------------- ruling 218
+// Alf ruling 218 (CTAS e71d7b6): the strap the circuit puts on a configuration pin selects the printed row.
+// The part: CTAS examples/tps62903-smartconfig.json as stated (SLVSES3A Table 7-1, MODE/S-CONF, 16 rows).
+// TEST INPUT circuit: a synthetic TPS62903 buck, one switchingCell stage. 12 V in; L 1 uH; C 22 uF + ESR 10 mohm;
+// FB/VSET divider 20k / 10k (V_out = 0.6 x 3 = 1.8 V); VOS on the output; 1 A load; EN / SS/TR / PG unwired. MODE/S-CONF
+// as each case states: on GND, on VIN, on VOUT, through 13.7 kohm to GND, through 13.7 kohm to VIN, unwired.
+namespace {
+json tps62903() { return psma_file("CTAS/examples/tps62903-smartconfig.json"); }
+// The record lowers no deck as stated: its constant-on-time part form names no feedbackReference / rippleSource and its
+// FB/VSET pin has function 'other'. TEST INPUTS so the deck lowers and the selected row is observable in the report:
+// controlLaw.feedbackReference 'internal', controlLaw.rippleSource 'external' (the output capacitor's ESR, as cot_deck's),
+// pins[] FB/VSET function 'feedback', offStateLeakage {1 uA at 12 V} on both switches (as lm5017()),
+// electrical.minOffTime 100 ns.
+// They are not the part's printed behaviour (SLVSES3A DCS-Control) and the deck is not a TPS62903 design.
+json tps62903_lowerable() {
+    json u1 = tps62903();
+    control_law(u1)["feedbackReference"] = "internal";
+    control_law(u1)["rippleSource"] = "external";
+    for (auto& p : u1["controller"]["manufacturerInfo"]["datasheetInfo"]["pins"])
+        if (p["name"] == "FB/VSET") p["function"] = "feedback";
+    for (auto& sw : switches(u1)) sw["offStateLeakage"] = {{"current", {{"nominal", 1e-6}}}, {"voltage", 12.0}};
+    electrical(u1)["minOffTime"] = 1e-7;
+    return u1;
+}
+json smartconfig_deck(const std::string& strap, const json& part = tps62903_lowerable()) {
+    json comps = json::array({jcomp("U1", part), jcomp("L1", inductor_seed(1e-6)), jcomp("Cout", capacitor_seed(22e-6)),
+                              jcomp("Resr", resistor_seed(0.01)), jcomp("Rtop", resistor_seed(20e3)),
+                              jcomp("Rbot", resistor_seed(10e3))});
+    json vin = jnet("vin", {{"U1", "VIN"}}, "VIN");
+    json gnd = jnet("gnd", {{"U1", "GND"}, {"Cout", "2"}, {"Rbot", "2"}}, "GND");
+    json conns = json::array({jnet("sw", {{"U1", "SW"}, {"L1", "primary_start"}}),
+                              jnet("vout", {{"L1", "primary_end"}, {"Resr", "1"}, {"Rtop", "1"}, {"U1", "VOS"}}, "VOUT"),
+                              jnet("cesr", {{"Resr", "2"}, {"Cout", "1"}}),
+                              jnet("fb", {{"U1", "FB/VSET"}, {"Rtop", "2"}, {"Rbot", "1"}})});
+    const json mode{{"component", "U1"}, {"pin", "MODE/S-CONF"}};
+    if (strap == "gnd") gnd["endpoints"].push_back(mode);
+    if (strap == "vin") vin["endpoints"].push_back(mode);
+    if (strap == "vout")
+        for (auto& c : conns) if (c["name"] == "vout") c["endpoints"].push_back(mode);
+    if (strap == "rgnd" || strap == "rvin") {
+        comps.push_back(jcomp("Rmode", resistor_seed(13.7e3)));
+        conns.push_back(jnet("mode", {{"U1", "MODE/S-CONF"}, {"Rmode", "1"}}));
+        (strap == "rgnd" ? gnd : vin)["endpoints"].push_back({{"component", "Rmode"}, {"pin", "2"}});
+    }
+    conns.push_back(vin);
+    conns.push_back(gnd);
+    json t = cot_deck(lm5017(), 12.0);
+    cot_comps(t) = comps;
+    cot_conns(t) = conns;
+    json& dr = t["inputs"]["designRequirements"];
+    dr["outputs"] = json::array({json{{"name", "out"}, {"voltage", json{{"nominal", 1.8}}}, {"regulation", "voltage"}}});
+    t["inputs"]["operatingPoints"][0]["outputs"] = json::array({json{{"name", "out"}, {"current", 1.0}}});
+    return t;
+}
+}  // namespace
+
+TEST_CASE("TPS62903 MODE/S-CONF: the strap the circuit puts on the pin selects the printed row",
+          "[abt3541][abt3049][ruling218]") {
+    using K = CTAS::ConfigurationStrap::Kind;
+    using A = Kirchhoff::AssemblerErrorReason;
+    // 13.7 kohm to GND: row 6 (1 MHz, forced PWM, external FB): the law runs at the row's 1 MHz.
+    {
+        const auto rep = assemble(smartconfig_deck("rgnd"));
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& v = rep.derivedControllerValues.front();
+        REQUIRE(v.configurationStraps.size() == 1);
+        const auto& s = v.configurationStraps.front();
+        CHECK(s.pin == "MODE/S-CONF");
+        CHECK(s.kind == K::ResistorToGround);
+        REQUIRE(s.resistor);
+        CHECK(s.resistor->stage == "pwr");
+        CHECK(s.resistor->component == "Rmode");
+        CHECK(s.resistor->value == Approx(13.7e3).epsilon(1e-12));
+        CHECK(Kirchhoff::to_json(v).at("configurationStraps") ==
+              json::parse(R"([{"pin":"MODE/S-CONF","kind":"ResistorToGround",)"
+                          R"("resistor":{"stage":"pwr","component":"Rmode","value":13700.0}}])"));
+        REQUIRE(v.switchingFrequency);
+        CHECK(*v.switchingFrequency == Approx(1.0e6).epsilon(1e-9));
+    }
+    // On VIN (12 V, the converter input, >= V_IH,MODE 1.0 V): row 2 (tiedHigh: 2.5 MHz, forced PWM).
+    {
+        const auto rep = assemble(smartconfig_deck("vin"));
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& v = rep.derivedControllerValues.front();
+        REQUIRE(v.configurationStraps.size() == 1);
+        CHECK(v.configurationStraps.front().kind == K::TiedHigh);
+        CHECK_FALSE(v.configurationStraps.front().resistor);
+        CHECK(Kirchhoff::to_json(v).at("configurationStraps") ==
+              json::parse(R"([{"pin":"MODE/S-CONF","kind":"TiedHigh","resistor":null}])"));
+        REQUIRE(v.switchingFrequency);
+        CHECK(*v.switchingFrequency == Approx(2.5e6).epsilon(1e-9));
+    }
+    // On GND: row 1 (tiedLow), the only row of the two levels with auto light load, which needs the synchronous
+    // switch's zero-cross limit; the record prints none, so CTAS refuses on exactly that field (row 2 would lower).
+    {
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(smartconfig_deck("gnd")); });
+        CHECK(e.reason() == R::MissingDatasheetField);
+        REQUIRE(e.missing().size() == 1);
+        CHECK(e.missing().front() ==
+              "manufacturerInfo.datasheetInfo.electrical.integratedPowerStage.switches[synchronous].currentLimits[zeroCross]");
+    }
+    // 13.7 kohm to VIN: not a strap the part decodes (a resistor to a rail).
+    {
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(smartconfig_deck("rvin", tps62903())); });
+        CHECK(e.reason() == A::UnsupportedStrap);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.U1.MODE/S-CONF"});
+    }
+    // On VOUT: an output rail is not up when the part reads the pin at start-up: its level cannot be told.
+    {
+        const auto e = expect_error<Kirchhoff::AssemblerError>([&] { assemble(smartconfig_deck("vout", tps62903())); });
+        CHECK(e.reason() == A::StrapLevelUnknown);
+        CHECK(e.fields() == std::vector<std::string>{"pwr.U1.MODE/S-CONF"});
+    }
+    // Unwired: Open, which Table 7-1 does not list (p9: the pin must not be left floating).
+    {
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(smartconfig_deck("open")); });
+        CHECK(e.reason() == R::StrapNotListed);
+        REQUIRE_FALSE(e.missing().empty());
+        CHECK(e.missing().front() == "context.configurationStraps[MODE/S-CONF]");
+    }
+}

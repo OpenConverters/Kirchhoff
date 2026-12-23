@@ -137,6 +137,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         bind_reasons("FrequencyRangeStatus", static_cast<CTAS::FrequencyRangeStatus*>(nullptr));   // derivedControllerValues[]
         bind_reasons("StrapTie", static_cast<CTAS::CtasContext::StrapTie*>(nullptr));   // derivedControllerValues[].oscillatorSelectTie
         bind_reasons("ModePinLevel", static_cast<CTAS::CtasContext::ModePinLevel*>(nullptr));   // derivedControllerValues[].modePinLevel
+        bind_reasons("ConfigurationStrapKind", static_cast<CTAS::ConfigurationStrap::Kind*>(nullptr));   // derivedControllerValues[].configurationStraps[].kind
         bind_reasons("SlopeRampKind", static_cast<CTAS::SlopeRamp::Kind*>(nullptr));   // derivedControllerValues[].slopeRamp.kind
         bind_reasons("UnsimulatedFunction", static_cast<CTAS::UnsimulatedFunction*>(nullptr));   // derivedControllerValues[].unsimulatedPins
         bind_reasons("CasErrorReason", static_cast<CAS::CasErrorReason*>(nullptr));
@@ -339,6 +340,8 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "A bomOnlyControllers entry has it only when that controller's clock was read.\n"
           "derivedControllerValues[] also has 'oscillatorSelectTie' (a StrapTie name), 'modePinLevel' (a ModePinLevel\n"
           "name) and 'regulatedOutputVoltage' (V_REF x the feedback divider, V); null when not read.\n"
+          "'configurationStraps': [{'pin', 'kind', 'resistor'}], the strap on each electrical.configurationPins pin\n"
+          "(kind a ConfigurationStrapKind name; resistor {'stage', 'component', 'value'} for ResistorToGround, else null).\n"
           "'droppedInitialConditions': [{'node', 'field', 'voltage', 'reason'}], each node voltage the .ic rule\n"
           "did not state; reason is the Kirchhoff InitialConditionDropReason name ('NoMatrixDiagonal').\n"
           "'capacitorEsr': [{'stage', 'component', 'esr', 'source', 'esrFrequency', 'switchingFrequency'}], the ESR\n"

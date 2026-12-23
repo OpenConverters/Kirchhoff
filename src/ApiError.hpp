@@ -81,7 +81,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(SynchronizationSourceAmbiguous) X(SynchronizationLoop) X(SynchronizationSourceClockless) \
     X(SynchronizationFrequencyUnknown) X(SlaveErrorAmplifierNotModelled) \
     X(ErrorAmplifierDisableUndetermined) X(DeviceCurrentsUnknown) X(InvalidAssemblyOption) \
-    X(ComponentNotSchemaConformant) X(RegulatedOutputVoltageUnknown)
+    X(ComponentNotSchemaConformant) X(RegulatedOutputVoltageUnknown) X(UnsupportedStrap) X(StrapLevelUnknown)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \
@@ -105,6 +105,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 // .modePinLevel): not refusals, the labels of what the circuit ties a selection / mode pin to.
 #define KH_CTAS_STRAP_TIES(X) X(AnalogGround) X(BiasSupply)
 #define KH_CTAS_MODE_PIN_LEVELS(X) X(Low) X(High) X(Open)
+// The strap the circuit puts on a configuration pin (derivedControllerValues[].configurationStraps[].kind, ruling 218).
+#define KH_CTAS_CONFIGURATION_STRAP_KINDS(X) X(TiedLow) X(TiedHigh) X(ResistorToGround) X(Open)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
     X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \
     X(CossCurveStartsAbove1V) X(CossCurveInvalid) X(BodyDiodeCurveMissing) X(BodyDiodeCurveInvalid) X(DiodeCurveMissing) \
@@ -161,6 +163,7 @@ KH_DEFINE_REASON_TABLE(CTAS::CtasConversionReason, KH_CTAS_REASONS)
 KH_DEFINE_REASON_TABLE(CTAS::FrequencyRangeStatus, KH_CTAS_FREQUENCY_RANGE_STATUSES)
 KH_DEFINE_REASON_TABLE(CTAS::CtasContext::StrapTie, KH_CTAS_STRAP_TIES)
 KH_DEFINE_REASON_TABLE(CTAS::CtasContext::ModePinLevel, KH_CTAS_MODE_PIN_LEVELS)
+KH_DEFINE_REASON_TABLE(CTAS::ConfigurationStrap::Kind, KH_CTAS_CONFIGURATION_STRAP_KINDS)
 KH_DEFINE_REASON_TABLE(CTAS::SlopeRamp::Kind, KH_CTAS_SLOPE_RAMP_KINDS)
 KH_DEFINE_REASON_TABLE(CTAS::UnsimulatedFunction, KH_CTAS_UNSIMULATED_FUNCTIONS)
 KH_DEFINE_REASON_TABLE(CAS::CasErrorReason, KH_CAS_REASONS)

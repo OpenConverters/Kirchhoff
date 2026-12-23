@@ -95,6 +95,9 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // "modePinLevel" ("Low" / "High" / "Open": the level the circuit puts on a logic electrical.modePin) and
 // "regulatedOutputVoltage" (V_REF x the feedback divider, V, for an on-time law whose V_OUT is the regulation
 // setpoint); null when not read.
+// "configurationStraps": [{pin, kind, resistor}] -- the strap the circuit puts on each electrical.configurationPins pin
+// (Alf ruling 218): kind a CTAS::ConfigurationStrap::Kind name ("TiedLow" / "TiedHigh" / "ResistorToGround" / "Open"),
+// resistor {stage, component, value} for ResistorToGround, else null; [] when the record states no configuration pins.
 // And "droppedInitialConditions": [{node, field, voltage, reason}] -- each node voltage the assembler's .ic rule did
 // not state (reason is a Kirchhoff::InitialConditionDropReason name, today only "NoMatrixDiagonal": the node owns no
 // diagonal matrix entry, which the KLU solver needs for an .ic).

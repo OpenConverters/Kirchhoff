@@ -158,6 +158,17 @@ TEST_CASE("The circuit-context labels of ruling 216 are named", "[api-error][rul
     CHECK(std::string(kapi::reason_name(L::Open)) == "Open");
 }
 
+TEST_CASE("The configuration-strap kinds and assembler reasons of ruling 218 are named", "[api-error][ruling218]") {
+    using K = CTAS::ConfigurationStrap::Kind;
+    CHECK(kapi::reason_values(static_cast<K*>(nullptr)).size() == 4);
+    CHECK(std::string(kapi::reason_name(K::TiedLow)) == "TiedLow");
+    CHECK(std::string(kapi::reason_name(K::TiedHigh)) == "TiedHigh");
+    CHECK(std::string(kapi::reason_name(K::ResistorToGround)) == "ResistorToGround");
+    CHECK(std::string(kapi::reason_name(K::Open)) == "Open");
+    CHECK(std::string(kapi::reason_name(Kirchhoff::AssemblerErrorReason::UnsupportedStrap)) == "UnsupportedStrap");
+    CHECK(std::string(kapi::reason_name(Kirchhoff::AssemblerErrorReason::StrapLevelUnknown)) == "StrapLevelUnknown");
+}
+
 TEST_CASE("The reasons SAS 78aeae7 and CIAS 1fa284e added for an integratedDriver MOSFET are named",
           "[api-error][refusal][ruling216]") {
     CHECK(std::string(kapi::reason_name(SAS::SasErrorReason::IntegratedDriverNoGate)) == "IntegratedDriverNoGate");

@@ -145,12 +145,22 @@ enum class AssemblerErrorReason {
                                        // failed, e.g. "resistor", "inputs.designRequirements", "semiconductor.mosfet"};
                                        // located on the component. Checked for every component before any lowering
                                        // (EmbeddedSchema.hpp).
-    RegulatedOutputVoltageUnknown      // ruling 216: a constant-on-time law reads V_OUT from the circuit's regulation
+    RegulatedOutputVoltageUnknown,     // ruling 216: a constant-on-time law reads V_OUT from the circuit's regulation
                                        // setpoint (CTAS onTimeLaw.outputVoltageFrom 'regulationSetpoint'), and the circuit
                                        // does not give it as V_REF x the feedback divider: the part wires no single feedback
                                        // pin, or its pin carries other than nothing / one resistor to the IC's ground and one
                                        // to another net, or the bottom resistor is not > 0 ohm. fields() =
                                        // {"stage.ref.<FB pin>"} (each feedback pin when none or several are wired)
+    // Alf ruling 218 (CTAS e71d7b6): what the circuit puts on each electrical.configurationPins pin, the strap CTAS selects
+    // the printed row by (CtasContext::configurationStraps). fields() = {"stage.ref.<pin>"}
+    UnsupportedStrap,                  // the pin's net is not one of the four readable straps: it is not on the analog
+                                       // ground / node 0, not on a supply rail, not unconnected, and not exactly one
+                                       // resistor to the analog ground with nothing else on it (a divider, a resistor to a
+                                       // rail, several resistors, a capacitor beside the resistor, another part)
+    StrapLevelUnknown                  // the pin is tied to a supply rail and its level cannot be told high: the rail's
+                                       // steady level before the part starts is not known (an output rail, a rail with no
+                                       // known source), the record prints no tiedHigh threshold for the pin (fields() also
+                                       // names electrical.configurationPins[<i>]), or the rail's least level is below it
 };
 
 class AssemblerError : public std::runtime_error {
@@ -481,6 +491,15 @@ struct DerivedControllerValues {
     std::optional<CTAS::CtasContext::StrapTie> oscillatorSelectTie;
     std::optional<CTAS::CtasContext::ModePinLevel> modePinLevel;
     std::optional<double> regulatedOutputVoltage;
+    // The strap the circuit puts on each electrical.configurationPins pin (Alf ruling 218), in record order: the kind
+    // CTAS selects the printed row by, and for ResistorToGround the resistor with its nominal value. Empty: the record
+    // states no configuration pins.
+    struct ConfigurationStrap {
+        std::string pin;
+        CTAS::ConfigurationStrap::Kind kind = CTAS::ConfigurationStrap::Kind::Open;
+        std::optional<CircuitComponentValue> resistor;
+    };
+    std::vector<ConfigurationStrap> configurationStraps;
     std::optional<CircuitComponentValue> timingResistor;
     std::optional<CircuitComponentValue> timingCapacitor;
     std::string currentSensePin;                        // controlLaw.currentSense.pin ("" for an ideal block)
