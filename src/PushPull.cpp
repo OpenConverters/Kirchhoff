@@ -103,7 +103,6 @@ PushPullDesign design_push_pull(const json& tasInputs) {
     // Operating per-switch duty at nominal Vin: Vout = 2*D*Vin/N  ->  D = N*Vout/(2*Vin).
     d.dutyCycle = N * (d.outputVoltage + d.diodeDrop) / (2.0 * d.inputVoltage);
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;
-    d.outputCapacitance = cfg::get(d.config, "outputCapacitance", 100e-6);
 
     // Per-output legs (multi-output: N isolated center-tapped secondaries, ABT #86). Every rail sees the
     // SAME primary volt-seconds, so each turns ratio scales with its own (Vout_i+Vd_i):
@@ -127,7 +126,6 @@ PushPullDesign design_push_pull(const json& tasInputs) {
             leg.turnsRatio = d.turnsRatio;
             leg.diodeDrop = d.diodeDrop;      // preserve the main rail's exact scalar value
             leg.outputInductance = d.outputInductance;
-            leg.outputCapacitance = d.outputCapacitance;
         } else {
             double ni = d.maxDutyCycle * 2.0 * vinMin / (leg.voltage + leg.diodeDrop);
             ni = std::round(ni * 100.0) / 100.0;
@@ -137,11 +135,21 @@ PushPullDesign design_push_pull(const json& tasInputs) {
                                  "output " + std::to_string(i));
             const double tOnSec_i = (T / 2.0) * (leg.voltage + leg.diodeDrop) * leg.turnsRatio / vinMax;
             leg.outputInductance = (vinMax / leg.turnsRatio - leg.voltage) * tOnSec_i / (ripple * iout_i);
-            leg.outputCapacitance = d.outputCapacitance;
         }
         leg.loadResistance = leg.voltage * leg.voltage / leg.power;
         d.outputs.push_back(leg);
     }
+    // Output capacitors: each takes its inductor's ripple, two pulses per period, largest at Vin_max. Pinned
+    // (config.outputCapacitance, one value per output): as given.
+    const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "Push-pull");
+    for (size_t i = 0; i < d.outputs.size(); ++i) {
+        auto& leg = d.outputs[i];
+        const double onTime = (T / 2.0) * (leg.voltage + leg.diodeDrop) * leg.turnsRatio / vinMax;
+        const double dI = (vinMax / leg.turnsRatio - leg.voltage) * onTime / leg.outputInductance;
+        leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
+                                           : cfg::capacitance_for_ripple_current(d.config, dI, 2.0 / T, leg.voltage);
+    }
+    d.outputCapacitance = d.outputs[0].outputCapacitance;
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives each switch at exactly that duty;
     // the rails it delivers into the requested loads become the result (DutyPin.hpp).
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config))

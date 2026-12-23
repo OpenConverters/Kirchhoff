@@ -147,7 +147,12 @@ PshbDesign design_pshb(const json& tasInputs) {
     d.switchDuty = 0.5;
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
     d.loadResistance = Vo * Vo / d.outputPower;
-    d.outputCapacitance = cfg::get(d.config, "outputCapacitance", 100e-6);
+    // Output capacitor: the inductor ripple at Vin_max, two pulses per period (a current doubler's two inductors overlap
+    // into the same two pulses, twice as large). Pinned (config.outputCapacitance): as given.
+    const double dIo = (d.rectifierType == RectifierType::CurrentDoubler ? 2.0 : 1.0) * (Vo + Vdtot) * (1.0 - lowestDeff) /
+                       (2.0 * Fs * d.outputInductance);
+    d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "Phase-shifted half bridge")
+        .value_or(cfg::capacitance_for_ripple_current(d.config, dIo, 2.0 * Fs, Vo));
     return d;
 }
 

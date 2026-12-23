@@ -81,8 +81,14 @@ const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode
 
     d.loadResistance          = Vpri * Vpri / d.primaryPower;     // primary (synthesized at output port)
     d.secondaryLoadResistance = Vsec * Vsec / d.secondaryPower;   // secondary (explicit internal)
-    d.outputCapacitance  = 100e-6;    // Cpri (matches MKF)
-    d.secondaryCapacitance = 100e-6;  // Cout_sec (matches MKF)
+    // Output capacitors: every rail's rectifier conducts while the switch is off, so during the on-time, longest at
+    // Vin_min, each capacitor feeds its load alone. Pinned (config.outputCapacitance, one value per output): as given.
+    const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", nOut, "Isolated buck-boost");
+    const double longestOnTime = (Vpri + Vd) / (vinMin * d.efficiency + Vpri + Vd) / Fs;
+    auto capacitance = [&](size_t output, double current, double voltage) {
+        return pinnedCout ? (*pinnedCout)[output] : cfg::capacitance_for_unfed_time(d.config, current, longestOnTime, voltage); };
+    d.outputCapacitance  = capacitance(0, Ipri, Vpri);
+    d.secondaryCapacitance = capacitance(1, Isec, Vsec);
 
     // Isolated-secondary legs. secondaries[0] duplicates the secondary* scalars byte-for-byte; extra rails
     // carry their own turns ratio / load / cap and are exposed on external vout<i> ports by the builder.
@@ -96,7 +102,7 @@ const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode
             leg.capacitance    = d.secondaryCapacitance;
         } else {
             leg.loadResistance = leg.voltage * leg.voltage / leg.power;
-            leg.capacitance    = 100e-6;
+            leg.capacitance    = capacitance(k, leg.power / leg.voltage, leg.voltage);
         }
         d.secondaries.push_back(leg);
     }

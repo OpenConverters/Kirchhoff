@@ -181,7 +181,19 @@ AhbDesign design_ahb(const json& tasInputs) {
     }
 
     d.loadResistance = Vo * Vo / d.outputPower;
-    d.outputCapacitance = cfg::get(d.config, "outputCapacitance", 100e-6);
+    // Output capacitor. Pinned (config.outputCapacitance): as given.
+    if (const auto pinned = cfg::pinned_part(d.config, "outputCapacitance", "Asymmetric half bridge")) {
+        d.outputCapacitance = *pinned;
+    } else if (d.ahbFlyback) {
+        // The rectifier conducts while Q1 is off: during the on-time the capacitor feeds the load alone.
+        d.outputCapacitance = cfg::capacitance_for_unfed_time(d.config, Io, highestDuty * Tsw, Vo);
+    } else {
+        // The inductor sees Vo/(2*D) for D*T (Vo/D for a current doubler's, twice): its ripple goes with |1/2 - D|,
+        // largest at Vin_max.
+        const double dIo = (d.rectifierType == RectifierType::CurrentDoubler ? 2.0 : 1.0) * vWinding *
+                           std::fabs(0.5 - dutyAt(vinMax)) / (Fs * d.outputInductance);
+        d.outputCapacitance = cfg::capacitance_for_ripple_current(d.config, dIo, Fs, Vo);
+    }
     return d;
 }
 

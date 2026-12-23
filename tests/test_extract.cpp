@@ -503,7 +503,9 @@ TEST_CASE("extract(NGSPICE): a deck that never settles is an error, not an opera
     // The web isolated-buck default WITHOUT its initial conditions: its output LC (240 uH, 100 uF,
     // Q ~ 300) rings for ~0.3 s from a cold start, far beyond any bounded run. It used to come back as a
     // 3.1 A primary peak against 0.14 A analytical; it must be refused.
-    json tas = json::parse(Kirchhoff::api::design_tas("isolated_buck", R"KH({"designRequirements":{"inputType":"dc","inputVoltage":{"minimum":36,"maximum":72},"switchingFrequency":{"nominal":750000},"outputs":[{"name":"out","voltage":{"nominal":10},"regulation":"voltage"},{"name":"out2","voltage":{"nominal":10},"regulation":"voltage"}],"efficiency":0.9},"operatingPoints":[{"name":"full_load","inputVoltage":54,"ambientTemperature":25,"outputs":[{"name":"out","power":0.2},{"name":"out2","power":1}]}],"config":{"rippleRatio":0.4,"tranStopTime":0.00006933333333333333}})KH"));
+    // The capacitors and the coupling are the ones the circuit was written with (Alf 2026-12-23): today's design has
+    // smaller capacitors and a 0.999 coupling, and settles.
+    json tas = json::parse(Kirchhoff::api::design_tas("isolated_buck", R"KH({"designRequirements":{"inputType":"dc","inputVoltage":{"minimum":36,"maximum":72},"switchingFrequency":{"nominal":750000},"outputs":[{"name":"out","voltage":{"nominal":10},"regulation":"voltage"},{"name":"out2","voltage":{"nominal":10},"regulation":"voltage"}],"efficiency":0.9},"operatingPoints":[{"name":"full_load","inputVoltage":54,"ambientTemperature":25,"outputs":[{"name":"out","power":0.2},{"name":"out2","power":1}]}],"config":{"rippleRatio":0.4,"tranStopTime":0.00006933333333333333,"outputCapacitance":[0.0001,0.0001],"couplingCoefficient":0.9999}})KH"));
     REQUIRE(tas.at("simulation").contains("initialConditions"));
     tas["simulation"].erase("initialConditions");
     const std::string out = Kirchhoff::api::extract_operating_point(tas.dump(), "ngspice", "");

@@ -168,7 +168,6 @@ LlcDesign design_llc(const json& tasInputs) {
 
     d.switchDuty = cfg::get(d.config, "switchDutyFraction", kSwitchDuty);
     d.loadResistance = Rload;
-    d.outputCapacitance = 47e-6;    // matches MKF LLC (Cout=47u)
     // CURRENT_DOUBLER output inductors Lo1/Lo2 (each carries Iout/2, ripple cancels at 2·fr): MKF sizing
     // Lo = Vout/(4·fr·ΔI·Iout). Harmless to compute for the other variants (unused).
     d.outputInductance = d.outputVoltage /
@@ -204,12 +203,10 @@ LlcDesign design_llc(const json& tasInputs) {
         leg.diodeDrop = req::rectifier_drop(d.config, iout_i);
         if (i == 0) {
             leg.turnsRatio = d.turnsRatio;               // preserve the main rail's exact scalar
-            leg.outputCapacitance = d.outputCapacitance;
             leg.outputInductance = d.outputInductance;
         } else {
             const double ni = std::round(nForRail(leg.voltage, leg.diodeDrop) * 100.0) / 100.0;
             leg.turnsRatio = req::provided_turns_ratio(dr, wpoDesign * i).value_or(ni);
-            leg.outputCapacitance = 47e-6;
             leg.outputInductance = leg.voltage /
                 (4.0 * d.resonantFrequency * cfg::ripple_ratio(d.config, 0.30) * iout_i);
         }
@@ -316,6 +313,21 @@ LlcDesign design_llc(const json& tasInputs) {
     } else {
         d.operatingFrequency = fr;
     }
+    // Output capacitors, at the lowest frequency this converter runs at: the band's lower end, or the one it is driven
+    // at. A current doubler's come after its inductors, whose ripples cancel only while the two halves are equal: one
+    // inductor's ripple. Pinned (config.outputCapacitance, one value per output): as given.
+    const double lowestFrequency = std::min({bandMin, d.operatingFrequency, d.resonantFrequency});
+    const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "LLC");
+    for (size_t i = 0; i < d.outputs.size(); ++i) {
+        auto& leg = d.outputs[i];
+        leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
+            : d.rectifierType == RectifierType::CurrentDoubler
+                ? cfg::capacitance_for_ripple_current(d.config, leg.voltage / (2.0 * lowestFrequency * leg.outputInductance),
+                                                      lowestFrequency, leg.voltage)
+                : cfg::capacitance_for_resonant_pulses(d.config, leg.voltage / leg.loadResistance, lowestFrequency,
+                                                       d.resonantFrequency, leg.voltage);
+    }
+    d.outputCapacitance = d.outputs[0].outputCapacitance;
     return d;
 }
 

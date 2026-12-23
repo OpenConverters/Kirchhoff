@@ -332,6 +332,32 @@ inline void check_maximum_drain_source_voltage(const json& in, double drainSourc
 // Output-voltage ripple as a fraction of Vout (sizes the output capacitor). config "outputRippleFraction".
 inline double output_ripple_fraction(const json& in, double dflt = 0.01) { return get(in, "outputRippleFraction", dflt); }
 
+// The output capacitor that keeps the output within that ripple (peak to peak).
+// Fed by an inductor: it takes the inductor's triangular ripple current (peak to peak), dV = dI/(8*f*C), f the
+// frequency of that ripple (twice the switching frequency behind a full-wave rectifier).
+inline double capacitance_for_ripple_current(const json& in, double peakToPeak, double frequency, double outputVoltage) {
+    const double fraction = output_ripple_fraction(in);
+    if (!(fraction > 0)) throw std::invalid_argument("config.outputRippleFraction must be > 0");
+    return peakToPeak / (8.0 * frequency * fraction * std::fabs(outputVoltage));
+}
+// Alone with the load for a time (the rectifier off): it gives up I*t.
+inline double capacitance_for_unfed_time(const json& in, double current, double time, double outputVoltage) {
+    const double fraction = output_ripple_fraction(in);
+    if (!(fraction > 0)) throw std::invalid_argument("config.outputRippleFraction must be > 0");
+    return current * time / (fraction * std::fabs(outputVoltage));
+}
+// Behind a full-wave rectifier fed by a resonant tank: half-sine current pulses of the tank's own width, two per
+// switching period, that touch at or above the resonance and leave a gap below it. The capacitor charges while the
+// pulse is above the load current; the pulse's peak follows from its mean being the load current.
+inline double capacitance_for_resonant_pulses(const json& in, double current, double switchingFrequency,
+                                              double resonantFrequency, double outputVoltage) {
+    const double pulse = std::max(switchingFrequency, resonantFrequency);   // the frequency of the pulse's sine
+    const double peak = 0.5 * M_PI * pulse / switchingFrequency;            // per ampere of load
+    const double crossing = std::asin(1.0 / peak);
+    const double chargeTime = (2.0 * peak * std::cos(crossing) - (M_PI - 2.0 * crossing)) / (2.0 * M_PI * pulse);
+    return capacitance_for_unfed_time(in, current, chargeTime, outputVoltage);
+}
+
 // Switch Rds(on) loss budget as a fraction of rated power (the maxOnResistance requirement). config "rdsOnLossFraction".
 inline double rds_on_loss_fraction(const json& in, double dflt = 0.01) { return get(in, "rdsOnLossFraction", dflt); }
 

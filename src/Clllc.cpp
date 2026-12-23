@@ -318,7 +318,6 @@ ClllcDesign design_clllc(const json& tasInputs) {
                                     "primarySeriesInductance and primaryResonantCapacitance)");
     d.switchDuty = cfg::get(d.config, "switchDutyFraction", kSwitchDuty);
     d.loadResistance = Rload;
-    d.outputCapacitance = 100e-6;
 
     // ── Operating frequency (ABT #1503) ──
     // The CLLLC regulates by frequency. An engine-sized ratio (N = η·Vin/Vout) is the unity-gain ratio, so it runs
@@ -333,6 +332,14 @@ ClllcDesign design_clllc(const json& tasInputs) {
         d.secondaryResonantInductance, d.secondaryResonantCapacitance);
     d.operatingFrequency = op.operatingFrequency;
     d.requiredGain = op.requiredGain;
+    // Output capacitor for the lowest frequency the converter runs at, from the tank's parts themselves, so that a tank
+    // pinned to them gives the same capacitor. Pinned (config.outputCapacitance): as given.
+    const double tankResonance = 1.0 / (2.0 * M_PI * std::sqrt(d.primaryResonantInductance * d.primaryResonantCapacitance));
+    d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "CLLLC").value_or(
+        cfg::capacitance_for_resonant_pulses(d.config, Vo / Rload, two_sided_lowest_frequency(
+            "design_clllc", d.config, d.reverse, d.turnsRatio, eta, vinMin, vinMax, Vo, d.outputPower,
+            d.operatingFrequency, tankResonance, d.magnetizingInductance, d.primaryResonantInductance,
+            d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance), tankResonance, Vo));
     return d;
 }
 

@@ -221,7 +221,10 @@ CllcDesign design_cllc(const json& tasInputs) {
 
     d.switchDuty = cfg::get(d.config, "switchDutyFraction", kSwitchDuty);
     d.loadResistance = Rload;
-    d.outputCapacitance = 10e-6;    // matches MKF CLLC (Cout=10u)
+    // Output capacitor for the lowest frequency the converter runs at. Pinned (config.outputCapacitance): as given.
+    const auto pinnedCout = cfg::pinned_part(d.config, "outputCapacitance", "CLLC");
+    auto outputCapacitanceFrom = [&](double lowestFrequency) {
+        return pinnedCout.value_or(cfg::capacitance_for_resonant_pulses(d.config, Vo / Rload, lowestFrequency, fr, Vo)); };
     // Power-flow direction (ABT #85). "reverse" makes the Vout side the source and delivers to the Vin side;
     // the tank/turns-ratio sizing is unchanged (symmetric bidirectional design), only the deck wiring flips.
     const std::string dir = cfg::get_str(d.config, "powerFlowDirection", "forward");
@@ -262,6 +265,7 @@ CllcDesign design_cllc(const json& tasInputs) {
         const double M = tank.gain();
         const double delivered = M * req::conversion_efficiency(dr) * Vin / N;
         d.operatingFrequency = fsw;
+        d.outputCapacitance = outputCapacitanceFrom(fsw);
         d.requiredGain = M;
         d.outputVoltage = delivered;
         d.outputPower = delivered * delivered / Rload;
@@ -285,6 +289,11 @@ CllcDesign design_cllc(const json& tasInputs) {
         d.secondaryResonantInductance, d.secondaryResonantCapacitance);
     d.operatingFrequency = op.operatingFrequency;
     d.requiredGain = op.requiredGain;
+    d.outputCapacitance = outputCapacitanceFrom(
+        two_sided_lowest_frequency(
+            "design_cllc", d.config, d.reverse, d.turnsRatio, req::conversion_efficiency(dr), vinMin, vinMax, Vo, d.outputPower,
+            d.operatingFrequency, d.resonantFrequency, d.magnetizingInductance, d.primaryResonantInductance,
+            d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance));
     return d;
 }
 
@@ -331,6 +340,23 @@ TwoSidedRegulationCheck two_sided_regulation_check(
     return TwoSidedRegulationCheck{
         t.requiredGain, Kirchhoff::analytical::cllc_regulation_gain_range(fmin, fmax, t.Lm, t.Lr1, t.Cr1, t.Lr2p,
                                                                           t.Cr2p, t.Rac)};
+}
+
+double two_sided_lowest_frequency(
+    const std::string& who, const json& config, bool reverse, double turnsRatio, double efficiency,
+    double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
+    double operatingFrequency, double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
+    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance) {
+    double lowest = operatingFrequency;
+    for (double vin : {minimumInputVoltage, maximumInputVoltage})
+        if (two_sided_regulation_check(who, config, reverse, turnsRatio, efficiency, vin, outputVoltage, outputPower,
+                                       magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
+                                       secondaryResonantInductance, secondaryResonantCapacitance).regulates())
+            lowest = std::min(lowest, two_sided_resonant_operating_point(
+                who, "turns ratio", config, reverse, turnsRatio, efficiency, vin, outputVoltage, outputPower,
+                resonantFrequency, magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
+                secondaryResonantInductance, secondaryResonantCapacitance).operatingFrequency);
+    return lowest;
 }
 
 TwoSidedOperatingPoint two_sided_resonant_operating_point(

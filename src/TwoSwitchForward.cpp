@@ -78,7 +78,6 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
     d.outputInductance = d.outputVoltage * (1.0 - dutyAtVinMax) / (d.switchingFrequency * ripple * iout);
     d.dutyCycle = d.turnsRatio * (d.outputVoltage + d.diodeDrop) / d.inputVoltage;
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;
-    d.outputCapacitance = 100e-6;
 
     // Per-output legs (multi-output: N isolated secondaries, ABT #86). Each secondary sees the same primary
     // volt-seconds, so its turns ratio scales with (Vout_i+Vd_i): n_i = Vin_min·D_max/(Vout_i+Vd_i). outputs[0]
@@ -98,7 +97,6 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
             leg.turnsRatio = d.turnsRatio;
             leg.diodeDrop = d.diodeDrop;
             leg.outputInductance = d.outputInductance;
-            leg.outputCapacitance = d.outputCapacitance;
         } else {
             leg.diodeDrop = req::rectifier_drop(d.config, iout_i);
             double ni = etaConv * vinMin * cfg::get(d.config, "maxDutyCycle", kMaxDuty) / (leg.voltage + leg.diodeDrop);
@@ -106,7 +104,6 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);
             // Every rail shares the one switch, so its inductor sees the same worst-corner duty.
             leg.outputInductance = leg.voltage * (1.0 - dutyAtVinMax) / (d.switchingFrequency * ripple * iout_i);
-            leg.outputCapacitance = 100e-6;
         }
         leg.loadResistance = leg.voltage * leg.voltage / leg.power;
         d.outputs.push_back(leg);
@@ -117,6 +114,15 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
         for (size_t i = 0; i < d.outputs.size(); ++i) d.outputs[i].outputInductance = (*pinned)[i];
         d.outputInductance = d.outputs[0].outputInductance;
     }
+    // Output capacitors: each takes its inductor's ripple, largest at Vin_max. Pinned (config.outputCapacitance): as given.
+    const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "Two-switch forward");
+    for (size_t i = 0; i < d.outputs.size(); ++i) {
+        auto& leg = d.outputs[i];
+        const double dILout = (leg.voltage + leg.diodeDrop) * (1.0 - dutyAtVinMax) / (d.switchingFrequency * leg.outputInductance);
+        leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
+                                           : cfg::capacitance_for_ripple_current(d.config, dILout, d.switchingFrequency, leg.voltage);
+    }
+    d.outputCapacitance = d.outputs[0].outputCapacitance;
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives the switch at exactly that duty;
     // the rails it delivers into the requested loads become the result (DutyPin.hpp).
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config))

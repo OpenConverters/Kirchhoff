@@ -86,7 +86,6 @@ AcfDesign design_acf(const json& tasInputs) {
 
     d.clampCapacitance = 10e-6;   // active-clamp capacitor (matches MKF; value sets reset ring, not Vo)
     d.loadResistance = Vo * Vo / d.outputPower;
-    d.outputCapacitance = 100e-6; // matches MKF ACF (Cout=100u)
 
     // Per-output legs (multi-output: N isolated secondaries, ABT #86). Each secondary shares the primary
     // volt-seconds, so n_i = Vin_min·Dmax/(Vout_i+Vd_i). outputs[0] reproduces the scalars byte-for-byte.
@@ -105,7 +104,6 @@ AcfDesign design_acf(const json& tasInputs) {
             leg.turnsRatio = d.turnsRatio;
             leg.diodeDrop = d.diodeDrop;
             leg.outputInductance = d.outputInductance;
-            leg.outputCapacitance = d.outputCapacitance;
         } else {
             leg.diodeDrop = iout_i * kIdealSwRon;   // the SR's conduction drop, as the main rail (never a diode Vf)
             double ni = etaConv * vinMin * Dmax / (leg.voltage + leg.diodeDrop);
@@ -113,7 +111,6 @@ AcfDesign design_acf(const json& tasInputs) {
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);
             // Every rail shares the one switch, so its inductor sees the same worst-corner duty.
             leg.outputInductance = leg.voltage * (1.0 - dutyAtVinMax) / (Fs * ripple * iout_i);
-            leg.outputCapacitance = 100e-6;
         }
         leg.loadResistance = leg.voltage * leg.voltage / leg.power;
         d.outputs.push_back(leg);
@@ -124,6 +121,15 @@ AcfDesign design_acf(const json& tasInputs) {
         for (size_t i = 0; i < d.outputs.size(); ++i) d.outputs[i].outputInductance = (*pinned)[i];
         d.outputInductance = d.outputs[0].outputInductance;
     }
+    // Output capacitors: each takes its inductor's ripple, largest at Vin_max. Pinned (config.outputCapacitance): as given.
+    const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "Active clamp forward");
+    for (size_t i = 0; i < d.outputs.size(); ++i) {
+        auto& leg = d.outputs[i];
+        const double dILout = (leg.voltage + leg.diodeDrop) * (1.0 - dutyAtVinMax) / (Fs * leg.outputInductance);
+        leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
+                                           : cfg::capacitance_for_ripple_current(d.config, dILout, Fs, leg.voltage);
+    }
+    d.outputCapacitance = d.outputs[0].outputCapacitance;
 
     // "I know the design I want" (ABT #2134). config.forcedDeadTime (s) sets the main↔clamp dead time;
     // config.forcedDutyCycle drives the main switch at exactly that duty, and the rails it delivers into the

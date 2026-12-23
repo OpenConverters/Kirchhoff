@@ -154,32 +154,40 @@ DabDesign design_dab(const json& tasInputs) {
 
     // The phase shift at the operating input: the stated one at the lowest input, elsewhere the one that carries the
     // rated power through that series inductance. The power rises with the shift up to 90 degrees.
-    d.phaseShiftDeg = d3deg;
-    const bool shiftSizedTheInductor = !pinnedLr && d.inputVoltage == vinMin;
     const bool openLoopAsStated = config.contains("dabPhaseShiftDeg") && vinMin == vinMax;
-    if (!shiftSizedTheInductor && !openLoopAsStated) {
+    auto phaseShiftAt = [&](double vin) {   // degrees
+        if (openLoopAsStated || (!pinnedLr && vin == vinMin)) return d3deg;   // the shift that sized the inductor
         auto inductanceFor = [&](double phase) {   // the series inductance that carries P at this shift
             return (d1deg == 0.0 && d2deg == 0.0)
-                ? N * d.inputVoltage * Vo * phase * (M_PI - phase) / (2.0 * M_PI * M_PI * Fs * P)
+                ? N * vin * Vo * phase * (M_PI - phase) / (2.0 * M_PI * M_PI * Fs * P)
                 : Kirchhoff::analytical::dab_series_inductance_for_power(
-                      d.inputVoltage, Vo, N, phase, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs, P); };
+                      vin, Vo, N, phase, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs, P); };
         double low = 0.0, high = 0.5 * M_PI;
         if (inductanceFor(high) < d.seriesInductance)
             throw std::invalid_argument("design_dab: with a series inductance of " + std::to_string(d.seriesInductance * 1e6) +
                                         " uH the rated power cannot be transferred at an input of " +
-                                        std::to_string(d.inputVoltage) + " V, not even at a phase shift of 90 degrees");
+                                        std::to_string(vin) + " V, not even at a phase shift of 90 degrees");
         while (high - low > 1e-12) {
             const double mid = 0.5 * (low + high);
             (inductanceFor(mid) < d.seriesInductance ? low : high) = mid;
         }
-        d.phaseShiftDeg = high * 180.0 / M_PI;
-    }
+        return high * 180.0 / M_PI;
+    };
+    d.phaseShiftDeg = phaseShiftAt(d.inputVoltage);
     d.innerPhaseShift1Deg = d1deg;
     d.innerPhaseShift2Deg = d2deg;
     d.switchDuty = cfg::get(config, "switchDutyFraction", kSwitchDuty);
     d.loadResistance = Vo * Vo / P;
     d.config = config;
-    d.outputCapacitance = cfg::get(config, "outputCapacitance", 100e-6);  // DAB has no output L; MKF uses 100u
+    // Output capacitors: what the secondary bridge's current charges them by, at the end of the input range where that
+    // is larger. Pinned (config.outputCapacitance, one value per output): as given.
+    const auto pinnedCout = cfg::pinned_parts_per_output(config, "outputCapacitance", dr.at("outputs").size(), "Dual active bridge");
+    double chargeTime = 0.0;
+    if (!pinnedCout)
+        for (double vin : {vinMin, vinMax})
+            chargeTime = std::max(chargeTime, Kirchhoff::analytical::dab_output_charge_time(
+                vin, Vo, N, phaseShiftAt(vin) * M_PI / 180.0, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs,
+                d.seriesInductance, d.magnetizingInductance));
 
     // Per-output rails (multi-output: N isolated secondaries, ABT #86). Every secondary bridge hangs off the
     // SAME primary tank (one Lr, one D3); each rail gets its own transformer secondary winding turns ratio
@@ -196,15 +204,16 @@ DabDesign design_dab(const json& tasInputs) {
             leg.power = nominal(dr.at("outputs").at(i).at("power"));
         if (i == 0) {
             leg.turnsRatio = d.turnsRatio;             // preserve the pinned/rounded main ratio exactly
-            leg.outputCapacitance = d.outputCapacitance;
         } else {
             double ni = std::round((vinNominal / leg.voltage) * 100.0) / 100.0;   // same N = V1_nom/V2_i rule as rail 0
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);
-            leg.outputCapacitance = cfg::get(config, "outputCapacitance", 100e-6);
         }
         leg.loadResistance = leg.voltage * leg.voltage / leg.power;
+        leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
+            : cfg::capacitance_for_unfed_time(config, leg.power / leg.voltage, chargeTime, leg.voltage);
         d.outputs.push_back(leg);
     }
+    d.outputCapacitance = d.outputs[0].outputCapacitance;
     return d;
 }
 

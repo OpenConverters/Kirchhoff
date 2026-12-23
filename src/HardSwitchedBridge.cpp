@@ -130,7 +130,11 @@ HardSwitchedBridgeDesign design_bridge(const json& tasInputs, bool fullBridge) {
         d.balancingResistance = cfg::bias_res(d.config, 0.5 * d.inputVoltageMax, d.outputPower);
     }
     d.loadResistance = Vo * Vo / d.outputPower;
-    d.outputCapacitance = cfg::get(d.config, "outputCapacitance", 100e-6);
+    // Output capacitor: the inductor ripple at Vin_max, two pulses per period (a current doubler's two inductors overlap
+    // into the same two pulses, each inductor driven at twice the voltage). Pinned (config.outputCapacitance): as given.
+    const double dIo = (cd ? 2.0 : 1.0) * voPlusVd * (0.5 - dAtVinMax) * T / d.outputInductance;
+    d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", who)
+        .value_or(cfg::capacitance_for_ripple_current(d.config, dIo, 2.0 / T, Vo));
     return d;
 }
 

@@ -642,6 +642,10 @@ MAS::OperatingPoint analytical_dab(double inputVoltage,
 // power THROWS if the requested power is unreachable at that modulation (no silent saturation).
 double dab_power_transfer(double V1, double V2, double N, double D3rad, double D1rad, double D2rad,
                           double Fs, double L);
+// What the DAB's output capacitor charges by within a cycle, in seconds: ampere-seconds (peak to peak) per ampere of
+// load. The secondary bridge rectifies the tank current less the magnetizing current. Same kernel, D1/D2/D3 in RADIANS.
+double dab_output_charge_time(double V1, double V2, double N, double D3rad, double D1rad, double D2rad,
+                              double Fs, double L, double Lm);
 double dab_series_inductance_for_power(double V1, double V2, double N, double D3rad, double D1rad,
                                        double D2rad, double Fs, double P);
 

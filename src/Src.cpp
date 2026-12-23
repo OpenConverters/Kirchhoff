@@ -240,7 +240,6 @@ SrcDesign design_src(const json& tasInputs) {
 
     d.switchDuty = cfg::get(d.config, "switchDutyFraction", kSwitchDuty);
     d.loadResistance = Rload;
-    d.outputCapacitance = 47e-6;
 
     // ── Per-output legs (multi-output: N isolated secondaries, ABT #86) ──
     // Every rail hangs off the SAME series Lr–Cr tank + transformer primary. The per-rail turns ratio uses
@@ -274,12 +273,10 @@ SrcDesign design_src(const json& tasInputs) {
         leg.diodeDrop = req::rectifier_drop(d.config, iout_i);
         if (i == 0) {
             leg.turnsRatio = d.turnsRatio;               // preserve the main rail's exact scalar
-            leg.outputCapacitance = d.outputCapacitance;
             leg.outputInductance = d.outputInductance;
         } else {
             const double ni = std::round(nForRail(leg.voltage, leg.diodeDrop) * 100.0) / 100.0;
             leg.turnsRatio = req::provided_turns_ratio(dr, wpo * i).value_or(ni);
-            leg.outputCapacitance = 47e-6;
             leg.outputInductance = leg.voltage /
                 (4.0 * d.resonantFrequency * cfg::ripple_ratio(d.config, 0.30) * iout_i);
         }
@@ -407,6 +404,21 @@ SrcDesign design_src(const json& tasInputs) {
         d.switchingFrequency = fOp;
         d.tankGain = Mt;
     }
+    // Output capacitors, at the lowest frequency this converter runs at: the tank's resonance, or the one it is driven
+    // at below it. A current doubler's come after its inductors, whose ripples cancel only while the two halves are
+    // equal: one inductor's ripple. Pinned (config.outputCapacitance, one value per output): as given.
+    const double lowestFrequency = std::min(d.switchingFrequency, tankF0);
+    const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "SRC");
+    for (size_t i = 0; i < d.outputs.size(); ++i) {
+        auto& leg = d.outputs[i];
+        leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
+            : d.rectifierType == RectifierType::CurrentDoubler
+                ? cfg::capacitance_for_ripple_current(d.config, leg.voltage / (2.0 * lowestFrequency * leg.outputInductance),
+                                                      lowestFrequency, leg.voltage)
+                : cfg::capacitance_for_resonant_pulses(d.config, leg.voltage / leg.loadResistance, lowestFrequency,
+                                                       tankF0, leg.voltage);
+    }
+    d.outputCapacitance = d.outputs[0].outputCapacitance;
     return d;
 }
 

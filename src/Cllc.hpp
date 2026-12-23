@@ -91,6 +91,17 @@ TwoSidedRegulationCheck two_sided_regulation_check(
     double secondaryResonantCapacitance);
 
 /**
+ * @brief The lowest frequency a two-sided resonant converter runs at over its input range: the lowest of the operating
+ *        frequency and the ones that deliver the output at either end of the range (Vin_min forward, Vin_max reverse).
+ *        An input the tank cannot deliver the output from (two_sided_regulation_check) sets none.
+ */
+double two_sided_lowest_frequency(
+    const std::string& who, const nlohmann::json& config, bool reverse, double turnsRatio, double efficiency,
+    double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
+    double operatingFrequency, double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
+    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance);
+
+/**
  * @brief Design a symmetric CLLC bidirectional resonant converter (full bridge both sides).
  * @param tasInputs Single-output spec (designRequirements + operatingPoints[0]). Quality factor 0.3 and
  *        the k = Lm/Lr1 = 4.45 inductance ratio match MKF's Cllc defaults; the tank is designed to resonate at

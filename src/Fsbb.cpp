@@ -142,23 +142,28 @@ FsbbDesign design_fsbb(const json& tasInputs) {
         L);
 
     d.loadResistance = Vdel * Vdel / d.outputPower;   // load sits on the delivered rail (Vo fwd / Vin rev)
-    d.outputCapacitance = cfg::get(d.config, "outputCapacitance", 100e-6);
-    // MAS fourSwitchBuckBoost.outputVoltageRippleRatio (ΔVo/Vo): size Cout for it instead of the fixed bank.
-    // The worse of the two regions over the input range: buck (the triangular inductor ripple into Cout,
-    // ΔVo = ΔIL/(8·Fs·C)) at Vin_max, boost (the output diode current pulses, ΔVo = Io·D/(Fs·C)) at Vin_min.
-    if (d.config.contains("outputVoltageRippleRatio")) {
-        if (d.config.contains("outputCapacitance"))
-            throw std::invalid_argument("design_fsbb: give either outputVoltageRippleRatio or outputCapacitance, not both");
-        const double ratio = cfg::get(d.config, "outputVoltageRippleRatio", 0.0);
+    // Output capacitor, for MAS fourSwitchBuckBoost.outputVoltageRippleRatio (dVo/Vo) or config.outputRippleFraction, the
+    // worst over the input range: buck (the triangular inductor ripple, dVo = dIL/(8*Fs*C)) at Vin_max; boost and the
+    // buck-boost band, where the output is fed only part of the period and Cout alone carries the load for the rest,
+    // dVo = Io*D/(Fs*C), at the lowest input of each. Pinned (config.outputCapacitance): as given.
+    if (d.config.contains("outputVoltageRippleRatio") && d.config.contains("outputCapacitance"))
+        throw std::invalid_argument("design_fsbb: give either outputVoltageRippleRatio or outputCapacitance, not both");
+    if (const auto pinned = cfg::pinned_part(d.config, "outputCapacitance", "Four-switch buck-boost")) {
+        d.outputCapacitance = *pinned;
+    } else {
+        const double ratio = cfg::get(d.config, "outputVoltageRippleRatio", cfg::output_ripple_fraction(d.config));
         if (!(ratio > 0)) throw std::invalid_argument("design_fsbb: outputVoltageRippleRatio must be > 0");
         const double dVo = ratio * Vdel;
         const double ripple = cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * IoPhase;
         double C = ripple / (8.0 * Fs * dVo);
-        const double VsrcMin = d.reverse ? Vsrc : vinMin;   // forward: the input range's low end
+        const double VsrcMin = d.reverse ? Vsrc : vinMin, VsrcMax = d.reverse ? Vsrc : vinMax;   // forward: the input range
         if (VsrcMin < Vdel) {
             const double Dboost = 1.0 - VsrcMin / Vdel;
             C = std::max(C, Io * Dboost / (Fs * dVo));
         }
+        const double bandLow = std::max(VsrcMin, Vdel * (1.0 - band));
+        if (bandLow <= std::min(VsrcMax, Vdel * (1.0 + band)))   // the range reaches the band
+            C = std::max(C, Io * Vdel / (bandLow + Vdel) / (Fs * dVo));
         d.outputCapacitance = C;
     }
     return d;

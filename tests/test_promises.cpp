@@ -7,20 +7,32 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
+#include "Acf.hpp"
 #include "Ahb.hpp"
+#include "Cllc.hpp"
+#include "Clllc.hpp"
 #include "Cuk.hpp"
 #include "Dab.hpp"
 #include "Flyback.hpp"
+#include "Forward.hpp"
+#include "Fsbb.hpp"
+#include "HardSwitchedBridge.hpp"
+#include "IsolatedBuck.hpp"
 #include "IsolatedBuckBoost.hpp"
 #include "KirchhoffConfig.hpp"
 #include "Psfb.hpp"
+#include "Llc.hpp"
 #include "Pshb.hpp"
+#include "PushPull.hpp"
 #include "Sepic.hpp"
+#include "Src.hpp"
 #include "TasAssembler.hpp"
+#include "TwoSwitchForward.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 
@@ -83,6 +95,21 @@ struct Settled {
         }
         return sum / kWindow;
     }
+    // Peak to peak of a node within one switching cycle, averaged over the window's cycles.
+    double ripple(const std::string& node) const {
+        const auto& x = samples(node);
+        double sum = 0.0;
+        for (int k = 0; k < kWindow; ++k) {
+            double low = std::numeric_limits<double>::max(), high = std::numeric_limits<double>::lowest();
+            for (std::size_t i = 0; i < run.time.size(); ++i)
+                if (run.time[i] >= from + k / kFsw && run.time[i] <= from + (k + 1) / kFsw) {
+                    low = std::min(low, x[i]);
+                    high = std::max(high, x[i]);
+                }
+            sum += high - low;
+        }
+        return sum / kWindow;
+    }
     const std::vector<double>& samples(const std::string& node) const {
         for (const auto& kv : run.vectors) {
             std::string k = kv.first;
@@ -96,7 +123,8 @@ struct Settled {
 
 Settled simulate(const json& tas, double outputTimeConstant) {
     std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
-    const double period = 1.0 / kFsw, stop = std::max(400.0 * period, 10.0 * outputTimeConstant), step = period / 200.0;
+    const double period = 1.0 / kFsw, step = period / 200.0;
+    const double stop = std::max(400.0, std::ceil(10.0 * outputTimeConstant / period)) * period;   // whole periods
     deck = std::regex_replace(deck, std::regex(R"(\.tran\s+\S+\s+\S+\s+\S+\s+\S+)"),
                               ".tran " + num(step) + " " + num(stop) + " 0 " + num(step));
     Settled s{Kirchhoff::run_ngspice_in_process(deck), stop - kWindow * period, stop};
@@ -271,4 +299,74 @@ TEST_CASE("bridges: a ratio that cannot reach the output at the lowest input is 
     CHECK_THROWS_WITH(Kirchhoff::design_psfb(s), Catch::Matchers::ContainsSubstring("lowest input voltage"));
     CHECK_THROWS_WITH(Kirchhoff::design_pshb(s), Catch::Matchers::ContainsSubstring("lowest input voltage"));
     CHECK_THROWS_WITH(Kirchhoff::design_ahb(s), Catch::Matchers::ContainsSubstring("cannot be reached"));
+}
+
+// The output capacitor is sized for the 1 % the output may ripple, at the input voltage where it ripples most: the same
+// capacitor at every input voltage, and that ripple is what the simulation shows. Within 5 % where the inductor's
+// triangle is all there is; the open-loop decks' dead times (which the sizing equations leave out) move the rest.
+TEST_CASE("output capacitors hold the ripple they are sized for over the input range", "[promises][output_capacitor]") {
+    const auto check = [](auto design, auto build, const std::vector<Rail>& rails, json config, double tolerance) {
+        const double capacitance = design(spec(kVinNom, rails, config)).outputCapacitance;
+        double worst = 0.0;
+        for (double vin : {kVinMin, kVinNom, kVinMax}) {
+            const auto d = design(spec(vin, rails, config));
+            CHECK_THAT(d.outputCapacitance, WithinRel(capacitance, 1e-12));
+            const Settled s = simulate(build(d), d.loadResistance * d.outputCapacitance);
+            const double ripple = s.ripple("vout") / rails[0].voltage;
+            UNSCOPED_INFO("Vin " << vin << " C " << d.outputCapacitance << " mean " << s.mean("v(Vout)") << " ripple " << ripple);
+            worst = std::max(worst, ripple);
+        }
+        CHECK_THAT(worst, WithinRel(0.01, tolerance));
+        config["outputCapacitance"] = rails.size() == 1 ? json(123e-6) : json(std::vector<double>(rails.size(), 123e-6));
+        CHECK(design(spec(kVinNom, rails, config)).outputCapacitance == 123e-6);
+        config.erase("outputCapacitance");
+        config["outputRippleFraction"] = 0.02;
+        CHECK_THAT(design(spec(kVinNom, rails, config)).outputCapacitance, WithinRel(0.5 * capacitance, 1e-12));
+    };
+    const std::vector<Rail> one{{12.0, 24.0}}, two{{12.0, 24.0}, {5.0, 5.0}};
+    const json none = json::object();
+    SECTION("forward") { check(Kirchhoff::design_forward, Kirchhoff::build_forward_tas, one, none, 0.05); }
+    SECTION("two-switch forward") { check(Kirchhoff::design_two_switch_forward, Kirchhoff::build_two_switch_forward_tas, one, none, 0.05); }
+    SECTION("active clamp forward") { check(Kirchhoff::design_acf, Kirchhoff::build_acf_tas, one, none, 0.05); }
+    SECTION("push-pull") { check(Kirchhoff::design_push_pull, Kirchhoff::build_push_pull_tas, one, none, 0.10); }   // its output sits 3.5 % high
+    SECTION("half bridge") { check(Kirchhoff::design_half_bridge, Kirchhoff::build_half_bridge_tas, one, none, 0.05); }
+    SECTION("full bridge") { check(Kirchhoff::design_full_bridge, Kirchhoff::build_full_bridge_tas, one, none, 0.05); }
+    SECTION("full bridge, current doubler") { check(Kirchhoff::design_full_bridge, Kirchhoff::build_full_bridge_tas, one, json{{"rectifierType", "currentDoubler"}}, 0.05); }
+    SECTION("phase-shifted full bridge") { check(Kirchhoff::design_psfb, Kirchhoff::build_psfb_tas, one, none, 0.05); }
+    SECTION("phase-shifted full bridge, current doubler") { check(Kirchhoff::design_psfb, Kirchhoff::build_psfb_tas, one, json{{"rectifierType", "currentDoubler"}}, 0.05); }
+    SECTION("phase-shifted half bridge") { check(Kirchhoff::design_pshb, Kirchhoff::build_pshb_tas, one, none, 0.05); }
+    SECTION("asymmetric half bridge") { check(Kirchhoff::design_ahb, Kirchhoff::build_ahb_tas, one, none, 0.05); }
+    SECTION("asymmetric half bridge, current doubler") { check(Kirchhoff::design_ahb, Kirchhoff::build_ahb_tas, one, json{{"rectifierType", "currentDoubler"}}, 0.05); }
+    SECTION("asymmetric half bridge, flyback") { check(Kirchhoff::design_ahb, Kirchhoff::build_ahb_tas, one, json{{"rectifierType", "ahbFlyback"}}, 0.10); }   // the dead time adds to the unfed on-time
+    SECTION("dual active bridge") { check(Kirchhoff::design_dab, Kirchhoff::build_dab_tas, one, none, 0.06); }
+    SECTION("isolated buck") { check(Kirchhoff::design_isolated_buck, Kirchhoff::build_isolated_buck_tas, two, none, 0.25); }   // the winding current is not flat: less charge than sized for
+    SECTION("isolated buck-boost") { check(Kirchhoff::design_isolated_buck_boost, Kirchhoff::build_isolated_buck_boost_tas, two, none, 0.05); }
+    SECTION("four-switch buck-boost, boost") { check(Kirchhoff::design_fsbb, Kirchhoff::build_fsbb_tas, {{72.0, 72.0}}, none, 0.05); }
+    SECTION("four-switch buck-boost, buck") { check(Kirchhoff::design_fsbb, Kirchhoff::build_fsbb_tas, one, none, 0.05); }
+}
+
+// The resonant converters: at the lowest frequency they run at, which is the resonance here. The dead time shortens the
+// current pulses, so the ripple comes out up to 7 % larger; `least` is how much of the 1 % the simulation shows.
+TEST_CASE("resonant converters: the output capacitor holds the ripple it is sized for", "[promises][output_capacitor][resonant]") {
+    const auto check = [](auto design, auto build, json config, double least) {
+        json s = spec(kVinNom, {{12.0, 24.0}}, config);
+        s["designRequirements"]["inputVoltage"] = {{"nominal", kVinNom}};
+        const auto d = design(s);
+        const Settled run = simulate(build(d), d.loadResistance * d.outputCapacitance);
+        const double ripple = run.ripple("vout") / 12.0;
+        UNSCOPED_INFO("C " << d.outputCapacitance << " mean " << run.mean("v(Vout)") << " ripple " << ripple);
+        CHECK(ripple <= 0.0107);
+        CHECK(ripple >= 0.01 * least);
+        s["config"]["outputCapacitance"] = 123e-6;
+        CHECK(design(s).outputCapacitance == 123e-6);
+    };
+    const json band{{"resonantBandMin", kFsw}, {"resonantBandMax", kFsw}};
+    auto with = [&](json extra) { extra.update(band); return extra; };
+    SECTION("LLC") { check(Kirchhoff::design_llc, Kirchhoff::build_llc_tas, band, 0.93); }
+    SECTION("LLC, full-bridge rectifier") { check(Kirchhoff::design_llc, Kirchhoff::build_llc_tas, with({{"rectifierType", "fullBridge"}}), 0.93); }
+    SECTION("LLC, voltage doubler") { check(Kirchhoff::design_llc, Kirchhoff::build_llc_tas, with({{"rectifierType", "voltageDoubler"}}), 0.93); }
+    SECTION("LLC, current doubler") { check(Kirchhoff::design_llc, Kirchhoff::build_llc_tas, with({{"rectifierType", "currentDoubler"}}), 0.0); }   // its two inductors' ripples cancel
+    SECTION("SRC") { check(Kirchhoff::design_src, Kirchhoff::build_src_tas, json::object(), 0.70); }   // its current is flatter than a half sine
+    SECTION("CLLC") { check(Kirchhoff::design_cllc, Kirchhoff::build_cllc_tas, json::object(), 0.93); }
+    SECTION("CLLLC") { check(Kirchhoff::design_clllc, Kirchhoff::build_clllc_tas, json::object(), 0.93); }
 }

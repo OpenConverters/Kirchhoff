@@ -41,6 +41,14 @@ using nlohmann::json;
 namespace {
 double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
 constexpr double kRippleRatio = 0.4;   // primary-inductor current ripple (MKF IsolatedBuck default)
+// The windings' coupling (config.couplingCoefficient, as SEPIC and Cuk), as leakage per secondary. When the switch turns
+// off the output capacitors even out through it; at the assembler's near-ideal 0.9999 that is an ampere-sized spike that
+// no wound transformer shows.
+json leakage_requirement(const IsolatedBuckDesign& d, std::size_t secondaries) {
+    const double k = cfg::get(d.config, "couplingCoefficient", 0.999);
+    if (!(k > 0.0 && k < 1.0)) throw std::invalid_argument("isolated_buck: couplingCoefficient must be between 0 and 1");
+    return json(std::vector<json>(secondaries, json{{"nominal", (1.0 - k * k) * d.magnetizingInductance}}));
+}
 } // namespace
 
 IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
@@ -96,7 +104,6 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
             leg.turnsRatio = req::provided_turns_ratio(dr, k).value_or(std::round(Nk * 100.0) / 100.0);
         }
         leg.loadResistance = leg.voltage * leg.voltage / leg.power;
-        leg.capacitance = 100e-6;   // Cout_sec (matches MKF)
         d.secondaries.push_back(leg);
     }
 
@@ -110,7 +117,30 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
 
     d.loadResistance          = Vpri * Vpri / d.primaryPower;     // primary (synthesized at output port)
     d.secondaryLoadResistance = d.secondaries[0].loadResistance;  // first secondary (== secondaries[0])
-    d.outputCapacitance  = 100e-6;    // Cpri (matches MKF)
+    // Output capacitors. The isolated rails' rectifiers conduct while QS1 is off: during its on-time, longest at Vin_min,
+    // their capacitors feed the loads alone. The primary one takes the magnetizing current less its own load's, and
+    // during the off-time less what the isolated rails draw through the winding: the triangular ripple on top of
+    // +sumReflected for the on-time and of -sumReflected*D/(1-D) for the off-time (its mean is zero). It charges by
+    // the positive part of that, taken at the end of the input range where it is larger. Pinned
+    // (config.outputCapacitance, one value per output): as given.
+    const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", nOut, "Isolated buck");
+    auto primaryCharge = [&](double vin) {
+        const double D = Vpri / (vin * d.efficiency);
+        const double halfRipple = 0.5 * (vin - Vpri) * Vpri / (vin * Fs * d.magnetizingInductance);
+        auto positive = [&](double offset, double time) {   // the positive area of a ramp of +-halfRipple about offset
+            if (offset >= halfRipple) return offset * time;
+            if (offset <= -halfRipple) return 0.0;
+            return time * (offset + halfRipple) * (offset + halfRipple) / (4.0 * halfRipple); };
+        return positive(sumReflected, D / Fs) + positive(-sumReflected * D / (1.0 - D), (1.0 - D) / Fs);
+    };
+    d.outputCapacitance = pinnedCout ? (*pinnedCout)[0]
+        : cfg::capacitance_for_unfed_time(d.config, 1.0, std::max(primaryCharge(vinMin), primaryCharge(vinMax)), Vpri);
+    const double longestOnTime = Vpri / (vinMin * d.efficiency) / Fs;
+    for (size_t k = 0; k < d.secondaries.size(); ++k) {
+        auto& leg = d.secondaries[k];
+        leg.capacitance = pinnedCout ? (*pinnedCout)[k + 1]
+            : cfg::capacitance_for_unfed_time(d.config, leg.power / leg.voltage, longestOnTime, leg.voltage);
+    }
     d.secondaryCapacitance = d.secondaries[0].capacitance;  // Cout_sec (== secondaries[0])
 
     // "I know the design I want": config.forcedDeadTime (s) sets the QS1/QS2 dead time (both edges). The deck runs
@@ -290,6 +320,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
         json xfmr; xfmr["magnetic"] = json::object();
         xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, xfmrRatios, isoSides, std::nullopt, 25.0,
             AN::excitations_processed(aopNom, "T1"));
+        xfmr["inputs"]["designRequirements"]["leakageInductance"] = leakage_requirement(d, xfmrRatios.size());
 
         json cpri; cpri["capacitor"] = json::object();
         cpri["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
@@ -458,6 +489,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     json xfmr; xfmr["magnetic"] = json::object();
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, {N}, isoSides, std::nullopt, 25.0,
         AN::excitations_processed(aopNom, "T1"));
+    xfmr["inputs"]["designRequirements"]["leakageInductance"] = leakage_requirement(d, 1);
 
     json cpri; cpri["capacitor"] = json::object();
     cpri["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;

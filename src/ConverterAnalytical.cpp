@@ -2966,6 +2966,31 @@ double dab_power_transfer(double V1, double V2, double N, double D3rad, double D
     return power / (2.0 * M_PI);
 }
 
+double dab_output_charge_time(double V1, double V2, double N, double D3rad, double D1rad, double D2rad,
+                              double Fs, double L, double Lm) {
+    auto segs = dab_build_subintervals(V1, V2, D1rad, D2rad, D3rad);
+    double iL0, Im0;
+    dab_initial_conditions(segs, N, L, Lm, Fs, iL0, Im0);
+    std::vector<double> bt, bi, bm;
+    dab_propagate_period(segs, N, L, Lm, Fs, iL0, Im0, bt, bi, bm);
+    // The current into the output at both ends of each segment (referred to the primary): it jumps where the
+    // secondary bridge switches.
+    auto into = [&](size_t k, size_t end) { return (bi[end] - bm[end]) * segs[k].Vcd / V2; };
+    double mean = 0.0;
+    for (size_t k = 0; k < segs.size(); ++k)
+        mean += 0.5 * (into(k, k) + into(k, k + 1)) * (segs[k].theta_end - segs[k].theta_start) / (2.0 * M_PI);
+    if (!(mean > 0.0)) throw std::invalid_argument("dab_output_charge_time: this modulation delivers no power");
+    double q = 0.0, low = 0.0, high = 0.0;
+    auto visit = [&](double value) { low = std::min(low, value); high = std::max(high, value); };
+    for (size_t k = 0; k < segs.size(); ++k) {
+        const double a = into(k, k) - mean, b = into(k, k + 1) - mean, width = segs[k].theta_end - segs[k].theta_start;
+        if ((a < 0.0) != (b < 0.0)) visit(q + 0.5 * a * width * a / (a - b));   // where it crosses the load current
+        q += 0.5 * (a + b) * width;
+        visit(q);
+    }
+    return (high - low) / mean / (2.0 * M_PI * Fs);
+}
+
 // Series inductance L that delivers `P` at the given modulation (D1/D2/D3 in RADIANS). Power is monotonically
 // decreasing in L, so geometric-bisect. Throws if P is unreachable even at minimal L (the modulation cannot
 // deliver the requested power — no silent saturation, per the no-fallback rule). Used to size L for

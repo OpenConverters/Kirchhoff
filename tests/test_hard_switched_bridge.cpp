@@ -163,7 +163,7 @@ TEST_CASE("hard-switched bridge in ngspice: Vout, primary current as solved, mid
         for (const char* r : {"centerTapped", "fullBridge", "currentDoubler"}) {
             const std::string label = std::string(c.full ? "full" : "half") + "/" + r;
             INFO(label);
-            json cfgx = {{"rectifierType", r}};
+            json cfgx = {{"rectifierType", r}, {"outputCapacitance", 100e-6}};   // the capacitor the limits below were measured with (Alf 2026-12-23)
             const auto d = design(c, cfgx);
             const json tas = build(d);
             PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);

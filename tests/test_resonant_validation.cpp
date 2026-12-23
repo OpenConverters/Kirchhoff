@@ -247,7 +247,9 @@ void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analytical
 
 TEST_CASE("resonant validation grid: CLLC (FHA baseline)", "[resval][cllc]") {
     if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice"); return; }
-    auto d = Kirchhoff::design_cllc(spec_for(400, 48, 480, 100000));
+    json spec = spec_for(400, 48, 480, 100000);
+    spec["config"]["outputCapacitance"] = 10e-6;   // the capacitor the bounds below were measured with (Alf 2026-12-23)
+    auto d = Kirchhoff::design_cllc(spec);
     run_two_sided("CLLC", d,
         [](const Kirchhoff::CllcDesign& x){ return Kirchhoff::build_cllc_tas(x); },
         [](const Kirchhoff::CllcDesign& x, double vo, double io, double f){

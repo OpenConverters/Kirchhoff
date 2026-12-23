@@ -254,7 +254,7 @@ FlybackDesign design_flyback(const json& tasInputs) {
     const double fswWorst = d.switchingFrequencyAtMinimumInput;
     const double worstDuty = (mode == "ccm") ? Vor / (vinMin + Vor) : energyDuty(vinMin, fswWorst);
     const double chargeFraction = (mode == "ccm") ? worstDuty : std::pow(1.0 - 0.5 * worstDuty * vinMin / auxV, 2);
-    d.outputCapacitance = iout * chargeFraction / (fswWorst * 0.01 * d.outputVoltage);
+    d.outputCapacitance = iout * chargeFraction / (fswWorst * cfg::output_ripple_fraction(d.config) * d.outputVoltage);
     d.inputCapacitance = 10e-6;
 
     // Per-output legs (multi-output: N isolated secondaries, ABT #86). All secondaries see the same
@@ -278,7 +278,7 @@ FlybackDesign design_flyback(const json& tasInputs) {
             double ni = Vor0 / (leg.voltage + leg.diodeDrop);
             ni = std::round(ni * 100.0) / 100.0;
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);
-            leg.outputCapacitance = iout_i * chargeFraction / (fswWorst * 0.01 * leg.voltage);
+            leg.outputCapacitance = iout_i * chargeFraction / (fswWorst * cfg::output_ripple_fraction(d.config) * leg.voltage);
         }
         leg.loadResistance = leg.voltage * leg.voltage / leg.power;
         d.outputs.push_back(leg);
