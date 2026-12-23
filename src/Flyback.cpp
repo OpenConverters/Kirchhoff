@@ -97,7 +97,10 @@ FlybackDesign design_flyback(const json& tasInputs) {
     n = std::round(n * 100.0) / 100.0;   // MKF roundFloat(turnsRatio, 2)
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
-    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(n);
+    // Everything below uses n: the duty, the reflected voltage and the inductance belong to the ratio that is wound.
+    const auto pinnedRatio = req::provided_turns_ratio(dr, 0);
+    if (pinnedRatio) n = *pinnedRatio;
+    d.turnsRatio = n;
     // Steady-state CCM duty at the nominal operating Vin (the open-loop PWM duty). The secondary must
     // produce Vout+Vd so the output AFTER the rectifier drop is the spec'd Vout:
     //   Vout+Vd = Vin·D / (n·(1-D))  ->  D = n·(Vout+Vd) / (Vin + n·(Vout+Vd)).
@@ -108,9 +111,11 @@ FlybackDesign design_flyback(const json& tasInputs) {
     // Magnetizing inductance sized at the maximum duty / minimum Vin corner (MKF). The secondary ramp
     // (and hence Lm) is sized from the TOTAL rail power so the primary stores enough energy for every
     // output (single output -> totalOutputPower == d.outputPower, so this is byte-identical).
-    const double centerSecondaryRamp = (totalOutputPower / d.outputVoltage) / (1.0 - maxDutyCycle);
+    // A derived ratio puts maxDutyCycle at Vin_min; a pinned one puts its own duty there.
+    const double dutyAtMinimumInput = pinnedRatio ? Vor / (vinMin + Vor) : maxDutyCycle;
+    const double centerSecondaryRamp = (totalOutputPower / d.outputVoltage) / (1.0 - dutyAtMinimumInput);
     const double centerPrimaryRamp   = centerSecondaryRamp / n;
-    const double tOn = maxDutyCycle / d.switchingFrequency;
+    const double tOn = dutyAtMinimumInput / d.switchingFrequency;
     const double voltsSeconds = vinMin * tOn;
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         voltsSeconds / rippleRatio / centerPrimaryRamp);

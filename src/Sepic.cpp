@@ -89,7 +89,9 @@ SepicDesign design_sepic(const json& tasInputs) {
     if (const auto pinned = cfg::pinned_part(d.config, "inductanceL2", "SEPIC")) d.inductanceL2 = *pinned;
     if (const auto pinned = cfg::pinned_part(d.config, "couplingCapacitance", "SEPIC")) d.couplingCapacitance = *pinned;
     const double dVo = cfg::get(d.config, "outputCapRipple", kCoRipplePct) * d.outputVoltage;
-    d.outputCapacitance = dIL2 / (8.0 * fsw * dVo);
+    // The output is fed by the rectifier, which conducts only while Q1 is off: during the on-time Cout alone carries
+    // the load, so it gives up Iout*D/fsw every cycle, most at Vin_min.
+    d.outputCapacitance = iout * duty(vinMin, d.outputVoltage, d.diodeDrop, d.efficiency) / (fsw * dVo);
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;
     return d;
 }

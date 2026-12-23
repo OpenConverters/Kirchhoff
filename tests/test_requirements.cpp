@@ -119,7 +119,7 @@ size_t timepoint_budget(const std::string& tag) {
         {"psfb", 413000},   // measured max 317667
         {"pshb", 355000},   // measured max 273061
         {"push_pull", 3365000},   // measured max 2587925
-        {"sepic", 128000},   // measured max 98437
+        {"sepic", 230000},   // measured max 176698 (2026-12-23: the output capacitor now holds its ripple, so it settles longer)
         {"src", 253000},   // measured max 194108
         {"two_switch_flyback", 181000},   // measured max 139181
         {"two_switch_forward", 194000},   // measured max 148529

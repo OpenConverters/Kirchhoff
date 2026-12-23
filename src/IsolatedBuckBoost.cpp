@@ -202,8 +202,9 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
     const double VdsStress = d.inputVoltageMax + d.primaryVoltage;
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn  = cfg::rds_on_loss_fraction(d.config) * d.primaryPower / (IrmsPri * IrmsPri);
-    // Dpri (primary inverting-rail rectifier): blocks Vin during ON; carries the primary load current.
-    const double VrPri    = d.inputVoltageMax / cfg::v_derate_diode(d.config);
+    // Dpri (primary inverting-rail rectifier): its cathode sits at Vin and its anode at -Vpri during ON, so it
+    // blocks Vin + Vpri; carries the primary load current.
+    const double VrPri    = (d.inputVoltageMax + d.primaryVoltage) / cfg::v_derate_diode(d.config);
     const double maxVfPri = (VrPri < 100.0) ? 0.6 : 1.2;
     // Dsec (isolated secondary flyback rectifier): blocks Vsec + reflected Vin/N; carries Isec.
     const double VrSec    = (d.secondaryVoltage + d.inputVoltageMax / N) / cfg::v_derate_diode(d.config);
@@ -363,7 +364,7 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
     const double VdsStress = d.inputVoltageMax + d.primaryVoltage;
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn  = cfg::rds_on_loss_fraction(d.config) * d.primaryPower / (IrmsPri * IrmsPri);
-    const double VrPri    = d.inputVoltageMax / cfg::v_derate_diode(d.config);
+    const double VrPri    = (d.inputVoltageMax + d.primaryVoltage) / cfg::v_derate_diode(d.config);
     const double maxVfPri = (VrPri < 100.0) ? 0.6 : 1.2;
 
     // Coupled inductor: primary winding (Lmag, tied to gnd) + one secondary winding per isolated rail.
