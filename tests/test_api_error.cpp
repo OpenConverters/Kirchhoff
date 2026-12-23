@@ -140,9 +140,16 @@ TEST_CASE("Every CTAS frequency range status has its enumerator's name (the freq
           "[api-error][abt3049][frequencyAccuracy]") {
     using FS = CTAS::FrequencyRangeStatus;
     using P = std::pair<FS, std::string>;
-    const std::vector<P> expected = {P{FS::Within, "Within"}, P{FS::OutsideRecommendedRange, "OutsideRecommendedRange"}};
+    const std::vector<P> expected = {P{FS::Within, "Within"}, P{FS::OutsideRecommendedRange, "OutsideRecommendedRange"},
+                                     P{FS::FrequencyRangeNotPrinted, "FrequencyRangeNotPrinted"}};   // ruling 216
     CHECK(kapi::reason_values(static_cast<FS*>(nullptr)).size() == expected.size());
     for (const auto& [status, name] : expected) CHECK(std::string(kapi::reason_name(status)) == name);
+}
+
+TEST_CASE("The reasons SAS 78aeae7 and CIAS 1fa284e added for an integratedDriver MOSFET are named",
+          "[api-error][refusal][ruling216]") {
+    CHECK(std::string(kapi::reason_name(SAS::SasErrorReason::IntegratedDriverNoGate)) == "IntegratedDriverNoGate");
+    CHECK(std::string(kapi::reason_name(CIAS::CiasConversionReason::IntegratedDriverNoGate)) == "IntegratedDriverNoGate");
 }
 
 TEST_CASE("The reasons the CTAS polynomialRC oscillator equation added are named", "[api-error][refusal][abt3049]") {

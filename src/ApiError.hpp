@@ -100,14 +100,14 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 // A wired pin the deck does not simulate: the label of DerivedControllerValues::unsimulatedPins.
 #define KH_CTAS_UNSIMULATED_FUNCTIONS(X) X(OverloadRestart) X(SyncOutput) X(InrushCurrentLimit) \
     X(DisconnectCircuitBreaker) X(DisconnectSwitchOnDetection)
-#define KH_CTAS_FREQUENCY_RANGE_STATUSES(X) X(Within) X(OutsideRecommendedRange)
+#define KH_CTAS_FREQUENCY_RANGE_STATUSES(X) X(Within) X(OutsideRecommendedRange) X(FrequencyRangeNotPrinted)
 #define KH_SAS_REASONS(X) X(MissingField) X(PerDieElectricalNotLowerable) X(UnsupportedConfiguration) \
     X(PinoutRequired) X(PinoutInconsistent) X(UnknownPin) X(OriginNotSupported) X(CossCurveMissing) \
     X(CossCurveStartsAbove1V) X(CossCurveInvalid) X(BodyDiodeCurveMissing) X(BodyDiodeCurveInvalid) X(DiodeCurveMissing) \
     X(DiodeCurveInvalid) X(DiodeFitNotPhysical) X(DiodeCardFitNotPhysical) X(CurveFamilyTemperatureNotStated) X(CurveFamilyMembersAmbiguous) \
     X(CurveFamilyTemperatureOutsideRange) X(CurveFamilyMembersDoNotOverlap) X(FitRangeNotCovered) \
     X(PiecewiseLinearDiodeNotAvailable) X(InvalidRequest) X(JunctionTemperatureNotStated) X(InvalidValue) \
-    X(CossModelNotStated) X(CossCapacitanceNotPositive)
+    X(CossModelNotStated) X(CossCapacitanceNotPositive) X(IntegratedDriverNoGate)
 // What set a DATASHEET semiconductor's diode fit range: not a refusal, the label of AssemblyReport::semiconductorModels
 // (bodyDiode / diode .currentSource; BODY_DIODE_CURVE_LAST_POINT: ruling 146, Alf 2026-12-14).
 #define KH_SAS_FIT_CURRENT_SOURCES(X) X(BODY_DIODE_CONTINUOUS_CURRENT) X(BODY_DIODE_CURVE_LAST_POINT) X(FORWARD_CURRENT) \
@@ -129,7 +129,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_MAS_BEAD_DC_RESISTANCE_SOURCES(X) X(STATED) X(MEASURED_AT_LOWEST_FREQUENCY)
 #define KH_CIAS_REASONS(X) X(MissingField) X(InvalidValue) X(UnknownPin) X(UnknownDiscriminator) X(UnknownNature) \
     X(UnsupportedDevice) X(UnresolvedReference) X(NetAtTwoPorts) X(UnsupportedSimulator) X(BreakpointsNotMonotonic) \
-    X(VariableRangeNotStated)
+    X(VariableRangeNotStated) X(IntegratedDriverNoGate)
 #define KH_CATALOGUE_REASONS(X) X(Malformed) X(UnknownCatalogue) X(NotFound) X(Ambiguous)
 // The api's error codes themselves (KirchhoffErrorCode), bound to Python as PyKirchhoff.KirchhoffErrorCode so a script
 // compares e.code with KirchhoffErrorCode.X.name, never with message text.
