@@ -702,6 +702,10 @@ json build_cllc_tas(const CllcDesign& d) {
     const double srcVmin = d.reverse ? d.outputVoltage : d.inputVoltageMin;
     const double srcVmax = d.reverse ? d.outputVoltage : d.inputVoltageMax;
     const double deliverV = d.reverse ? d.inputVoltage : d.outputVoltage;
+    // The stage's own terminals for them: {port, return}. They agree with the external connections' directions below.
+    const std::pair<const char*, const char*> hvRail{"vin", "gnd"}, lvRail{"vout", "sgnd"};
+    const auto& sourceRail = d.reverse ? lvRail : hvRail;
+    const auto& deliverRail = d.reverse ? hvRail : lvRail;
     json tas;
     json& dreq = tas["inputs"]["designRequirements"];
     dreq["efficiency"] = d.efficiency;
@@ -718,7 +722,8 @@ json build_cllc_tas(const CllcDesign& d) {
 
     tas["topology"]["stages"] = json::array({
         req::control_stage("llcController"),
-        pstage("cllcCell", "switchingCell", cell, bindr("vin", "gnd", "dcBus"), bindr("vout", "sgnd", "dcOutput")),
+        pstage("cllcCell", "switchingCell", cell, bindr(sourceRail.first, sourceRail.second, "dcBus"),
+               bindr(deliverRail.first, deliverRail.second, "dcOutput")),
         req::law_control_stage("srControl", ccell, {bind("senseP", "control"), bind("senseM", "control"),
                                                     bind("gA", "control"), bind("gB", "control")})});
     // Node names stay tied to the physical rails (Vin = HV bridge port, Vout = LV bridge port); only the

@@ -164,13 +164,15 @@ CASES = [
 def terminal_pair_errors(doc):
     """Every power-stage binding typed dcBus or dcOutput whose port sits on an external net names a returnPort
     that also sits on an external net on the same side of the isolation barrier, so the converter's terminal pairs
-    are typed in the document (Shannon WP3 reads them; no net name is interpreted). Returns (errors, bindings checked)."""
+    are typed in the document (Shannon WP3 reads them; no net name is interpreted). A dcBus binding sits on an external
+    net of direction input and a dcOutput binding on one of direction output: the stage and the converter's terminals
+    say the same about where the power comes from. Returns (errors, bindings checked)."""
     topology = doc["topology"]
     external = {}
     for net in topology["interStageConnections"]:
         if net["kind"] == "externalPort":
             for e in net["endpoints"]:
-                external[(e["stage"], e["port"])] = net["name"]
+                external[(e["stage"], e["port"])] = net["direction"]
     errors, checked = [], 0
     for st in topology["stages"]:
         bindings = [st[k] for k in ("inputPort", "outputPort") if k in st] + st.get("outputPorts", [])
@@ -178,6 +180,9 @@ def terminal_pair_errors(doc):
             if b["type"] not in ("dcBus", "dcOutput") or (st["name"], b["port"]) not in external:
                 continue
             checked += 1
+            stated, needed = external[(st["name"], b["port"])], {"dcBus": "input", "dcOutput": "output"}[b["type"]]
+            if stated != needed:
+                errors.append(f"{st['name']}.{b['port']} is typed {b['type']} but its external net's direction is {stated}")
             r = b.get("returnPort")
             if r is None:
                 errors.append(f"{st['name']}.{b['port']} ({b['type']}) states no returnPort")
