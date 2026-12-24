@@ -578,6 +578,14 @@ json build_cllc_tas(const CllcDesign& d) {
         }
     }
 
+    // One capacitance from each leg of the secondary bridge to its return, as the CLLLC's (Alf 2026-12-08, ABT #3485):
+    // when the rectifier cuts off in the start-up nothing else holds node_c and node_d, and the run aborted with
+    // "Timestep too small". Lossless; a numerical aid, stripped at real fidelity.
+    auto legCap = [&]() { json c; c["capacitor"] = json::object();
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::clllc_rectifier_leg_cap(d.config);
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;   // a leg swings 0..Vout
+        cfg::mark_numerical_aid(c); return c; };
+
     json cell; cell["name"] = "cllc-cell";
     cell["ports"] = json::array({port("vin"), port("gnd"), port("sgnd"), port("vout"),
                                  port("g1"), port("g2"), port("g3"), port("g4"),
@@ -599,6 +607,7 @@ json build_cllc_tas(const CllcDesign& d) {
         // (block Vout, carry IsecPk), NOT the primary rating a bare diode() would default to
         comp("DSa", diode(req::body_diode(ratedVdsSec, IsecPk))), comp("DSb", diode(req::body_diode(ratedVdsSec, IsecPk))),
         comp("DSc", diode(req::body_diode(ratedVdsSec, IsecPk))), comp("DSd", diode(req::body_diode(ratedVdsSec, IsecPk))),
+        comp("Clegc", legCap()), comp("Clegd", legCap()),
         comp("Cout", cout)});
     cell["connections"] = json::array({
         // ── Primary full bridge. Diagonal pairs (Q1,Q4) and (Q2,Q3) switch together -> vab=±Vin.
@@ -616,9 +625,9 @@ json build_cllc_tas(const CllcDesign& d) {
         conn("l2_mid",   {pin("Lr2", "primary_end"), pin("Cr2", "1")}),
         conn("senseP",   {pin("Cr2", "2"), pin("Rsense", "1"), prt("senseP")}),
         conn("node_c",   {pin("Rsense", "2"), pin("Qa", "source"), pin("Qb", "drain"),
-                          pin("DSa", "anode"), pin("DSb", "cathode"), prt("senseM")}),
+                          pin("DSa", "anode"), pin("DSb", "cathode"), pin("Clegc", "1"), prt("senseM")}),
         conn("node_d",   {pin("T1", "secondary1_end"), pin("Qc", "source"), pin("Qd", "drain"),
-                          pin("DSc", "anode"), pin("DSd", "cathode")}),
+                          pin("DSc", "anode"), pin("DSd", "cathode"), pin("Clegd", "1")}),
         // ── Secondary active bridge. Diagonal pairs (Qa,Qd) and (Qb,Qc) — their OWN gate nets, not the
         // primary's (ABT #1525). Forward, srControl gates them on the sign of the secondary tank current
         // (synchronous rectifier); the body diodes DSa..DSd carry the dead time around each current zero.
@@ -630,7 +639,8 @@ json build_cllc_tas(const CllcDesign& d) {
         conn("gnd_net",  {pin("Q2", "source"), pin("Q4", "source"),
                           pin("DS2", "anode"), pin("DS4", "anode"), prt("gnd")}),
         conn("sgnd_net", {pin("Qb", "source"), pin("Qd", "source"),
-                          pin("DSb", "anode"), pin("DSd", "anode"), pin("Cout", "2"), prt("sgnd")}),
+                          pin("DSb", "anode"), pin("DSd", "anode"), pin("Cout", "2"),
+                          pin("Clegc", "2"), pin("Clegd", "2"), prt("sgnd")}),
         conn("g1_net", {pin("Q1", "gate"), prt("g1")}),
         conn("g2_net", {pin("Q2", "gate"), prt("g2")})});
     // A switch is controlled by its gate-to-source voltage, and a diagonal pair has two different sources (Q1 on

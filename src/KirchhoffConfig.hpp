@@ -150,7 +150,7 @@ constexpr double kSrcRectifierNodeCap = 100e-12;
 // A numerical aid like kSrcRectifierNodeCap: lossless, it stores 0.5 x 10 pF x (2 Vout)^2 per edge, and is stripped at real fidelity,
 // where the rectifier diodes' own junction capacitance does the job.
 constexpr double kSrcSecondaryNodeCap = 10e-12;
-// CLLLC secondary-bridge legs: the capacitance of each leg node (node_c, node_d: the winding/tank ends of the SR bridge)
+// CLLLC and CLLC secondary-bridge legs: the capacitance of each leg node (node_c, node_d: the winding/tank ends of the SR bridge)
 // to the secondary return (Alf 2026-12-05). The deck's SR switches have no Coss and their body diodes no junction
 // capacitance, and the bridge's RC snubber sits leg to leg, so neither leg's own voltage had a C/dt stamp. On the
 // resonant-validation grid (400 V -> 48 V / 480 W, Cout 100 uF, start-up from rest) the light-load points below

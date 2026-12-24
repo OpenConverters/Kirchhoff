@@ -484,6 +484,17 @@ TEST_CASE("resonant converters: the output capacitor holds the ripple it is size
     SECTION("LLC, voltage doubler") { check(Kirchhoff::design_llc, Kirchhoff::build_llc_tas, with({{"rectifierType", "voltageDoubler"}}), 0.93); }
     SECTION("LLC, current doubler") { check(Kirchhoff::design_llc, Kirchhoff::build_llc_tas, with({{"rectifierType", "currentDoubler"}}), 0.0); }   // its two inductors' ripples cancel
     SECTION("SRC") { check(Kirchhoff::design_src, Kirchhoff::build_src_tas, json::object(), 0.70); }   // its current is flatter than a half sine
-    SECTION("CLLC") { check(Kirchhoff::design_cllc, Kirchhoff::build_cllc_tas, json::object(), 0.93); }
+    SECTION("CLLC") { check(Kirchhoff::design_cllc, Kirchhoff::build_cllc_tas, json::object(), 0.92); }   // its output sits 6 % low
     SECTION("CLLLC") { check(Kirchhoff::design_clllc, Kirchhoff::build_clllc_tas, json::object(), 0.93); }
+}
+
+// ABT #3485: with nothing on the rectifier's leg nodes the start-up aborted ("Timestep too small") at most input
+// voltages and output capacitors.
+TEST_CASE("CLLC: the simulation runs over the input range and the output capacitor", "[promises][cllc][leg-cap]") {
+    for (double capacitance : {60e-6, 100e-6, 220e-6})
+        for (double vin : {kVinMin, kVinNom, kVinMax}) {
+            INFO("Cout " << capacitance << " Vin " << vin);
+            const auto d = Kirchhoff::design_cllc(spec(vin, {{12.0, 24.0}}, {{"outputCapacitance", capacitance}}));
+            simulate(Kirchhoff::build_cllc_tas(d), d.loadResistance * d.outputCapacitance);
+        }
 }

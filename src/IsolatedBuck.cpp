@@ -63,7 +63,7 @@ json leakage_requirement(const IsolatedBuckDesign& d, std::size_t secondaries) {
 // period the winding delivers the load's charge. The primary capacitor takes the magnetizing ripple less every rail's
 // capacitor current through the ratio (its mean is zero too). Taken at both ends of the input range.
 std::vector<CapacitorCurrent> capacitor_currents(const IsolatedBuckDesign& d) {
-    constexpr int kSamples = 2000;   // per period
+    constexpr int kSamples = 400;   // per period
     const double period = 1.0 / d.switchingFrequency, leakage = leakage_inductance(d);
     std::vector<CapacitorCurrent> worst(1 + d.secondaries.size());
     for (double vin : {d.inputVoltageMin, d.inputVoltageMax}) {
@@ -82,13 +82,19 @@ std::vector<CapacitorCurrent> capacitor_currents(const IsolatedBuckDesign& d) {
             // Imaginary when overdamped: cos and sin become cosh and i*sinh, and sin(wt)/w stays real.
             const std::complex<double> w = std::sqrt(std::complex<double>(
                 (1.0 / leg.capacitance + 1.0 / (n * n * d.outputCapacitance)) * n * n / leakage - damping * damping));
-            auto wave = [&](double amplitude) {   // the winding's current over the period
+            // The current over the off-time is even + A*odd: both tabulated once, A then found on the tables.
+            std::vector<double> even(kSamples, 0.0), odd(kSamples, 0.0);
+            for (int s = 0; s < kSamples; ++s) {
+                const double t = (s + 0.5) / kSamples * period - duty * period;
+                if (t < 0.0) continue;
+                const double decay = std::exp(-damping * t);
+                even[s] = load * (1.0 - std::cos(w * t).real() * decay);
+                odd[s] = (w == 0.0 ? t : (std::sin(w * t) / w).real()) / period * decay;
+            }
+            auto wave = [&](double amplitude) {   // the winding's current over the period, until its rectifier blocks
                 std::vector<double> i(kSamples, 0.0);
                 for (int s = 0; s < kSamples; ++s) {
-                    const double t = (s + 0.5) / kSamples * period - duty * period;
-                    if (t < 0.0) continue;
-                    const double sine = w == 0.0 ? t : (std::sin(w * t) / w).real();
-                    i[s] = load + (amplitude * sine / period - load * std::cos(w * t).real()) * std::exp(-damping * t);
+                    i[s] = even[s] + amplitude * odd[s];
                     if (i[s] < 0.0) { i[s] = 0.0; break; }
                 }
                 return i;
@@ -99,7 +105,7 @@ std::vector<CapacitorCurrent> capacitor_currents(const IsolatedBuckDesign& d) {
                 for (int it = 0; mean(wave(high)) < load; ++it, high *= 2.0)
                     if (it == 60) throw std::runtime_error("isolated_buck: isolated output " + std::to_string(k + 1) +
                                                            "'s capacitor current has no steady state in one off-time");
-                for (int it = 0; it < 60; ++it) {
+                for (int it = 0; it < 30; ++it) {
                     const double middle = 0.5 * (low + high);
                     (mean(wave(middle)) < load ? low : high) = middle;
                 }

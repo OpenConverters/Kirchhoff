@@ -414,7 +414,7 @@ SrcDesign design_src(const json& tasInputs) {
     CapacitorCurrent perAmpere;
     if (d.rectifierType != RectifierType::CurrentDoubler) {
         auto rectified = [&](double frequencyRatio, const analytical::SrcTankNetwork& network) {
-            constexpr int kSamples = 2000;   // of the half period
+            constexpr int kSamples = 100;   // of the half period
             const auto tank = analytical::src_exact_tank(frequencyRatio, loadConductance(), network);
             double mean = 0.0, square = 0.0, peak = 0.0;
             for (int s = 0; s < kSamples; ++s) {

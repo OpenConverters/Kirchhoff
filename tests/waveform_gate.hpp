@@ -200,8 +200,8 @@ inline const std::vector<KnownDifference>& known_differences() {
         // (1844a38) with the CLLLC forward Vout precharged to the SR-conducting output the design predicts (aa1ecaf),
         // measured x1.1, rounded up to 3 s.f.; CLLC is unchanged (its deck is unchanged).
         {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_RMS, 0.0117, kCause_fha},   // measured 0.01056
-        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0192, kCause_fha},   // measured 0.01743
-        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0192, kCause_fha},   // measured 0.01741
+        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0213, kCause_fha},   // measured 0.01936 with the leg capacitances (Alf approval 2026-12-24)
+        {"nrmse_gate CLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0213, kCause_fha},   // measured 0.01933 with the leg capacitances (Alf approval 2026-12-24)
         {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_02, 0.0199, kCause_fha},   // measured 0.01806
         {"nrmse_gate CLLLC", "tank current", GateCheck::PERIODIC_QUANTILE_98, 0.0199, kCause_fha},   // measured 0.01807
         // resval LLC / CLLLC re-pinned 2026-12-08 (Alf approval 2026-12-08, ABT #3016) from CONVERGED decks (reltol 1e-5,
