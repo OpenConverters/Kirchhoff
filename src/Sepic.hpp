@@ -5,6 +5,7 @@
 // Two SEPARATE inductors + a series coupling capacitor. Port of MKF Sepic. M(D) = D/(1-D).
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -18,6 +19,8 @@ struct SepicDesign {
     double couplingCapacitance;  // Cs (F)
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
+    CapacitorCurrent couplingCapacitorCurrent;
     bool synchronousRectifier = false;   // config.rectifier=="synchronous": swap D1 for a low-side sync MOSFET
     double deadFraction = 0.01;          // dead-time fraction of the period for the complementary drive
     // Coupled-inductor variant (config.coupledInductor, ABT #89). When true, L1 and L2 share one core as a

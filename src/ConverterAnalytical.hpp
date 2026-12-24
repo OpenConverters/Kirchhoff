@@ -636,6 +636,9 @@ MAS::OperatingPoint analytical_dab(double inputVoltage,
                                    double innerPhaseShiftD2Degrees = 0.0,
                                    double outerPhaseShiftD3Degrees = 0.0);
 
+// What the output capacitor of a DAB carries per ampere of load current: the time in which the load current would move
+// the capacitor's charge as far as the bridge's ripple does [s], and that ripple's rms and peak-to-peak [A/A].
+struct DabOutputCurrent { double chargeTime = 0.0, rms = 0.0, peakToPeak = 0.0; };
 // General DAB average power transfer for any modulation (D1/D2/D3 in RADIANS), and the inverse: the series
 // inductance L that delivers `P` at a given modulation. Both use the same subinterval kernel as
 // analytical_dab, so the sized L and the emitted waveforms are self-consistent. dab_series_inductance_for_
@@ -644,7 +647,7 @@ double dab_power_transfer(double V1, double V2, double N, double D3rad, double D
                           double Fs, double L);
 // What the DAB's output capacitor charges by within a cycle, in seconds: ampere-seconds (peak to peak) per ampere of
 // load. The secondary bridge rectifies the tank current less the magnetizing current. Same kernel, D1/D2/D3 in RADIANS.
-double dab_output_charge_time(double V1, double V2, double N, double D3rad, double D1rad, double D2rad,
+DabOutputCurrent dab_output_current(double V1, double V2, double N, double D3rad, double D1rad, double D2rad,
                               double Fs, double L, double Lm);
 double dab_series_inductance_for_power(double V1, double V2, double N, double D3rad, double D1rad,
                                        double D2rad, double Fs, double P);

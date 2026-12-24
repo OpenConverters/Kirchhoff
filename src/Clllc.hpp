@@ -21,6 +21,7 @@
 // gain, ~300 V on this operating point) rather than reproducing MKF's specific solver-timed SR (187 V).
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -41,6 +42,7 @@ struct ClllcDesign {
     double switchDuty;                 // primary per-switch on-fraction
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     bool reverse;                      // config.powerFlowDirection == "reverse": Vout side sources, HV
                                        // (Vin) side receives — bidirectional CLLLC (V2G / OBC), ABT #85.
     nlohmann::json config;

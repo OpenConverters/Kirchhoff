@@ -126,6 +126,7 @@ AcfDesign design_acf(const json& tasInputs) {
     for (size_t i = 0; i < d.outputs.size(); ++i) {
         auto& leg = d.outputs[i];
         const double dILout = (leg.voltage + leg.diodeDrop) * (1.0 - dutyAtVinMax) / (Fs * leg.outputInductance);
+        leg.outputCapacitorCurrent = inductor_fed(dILout);
         leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
                                            : cfg::capacitance_for_ripple_current(d.config, dILout, Fs, leg.voltage);
     }
@@ -296,10 +297,19 @@ json build_acf_tas(const AcfDesign& d) {
     json cc; cc["capacitor"] = json::object();   // active-clamp capacitor
     cc["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.clampCapacitance;
     cc["inputs"]["designRequirements"]["ratedVoltage"] = VdsStress / cfg::v_derate_capacitor(d.config);   // Vc max
+    // It carries the magnetizing current while the switch is off, from +half its ripple to -half; the on-time's
+    // volt-seconds, and so the ripple, are the same at every input voltage, and the off-time is longest at Vin_max.
+    const double clampRipple = d.inputVoltage * d.dutyCycle / (d.magnetizingInductance * d.switchingFrequency);
+    const double clampTime = 1.0 - d.dutyCycle * d.inputVoltage / d.inputVoltageMax;
+    req::state_capacitor_current(cc["inputs"]["designRequirements"],
+                                 {clampRipple * std::sqrt(clampTime / 12.0), clampRipple}, VdsStress,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Numerical node snubber on the switching + clamp nodes (Csn / Csn2). The ACF is the one switching
     // topology that shipped WITHOUT one, so at high Vin / light load the active-clamp node produces an
@@ -399,6 +409,8 @@ json build_acf_tas(const AcfDesign& d) {
             json capi; capi["capacitor"] = json::object();
             capi["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
             capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+            req::state_capacitor_current(capi["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
+                                         cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
             comps.push_back(comp(coutN.c_str(), capi));
             const std::string voutP = "vout" + sfx;
             cports.push_back(port(voutP.c_str()));

@@ -139,6 +139,19 @@ CukDesign design_cuk(const json& tasInputs) {
     if (const auto pinned = cfg::pinned_part(d.config, "couplingCapacitance", "Cuk")) d.couplingCapacitance = *pinned;
     const double dVo = cfg::get(d.config, "outputCapRipple", kCoRipplePct) * d.outputVoltageMag;
     d.outputCapacitance = dIL2 / (8.0 * fsw * dVo);
+    // What the capacitors carry, with the inductors as they are: L2 feeds the output, C1 carries L2's current while the
+    // switch is on and L1's while it is off (through the transformer, if isolated, C1b carries the same n times larger).
+    for (double vin : {vinMin, vinMax}) {
+        const double D = dutyAt(vin);
+        const double drive = d.reverse ? d.outputVoltageMag : vin;
+        const double ripple1 = drive * D / (d.inductanceL1 * fsw);
+        const double ripple2 = d.outputVoltageMag * (1.0 - D) / (d.inductanceL2 * fsw);
+        const CapacitorCurrent coupling = between_inductors(D, iout / n, ripple2 / n, iout / n * D / (1.0 - D), ripple1);
+        d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, inductor_fed(ripple2));
+        d.couplingCapacitorCurrent = worst_of(d.couplingCapacitorCurrent, coupling);
+        if (d.isolated) d.secondaryCouplingCapacitorCurrent = worst_of(d.secondaryCouplingCapacitorCurrent,
+                                                                       {n * coupling.rms, n * coupling.peakToPeak});
+    }
     d.loadResistance = d.outputVoltageMag * d.outputVoltageMag / d.outputPower;
     if (d.isolated) {
         // Secondary coupling cap C1b (holds ~|Vo|/D on the secondary side) — same ripple fraction as C1.
@@ -260,9 +273,13 @@ json build_cuk_tas(const CukDesign& d) {
     json c1; c1["capacitor"] = json::object();
     c1["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.couplingCapacitance;
     c1["inputs"]["designRequirements"]["ratedVoltage"] = vC1Rating / cfg::v_derate_capacitor(d.config);
+    req::state_capacitor_current(c1["inputs"]["designRequirements"], d.couplingCapacitorCurrent, (d.isolated ? d.inputVoltageMin : d.inputVoltageMin + d.outputVoltageMag),
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltageMag / cfg::v_derate_capacitor(d.config);
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltageMag,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     // Switch RMS: during the on-time (duty D) the main switch carries IL1 + IL2 (≈ IL1avg + iout);
     // maxRdsOn = loss_fraction·Pout / Isw_rms² (OHMS — sibling topologies all divide by Isw_rms²).
     const double IswRms = std::sqrt(d.dutyCycle) * (IL1avg + ioReflected);
@@ -340,6 +357,8 @@ json build_cuk_tas(const CukDesign& d) {
         c1b["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.secondaryCouplingCapacitance;
         c1b["inputs"]["designRequirements"]["ratedVoltage"] =
             (d.outputVoltageMag / std::max(d.dutyCycle, 1e-3)) * 2.0 / cfg::v_derate_capacitor(d.config);
+        req::state_capacitor_current(c1b["inputs"]["designRequirements"], d.secondaryCouplingCapacitorCurrent, d.outputVoltageMag,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     }
 
     // Cuk cell — inverting. Dot/orientation mirror MKF: D1 anode at nodeB, cathode at gnd; L2 nodeB->vout(neg).

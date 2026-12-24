@@ -5,7 +5,10 @@
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_isolated_buck + excitations_processed/winding_current
 #include "KirchhoffConfig.hpp"
 #include "DutyPin.hpp"
+#include "SasConverter.hpp"
 #include <cmath>
+#include <complex>
+#include <numeric>
 #include <algorithm>
 #include <vector>
 #include "IdealGateDrive.hpp"
@@ -44,10 +47,77 @@ constexpr double kRippleRatio = 0.4;   // primary-inductor current ripple (MKF I
 // The windings' coupling (config.couplingCoefficient, as SEPIC and Cuk), as leakage per secondary. When the switch turns
 // off the output capacitors even out through it; at the assembler's near-ideal 0.9999 that is an ampere-sized spike that
 // no wound transformer shows.
-json leakage_requirement(const IsolatedBuckDesign& d, std::size_t secondaries) {
+double leakage_inductance(const IsolatedBuckDesign& d) {   // per secondary, seen from the primary
     const double k = cfg::get(d.config, "couplingCoefficient", 0.999);
     if (!(k > 0.0 && k < 1.0)) throw std::invalid_argument("isolated_buck: couplingCoefficient must be between 0 and 1");
-    return json(std::vector<json>(secondaries, json{{"nominal", (1.0 - k * k) * d.magnetizingInductance}}));
+    return (1.0 - k * k) * d.magnetizingInductance;
+}
+json leakage_requirement(const IsolatedBuckDesign& d, std::size_t secondaries) {
+    return json(std::vector<json>(secondaries, json{{"nominal", leakage_inductance(d)}}));
+}
+
+// What the capacitors carry: [0] the primary one, then one per isolated rail. While the main switch is off a rail's
+// capacitor and the primary one even out through the winding's leakage, so the rail's current swings about its load
+// current Io: i(t) = Io + (A*sin(wt)/w - Io*cos(wt))*exp(-at), until its rectifier blocks. The rectifier damps
+// it with its own slope, kT/q over the load current, the least any junction has. A follows from the charge balance: over the
+// period the winding delivers the load's charge. The primary capacitor takes the magnetizing ripple less every rail's
+// capacitor current through the ratio (its mean is zero too). Taken at both ends of the input range.
+std::vector<CapacitorCurrent> capacitor_currents(const IsolatedBuckDesign& d) {
+    constexpr int kSamples = 2000;   // per period
+    const double period = 1.0 / d.switchingFrequency, leakage = leakage_inductance(d);
+    std::vector<CapacitorCurrent> worst(1 + d.secondaries.size());
+    for (double vin : {d.inputVoltageMin, d.inputVoltageMax}) {
+        const double duty = d.dutyPinned ? d.dutyCycle : d.primaryVoltage / (vin * d.efficiency);
+        const double offTime = (1.0 - duty) * period;
+        const double ripple = d.primaryVoltage * offTime / d.magnetizingInductance;
+        std::vector<std::vector<double>> current(worst.size(), std::vector<double>(kSamples));
+        for (int s = 0; s < kSamples; ++s) {
+            const double x = (s + 0.5) / kSamples;
+            current[0][s] = x < duty ? ripple * (x / duty - 0.5) : ripple * (0.5 - (x - duty) / (1.0 - duty));
+        }
+        for (std::size_t k = 0; k < d.secondaries.size(); ++k) {
+            const auto& leg = d.secondaries[k];
+            const double n = leg.turnsRatio, load = leg.power / leg.voltage;
+            const double damping = SAS::IDEAL_DIODE_VT / load * n * n / (2.0 * leakage);
+            // Imaginary when overdamped: cos and sin become cosh and i*sinh, and sin(wt)/w stays real.
+            const std::complex<double> w = std::sqrt(std::complex<double>(
+                (1.0 / leg.capacitance + 1.0 / (n * n * d.outputCapacitance)) * n * n / leakage - damping * damping));
+            auto wave = [&](double amplitude) {   // the winding's current over the period
+                std::vector<double> i(kSamples, 0.0);
+                for (int s = 0; s < kSamples; ++s) {
+                    const double t = (s + 0.5) / kSamples * period - duty * period;
+                    if (t < 0.0) continue;
+                    const double sine = w == 0.0 ? t : (std::sin(w * t) / w).real();
+                    i[s] = load + (amplitude * sine / period - load * std::cos(w * t).real()) * std::exp(-damping * t);
+                    if (i[s] < 0.0) { i[s] = 0.0; break; }
+                }
+                return i;
+            };
+            auto mean = [](const std::vector<double>& i) { return std::accumulate(i.begin(), i.end(), 0.0) / kSamples; };
+            double low = 0.0, high = load;
+            if (mean(wave(low)) < load) {
+                for (int it = 0; mean(wave(high)) < load; ++it, high *= 2.0)
+                    if (it == 60) throw std::runtime_error("isolated_buck: isolated output " + std::to_string(k + 1) +
+                                                           "'s capacitor current has no steady state in one off-time");
+                for (int it = 0; it < 60; ++it) {
+                    const double middle = 0.5 * (low + high);
+                    (mean(wave(middle)) < load ? low : high) = middle;
+                }
+            } else high = 0.0;   // the swing alone carries the charge
+            const auto winding = wave(high);
+            for (int s = 0; s < kSamples; ++s) {
+                current[k + 1][s] = winding[s] - load;
+                current[0][s] -= current[k + 1][s] / n;
+            }
+        }
+        for (std::size_t c = 0; c < current.size(); ++c) {
+            double square = 0.0;
+            for (double i : current[c]) square += i * i / kSamples;
+            const auto [least, most] = std::minmax_element(current[c].begin(), current[c].end());
+            worst[c] = worst_of(worst[c], {std::sqrt(square), *most - *least});
+        }
+    }
+    return worst;
 }
 } // namespace
 
@@ -322,9 +392,12 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
             AN::excitations_processed(aopNom, "T1"));
         xfmr["inputs"]["designRequirements"]["leakageInductance"] = leakage_requirement(d, xfmrRatios.size());
 
+        const auto capacitorCurrents = capacitor_currents(d);
         json cpri; cpri["capacitor"] = json::object();
         cpri["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
         cpri["inputs"]["designRequirements"]["ratedVoltage"] = d.primaryVoltage * 2;
+        req::state_capacitor_current(cpri["inputs"]["designRequirements"], capacitorCurrents[0], d.primaryVoltage,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
         std::vector<json> comps{
             comp("QS1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))),
@@ -362,6 +435,8 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
             json csec; csec["capacitor"] = json::object();
             csec["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.capacitance;
             csec["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+            req::state_capacitor_current(csec["inputs"]["designRequirements"], capacitorCurrents[k + 1], leg.voltage,
+                                         cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
             comps.push_back(comp(cName.c_str(), csec));
 
             cports.push_back(port(voutP.c_str()));
@@ -491,13 +566,18 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
         AN::excitations_processed(aopNom, "T1"));
     xfmr["inputs"]["designRequirements"]["leakageInductance"] = leakage_requirement(d, 1);
 
+    const auto capacitorCurrents = capacitor_currents(d);
     json cpri; cpri["capacitor"] = json::object();
     cpri["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     cpri["inputs"]["designRequirements"]["ratedVoltage"] = d.primaryVoltage * 2;
+    req::state_capacitor_current(cpri["inputs"]["designRequirements"], capacitorCurrents[0], d.primaryVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     json csec; csec["capacitor"] = json::object();
     csec["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.secondaryCapacitance;
     csec["inputs"]["designRequirements"]["ratedVoltage"] = d.secondaryVoltage * 2;
+    req::state_capacitor_current(csec["inputs"]["designRequirements"], capacitorCurrents[1], d.secondaryVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Explicit internal secondary load (the harness only synthesizes ONE load, at the primary output
     // port). RAS resistor brick: deviceType "resistor" + designRequirements.resistance.

@@ -119,6 +119,7 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
     for (size_t i = 0; i < d.outputs.size(); ++i) {
         auto& leg = d.outputs[i];
         const double dILout = (leg.voltage + leg.diodeDrop) * (1.0 - dutyAtVinMax) / (d.switchingFrequency * leg.outputInductance);
+        leg.outputCapacitorCurrent = inductor_fed(dILout);
         leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
                                            : cfg::capacitance_for_ripple_current(d.config, dILout, d.switchingFrequency, leg.voltage);
     }
@@ -215,6 +216,8 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // forward cell: 2 switches (driven together) + 2 clamp diodes + transformer + per-output output stage.
     // Main rail (output 0) keeps its Cout in the output-filter stage; extra rails carry Cout_i in the cell.
@@ -301,6 +304,8 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
             json capi; capi["capacitor"] = json::object();
             capi["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
             capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+            req::state_capacitor_current(capi["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
+                                         cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
             comps.push_back(comp(coutN.c_str(), capi));
             const std::string voutP = "vout" + sfx;
             cports.push_back(port(voutP.c_str()));

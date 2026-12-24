@@ -24,6 +24,7 @@
 #include <algorithm>
 #include "SasConverter.hpp"   // SAS::ideal_diode_drop — single source for the DIDEAL forward drop
 #include "DimensionJson.hpp"      // PEAS::resolve_dimensional_values — canonical {nominal,min,max} resolver
+#include "CapacitorCurrent.hpp"
 #include "Topology.hpp"           // Kirchhoff::Topology (= MAS::Topology) + topology_to_string
 
 namespace Kirchhoff {
@@ -335,6 +336,16 @@ inline json capacitor(double capacitance, double ratedVoltage, double minRippleC
     r["maximumEsr"] = maxEsr;
     r["role"] = role;
     return r;
+}
+
+// The ripple current a capacitor must carry, and the series resistance with which that current moves its voltage by no
+// more than config.esrRippleFraction of `voltage`.
+inline void state_capacitor_current(json& designRequirements, const CapacitorCurrent& current, double voltage,
+                                    double esrRippleFraction) {
+    if (!(current.rms > 0.0) || !(current.peakToPeak > 0.0) || !(voltage > 0.0) || !(esrRippleFraction > 0.0))
+        throw std::logic_error("state_capacitor_current: current, voltage and esrRippleFraction must be > 0");
+    designRequirements["minimumRippleCurrent"] = current.rms;
+    designRequirements["maximumEsr"] = esrRippleFraction * voltage / current.peakToPeak;
 }
 
 // --- resistor (snubber damping R, current sense, bias/bleed, feedback divider) ---

@@ -21,6 +21,7 @@
 // MKF's explicit Llk is only ~0.1% of each winding.
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -41,6 +42,7 @@ struct WeinbergDesign {
     double magnetizingInductance;     // Lpri_half (each primary-half winding of the main transformer)
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     WeinbergVariant variant;          // primary drive: classic push-pull (default) or H-bridge (ABT #88)
     bool synchronousRectifier;        // secondary CT-FW: real diodes (default) or SR MOSFETs (ABT #88)
     double deadFraction;              // SR / bridge complementary-drive dead band (fraction of the period)

@@ -12,6 +12,7 @@
 // balancing resistor that pins the midpoint at Vin/2 against capacitor leakage mismatch.
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 #include "Rectifier.hpp"
 
@@ -32,6 +33,7 @@ struct HardSwitchedBridgeDesign {
     double balancingResistance;    // half bridge: the resistor across each split capacitor
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     RectifierType rectifierType = RectifierType::CenterTapped;
     nlohmann::json config;
 };

@@ -151,6 +151,7 @@ PshbDesign design_pshb(const json& tasInputs) {
     // into the same two pulses, twice as large). Pinned (config.outputCapacitance): as given.
     const double dIo = (d.rectifierType == RectifierType::CurrentDoubler ? 2.0 : 1.0) * (Vo + Vdtot) * (1.0 - lowestDeff) /
                        (2.0 * Fs * d.outputInductance);
+    d.outputCapacitorCurrent = inductor_fed(dIo);
     d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "Phase-shifted half bridge")
         .value_or(cfg::capacitance_for_ripple_current(d.config, dIo, 2.0 * Fs, Vo));
     return d;
@@ -283,7 +284,12 @@ json build_pshb_tas(const PshbDesign& d) {
         j["inputs"]["designRequirements"]["capacitance"]["nominal"]=c;
         j["inputs"]["designRequirements"]["ratedVoltage"]=v; return j; };
     json csplit = cap(d.splitCapacitance, d.inputVoltage * 2);
+    // each takes half of the primary current, one way and the other
+    req::state_capacitor_current(csplit["inputs"]["designRequirements"], {0.5 * IpriRms, IpriPk}, Vhb,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json capd   = cap(d.outputCapacitance, d.outputVoltage * 2);
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json snub   = cap(cfg::node_snubber_cap(d.config), (d.inputVoltage + d.outputVoltage) * 3);
     cfg::mark_numerical_aid(snub);   // dV/dt convergence aid (Csn*) — tagged for the real-fidelity strip (ABT #96)
     // REAL series-RC EMI/ring snubber across the transformer primary (sourced + rendered, distinct from the

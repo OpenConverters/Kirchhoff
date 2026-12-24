@@ -335,11 +335,13 @@ ClllcDesign design_clllc(const json& tasInputs) {
     // Output capacitor for the lowest frequency the converter runs at, from the tank's parts themselves, so that a tank
     // pinned to them gives the same capacitor. Pinned (config.outputCapacitance): as given.
     const double tankResonance = 1.0 / (2.0 * M_PI * std::sqrt(d.primaryResonantInductance * d.primaryResonantCapacitance));
-    d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "CLLLC").value_or(
-        cfg::capacitance_for_resonant_pulses(d.config, Vo / Rload, two_sided_lowest_frequency(
+    const double lowestFrequency = two_sided_lowest_frequency(
             "design_clllc", d.config, d.reverse, d.turnsRatio, eta, vinMin, vinMax, Vo, d.outputPower,
             d.operatingFrequency, tankResonance, d.magnetizingInductance, d.primaryResonantInductance,
-            d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance), tankResonance, Vo));
+            d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance);
+    d.outputCapacitorCurrent = resonant_fed(Vo / Rload, lowestFrequency, tankResonance);
+    d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "CLLLC").value_or(
+        cfg::capacitance_for_resonant_pulses(d.config, Vo / Rload, lowestFrequency, tankResonance, Vo));
     return d;
 }
 
@@ -374,8 +376,12 @@ json build_clllc_tas(const ClllcDesign& d) {
     // which detunes the tank and drops fr below the regulator's bracket (the converter can then never reach
     // target). role=resonant tells the HS fill to pick the NEAREST value with a proper (film) dielectric,
     // not oversize (abt #54, as the LLC Cr already does).
-    auto resCap = [&](double c, double vr) { json j = capBrick(c, vr);
+    auto resCap = [&](double c, double vr, double currentRms) { json j = capBrick(c, vr);
+        j["inputs"]["designRequirements"]["minimumRippleCurrent"] = currentRms;
         j["inputs"]["designRequirements"]["role"] = "resonant"; return j; };
+    json cout = capBrick(d.outputCapacitance, d.outputVoltage * 2);
+    req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     auto resBrick = [&](double r) { json j; j["resistor"] = json::object();
         auto& dr = j["inputs"]["designRequirements"];
         dr["deviceType"] = "resistor";
@@ -397,18 +403,19 @@ json build_clllc_tas(const ClllcDesign& d) {
     // (n=Vin/Vo>1). The third "L" (Lr2 secondary resonant inductor) is its own single-winding magnetic.
     // Evaluated at the OPERATING frequency design_clllc settled (ABT #1503); the tank resonates at d.resonantFrequency.
     const double fr   = d.operatingFrequency, Tfr = 1.0 / fr;
-    const double Pin  = d.outputPower / d.efficiency;
     // The DRIVING bus sets the tank fundamental: forward drives Vin, reverse drives Vout (ABT #85). Symmetric
     // tank => identical sizing; only WHICH winding is the driver (real load + magnetizing current) vs the
     // receiver (reflected real load current) flips. ItankX = Vin-side winding + Lr1; IsecX = Vout-side + Lr2.
     const double Vdrive        = d.reverse ? d.outputVoltage : d.inputVoltage;
-    const double VtankDriveRms = 2.0 * std::sqrt(2.0) * Vdrive / M_PI;      // fund. rms of the ±Vdrive square
-    const double IloadRms      = Pin / VtankDriveRms;                       // real current in the driving winding
+    // The receiving bridge rectifies the tank's sine into the current its bus takes, whatever the tank's gain; the driving
+    // winding carries it through the ratio, with the losses. (Power over the driving voltage is that only at unity gain.)
+    const double Vreceive      = d.reverse ? d.inputVoltage : d.outputVoltage;
+    const double IrecvRms      = M_PI / (2.0 * std::sqrt(2.0)) * d.outputPower / Vreceive;
+    const double IloadRms      = IrecvRms * (d.reverse ? n : 1.0 / n) / d.efficiency;   // real current in the driving winding
     const double LmDrive       = d.reverse ? d.magnetizingInductance / (n * n) : d.magnetizingInductance;  // Lm ref. to driver
     const double ImagPk        = Vdrive * (Tfr / 4.0) / LmDrive;            // Lm triangle pk (driver side)
     const double ImagRms       = ImagPk / std::sqrt(3.0);
     const double IdriveRms     = std::sqrt(IloadRms * IloadRms + ImagRms * ImagRms);  // driving winding total
-    const double IrecvRms      = IloadRms * (d.reverse ? 1.0 / n : n);      // reflected to the receiving winding
     const double ItankRms  = d.reverse ? IrecvRms : IdriveRms;             // Vin-side winding (Lr1 + Q1..Q4)
     const double ItankPk   = std::sqrt(2.0) * ItankRms, ItankPkPk = 2.0 * ItankPk;
     const double IsecRms   = d.reverse ? IdriveRms : IrecvRms;             // Vout-side winding (Lr2 + QE..QH)
@@ -539,10 +546,10 @@ json build_clllc_tas(const ClllcDesign& d) {
         comp("Q1", mosfetReq(reqPri)), comp("Q2", mosfetReq(reqPri)),
         comp("Q3", mosfetReq(reqPri)), comp("Q4", mosfetReq(reqPri)),
         comp("DS1", diode()), comp("DS2", diode()), comp("DS3", diode()), comp("DS4", diode()),
-        comp("Cr1", resCap(d.primaryResonantCapacitance, d.inputVoltage * 2)),
+        comp("Cr1", resCap(d.primaryResonantCapacitance, d.inputVoltage * 2, ItankRms)),
         comp("Lr1", lr1), comp("T1", t1),
         comp("Lr2", lr2),
-        comp("Cr2", resCap(d.secondaryResonantCapacitance, d.outputVoltage * 2)),
+        comp("Cr2", resCap(d.secondaryResonantCapacitance, d.outputVoltage * 2, IsecRms)),
         comp("Rsense", resBrick(cfg::get(d.config, "senseResistance", kSenseResistance))),
         // secondary SR full bridge + body diodes (DSE..DSH = QE..QH body diodes) — rated to their host
         // SECONDARY FETs (block Vout, carry IsecPk), NOT the primary rating a bare diode() would default to
@@ -550,7 +557,7 @@ json build_clllc_tas(const ClllcDesign& d) {
         comp("QG", mosfetReq(reqSec)), comp("QH", mosfetReq(reqSec)),
         comp("DSE", diode(req::body_diode(ratedVdsSec, IsecPk))), comp("DSF", diode(req::body_diode(ratedVdsSec, IsecPk))),
         comp("DSG", diode(req::body_diode(ratedVdsSec, IsecPk))), comp("DSH", diode(req::body_diode(ratedVdsSec, IsecPk))),
-        comp("Cout", capBrick(d.outputCapacitance, d.outputVoltage * 2)),
+        comp("Cout", cout),
         comp("Rsns", secSnubR()), comp("Csns", secSnubC()),
         comp("Clegc", legCap()), comp("Clegd", legCap())});
     pcell["connections"] = json::array({

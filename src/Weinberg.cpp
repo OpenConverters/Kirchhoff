@@ -89,6 +89,8 @@ d.dutyCycle = duty_boost(Vin, Vo + Vd, d.turnsRatio, eta);
     // i.e. Vin_min (the operating duty law above at Vin_min; a spec without a range gives the operating duty).
     const double worstDuty = duty_boost(vinMin, Vo + Vd, d.turnsRatio, eta);
     d.outputCapacitance = Iout * worstDuty / (cfg::get(d.config, "outputCapRipple", kCoRipplePct) * Vo * Fs);
+    // It carries the rectifiers' pulses less the load: two per period, in the times only one switch conducts (1 - D each).
+    d.outputCapacitorCurrent = pulse_fed(Iout / std::sqrt(2.0 * (1.0 - worstDuty)), Iout / (2.0 * (1.0 - worstDuty)), Iout);
     // Pinned output capacitor (config.outputCapacitance): the design call's value (ABT #2160).
     if (const auto pinned = cfg::pinned_part(d.config, "outputCapacitance", "Weinberg")) d.outputCapacitance = *pinned;
     d.loadResistance = Vo / Iout;
@@ -254,6 +256,8 @@ json build_weinberg_tas(const WeinbergDesign& d) {
     json cout; cout["capacitor"] = json::object();
     cout["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // SERIES-RC snubber (100Ω + 100pF) across each push-pull switch drain (which swings to 2·Vin/(1−D))
     // and each rectifier diode, to damp the leakage spike (no D3 recovery diodes). The series C BLOCKS the

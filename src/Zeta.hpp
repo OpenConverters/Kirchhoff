@@ -5,6 +5,7 @@
 //   L2: node_X -> Vout;  Cout: Vout -> gnd.  Port of MKF Zeta. M(D) = D/(1-D).
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -18,6 +19,8 @@ struct ZetaDesign {
     double couplingCapacitance;  // Cc (F), holds ~Vo
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
+    CapacitorCurrent couplingCapacitorCurrent;
     bool synchronousRectifier = false;   // config.rectifier=="synchronous": swap catch diode D1 for a MOSFET
     double deadFraction = 0.01;
     bool coupledInductor = false;        // config.coupledInductor: L1+L2 on one 1:1 coupled core (ABT #89)

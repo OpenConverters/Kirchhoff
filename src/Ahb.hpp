@@ -15,6 +15,7 @@
 // the full-bridge variant is correct (Vout 11.80 V for 48->12V/24W). (CT-secondary deck issue noted.)
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 #include "Rectifier.hpp"
 
@@ -31,6 +32,8 @@ struct AhbDesign {
     double outputInductance;      // Lo
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent dcBlockingCapacitorCurrent;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     RectifierType rectifierType = RectifierType::FullBridge;  // FB default (MKF AHB also lists AHB_FLYBACK)
     // AHB_FLYBACK variant (config.rectifierType=="ahbFlyback", ABT #87): the AHB's 4th MAS rectifier — an
     // ACTIVE-CLAMP FLYBACK. The transformer becomes an ENERGY-STORAGE element (flyback: energy stored in Lm

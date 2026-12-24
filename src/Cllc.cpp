@@ -224,6 +224,7 @@ CllcDesign design_cllc(const json& tasInputs) {
     // Output capacitor for the lowest frequency the converter runs at. Pinned (config.outputCapacitance): as given.
     const auto pinnedCout = cfg::pinned_part(d.config, "outputCapacitance", "CLLC");
     auto outputCapacitanceFrom = [&](double lowestFrequency) {
+        d.outputCapacitorCurrent = resonant_fed(Vo / Rload, lowestFrequency, fr);
         return pinnedCout.value_or(cfg::capacitance_for_resonant_pulses(d.config, Vo / Rload, lowestFrequency, fr, Vo)); };
     // Power-flow direction (ABT #85). "reverse" makes the Vout side the source and delivers to the Vin side;
     // the tank/turns-ratio sizing is unchanged (symmetric bidirectional design), only the deck wiring flips.
@@ -447,19 +448,20 @@ json build_cllc_tas(const CllcDesign& d) {
     // Evaluated at the OPERATING frequency design_cllc settled (fr when the ratio gives the output there, else the
     // FHA-solved frequency in the band — ABT #1503); the tank itself still resonates at d.resonantFrequency.
     const double fr   = d.operatingFrequency, Tfr = 1.0 / fr;
-    const double Pin  = d.outputPower / d.efficiency;
     // The DRIVING bus sets the tank fundamental: forward drives the Vin side, reverse drives the Vout side
     // (ABT #85). The symmetric tank makes the sizing identical — only WHICH winding is the driver (carrying
     // the real load current + the magnetizing current) vs the receiver (carrying the reflected real load
     // current) flips. ItankX names the Vin-side winding + primary tank Lr1; IsecX the Vout-side winding + Lr2.
     const double Vdrive        = d.reverse ? d.outputVoltage : d.inputVoltage;
-    const double VtankDriveRms = 2.0 * std::sqrt(2.0) * Vdrive / M_PI;      // fund. rms of the ±Vdrive square
-    const double IloadRms      = Pin / VtankDriveRms;                       // real current in the driving winding
+    // The receiving bridge rectifies the tank's sine into the current its bus takes, whatever the tank's gain; the driving
+    // winding carries it through the ratio, with the losses. (Power over the driving voltage is that only at unity gain.)
+    const double Vreceive      = d.reverse ? d.inputVoltage : d.outputVoltage;
+    const double IrecvRms      = M_PI / (2.0 * std::sqrt(2.0)) * d.outputPower / Vreceive;
+    const double IloadRms      = IrecvRms * (d.reverse ? n : 1.0 / n) / d.efficiency;   // real current in the driving winding
     const double LmDrive       = d.reverse ? d.magnetizingInductance / (n * n) : d.magnetizingInductance;  // Lm ref. to driver
     const double ImagPk        = Vdrive * (Tfr / 4.0) / LmDrive;            // Lm triangle pk (driver side)
     const double ImagRms       = ImagPk / std::sqrt(3.0);
     const double IdriveRms     = std::sqrt(IloadRms * IloadRms + ImagRms * ImagRms);  // driving winding total
-    const double IrecvRms      = IloadRms * (d.reverse ? 1.0 / n : n);      // reflected to the receiving winding
     const double ItankRms  = d.reverse ? IrecvRms : IdriveRms;             // Vin-side winding (Lr1 + Q1..Q4)
     const double ItankPk   = std::sqrt(2.0) * ItankRms, ItankPkPk = 2.0 * ItankPk;
     const double IsecRms   = d.reverse ? IdriveRms : IrecvRms;             // Vout-side winding (Lr2 + Qa..Qd)
@@ -485,6 +487,7 @@ json build_cllc_tas(const CllcDesign& d) {
     const json reqSec = req::mosfet("mainSwitch", ratedVdsSec, IsecPk, maxRdsOnSec);
 
     json cr1 = capBrick(d.primaryResonantCapacitance, d.inputVoltage * 2);
+    cr1["inputs"]["designRequirements"]["minimumRippleCurrent"] = ItankRms;
     // RESONANT caps set the tank frequency, so they must be sourced CLOSE to nominal — the default fill
     // treats capacitance as a ripple MINIMUM and oversizes up to 2x (and may pick a lossy electrolytic),
     // which detunes the CLLC tank (a 1.9nF Cr1 sourced at 3.3nF dropped fr 126→97kHz, below the regulator's
@@ -504,8 +507,11 @@ json build_cllc_tas(const CllcDesign& d) {
             req::winding_excitation("sinusoidal", fr, IsecPk, IsecRms, 0.0, IsecPkPk, std::nullopt,
                                     vLr2Pk, vLr2Rms, 0.0, vLr2PkPk)});
     json cr2 = capBrick(d.secondaryResonantCapacitance, d.outputVoltage * 2);
+    cr2["inputs"]["designRequirements"]["minimumRippleCurrent"] = IsecRms;
     cr2["inputs"]["designRequirements"]["role"] = "resonant";   // secondary tank cap — source near nominal (abt #54)
     json cout = capBrick(d.outputCapacitance, d.outputVoltage * 2);
+    req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Transformer: primary Lpri = Lm, single secondary, turnsRatios=[n], K=0.9999.
     // 2 physical windings = turnsRatios.size()+1: primary (tank current) + secondary (reflected ×n).

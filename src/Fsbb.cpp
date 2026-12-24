@@ -166,6 +166,23 @@ FsbbDesign design_fsbb(const json& tasInputs) {
             C = std::max(C, Io * Vdel / (bandLow + Vdel) / (Fs * dVo));
         d.outputCapacitance = C;
     }
+    // What it carries, with the inductor as it is, at the ends of the input range and of the buck-boost band: buck, the
+    // inductor's ripple; boost and the band, the inductor's current while the output switch conducts, less the load.
+    // Interleaved phases are taken as one that carries the whole current, which bounds what they leave.
+    const double lowest = d.reverse ? Vsrc : vinMin, highest = d.reverse ? Vsrc : vinMax;
+    for (double source : {lowest, highest, std::clamp(Vdel * (1.0 - band), lowest, highest),
+                          std::clamp(Vdel * (1.0 + band), lowest, highest)}) {
+        CapacitorCurrent current;
+        if (source > Vdel * (1.0 + band)) {
+            current = inductor_fed(Vdel * (1.0 - Vdel / source) / (d.inductance * Fs));
+        } else {
+            const double D = source < Vdel * (1.0 - band) ? 1.0 - source / Vdel : Vdel / (source + Vdel);
+            const double inductorCurrent = Io / (1.0 - D), inductorRipple = source * D / (d.inductance * Fs);
+            current = pulse_fed(std::sqrt((1.0 - D) * (inductorCurrent * inductorCurrent + inductorRipple * inductorRipple / 12.0)),
+                                inductorCurrent + 0.5 * inductorRipple, Io);
+        }
+        d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, current);
+    }
     return d;
 }
 
@@ -238,6 +255,8 @@ json build_fsbb_tas(const FsbbDesign& d) {
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, (d.reverse ? d.inputVoltage : d.outputVoltage),
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     auto snub = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
@@ -553,6 +572,8 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, (d.reverse ? d.inputVoltage : d.outputVoltage),
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json filt; filt["name"] = "output-filter";
     filt["ports"] = json::array({port("in"), port("rtn")});
     filt["components"] = json::array({comp("Cout", capd)});

@@ -19,6 +19,7 @@
 
 #include <nlohmann/json.hpp>
 #include <vector>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -32,6 +33,7 @@ struct DabOutputLeg {
     double power;                  // P_i at the operating point
     double turnsRatio;             // N_i = V1_nom : V2_i (primary-to-this-secondary)
     double outputCapacitance;      // Cout_i
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     double loadResistance;         // Vout_i^2 / P_i
 };
 

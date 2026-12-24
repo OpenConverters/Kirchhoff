@@ -18,6 +18,7 @@
 
 #include <nlohmann/json.hpp>
 #include <vector>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 #include "Rectifier.hpp"
 
@@ -34,6 +35,7 @@ namespace Kirchhoff {
 // would have been the rail becomes secondary ground and vice versa. Nothing is reversed.
 struct LlcOutputLeg {
     double voltage, power, turnsRatio, diodeDrop, loadResistance, outputCapacitance, outputInductance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     int polarity;
 };
 

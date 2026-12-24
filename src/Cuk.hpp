@@ -5,6 +5,7 @@
 //   L2: nodeB -> Vout(neg);  Cout: Vout -> gnd.  Port of MKF Cuk (V1 non-isolated). M(D) = -D/(1-D).
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -19,6 +20,9 @@ struct CukDesign {
     double couplingCapacitance;  // C1 (F), holds ~Vin+|Vo|
     double loadResistance;       // |Vo|^2 / Pout
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
+    CapacitorCurrent couplingCapacitorCurrent;
+    CapacitorCurrent secondaryCouplingCapacitorCurrent;   // isolated: C1b
     bool synchronousRectifier = false;   // config.rectifier=="synchronous": swap catch diode D1 for a MOSFET
     double deadFraction = 0.01;
     bool coupledInductor = false;        // config.coupledInductor: L1+L2 on one 1:1 coupled core (ABT #89)

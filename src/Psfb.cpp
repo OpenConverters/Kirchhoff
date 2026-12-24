@@ -166,6 +166,7 @@ PsfbDesign design_psfb(const json& tasInputs) {
     // into the same two pulses, twice as large). Pinned (config.outputCapacitance): as given.
     const double dIo = (d.rectifierType == RectifierType::CurrentDoubler ? 2.0 : 1.0) * (Vo + Vdtot) * (1.0 - lowestDeff) /
                        (2.0 * Fs * d.outputInductance);
+    d.outputCapacitorCurrent = inductor_fed(dIo);
     d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "Phase-shifted full bridge")
         .value_or(cfg::capacitance_for_ripple_current(d.config, dIo, 2.0 * Fs, Vo));
     return d;
@@ -296,6 +297,8 @@ json build_psfb_tas(const PsfbDesign& d) {
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Snubber caps at the bridge midpoints (midA/midC) AND the secondary rectifier nodes (sec_a/sec_b).
     // During the leg dead time both switches of a leg are off and the midpoint floats; during the

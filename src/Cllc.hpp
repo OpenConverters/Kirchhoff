@@ -18,6 +18,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include "CapacitorCurrent.hpp"
 #include "ConverterAnalytical.hpp"   // analytical::FhaGainRange
 #include "Fidelity.hpp"
 
@@ -45,6 +46,7 @@ struct CllcDesign {
     double switchDuty;                 // per-switch on-fraction (~0.47, complementary with dead time)
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     // Reverse power flow (config.powerFlowDirection == "reverse", ABT #85). CLLC is a bidirectional
     // (dual-active-bridge) resonant converter — its whole purpose (V2G / on-board chargers). Forward: the
     // Vin-side full bridge drives, the Vout-side SR rectifies, power flows Vin->Vout. Reverse: the Vout side

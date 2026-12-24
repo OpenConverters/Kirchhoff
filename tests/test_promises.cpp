@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -33,6 +35,8 @@
 #include "Src.hpp"
 #include "TasAssembler.hpp"
 #include "TwoSwitchForward.hpp"
+#include "Weinberg.hpp"
+#include "Zeta.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 
@@ -343,6 +347,119 @@ TEST_CASE("output capacitors hold the ripple they are sized for over the input r
     SECTION("isolated buck-boost") { check(Kirchhoff::design_isolated_buck_boost, Kirchhoff::build_isolated_buck_boost_tas, two, none, 0.05); }
     SECTION("four-switch buck-boost, boost") { check(Kirchhoff::design_fsbb, Kirchhoff::build_fsbb_tas, {{72.0, 72.0}}, none, 0.05); }
     SECTION("four-switch buck-boost, buck") { check(Kirchhoff::design_fsbb, Kirchhoff::build_fsbb_tas, one, none, 0.05); }
+}
+
+// A capacitor's requirements state the ripple current it must carry, for the input voltage where it is largest: what the
+// simulation puts through it. `low` and `high` bound stated / simulated rms.
+namespace {
+double capacitor_rms(const Settled& s, const std::string& name) {
+    std::string lower = "c" + name;   // the device in its brick's subcircuit: @c.x<brick>.c<name>[i]
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+    const std::vector<double>* current = nullptr;
+    for (const auto& [vector, values] : s.run.vectors)
+        if (vector.rfind("@c", 0) == 0 && vector.size() > lower.size() + 4 &&
+            vector.compare(vector.size() - lower.size() - 4, lower.size() + 4, "." + lower + "[i]") == 0) current = &values;
+    INFO("capacitor " << name);
+    REQUIRE(current);
+    // Read at 400 points of every cycle, without the largest 2 %: the needles at the switching edges are the near-ideal
+    // transformer's, not the converter's. Each cycle about its own mean: the lossless circuit also swings slowly.
+    double sum = 0.0;
+    std::vector<double> cycle(400);
+    for (int k = 0; k < kWindow; ++k) {
+        double mean = 0.0;
+        for (std::size_t p = 0; p < cycle.size(); ++p) {
+            const double t = s.from + (k + (p + 0.5) / cycle.size()) / kFsw;
+            const auto i = static_cast<std::size_t>(std::lower_bound(s.run.time.begin(), s.run.time.end(), t) - s.run.time.begin());
+            REQUIRE((i > 0 && i < s.run.time.size()));
+            const double w = (t - s.run.time[i - 1]) / (s.run.time[i] - s.run.time[i - 1]);
+            cycle[p] = (*current)[i - 1] + w * ((*current)[i] - (*current)[i - 1]);
+        }
+        std::sort(cycle.begin(), cycle.end(), [](double a, double b) { return std::fabs(a) < std::fabs(b); });
+        const std::size_t kept = cycle.size() * 98 / 100;
+        for (std::size_t p = 0; p < kept; ++p) mean += cycle[p] / kept;
+        double square = 0.0;
+        for (std::size_t p = 0; p < kept; ++p) square += (cycle[p] - mean) * (cycle[p] - mean) / kept;
+        sum += std::sqrt(square);
+    }
+    return sum / kWindow;
+}
+std::map<std::string, json> stated_capacitors(const json& tas) {
+    std::map<std::string, json> found;
+    for (const auto& stage : tas.at("topology").at("stages"))
+        for (const auto& c : stage.at("circuit").value("components", json::array())) {
+            const json& data = c.at("data");
+            if (!data.contains("capacitor") || !data.contains("inputs")) continue;
+            const json& dr = data.at("inputs").at("designRequirements");
+            if (dr.contains("minimumRippleCurrent") && dr.value("role", "") != "snubber") found[c.at("name").get<std::string>()] = dr;
+        }
+    return found;
+}
+}  // namespace
+
+TEST_CASE("capacitors state the ripple current they carry", "[promises][capacitor_current]") {
+    const auto check = [](auto design, auto build, const std::vector<Rail>& rails, json config,
+                          const std::set<std::string>& names, double low, double high, bool fixedInput = false) {
+        std::map<std::string, double> worst;
+        std::map<std::string, json> stated;
+        for (double vin : fixedInput ? std::vector<double>{kVinNom} : std::vector<double>{kVinMin, kVinNom, kVinMax}) {
+            json s0 = spec(vin, rails, config);
+            if (fixedInput) s0["designRequirements"]["inputVoltage"] = {{"nominal", kVinNom}};
+            const auto d = design(s0);
+            const json tas = build(d);
+            for (const auto& [name, dr] : stated_capacitors(tas))   // the resonant converters' follow the input voltage
+                if (!stated.count(name) || dr.at("minimumRippleCurrent") > stated.at(name).at("minimumRippleCurrent")) stated[name] = dr;
+            const Settled s = simulate(tas, d.loadResistance * d.outputCapacitance);
+            for (const auto& name : names) {
+                const double rms = capacitor_rms(s, name);
+                UNSCOPED_INFO("at Vin " << vin << " (output " << s.mean("v(Vout)") << " V) " << name << " carries " << rms << " A");
+                worst[name] = std::max(worst[name], rms);
+            }
+        }
+        std::set<std::string> found;
+        for (const auto& [name, dr] : stated) found.insert(name);
+        CHECK(found == names);
+        for (const auto& [name, dr] : stated) {
+            const double rms = dr.at("minimumRippleCurrent").get<double>();
+            INFO(name << ": stated " << rms << " A, simulated " << worst[name] << " A, ratio " << rms / worst[name]
+                      << ", largest ESR " << dr.value("maximumEsr", 0.0));
+            CHECK(rms >= low * worst[name]);
+            CHECK(rms <= high * worst[name]);
+        }
+    };
+    const std::vector<Rail> one{{12.0, 24.0}}, two{{12.0, 24.0}, {5.0, 5.0}};
+    const json none = json::object();
+    const json band{{"resonantBandMin", kFsw}, {"resonantBandMax", kFsw}};
+#define KH_SECTION(name, topology, ...) SECTION(name) { check(Kirchhoff::design_##topology, Kirchhoff::build_##topology##_tas, __VA_ARGS__); }
+    using Names = std::set<std::string>;
+    KH_SECTION("forward", forward, one, none, Names({"Cout"}), 0.95, 1.05)
+    KH_SECTION("forward, two outputs", forward, two, none, Names({"Cout", "Cout2"}), 0.95, 1.05)
+    KH_SECTION("two-switch forward", two_switch_forward, one, none, Names({"Cout"}), 0.95, 1.05)
+    KH_SECTION("active clamp forward", acf, one, none, Names({"Cout", "Cc"}), 0.95, 1.05)
+    KH_SECTION("push-pull", push_pull, one, none, Names({"Cout"}), 0.95, 1.15)   // its output sits 3.5 % high, so its inductor ripples less
+    KH_SECTION("half bridge", half_bridge, one, none, Names({"Cout", "CsHi", "CsLo"}), 0.95, 1.05)
+    KH_SECTION("full bridge", full_bridge, one, none, Names({"Cout"}), 0.95, 1.05)
+    KH_SECTION("full bridge, current doubler", full_bridge, one, json{{"rectifierType", "currentDoubler"}}, Names({"Cout"}), 0.95, 1.05)
+    KH_SECTION("phase-shifted full bridge", psfb, one, none, Names({"Cout"}), 0.95, 1.05)
+    KH_SECTION("phase-shifted half bridge", pshb, one, none, Names({"Cout", "CsHi", "CsLo"}), 0.94, 1.05)   // its output sits 4 % high (ABT #3572)
+    KH_SECTION("asymmetric half bridge", ahb, one, none, Names({"Cout", "Cb"}), 0.95, 1.05)
+    KH_SECTION("asymmetric half bridge, flyback", ahb, one, (json{{"rectifierType", "ahbFlyback"}, {"leakageInductance", 1.2e-6}}), Names({"Cout", "Cb"}), 0.95, 1.25)   // stated for the half sine of a full resonance
+    KH_SECTION("dual active bridge", dab, one, none, Names({"Cout"}), 0.95, 1.20)   // its peaks are among the points left out
+    KH_SECTION("isolated buck", isolated_buck, two, none, Names({"Cpri", "Csec"}), 0.95, 1.30)   // its secondary sits a rectifier drop below 5 V, and only the rectifier damps the model
+    KH_SECTION("isolated buck-boost", isolated_buck_boost, two, none, Names({"Cpri", "Csec"}), 0.95, 1.15)   // its secondary sits a rectifier drop below 5 V
+    KH_SECTION("SEPIC", sepic, one, none, Names({"Cs", "Cout"}), 0.95, 1.05)
+    KH_SECTION("Cuk", cuk, one, none, Names({"C1", "Cout"}), 0.95, 1.05)
+    KH_SECTION("Cuk, isolated", cuk, one, json{{"isolated", true}}, Names({"C1", "C1b", "Cout"}), 0.95, 1.05)
+    KH_SECTION("Zeta", zeta, one, none, Names({"Cc", "Cout"}), 0.95, 1.05)
+    KH_SECTION("Weinberg", weinberg, one, none, Names({"Cout"}), 0.95, 1.05)
+    KH_SECTION("four-switch buck-boost, boost", fsbb, {{72.0, 72.0}}, none, Names({"Cout"}), 0.95, 1.05)
+    KH_SECTION("four-switch buck-boost, buck", fsbb, one, none, Names({"Cout"}), 0.95, 1.05)
+    KH_SECTION("LLC", llc, one, band, Names({"Cout", "Cr", "Chi", "Clo"}), 0.95, 1.05)
+    KH_SECTION("LLC, voltage doubler", llc, one, (json{{"rectifierType", "voltageDoubler"}, {"resonantBandMin", kFsw}, {"resonantBandMax", kFsw}}), Names({"Cohi", "Colo", "Cr", "Chi", "Clo"}), 0.95, 1.05)
+    KH_SECTION("SRC", src, one, none, Names({"Cout", "Cr", "Chi", "Clo"}), 0.95, 1.05)
+    // At one input voltage: over a range each input still gets its own ratio and tank (ABT #4006).
+    KH_SECTION("CLLC", cllc, one, none, Names({"Cout", "Cr1", "Cr2"}), 0.95, 1.15, true)   // its output sits 6 % low
+    KH_SECTION("CLLLC", clllc, one, none, Names({"Cout", "Cr1", "Cr2"}), 0.95, 1.05)
+#undef KH_SECTION
 }
 
 // The resonant converters: at the lowest frequency they run at, which is the resonance here. The dead time shortens the

@@ -90,6 +90,15 @@ ZetaDesign design_zeta(const json& tasInputs) {
     if (const auto pinned = cfg::pinned_part(d.config, "couplingCapacitance", "Zeta")) d.couplingCapacitance = *pinned;
     const double dVo = cfg::get(d.config, "outputCapRipple", kCoRipplePct) * d.outputVoltage;
     d.outputCapacitance = dIL2 / (8.0 * fsw * dVo);
+    // What the capacitors carry, with the inductors as they are: L2 feeds the output, and Cc carries L2's current while
+    // Q1 is on and L1's while it is off.
+    for (double vin : {vinMin, vinMax}) {
+        const double D = duty(vin, d.outputVoltage, d.diodeDrop, d.efficiency);
+        const double ripple1 = vin * D / (d.inductanceL1 * fsw), ripple2 = vin * D / (d.inductanceL2 * fsw);
+        d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, inductor_fed(ripple2));
+        d.couplingCapacitorCurrent = worst_of(d.couplingCapacitorCurrent,
+                                              between_inductors(D, iout, ripple2, iout * D / (1.0 - D), ripple1));
+    }
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;
     return d;
 }
@@ -174,9 +183,13 @@ json build_zeta_tas(const ZetaDesign& d) {
     json cc; cc["capacitor"] = json::object();
     cc["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.couplingCapacitance;
     cc["inputs"]["designRequirements"]["ratedVoltage"] = vSwingRating / cfg::v_derate_capacitor(d.config);
+    req::state_capacitor_current(cc["inputs"]["designRequirements"], d.couplingCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     // Switch RMS: during the on-time (duty D) the main switch carries IL1 + IL2 (≈ IL1avg + iout);
     // maxRdsOn = loss_fraction·Pout / Isw_rms² (OHMS — sibling topologies all divide by Isw_rms²).
     const double IswRms = std::sqrt(d.dutyCycle) * (IL1avg + iout);

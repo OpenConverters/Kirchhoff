@@ -182,12 +182,14 @@ DabDesign design_dab(const json& tasInputs) {
     // Output capacitors: what the secondary bridge's current charges them by, at the end of the input range where that
     // is larger. Pinned (config.outputCapacitance, one value per output): as given.
     const auto pinnedCout = cfg::pinned_parts_per_output(config, "outputCapacitance", dr.at("outputs").size(), "Dual active bridge");
-    double chargeTime = 0.0;
-    if (!pinnedCout)
-        for (double vin : {vinMin, vinMax})
-            chargeTime = std::max(chargeTime, Kirchhoff::analytical::dab_output_charge_time(
-                vin, Vo, N, phaseShiftAt(vin) * M_PI / 180.0, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs,
-                d.seriesInductance, d.magnetizingInductance));
+    Kirchhoff::analytical::DabOutputCurrent perAmpere;   // the larger of both ends, each figure on its own
+    for (double vin : {vinMin, vinMax}) {
+        const auto at = Kirchhoff::analytical::dab_output_current(
+            vin, Vo, N, phaseShiftAt(vin) * M_PI / 180.0, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs,
+            d.seriesInductance, d.magnetizingInductance);
+        perAmpere = {std::max(perAmpere.chargeTime, at.chargeTime), std::max(perAmpere.rms, at.rms),
+                     std::max(perAmpere.peakToPeak, at.peakToPeak)};
+    }
 
     // Per-output rails (multi-output: N isolated secondaries, ABT #86). Every secondary bridge hangs off the
     // SAME primary tank (one Lr, one D3); each rail gets its own transformer secondary winding turns ratio
@@ -209,8 +211,9 @@ DabDesign design_dab(const json& tasInputs) {
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);
         }
         leg.loadResistance = leg.voltage * leg.voltage / leg.power;
+        leg.outputCapacitorCurrent = {perAmpere.rms * leg.power / leg.voltage, perAmpere.peakToPeak * leg.power / leg.voltage};
         leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
-            : cfg::capacitance_for_unfed_time(config, leg.power / leg.voltage, chargeTime, leg.voltage);
+            : cfg::capacitance_for_unfed_time(config, leg.power / leg.voltage, perAmpere.chargeTime, leg.voltage);
         d.outputs.push_back(leg);
     }
     d.outputCapacitance = d.outputs[0].outputCapacitance;
@@ -452,6 +455,8 @@ json build_dab_tas(const DabDesign& d) {
         json capi; capi["capacitor"] = json::object();
         capi["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
         capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+        req::state_capacitor_current(capi["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
         secCapComps.push_back(compS(coutN, capi));
 
         secSnubComps.push_back(compS(rEh, biasR())); secSnubComps.push_back(compS(cEh, snubC()));

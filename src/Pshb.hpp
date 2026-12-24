@@ -11,6 +11,7 @@
 // + leakage-aware K + body diodes + snubbers; the new piece is the stacked NPC leg + split caps.
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 #include "Rectifier.hpp"
 
@@ -31,6 +32,7 @@ struct PshbDesign {
     double splitCapacitance;       // split-cap each (sets mid_cap = Vin/2)
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     RectifierType rectifierType = RectifierType::FullBridge;  // FB default
     nlohmann::json config;
 };

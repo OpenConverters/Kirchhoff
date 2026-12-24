@@ -133,6 +133,7 @@ HardSwitchedBridgeDesign design_bridge(const json& tasInputs, bool fullBridge) {
     // Output capacitor: the inductor ripple at Vin_max, two pulses per period (a current doubler's two inductors overlap
     // into the same two pulses, each inductor driven at twice the voltage). Pinned (config.outputCapacitance): as given.
     const double dIo = (cd ? 2.0 : 1.0) * voPlusVd * (0.5 - dAtVinMax) * T / d.outputInductance;
+    d.outputCapacitorCurrent = inductor_fed(dIo);
     d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", who)
         .value_or(cfg::capacitance_for_ripple_current(d.config, dIo, 2.0 / T, Vo));
     return d;
@@ -246,7 +247,10 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
         json rb; rb["resistor"] = json::object();
         rb["inputs"]["designRequirements"] = req::resistor(d.balancingResistance,
             2.0 * std::pow(0.5 * d.inputVoltageMax, 2) / d.balancingResistance, "bleed");
-        const json csplit = cap(d.splitCapacitance, d.inputVoltageMax / cfg::v_derate_capacitor(d.config));
+        json csplit = cap(d.splitCapacitance, d.inputVoltageMax / cfg::v_derate_capacitor(d.config));
+        // each takes half of the primary current, one way and the other
+        req::state_capacitor_current(csplit["inputs"]["designRequirements"], {0.5 * IpriRms, IpriPk}, 0.5 * d.inputVoltageMin,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
         comps = {comp("CsHi", csplit), comp("CsLo", csplit), comp("RbHi", rb), comp("RbLo", rb),
                  comp("Q1", mosfetReq), comp("Q2", mosfetReq), comp("Dq1", bodyDiode()), comp("Dq2", bodyDiode()),
                  comp("T1", xfmr), comp("Csn1", nodeSnub()), comp("Crc_pri", rc.first), comp("Rrc_pri", rc.second)};
@@ -335,7 +339,10 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
 
     json filt; filt["name"] = "output-filter";
     filt["ports"] = json::array({port("in"), port("rtn")});
-    filt["components"] = json::array({comp("Cout", cap(d.outputCapacitance, 2.0 * Vo))});
+    json capd = cap(d.outputCapacitance, 2.0 * Vo);
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, Vo,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
+    filt["components"] = json::array({comp("Cout", capd)});
     filt["connections"] = json::array({conn("out", {pin("Cout","1"), prt("in")}), conn("ret", {pin("Cout","2"), prt("rtn")})});
 
     json tas;

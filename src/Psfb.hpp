@@ -16,6 +16,7 @@
 // ~half the designed Vout. The full-bridge rectifier deck is correct. (Surfaced to the user.)
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 #include "Rectifier.hpp"
 
@@ -34,6 +35,7 @@ struct PsfbDesign {
     double outputInductance;       // Lo
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     RectifierType rectifierType = RectifierType::FullBridge;  // FB default (MKF's CT is a fake CT; see .hpp)
     nlohmann::json config;         // tasInputs["config"] — user overrides for otherwise-derived values
 };

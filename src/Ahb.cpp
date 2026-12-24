@@ -180,19 +180,42 @@ AhbDesign design_ahb(const json& tasInputs) {
         if (!(d.dcBlockingCapacitance > 0)) throw std::invalid_argument("design_ahb: dcBlockingCapacitance must be > 0 F");
     }
 
+    // Cb carries the whole primary current. Its charge balance sets the magnetizing current's mean, so the forward
+    // variant carries 2(1-D)Io/n while Q1 is on and 2D*Io/n back while it is off, and the flyback variant Io/n and
+    // D/(1-D)*Io/n; the magnetizing ripple rides on both.
+    for (double vin : {vinMin, d.inputVoltage, vinMax}) {
+        const double duty = dutyAt(vin), ripple = (1.0 - duty) * vin * duty * Tsw / d.magnetizingInductance;
+        const double on = (d.ahbFlyback ? 1.0 : 2.0 * (1.0 - duty)) * Io / n;
+        d.dcBlockingCapacitorCurrent = worst_of(d.dcBlockingCapacitorCurrent,
+                                                between_inductors(duty, on, ripple, on * duty / (1.0 - duty), ripple));
+        if (d.ahbFlyback) {
+            const double pulse = Io / (1.0 - duty);   // the rectifier's, over the off-time
+            d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, pulse_fed(
+                std::sqrt((1.0 - duty) * (pulse * pulse + n * n * ripple * ripple / 12.0)), pulse + 0.5 * n * ripple, Io));
+            // With the leakage resonating with Cb over the off-time, as the soft-switched one runs, the pulse is a half
+            // sine of the same charge.
+            const double peak = 0.5 * M_PI * pulse, extra = (M_PI * M_PI / 8.0 - 1.0) * pulse * pulse;
+            d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, pulse_fed(
+                peak * std::sqrt(0.5 * (1.0 - duty)), peak, Io));
+            const auto flat = between_inductors(duty, on, ripple, on * duty / (1.0 - duty), ripple);
+            d.dcBlockingCapacitorCurrent = worst_of(d.dcBlockingCapacitorCurrent,
+                {std::sqrt(flat.rms * flat.rms + (1.0 - duty) * extra / (n * n)),
+                 2.0 * on + ripple + (peak - pulse) / n});
+        }
+    }
     d.loadResistance = Vo * Vo / d.outputPower;
     // Output capacitor. Pinned (config.outputCapacitance): as given.
-    if (const auto pinned = cfg::pinned_part(d.config, "outputCapacitance", "Asymmetric half bridge")) {
-        d.outputCapacitance = *pinned;
-    } else if (d.ahbFlyback) {
+    const auto pinnedCout = cfg::pinned_part(d.config, "outputCapacitance", "Asymmetric half bridge");
+    if (d.ahbFlyback) {
         // The rectifier conducts while Q1 is off: during the on-time the capacitor feeds the load alone.
-        d.outputCapacitance = cfg::capacitance_for_unfed_time(d.config, Io, highestDuty * Tsw, Vo);
+        d.outputCapacitance = pinnedCout.value_or(cfg::capacitance_for_unfed_time(d.config, Io, highestDuty * Tsw, Vo));
     } else {
         // The inductor sees Vo/(2*D) for D*T (Vo/D for a current doubler's, twice): its ripple goes with |1/2 - D|,
         // largest at Vin_max.
         const double dIo = (d.rectifierType == RectifierType::CurrentDoubler ? 2.0 : 1.0) * vWinding *
                            std::fabs(0.5 - dutyAt(vinMax)) / (Fs * d.outputInductance);
-        d.outputCapacitance = cfg::capacitance_for_ripple_current(d.config, dIo, Fs, Vo);
+        d.outputCapacitorCurrent = inductor_fed(dIo);
+        d.outputCapacitance = pinnedCout.value_or(cfg::capacitance_for_ripple_current(d.config, dIo, Fs, Vo));
     }
     return d;
 }
@@ -268,6 +291,8 @@ json build_ahb_tas(const AhbDesign& d) {
     json cb; cb["capacitor"] = json::object();
     cb["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.dcBlockingCapacitance;
     cb["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2;
+    req::state_capacitor_current(cb["inputs"]["designRequirements"], d.dcBlockingCapacitorCurrent, (1.0 - d.dutyCycle) * d.inputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Transformer windings: FULL_BRIDGE has ONE full secondary (turnsRatios=[N]); CENTER_TAPPED has TWO
     // half-windings (turnsRatios=[N,N]); CURRENT_DOUBLER uses ONE (wpo=1, both ends drive the inductors).
@@ -352,6 +377,8 @@ json build_ahb_tas(const AhbDesign& d) {
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Snubber caps at the switch midpoint (floats during dead time) and the secondary rectifier nodes
     // (float when all four rectifier diodes are off). Body diodes clamp the midpoint; the small

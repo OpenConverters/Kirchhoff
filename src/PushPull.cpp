@@ -146,6 +146,7 @@ PushPullDesign design_push_pull(const json& tasInputs) {
         auto& leg = d.outputs[i];
         const double onTime = (T / 2.0) * (leg.voltage + leg.diodeDrop) * leg.turnsRatio / vinMax;
         const double dI = (vinMax / leg.turnsRatio - leg.voltage) * onTime / leg.outputInductance;
+        leg.outputCapacitorCurrent = inductor_fed(dI);
         leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
                                            : cfg::capacitance_for_ripple_current(d.config, dI, 2.0 / T, leg.voltage);
     }
@@ -274,6 +275,8 @@ json build_push_pull_tas(const PushPullDesign& d) {
     json capd; capd["capacitor"] = json::object();      // main-rail output cap (output-filter stage)
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     // Snubber caps at the switching nodes. A push-pull's center-tapped transformer leaves the primary
     // magnetizing current without a path during the dead time between the two 180-deg phases; with an
     // IDEAL transformer (no parasitic C) the node voltage runs away and ngspice fails (timestep too
@@ -386,6 +389,8 @@ json build_push_pull_tas(const PushPullDesign& d) {
             json capi; capi["capacitor"] = json::object();
             capi["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
             capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+            req::state_capacitor_current(capi["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
+                                         cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
             const std::string coutN = "Cout" + sfx, voutP = "vout" + sfx;
             comps.push_back(comp(coutN.c_str(), capi));
             cports.push_back(port(voutP.c_str()));

@@ -6,6 +6,7 @@
 
 #include <nlohmann/json.hpp>
 #include <vector>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -18,6 +19,7 @@ namespace Kirchhoff {
 // reverses.
 struct TwoSwitchForwardOutputLeg {
     double voltage, power, turnsRatio, diodeDrop, outputInductance, outputCapacitance, loadResistance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     int polarity;
 };
 

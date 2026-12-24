@@ -409,8 +409,40 @@ SrcDesign design_src(const json& tasInputs) {
     // equal: one inductor's ripple. Pinned (config.outputCapacitance, one value per output): as given.
     const double lowestFrequency = std::min(d.switchingFrequency, tankF0);
     const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "SRC");
+    // What a rectified output's capacitor carries, per ampere of load: the tank's current less the magnetizing one,
+    // rectified, about its mean. The pulses narrow as the frequency rises, so it is largest at the highest input.
+    CapacitorCurrent perAmpere;
+    if (d.rectifierType != RectifierType::CurrentDoubler) {
+        auto rectified = [&](double frequencyRatio, const analytical::SrcTankNetwork& network) {
+            constexpr int kSamples = 2000;   // of the half period
+            const auto tank = analytical::src_exact_tank(frequencyRatio, loadConductance(), network);
+            double mean = 0.0, square = 0.0, peak = 0.0;
+            for (int s = 0; s < kSamples; ++s) {
+                const auto state = tank.state(tank.halfPeriod * (s + 0.5) / kSamples);
+                const double current = std::fabs(state.i - state.im);
+                mean += current / kSamples;
+                square += current * current / kSamples;
+                peak = std::max(peak, current);
+            }
+            return CapacitorCurrent{std::sqrt(std::max(0.0, square / (mean * mean) - 1.0)), peak / mean};
+        };
+        perAmpere = rectified(d.switchingFrequency / tankF0, tankNetwork);
+        if (!driveAtFsw)
+            for (double vin : {d.inputVoltageMin, d.inputVoltageMax}) {
+                const double bridge = Vbridge * vin / d.inputVoltage;
+                const auto network = analytical::src_tank_network(src_tank_circuit(d), d.resonantInductance,
+                                                                  d.resonantCapacitance, etaConv * bridge, leg_turns_ratios(d));
+                const double gain = d.tankGain * d.inputVoltage / vin;
+                if (gain > analytical::src_exact_tank(1.0, loadConductance(), network).gain) continue;   // refused there
+                perAmpere = worst_of(perAmpere, rectified(
+                    analytical::src_exact_frequency_ratio(gain, loadConductance(), network), network));
+            }
+    }
     for (size_t i = 0; i < d.outputs.size(); ++i) {
         auto& leg = d.outputs[i];
+        leg.outputCapacitorCurrent = d.rectifierType == RectifierType::CurrentDoubler
+            ? inductor_fed(leg.voltage / (2.0 * lowestFrequency * leg.outputInductance))
+            : CapacitorCurrent{perAmpere.rms * leg.voltage / leg.loadResistance, perAmpere.peakToPeak * leg.voltage / leg.loadResistance};
         leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
             : d.rectifierType == RectifierType::CurrentDoubler
                 ? cfg::capacitance_for_ripple_current(d.config, leg.voltage / (2.0 * lowestFrequency * leg.outputInductance),
@@ -508,6 +540,7 @@ json build_src_tas(const SrcDesign& d) {
     json cr; cr["capacitor"] = json::object();
     cr["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.resonantCapacitance;
     cr["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2;
+    cr["inputs"]["designRequirements"]["minimumRippleCurrent"] = ItankRms;
     // RESONANT cap: it sets the series-tank frequency, so it must be sourced CLOSE to nominal. The default
     // fill treats capacitance as a ripple MINIMUM and oversizes up to 2x (and may pick a lossy electrolytic),
     // which detunes the SRC tank — fr drops below fsw, so the converter is dragged far below resonance with
@@ -559,11 +592,17 @@ json build_src_tas(const SrcDesign& d) {
 
     auto busCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = bus_split_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2; return c; };
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2; 
+        // each takes half of the tank current, one way and the other
+        req::state_capacitor_current(c["inputs"]["designRequirements"], {0.5 * ItankRms, ItankPk}, 0.5 * d.inputVoltage,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
+        return c; };
 
     json cout; cout["capacitor"] = json::object();
     cout["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Cap-divider BALANCING resistors — give the bus-split midpoint msplit a DC reference at Vbus/2.
     // Without them msplit (Chi/Clo junction + transformer primary) has no DC path -> singular MNA
@@ -765,6 +804,8 @@ json build_src_tas(const SrcDesign& d) {
         json couti; couti["capacitor"] = json::object();
         couti["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
         couti["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+        req::state_capacitor_current(couti["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
         const std::string wA = "secondary" + std::to_string(base) + "_start";
         const std::string wAe = "secondary" + std::to_string(base) + "_end";
         const std::string wB = "secondary" + std::to_string(base + 1) + "_start";

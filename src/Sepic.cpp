@@ -92,6 +92,17 @@ SepicDesign design_sepic(const json& tasInputs) {
     // The output is fed by the rectifier, which conducts only while Q1 is off: during the on-time Cout alone carries
     // the load, so it gives up Iout*D/fsw every cycle, most at Vin_min.
     d.outputCapacitance = iout * duty(vinMin, d.outputVoltage, d.diodeDrop, d.efficiency) / (fsw * dVo);
+    // What the capacitors carry, with the inductors as they are: Cs carries L2's current while Q1 is on and L1's while it
+    // is off, and the rectifier takes both inductors' current to the output while Q1 is off.
+    for (double vin : {vinMin, vinMax}) {
+        const double D = duty(vin, d.outputVoltage, d.diodeDrop, d.efficiency);
+        const double ripple1 = vin * D / (d.inductanceL1 * fsw), ripple2 = vin * D / (d.inductanceL2 * fsw);
+        const double both = iout / (1.0 - D), bothRipple = ripple1 + ripple2;
+        d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, pulse_fed(
+            std::sqrt((1.0 - D) * (both * both + bothRipple * bothRipple / 12.0)), both + 0.5 * bothRipple, iout));
+        d.couplingCapacitorCurrent = worst_of(d.couplingCapacitorCurrent,
+                                              between_inductors(D, iout, ripple2, iout * D / (1.0 - D), ripple1));
+    }
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;
     return d;
 }
@@ -183,9 +194,13 @@ json build_sepic_tas(const SepicDesign& d) {
     json cs; cs["capacitor"] = json::object();
     cs["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.couplingCapacitance;
     cs["inputs"]["designRequirements"]["ratedVoltage"] = vSwingRating / cfg::v_derate_capacitor(d.config);
+    req::state_capacitor_current(cs["inputs"]["designRequirements"], d.couplingCapacitorCurrent, d.inputVoltageMin,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     // Switch RMS: during the on-time (duty D) the main switch carries IL1 + IL2 (≈ IL1avg + iout);
     // maxRdsOn = loss_fraction·Pout / Isw_rms² (OHMS — sibling topologies all divide by Isw_rms²).
     const double IswRms = std::sqrt(d.dutyCycle) * (IL1avg + iout);

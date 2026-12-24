@@ -13,6 +13,7 @@
 // subtleties; lowest convergence risk of the bridge family.
 
 #include <nlohmann/json.hpp>
+#include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
 
 namespace Kirchhoff {
@@ -27,6 +28,7 @@ struct FsbbDesign {
     double inductance;      // single inductor L (worst-case of buck@Vinmax / boost@Vinmin)
     double loadResistance;
     double outputCapacitance;
+    CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     // Transition-band (buckBoost region) sub-mode (ABT #94). "splitPwm" (MKF default, LM5176/LT8390):
     // the buck and boost legs run at DIFFERENT, phase-shifted duties → lower inductor ripple.
     // "simultaneous": all four switches commute together (D=Vo/(Vin+Vo)). Only affects the buckBoost region.

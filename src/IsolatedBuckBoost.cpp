@@ -147,6 +147,24 @@ const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode
     return d;
 }
 
+// The primary capacitor's current: the primary winding feeds it while the switch is off (it carries the input current
+// while it is on).
+static CapacitorCurrent primary_capacitor_current(const MAS::OperatingPoint& op, const IsolatedBuckBoostDesign& d,
+                                                  double vin, double vPri, double load) {
+    const double period = 1.0 / d.switchingFrequency;
+    const double Vd = req::analytical_rectifier_drop(d.config);
+    const double onTime = (vPri + Vd) / (vin * d.efficiency + vPri + Vd) * period;
+    const auto [time, current] = Kirchhoff::analytical::winding_current_samples(op, 0, period);
+    double square = 0.0, peak = 0.0;
+    for (size_t i = 1; i < time.size(); ++i) {
+        if (0.5 * (time[i] + time[i - 1]) < onTime) continue;
+        const double a = current[i - 1], b = current[i];
+        square += (a * a + a * b + b * b) / 3.0 * (time[i] - time[i - 1]) / period;
+        peak = std::max({peak, a, b});
+    }
+    return pulse_fed(std::sqrt(square), peak, load);
+}
+
 static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d);
 
 json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
@@ -226,13 +244,25 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, {N}, isoSides, std::nullopt, 25.0,
         AN::excitations_processed(aopNom, "T1"));
 
+    // Every corner with its own loads: a pinned duty rates Vin_min on the requested rails and the nominal on the delivered.
+    auto capacitorCurrent = [&](size_t winding) {
+        auto at = [&](const MAS::OperatingPoint& op, double vin, double vPri, double iPri, double iSec) {
+            return winding == 0 ? primary_capacitor_current(op, d, vin, vPri, iPri)
+                                : pulse_fed(AN::winding_current(op, winding, "rms"), AN::winding_current(op, winding, "peak"), iSec); };
+        const auto worst = at(aopWorst, d.inputVoltageMin, worstVpri, worstIpri, worstIsec);
+        return d.dutyPinned ? worst_of(worst, at(aopNom, d.inputVoltage, d.primaryVoltage, IpriLoad, IsecLoad)) : worst;
+    };
     json cpri; cpri["capacitor"] = json::object();
     cpri["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     cpri["inputs"]["designRequirements"]["ratedVoltage"] = d.primaryVoltage * 2;
+    req::state_capacitor_current(cpri["inputs"]["designRequirements"], capacitorCurrent(0), d.primaryVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     json csec; csec["capacitor"] = json::object();
     csec["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.secondaryCapacitance;
     csec["inputs"]["designRequirements"]["ratedVoltage"] = d.secondaryVoltage * 2;
+    req::state_capacitor_current(csec["inputs"]["designRequirements"], capacitorCurrent(1), d.secondaryVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     json rsec; rsec["resistor"] = json::object();
     rsec["inputs"]["designRequirements"]["deviceType"] = "resistor";
@@ -382,9 +412,19 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, Ns, isoSides, std::nullopt, 25.0,
         AN::excitations_processed(aopNom, "T1"));
 
+    // Every corner with its own loads: a pinned duty rates Vin_min on the requested rails and the nominal on the delivered.
+    auto capacitorCurrent = [&](size_t winding) {
+        auto at = [&](const MAS::OperatingPoint& op, double vin, double vPri, double iPri, double iSec) {
+            return winding == 0 ? primary_capacitor_current(op, d, vin, vPri, iPri)
+                                : pulse_fed(AN::winding_current(op, winding, "rms"), AN::winding_current(op, winding, "peak"), iSec); };
+        const auto worst = at(aopWorst, d.inputVoltageMin, worstVpri, worstIpri, winding == 0 ? 0.0 : worstIsecs[winding - 1]);
+        return d.dutyPinned ? worst_of(worst, at(aopNom, d.inputVoltage, d.primaryVoltage, IpriLoad, winding == 0 ? 0.0 : Isecs[winding - 1])) : worst;
+    };
     json cpri; cpri["capacitor"] = json::object();
     cpri["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     cpri["inputs"]["designRequirements"]["ratedVoltage"] = d.primaryVoltage * 2;
+    req::state_capacitor_current(cpri["inputs"]["designRequirements"], capacitorCurrent(0), d.primaryVoltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Base primary-side components (shared): switch + coupled inductor + primary rectifier + primary cap.
     std::vector<json> comps{
@@ -415,6 +455,8 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
         json csecJ; csecJ["capacitor"] = json::object();
         csecJ["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.capacitance;
         csecJ["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+        req::state_capacitor_current(csecJ["inputs"]["designRequirements"], capacitorCurrent(i + 1), leg.voltage,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
         comps.push_back(comp(dsec, diode(req::diode(VrSec, IsecLoad / 0.7, maxVfSec, 0.05 * T))));
         comps.push_back(comp(csec, csecJ));

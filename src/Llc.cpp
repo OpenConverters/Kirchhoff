@@ -320,6 +320,9 @@ LlcDesign design_llc(const json& tasInputs) {
     const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "LLC");
     for (size_t i = 0; i < d.outputs.size(); ++i) {
         auto& leg = d.outputs[i];
+        leg.outputCapacitorCurrent = d.rectifierType == RectifierType::CurrentDoubler
+            ? inductor_fed(leg.voltage / (2.0 * lowestFrequency * leg.outputInductance))
+            : resonant_fed(leg.voltage / leg.loadResistance, lowestFrequency, d.resonantFrequency);
         leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
             : d.rectifierType == RectifierType::CurrentDoubler
                 ? cfg::capacitance_for_ripple_current(d.config, leg.voltage / (2.0 * lowestFrequency * leg.outputInductance),
@@ -391,8 +394,15 @@ json build_llc_tas(const LlcDesign& d) {
     const double Vdrive = d.fullBridge ? d.inputVoltage : d.inputVoltage / 2.0;   // bridge-leg amplitude
     const double Pin  = d.outputPower / d.efficiency;
     const double Iout = d.outputPower / d.outputVoltage;
-    const double Vtank1Rms = 2.0 * std::sqrt(2.0) * Vdrive / M_PI;       // fund. rms of the ±Vdrive square
-    const double IloadRms  = Pin / Vtank1Rms;                            // real (in-phase) tank current
+    // The rectifiers turn the tank's sine into the load currents whatever the tank's gain, so its real part follows from
+    // them (power over the bridge's voltage is that only at unity gain). A sine's rms is pi/(2*sqrt(2)) of its rectified
+    // mean, which is the load current; a voltage doubler takes it twice (one capacitor per half period), a current doubler
+    // half of it (its two inductors share it).
+    double rectifiedMean = 0.0;
+    for (const auto& leg : d.outputs) rectifiedMean += leg.power / leg.voltage / leg.turnsRatio;
+    if (d.rectifierType == RectifierType::VoltageDoubler) rectifiedMean *= 2.0;
+    if (d.rectifierType == RectifierType::CurrentDoubler) rectifiedMean *= 0.5;
+    const double IloadRms  = M_PI / (2.0 * std::sqrt(2.0)) * rectifiedMean / d.efficiency;   // real (in-phase) tank current
     const double ImagPk    = Vdrive * (Tfr / 4.0) / d.magnetizingInductance;  // Lm triangle pk
     const double ImagRms   = ImagPk / std::sqrt(3.0);
     const double ItankRms  = std::sqrt(IloadRms * IloadRms + ImagRms * ImagRms);  // primary winding current
@@ -425,6 +435,7 @@ json build_llc_tas(const LlcDesign& d) {
     json cr; cr["capacitor"] = json::object();
     cr["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.resonantCapacitance;
     cr["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2;
+    cr["inputs"]["designRequirements"]["minimumRippleCurrent"] = ItankRms;
     // RESONANT cap: its value sets the tank frequency, so it must be sourced CLOSE to nominal — the
     // default fill treats capacitance as a ripple MINIMUM and oversizes up to 2x, which detuned the LLC
     // tank (6.7nF design -> 12nF sourced -> fr 126->105kHz -> 0V output). role=resonant tells the HS
@@ -495,11 +506,17 @@ json build_llc_tas(const LlcDesign& d) {
     // Bus split caps (establish the Vbus/2 midpoint the tank returns to).
     auto busCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "busSplitCap", 10e-6);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2; return c; };
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2; 
+        // each takes half of the tank current, one way and the other
+        req::state_capacitor_current(c["inputs"]["designRequirements"], {0.5 * ItankRms, ItankPk}, 0.5 * d.inputVoltage,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
+        return c; };
 
     json cout; cout["capacitor"] = json::object();
     cout["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
+                                 cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Rectifier-diode RC snubbers: a SERIES RC (100 Ω + 100 pF) across each snubbed diode, as the CLLC / CLLLC decks
     // carry theirs. MKF's LLC deck put the 100 Ω directly ACROSS the diode, in parallel with the 100 pF: that loaded
@@ -554,7 +571,13 @@ json build_llc_tas(const LlcDesign& d) {
     // 2·Cout so the series pair ≈ the nominal output filter; rated > Vout/2 with margin.
     auto vdCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = 2.0 * d.outputCapacitance;
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage; return c; };
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage; 
+        // Each is charged by one half-sine pulse per period, which carries the load current's charge.
+        const double pulses = std::max(d.operatingFrequency, d.resonantFrequency) / d.operatingFrequency;
+        const double pulsePeak = M_PI * pulses * Iout;
+        req::state_capacitor_current(c["inputs"]["designRequirements"], pulse_fed(0.5 * pulsePeak / std::sqrt(pulses), pulsePeak, Iout), 0.5 * d.outputVoltage,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
+        return c; };
     // VOLTAGE_DOUBLER midpoint balancing R: defines the cap-stack midpoint vout_mid at DC (otherwise it
     // floats on the two caps + the secondary winding → singular node, same failure mode as msplit, abt #54).
     auto vdBalR = [&]() { json c; c["resistor"] = json::object();
@@ -760,6 +783,8 @@ json build_llc_tas(const LlcDesign& d) {
         json couti; couti["capacitor"] = json::object();
         couti["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
         couti["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+        req::state_capacitor_current(couti["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
+                                     cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
         const std::string wA = "secondary" + std::to_string(base) + "_start";
         const std::string wAe = "secondary" + std::to_string(base) + "_end";
         const std::string wB = "secondary" + std::to_string(base + 1) + "_start";
