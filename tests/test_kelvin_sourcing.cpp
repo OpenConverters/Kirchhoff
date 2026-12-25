@@ -1,7 +1,8 @@
 // End-to-end: design a TAS -> Kelvin select_components (real TAS DB) -> bind_part -> the bound
 // component reads as a real DATASHEET part (not the "requirements-derived" fabrication), and a
 // re-select defers it as already bound. Requires the TAS data dir (KELVIN_TAS_DATA_DIR env or the
-// KELVIN_TAS_DATA_DIR compile default), READABLE from this runtime; skipped with a clear message
+// KELVIN_TAS_DATA_DIR compile default, which CMake sets to the configured catalogue KH_TAS_CATALOGUE_DIR: a fixed
+// snapshot, never a working copy being rewritten), READABLE from this runtime; skipped with a clear message
 // if the dir is unset or unreachable (e.g. a WASM/node sandbox with no filesystem access — the
 // real coverage then comes from the native build of this test).
 #include <cstdlib>
