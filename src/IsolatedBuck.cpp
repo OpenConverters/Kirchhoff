@@ -63,7 +63,7 @@ json leakage_requirement(const IsolatedBuckDesign& d, std::size_t secondaries) {
 // period the winding delivers the load's charge. The primary capacitor takes the magnetizing ripple less every rail's
 // capacitor current through the ratio (its mean is zero too). Taken at both ends of the input range.
 std::vector<CapacitorCurrent> capacitor_currents(const IsolatedBuckDesign& d) {
-    constexpr int kSamples = 400;   // per period
+    static constexpr int kSamples = 400;   // per period; static: MSVC does not read a local constant in the capture-less lambda below
     const double period = 1.0 / d.switchingFrequency, leakage = leakage_inductance(d);
     std::vector<CapacitorCurrent> worst(1 + d.secondaries.size());
     for (double vin : {d.inputVoltageMin, d.inputVoltageMax}) {
