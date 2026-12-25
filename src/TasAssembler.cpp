@@ -2200,6 +2200,10 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     //   threshold printed, or below it                                   -> StrapLevelUnknown
     //   exactly one resistor to the analog ground, nothing else on the net -> ResistorToGround, the resistor's nominal
     //   anything else (a divider, a resistor to a rail, several resistors, a capacitor beside it) -> UnsupportedStrap
+    // A 0 ohm resistor is a direct tie, as for the mode pin (Alf ruling 224): when the pin's net is neither the ground
+    // nor a rail, the nets 0 ohm resistors join to it are followed, as far as the first ground or rail. Reaching only the
+    // analog ground -> TiedLow; reaching only one rail -> that rail's TiedHigh rule above; both, several rails, or
+    // neither -> the rules above on the pin's own net.
     // Never a default: a strap that cannot be read is refused here, and one that matches no printed row is refused by CTAS
     // (StrapNotListed / AmbiguousStrap).
     configuration_straps = [&](const std::string& sname, const std::string& cname,
@@ -2228,13 +2232,47 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (nit != own.end() && nit->second != "0")
                 for (const auto& t : deckNets.terminals_on(nit->second))
                     if (!(t.stage == sname && t.component == cname && t.pin == pin)) others.push_back(t);
-            if (nit == own.end() || (nit->second != "0" && others.empty())) {
+            auto is_rail = [&](const std::string& n) {
+                return deckNets.is_converter_input(n) || !bias_supplies_on(n).empty() || !deckNets.outputs_on(n).empty()
+                       || ownSupplies.count(n) > 0;
+            };
+            const bool isOpen = nit == own.end() || (nit->second != "0" && others.empty());
+            // The ground or the one rail the pin reaches through 0 ohm resistors only (ruling 224), when its own net is
+            // neither.
+            bool tiedLowThroughZero = false;
+            std::optional<std::string> railThroughZero;
+            if (!isOpen && !analogGround.count(nit->second) && !is_rail(nit->second)) {
+                bool low = false;
+                std::set<std::string> rails;
+                std::set<std::string> seen{nit->second};
+                std::vector<std::string> queue{nit->second};
+                for (size_t qi = 0; qi < queue.size(); ++qi) {
+                    const std::string n = queue[qi];
+                    if (analogGround.count(n)) { low = true; continue; }
+                    if (is_rail(n)) { rails.insert(n); continue; }
+                    for (const auto& t : deckNets.terminals_on(n)) {
+                        const json& d = *deckData.at({t.stage, t.component});
+                        if (!d.is_object() || !d.contains("resistor")) continue;
+                        const std::optional<double> rv = lowering_of(t.stage, t.component, [&] {
+                            return passive_value(t.component, d, "resistor"); });
+                        if (!rv)
+                            throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
+                                                 "TasAssembler: resistor '" + t.stage + "." + t.component + "' on the "
+                                                 "configuration pin '" + pin + "' of controller '" + cname +
+                                                 "' has no single resistance");
+                        if (*rv != 0.0) continue;
+                        for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component))
+                            if (seen.insert(rn).second) queue.push_back(rn);
+                    }
+                }
+                if (low && rails.empty()) tiedLowThroughZero = true;
+                else if (!low && rails.size() == 1) railThroughZero = *rails.begin();
+            }
+            if (isOpen) {
                 r.kind = Kind::Open;
-            } else if (analogGround.count(nit->second)) {
+            } else if (analogGround.count(nit->second) || tiedLowThroughZero) {
                 r.kind = Kind::TiedLow;
-            } else if (const std::string& net = nit->second;
-                       deckNets.is_converter_input(net) || !bias_supplies_on(net).empty() || !deckNets.outputs_on(net).empty()
-                       || ownSupplies.count(net)) {
+            } else if (const std::string& net = railThroughZero ? *railThroughZero : nit->second; is_rail(net)) {
                 // The printed tiedHigh threshold for this pin (the lowest pin voltage read high), at its largest stated
                 // bound: a rail is high only when its least level clears it.
                 std::optional<double> threshold;

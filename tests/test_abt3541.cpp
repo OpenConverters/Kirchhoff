@@ -1113,3 +1113,42 @@ TEST_CASE("TPS62903 MODE/S-CONF: the strap the circuit puts on the pin selects t
         CHECK(e.missing().front() == "context.configurationStraps[MODE/S-CONF]");
     }
 }
+
+// ---------------------------------------------------------------------------------------------- ruling 224
+// Alf ruling 224: a 0 ohm resistor on a configuration pin is a direct tie, as for the mode pin. TEST INPUT circuit: the
+// ruling 218 TPS62903 buck with MODE/S-CONF on its own net, joined through a 0 ohm resistor R0 to GND or to VIN.
+namespace {
+json smartconfig_zero_ohm_deck(const std::string& to) {
+    json t = smartconfig_deck("open");
+    cot_comps(t).push_back(jcomp("R0", resistor_seed(0.0)));
+    cot_conns(t).push_back(jnet("mode", {{"U1", "MODE/S-CONF"}, {"R0", "1"}}));
+    for (auto& c : cot_conns(t))
+        if (c["name"] == to) c["endpoints"].push_back({{"component", "R0"}, {"pin", "2"}});
+    return t;
+}
+}  // namespace
+
+TEST_CASE("TPS62903 MODE/S-CONF through a 0 ohm resistor reads as the tie it makes", "[abt3541][abt3049][ruling224]") {
+    using K = CTAS::ConfigurationStrap::Kind;
+    // 0 ohm to VIN: TiedHigh, row 2 (2.5 MHz, forced PWM), as the pin on VIN itself.
+    {
+        const auto rep = assemble(smartconfig_zero_ohm_deck("vin"));
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& v = rep.derivedControllerValues.front();
+        REQUIRE(v.configurationStraps.size() == 1);
+        CHECK(v.configurationStraps.front().pin == "MODE/S-CONF");
+        CHECK(v.configurationStraps.front().kind == K::TiedHigh);
+        CHECK_FALSE(v.configurationStraps.front().resistor);
+        REQUIRE(v.switchingFrequency);
+        CHECK(*v.switchingFrequency == Approx(2.5e6).epsilon(1e-9));
+    }
+    // 0 ohm to GND: TiedLow, row 1, as the pin on GND itself: CTAS refuses on the same unprinted zero-cross limit (a
+    // 0 ohm ResistorToGround would match no printed row).
+    {
+        const auto e = expect_error<CTAS::CtasConversionError>([&] { assemble(smartconfig_zero_ohm_deck("gnd")); });
+        CHECK(e.reason() == R::MissingDatasheetField);
+        REQUIRE(e.missing().size() == 1);
+        CHECK(e.missing().front() ==
+              "manufacturerInfo.datasheetInfo.electrical.integratedPowerStage.switches[synchronous].currentLimits[zeroCross]");
+    }
+}
