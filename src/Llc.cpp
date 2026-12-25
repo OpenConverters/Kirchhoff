@@ -1,4 +1,5 @@
 #include "Llc.hpp"
+#include "RangeTurnsRatio.hpp"
 #include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
@@ -26,24 +27,65 @@ constexpr double kQualityFactor  = 0.4;
 constexpr double kInductanceRatio = 5.0;  // Ln = Lm/Lr
 constexpr double kFmin           = 80e3;
 constexpr double kFmax           = 200e3;
+constexpr double kTransformerCoupling = 0.999;   // MKF
+constexpr double kBusSplitCap    = 10e-6;
 constexpr double kSwitchDuty     = 0.45;  // ~50% minus dead time (MKF on-time 4.5µs of 10µs)
 } // namespace
 
-// The V/I a rail presents at its transformer WINDING terminal: the doublers reflect the winding through their
-// output stage (VD: Vo/2 and 2·Iout; CD: Vo/cdF and cdF·Iout); FB/CT are the output itself. The FHA solve and
-// the embedded analytical excitations both use it, so they see the same reflected load.
 // Numbers in the operating-frequency messages: 6 significant digits (std::to_string prints 1.294e-07 F as 0.000000).
 static std::string num(double v) { std::ostringstream o; o << v; return o.str(); }
 
+// The V/I a rail presents at its transformer WINDING terminal: a voltage doubler's winding feeds one of the two stacked
+// capacitors per half period (Vo/2 and 2·Iout); the others feed the output itself (a current doubler's output inductors
+// are part of the tank's circuit).
 static std::pair<double, double> llc_winding_terminal(const LlcDesign& d, const LlcOutputLeg& leg) {
     const double iout = leg.power / leg.voltage;
     if (d.rectifierType == RectifierType::VoltageDoubler) return {leg.voltage / 2.0, 2.0 * iout};
-    if (d.rectifierType == RectifierType::CurrentDoubler) {
-        const double cdF = cfg::get(d.config, "cdOutputFactor", 0.465);
-        return {leg.voltage / cdF, cdF * iout};
-    }
     return {leg.voltage, iout};
 }
+
+// The circuit around the tank as build_llc_tas emits it into the deck, from the same values: T1's magnetizing inductance
+// and coupling, the half bridge's split bus capacitors, the main rail's diode drop and the current doubler's inductors.
+// An integrated resonant inductor (T1's leakage) is solved as the discrete one it stands for.
+analytical::SrcCircuit llc_tank_circuit(const LlcDesign& d) {
+    analytical::SrcCircuit c;
+    c.magnetizingInductance = d.magnetizingInductance;
+    c.transformerCoupling = cfg::get(d.config, "transformerCoupling", kTransformerCoupling);
+    if (!d.fullBridge) c.bridgeSeriesCapacitance = 2.0 * cfg::get(d.config, "busSplitCap", kBusSplitCap);
+    switch (d.rectifierType) {
+        case RectifierType::CenterTapped:
+        case RectifierType::VoltageDoubler: c.rectifier = analytical::SrcRectifier::CENTER_TAPPED; break;   // one diode conducts
+        case RectifierType::FullBridge:     c.rectifier = analytical::SrcRectifier::FULL_BRIDGE; break;
+        case RectifierType::CurrentDoubler: c.rectifier = analytical::SrcRectifier::CURRENT_DOUBLER;
+                                            c.outputInductance = d.outputs.at(0).outputInductance; break;
+    }
+    c.diodeDrop = d.outputs.at(0).diodeDrop;
+    return c;
+}
+
+// The tank normalised for the exact solution (ABT #4084), driven at ±bridgeVoltage.
+namespace {
+struct LlcTank {
+    double resonantFrequency, impedance, loadConductance;
+    analytical::SrcTankNetwork network;
+};
+LlcTank llc_tank(const LlcDesign& d, double bridgeVoltage) {
+    std::vector<double> ratios;
+    double conductance = 0.0;
+    for (const auto& leg : d.outputs) {
+        const auto [v, i] = llc_winding_terminal(d, leg);
+        ratios.push_back(leg.turnsRatio);
+        conductance += i / (v * leg.turnsRatio * leg.turnsRatio);
+    }
+    const double impedance = std::sqrt(d.resonantInductance / d.resonantCapacitance);
+    return {1.0 / (2.0 * M_PI * std::sqrt(d.resonantInductance * d.resonantCapacitance)), impedance, impedance * conductance,
+            analytical::src_tank_network(llc_tank_circuit(d), d.resonantInductance, d.resonantCapacitance, bridgeVoltage, ratios)};
+}
+// The rectifier's clamp on a rail's winding: the winding terminal voltage and the diodes in its path.
+double llc_clamp(const LlcDesign& d, const LlcOutputLeg& leg) {
+    return llc_winding_terminal(d, leg).first + (d.rectifierType == RectifierType::FullBridge ? 2.0 : 1.0) * leg.diodeDrop;
+}
+}  // namespace
 
 LlcDesign design_llc(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
@@ -94,24 +136,28 @@ LlcDesign design_llc(const json& tasInputs) {
     // (1.0) doubles Vo_fha, so n doubles to hold the same output spec (ABT #91). Still overridable verbatim.
     const double kBridge = d.fullBridge ? 1.0 : kBridgeFactor;
     const double Vbridge = cfg::get(d.config, "bridgeFactor", kBridge) * Vin;   // Vo_fha
-    double n;
-    switch (d.rectifierType) {
-        case RectifierType::FullBridge:     n = etaConv * Vbridge / (Vo + 2.0 * Vd);       break;
-        case RectifierType::VoltageDoubler: n = 2.0 * etaConv * Vbridge / (Vo + 2.0 * Vd); break;
-        case RectifierType::CurrentDoubler:
-            // CD delivers ~half the winding peak; the REALIZED factor (≈0.465) sits a bit below the
-            // ideal 0.5 from rectifier conduction + sinusoidal averaging at fr. Documented + config-
-            // overridable (cdOutputFactor), in the spirit of the KirchhoffConfig numerical constants.
-            n = cfg::get(d.config, "cdOutputFactor", 0.465) * etaConv * Vbridge / (Vo + Vd); break;
-        case RectifierType::CenterTapped:   n = etaConv * Vbridge / (Vo + Vd);             break;
-    }
-    // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
-    // the duty-derived value so the rest of the stage is sized around the fixed transformer.
-    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(std::round(n * 100.0) / 100.0);
+    // The ratios are sized at the NOMINAL input of the range, not at the operating one: the converter is one design at
+    // every input voltage and regulates by frequency (ABT #4006).
+    const bool ranged = vinMin < vinMax;
+    const double vinNom = ranged ? PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::NOMINAL) : Vin;
+    const double VbridgeNom = Vbridge * vinNom / Vin;
+    auto nForRail = [&](double Vo_i, double Vd_i) -> double {
+        switch (d.rectifierType) {
+            case RectifierType::FullBridge:     return etaConv * VbridgeNom / (Vo_i + 2.0 * Vd_i);
+            case RectifierType::VoltageDoubler: return 2.0 * etaConv * VbridgeNom / (Vo_i + 2.0 * Vd_i);
+            case RectifierType::CurrentDoubler:
+                // CD delivers ~half the winding peak; the REALIZED factor (≈0.465) sits a bit below the ideal 0.5
+                // from rectifier conduction + sinusoidal averaging at fr. Documented + config-overridable
+                // (cdOutputFactor), in the spirit of the KirchhoffConfig numerical constants.
+                return cfg::get(d.config, "cdOutputFactor", 0.465) * etaConv * VbridgeNom / (Vo_i + Vd_i);
+            case RectifierType::CenterTapped:   return etaConv * VbridgeNom / (Vo_i + Vd_i);
+        }
+        throw std::runtime_error("Kirchhoff LLC: unreachable rectifier type");
+    };
+    const double n = nForRail(Vo, Vd);   // the main rail at unity gain, at the nominal input
     // Resonant tank (FHA / Runo Nielsen TDA): Rac = 8n²/π²·Rload, Zr = Q·Rac, fr = √(fmin·fmax),
     // Lr = Zr/(2π·fr), Cr = 1/(2π·fr·Zr), Lm = Ln·Lr.   (MKF Llc::process_design_requirements)
     const double Rload = Vo / Iout;
-    const double Rac = (8.0 * n * n) / (M_PI * M_PI) * Rload;
     const double bandMin = cfg::get(d.config, "resonantBandMin", kFmin);
     const double bandMax = cfg::get(d.config, "resonantBandMax", kFmax);
     if (!(bandMin > 0.0) || !(bandMax >= bandMin))
@@ -126,7 +172,6 @@ LlcDesign design_llc(const json& tasInputs) {
         if (!(fr > 0.0))
             throw std::invalid_argument("design_llc: config.resonantFrequency must be > 0; got " + std::to_string(fr));
     }
-    const double Zr = cfg::get(d.config, "qualityFactor", kQualityFactor) * Rac;
     d.resonantFrequency = fr;
     // Driven at the operating point's switching frequency (MAS operating points state it), that frequency must
     // lie inside the regulation band [resonantBandMin, resonantBandMax].
@@ -138,11 +183,7 @@ LlcDesign design_llc(const json& tasInputs) {
                                         std::to_string(d.switchingFrequency) + " Hz lies outside the band [" +
                                         std::to_string(fmin) + ", " + std::to_string(fmax) + "] Hz");
     }
-    d.resonantInductance = Zr / (2.0 * M_PI * fr);
-    d.resonantCapacitance = 1.0 / (2.0 * M_PI * fr * Zr);
     const auto pinnedLm = req::provided_inductance(dr);
-    d.magnetizingInductance = pinnedLm.value_or(
-        cfg::get(d.config, "inductanceRatio", kInductanceRatio) * d.resonantInductance);
     // della-Pollock resonant tank CO-DESIGN (the closed-loop realize pins Lm to the REALIZED magnetizing
     // inductance of the chosen transformer core — typically larger than the duty-derived Ln·Lr because the
     // core is sized for a saturation margin). Once Lm is fixed it no longer equals Ln·Lr, so the tank is
@@ -153,19 +194,10 @@ LlcDesign design_llc(const json& tasInputs) {
     // Lr is its OWN freshly-designed magnetic and Cr a near-nominal (role="resonant") sourced cap, so both
     // track the new values; only the pinned transformer is fixed. (No pin → original Q·Rac sizing stands,
     // so the ideal-deck mkf_equivalence path is unchanged.)
-    if (pinnedLm) {
-        const double Ln = cfg::get(d.config, "inductanceRatio", kInductanceRatio);
-        const double wr = 2.0 * M_PI * fr;
-        d.resonantInductance = *pinnedLm / Ln;
-        d.resonantCapacitance = 1.0 / (wr * wr * d.resonantInductance);
-    }
     // Advanced flow: an EXPLICIT resonant Lr/Cr pin (desiredResonantInductance/Capacitance) overrides the
     // sizing above — the caller has already chosen the tank (e.g. from a realized MKF magnetic + a catalog
     // cap), so KH honors it verbatim instead of re-deriving from Q·Rac. Lm stays whatever was pinned/derived
     // above; Ln = Lm/Lr then simply reflects the pinned tank (mirrors AdvancedLlc's independent pins).
-    if (auto pinnedLr = req::provided_resonant_inductance(dr)) d.resonantInductance = *pinnedLr;
-    if (auto pinnedCr = req::provided_resonant_capacitance(dr)) d.resonantCapacitance = *pinnedCr;
-
     d.switchDuty = cfg::get(d.config, "switchDutyFraction", kSwitchDuty);
     d.loadResistance = Rload;
     // CURRENT_DOUBLER output inductors Lo1/Lo2 (each carries Iout/2, ripple cancels at 2·fr): MKF sizing
@@ -178,16 +210,6 @@ LlcDesign design_llc(const json& tasInputs) {
     // uses the identical rectifier-variant formula as the main rail (with that rail's Vout_i, Vd_i), so each
     // secondary reflects to the same primary clamp (the coupled-winding condition that makes multi-output
     // work). outputs[0] reproduces the scalars above byte-for-byte.
-    auto nForRail = [&](double Vo_i, double Vd_i) -> double {
-        switch (d.rectifierType) {
-            case RectifierType::FullBridge:     return etaConv * Vbridge / (Vo_i + 2.0 * Vd_i);
-            case RectifierType::VoltageDoubler: return 2.0 * etaConv * Vbridge / (Vo_i + 2.0 * Vd_i);
-            case RectifierType::CurrentDoubler:
-                return cfg::get(d.config, "cdOutputFactor", 0.465) * etaConv * Vbridge / (Vo_i + Vd_i);
-            case RectifierType::CenterTapped:   return etaConv * Vbridge / (Vo_i + Vd_i);
-        }
-        throw std::runtime_error("Kirchhoff LLC: unreachable rectifier type");
-    };
     const int wpoDesign = rectifier_windings_per_output(d.rectifierType);   // 2 (CT) | 1 (FB/CD/VD)
     const size_t nOut = dr.at("outputs").size();
     for (size_t i = 0; i < nOut; ++i) {
@@ -202,11 +224,8 @@ LlcDesign design_llc(const json& tasInputs) {
         const double iout_i = leg.power / leg.voltage;
         leg.diodeDrop = req::rectifier_drop(d.config, iout_i);
         if (i == 0) {
-            leg.turnsRatio = d.turnsRatio;               // preserve the main rail's exact scalar
             leg.outputInductance = d.outputInductance;
         } else {
-            const double ni = std::round(nForRail(leg.voltage, leg.diodeDrop) * 100.0) / 100.0;
-            leg.turnsRatio = req::provided_turns_ratio(dr, wpoDesign * i).value_or(ni);
             leg.outputInductance = leg.voltage /
                 (4.0 * d.resonantFrequency * cfg::ripple_ratio(d.config, 0.30) * iout_i);
         }
@@ -219,68 +238,111 @@ LlcDesign design_llc(const json& tasInputs) {
     // unchanged, so the tank still resonates at fr. Only applied to the DEFAULT (un-pinned) Q·Rac sizing —
     // a pinned Lm or an advanced Lr/Cr pin already fixes the tank and wins. Guarded on nOut>1 so single
     // output stays byte-identical.
-    if (nOut > 1 && !pinnedLm && !req::provided_resonant_inductance(dr) &&
-        !req::provided_resonant_capacitance(dr)) {
-        double gac = 0.0;   // Σ 1/Rac_i  (parallel reflected conductance)
-        for (const auto& leg : d.outputs)
-            gac += (M_PI * M_PI) / (8.0 * leg.turnsRatio * leg.turnsRatio * leg.loadResistance);
-        const double RacTotal = 1.0 / gac;
-        const double ZrTotal = cfg::get(d.config, "qualityFactor", kQualityFactor) * RacTotal;
-        d.resonantInductance = ZrTotal / (2.0 * M_PI * fr);
-        d.resonantCapacitance = 1.0 / (2.0 * M_PI * fr * ZrTotal);
-        d.magnetizingInductance =
-            cfg::get(d.config, "inductanceRatio", kInductanceRatio) * d.resonantInductance;
-    }
-
+    // The converter built around the main rail's ratio. A pinned one is taken as given; one sized here is rounded for the
+    // winding, the tank taking it unrounded, and moves the other unpinned rails' ratios with it.
+    const auto pinnedN = req::provided_turns_ratio(dr, 0);
+    const bool pinnedTank = pinnedLm || req::provided_resonant_inductance(dr) || req::provided_resonant_capacitance(dr);
+    // The load a doubler's winding sees, over the output's (ABT #4090): a voltage doubler's is half the output voltage at
+    // twice its current; a current doubler's twice the voltage at half the current.
+    const double windingLoad = d.rectifierType == RectifierType::VoltageDoubler ? 0.25
+                             : d.rectifierType == RectifierType::CurrentDoubler ? 4.0 : 1.0;
+    auto build_around = [&](LlcDesign& s, double ratio) {
+        // A single stated frequency leaves nothing to take up the rounding: the ratio is then kept as solved.
+        auto wound = [&](double x) { return bandMin < bandMax ? std::round(x * 100.0) / 100.0 : x; };
+        s.turnsRatio = pinnedN ? *pinnedN : wound(ratio);
+        double conductance = 0.0;   // Σ 1/Rac_i
+        for (size_t i = 0; i < s.outputs.size(); ++i) {
+            auto& leg = s.outputs[i];
+            leg.turnsRatio = i == 0 ? s.turnsRatio
+                : req::provided_turns_ratio(dr, wpoDesign * i).value_or(wound(nForRail(leg.voltage, leg.diodeDrop) * ratio / n));
+            conductance += (M_PI * M_PI) / (8.0 * leg.turnsRatio * leg.turnsRatio * leg.loadResistance * windingLoad);
+        }
+        const double Rac = s.outputs.size() > 1 && !pinnedTank ? 1.0 / conductance : (8.0 * ratio * ratio) / (M_PI * M_PI) * Rload * windingLoad;
+        const double Zr = cfg::get(d.config, "qualityFactor", kQualityFactor) * Rac, wr = 2.0 * M_PI * fr;
+        s.resonantInductance = Zr / wr;
+        s.resonantCapacitance = 1.0 / (wr * Zr);
+        const double Ln = cfg::get(d.config, "inductanceRatio", kInductanceRatio);
+        s.magnetizingInductance = pinnedLm.value_or(Ln * s.resonantInductance);
+        if (pinnedLm) {
+            s.resonantInductance = *pinnedLm / Ln;
+            s.resonantCapacitance = 1.0 / (wr * wr * s.resonantInductance);
+        }
+        if (const auto pinnedLr = req::provided_resonant_inductance(dr)) s.resonantInductance = *pinnedLr;
+        if (const auto pinnedCr = req::provided_resonant_capacitance(dr)) s.resonantCapacitance = *pinnedCr;
+    };
     // ── Operating frequency (ABT #1503) ──
-    // The tank gain the main rail needs is the pinned ratio over the unity-gain ratio n computed above from the
-    // same rectifier-variant formula: M = n_pinned·(Vout+Vd_total)/(η·k_bridge·Vin·c_variant). An engine-sized
-    // ratio IS the unity-gain ratio, so it runs at fr (M(fr) = 1 for any load). A PINNED ratio generally is not:
-    // driving it at fr anyway clamped the transformer to ±n·Vout while the tank current came from a drive that
-    // delivers a different voltage — n=3, full bridge, 425 V -> 90 V gave a primary v·i of 5.2 kW against a
-    // 3.3 kW output. The LLC regulates by frequency, so solve the frequency in the band where the FHA gain meets
-    // the requirement, and refuse (throw) when none does.
-    d.requiredGain = d.turnsRatio / n;
+    // The LLC regulates by frequency: the main rail needs the tank gain M = n·clamp/(η·Vbridge), and the frequency is the
+    // one in the band at which the tank delivers it, solved through the deck's own circuit (ABT #4084; the first-harmonic
+    // model it replaces is exact only at the resonance: below it the deck delivered up to 13 % more than designed).
+    // One converter for the whole input range (ABT #4006): the unity-gain ratio of the nominal input, moved only as far as
+    // the tank needs to regulate every input inside the band; a range no ratio covers is refused. Without a range, with a
+    // pinned ratio, or driven at a stated frequency (the output is then a result), the unity-gain ratio is kept.
+    namespace AN = Kirchhoff::analytical;
     const bool driveAtFsw = cfg::get_bool(d.config, "driveAtSwitchingFrequency", false);
+    auto required_gain = [&](const LlcDesign& s, double bridge) { return s.turnsRatio * llc_clamp(s, s.outputs[0]) / bridge; };
+    // One converter (a main-rail ratio) at one input voltage: its tank and regulation branch, kept, since the ratio's
+    // choice, the operating point and the capacitor currents ask for the same ones.
+    struct Operating { double ratio, vin; LlcDesign design; LlcTank tank; AN::LlcRegulationBranch branch; };
+    std::vector<Operating> solved;
+    auto operating = [&](double candidate, double vin) -> const Operating& {
+        for (const auto& o : solved) if (o.ratio == candidate && o.vin == vin) return o;
+        LlcDesign s = d;
+        build_around(s, candidate);
+        const LlcTank at = llc_tank(s, etaConv * Vbridge * vin / Vin);
+        solved.push_back({candidate, vin, s, at, AN::LlcRegulationBranch(bandMin / at.resonantFrequency, bandMax / at.resonantFrequency,
+                                                                       at.loadConductance, at.network)});
+        return solved.back();
+    };
+    double ratio = n;
+    if (ranged && !pinnedN && !driveAtFsw) {
+        RangeTurnsRatioRequest request{"design_llc", Vo, vinMin, vinNom, vinMax, n,
+                                       "unity gain at the nominal " + num(vinNom) + " V"};
+        ratio = range_turns_ratio(request, [&](double candidate, double vin) {
+            const Operating& o = operating(candidate, vin);
+            return TwoSidedRegulationCheck{candidate / o.design.turnsRatio * required_gain(o.design, etaConv * Vbridge * vin / Vin),
+                                           o.branch.gains()};
+        });
+    }
+    // One stated frequency: only the ratio sets the output, so it is the one whose tank gives the voltage there.
+    constexpr double kRatioTolerance = 1e-6;   // finer than a winding can be made
+    const bool singleFrequency = !(bandMin < bandMax) && !pinnedN && !driveAtFsw && !ranged;
+    if (singleFrequency)
+        for (int it = 0; it < 20; ++it) {
+            const Operating& o = operating(ratio, Vin);
+            const auto reached = o.branch.gains();
+            if (!reached) break;
+            const double next = ratio * reached->maximum / required_gain(o.design, etaConv * Vbridge);
+            const bool done = std::abs(next - ratio) <= kRatioTolerance * ratio;
+            if (done) break;
+            ratio = next;
+        }
+    build_around(d, ratio);
+    const LlcTank tank = llc_tank(d, etaConv * Vbridge);
+    std::optional<AN::SrcExactTank> operatingTank;
     if (driveAtFsw) {
         // Explicit open-loop request ("I know the design I want", ABT #1539): drive the tank at exactly the
         // requested frequency. The output voltage is then a RESULT of the tank gain there, not the target: the
         // embedded excitations, the stresses and the TAS outputs all carry the rail the tank delivers into the
-        // design load (the load resistance is kept; the power follows V²/R). Embedding the target Vout instead
-        // left the analytical point power-inconsistent off resonance. No re-solve and no throw for missing the
+        // design load (the load resistance is kept; the power follows V²/R). No re-solve and no throw for missing the
         // target; only a non-physical point (capacitive tank input, or a rail that cannot be positive) throws.
         d.operatingFrequency = d.switchingFrequency;
-        namespace AN = Kirchhoff::analytical;
-        double reflectedConductance = 0.0;
-        for (const auto& leg : d.outputs) {
-            const auto [vE, iE] = llc_winding_terminal(d, leg);
-            reflectedConductance += (M_PI * M_PI) / (8.0 * leg.turnsRatio * leg.turnsRatio * (vE / iE));
-        }
-        const double RacDrive = 1.0 / reflectedConductance;
-        const auto tank = AN::llc_fha_tank(d.operatingFrequency, d.magnetizingInductance, d.resonantInductance,
-                                           d.resonantCapacitance, RacDrive);
-        if (!(tank.zinIm > 0.0))
+        const double at = d.operatingFrequency / tank.resonantFrequency;
+        const auto point = AN::LlcRegulationBranch(at, std::max(at, 1.0), tank.loadConductance, tank.network).lowest();
+        if (!point || std::abs(point->frequencyRatio - at) > 1e-6 * at)
             throw std::invalid_argument(
                 "design_llc: driven at " + num(d.operatingFrequency) + " Hz the tank input is capacitive (Lm " +
                 num(d.magnetizingInductance) + " H, Lr " + num(d.resonantInductance) + " H, Cr " +
-                num(d.resonantCapacitance) + " F, reflected load " + num(RacDrive) +
-                " ohm): the bridge loses ZVS and the FHA operating point is not physical. Raise the operating "
-                "frequency above the gain peak");
-        const double M = tank.gain();
+                num(d.resonantCapacitance) + " F, reflected load " + num(tank.impedance / tank.loadConductance) +
+                " ohm): the bridge loses ZVS. Raise the operating frequency above the gain peak");
+        const double M = point->gain;
+        operatingTank = point;
         d.requiredGain = M;
-        // The rail each secondary delivers at gain M: the rectified winding fundamental matches the reflected
-        // drive, n_i·(Vo_i + k·Vd_i) = c·M·η·Vbridge — the same per-variant relation the unity-gain ratio above
-        // solves for M = 1 (CT: c 1, k 1; FB: c 1, k 2; VD: c 2, k 2; CD: c cdOutputFactor, k 1).
+        // The rail each secondary delivers at gain M: its winding is clamped at M·η·Vbridge/n_i.
         for (size_t i = 0; i < d.outputs.size(); ++i) {
             auto& leg = d.outputs[i];
-            double c = 1.0, k = 1.0;
-            switch (d.rectifierType) {
-                case RectifierType::FullBridge:     c = 1.0; k = 2.0; break;
-                case RectifierType::VoltageDoubler: c = 2.0; k = 2.0; break;
-                case RectifierType::CurrentDoubler: c = cfg::get(d.config, "cdOutputFactor", 0.465); k = 1.0; break;
-                case RectifierType::CenterTapped:   c = 1.0; k = 1.0; break;
-            }
-            const double delivered = c * M * etaConv * Vbridge / leg.turnsRatio - k * leg.diodeDrop;
+            const double drop = llc_clamp(d, leg) - llc_winding_terminal(d, leg).first;
+            const double delivered = (d.rectifierType == RectifierType::VoltageDoubler ? 2.0 : 1.0) *
+                                     (M * etaConv * Vbridge / leg.turnsRatio - drop);
             if (!(delivered > 0.0))
                 throw std::invalid_argument(
                     "design_llc: driven at " + num(d.operatingFrequency) + " Hz the tank gain is " + num(M) +
@@ -291,64 +353,77 @@ LlcDesign design_llc(const json& tasInputs) {
         }
         d.outputVoltage = d.outputs.at(0).voltage;
         d.outputPower = d.outputs.at(0).power;
-    } else if (req::provided_turns_ratio(dr, 0)) {
-        double reflectedConductance = 0.0;
-        for (const auto& leg : d.outputs) {
-            const auto [vE, iE] = llc_winding_terminal(d, leg);
-            reflectedConductance += (M_PI * M_PI) / (8.0 * leg.turnsRatio * leg.turnsRatio * (vE / iE));
-        }
-        const double Rac = 1.0 / reflectedConductance;
-        try {
-            d.operatingFrequency = solve_llc_operating_frequency(d.requiredGain, bandMin, bandMax,
-                                                                 d.magnetizingInductance, d.resonantInductance,
-                                                                 d.resonantCapacitance, Rac);
-        } catch (const std::invalid_argument& e) {
-            throw std::invalid_argument(
-                "design_llc: the pinned turns ratio " + num(d.turnsRatio) + " cannot deliver " +
-                num(Vo) + " V from " + num(Vin) + " V (" +
-                (d.fullBridge ? "full" : "half") + "-bridge primary): " + e.what() +
-                ". A turns ratio of " + num(n) + " gives the output at the tank resonance (" +
-                num(fr) + " Hz)");
-        }
     } else {
-        d.operatingFrequency = fr;
+        d.requiredGain = required_gain(d, etaConv * Vbridge);
+        const auto& branch = operating(ratio, Vin).branch;
+        operatingTank = branch.at_gain(d.requiredGain);
+        if (const auto only = branch.lowest(); !operatingTank && singleFrequency && only &&
+                                               std::abs(only->gain - d.requiredGain) <= kRatioTolerance * d.requiredGain)
+            operatingTank = only;
+        if (!operatingTank) {
+            const auto reached = branch.gains();
+            throw std::invalid_argument(
+                std::string("design_llc: the ") + (pinnedN ? "pinned " : "") + "turns ratio " + num(d.turnsRatio) + " cannot deliver " +
+                num(Vo) + " V from " + num(Vin) + " V (" + (d.fullBridge ? "full" : "half") + "-bridge primary): it needs a tank gain of " +
+                num(d.requiredGain) + ", but the tank over the switching band [" + num(bandMin) + ", " + num(bandMax) + "] Hz " +
+                (reached ? "only reaches [" + num(reached->minimum) + ", " + num(reached->maximum) + "]"
+                         : std::string("has a capacitive input at the band's top")) +
+                " (Lm " + num(d.magnetizingInductance) + " H, Lr " + num(d.resonantInductance) + " H, Cr " +
+                num(d.resonantCapacitance) + " F, reflected load " + num(tank.impedance / tank.loadConductance) +
+                " ohm). A turns ratio of " + num(n * Vin / vinNom) + " gives the output at the tank resonance (" + num(fr) + " Hz)");
+        }
+        d.operatingFrequency = operatingTank->frequencyRatio * tank.resonantFrequency;
     }
     // Output capacitors, at the lowest frequency this converter runs at: the band's lower end, or the one it is driven
     // at. A current doubler's come after its inductors, whose ripples cancel only while the two halves are equal: one
     // inductor's ripple. Pinned (config.outputCapacitance, one value per output): as given.
     const double lowestFrequency = std::min({bandMin, d.operatingFrequency, d.resonantFrequency});
     const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "LLC");
+    // What a rectified output's capacitor carries, per ampere of load: the tank's current less the magnetizing one, less
+    // its mean, at the worst input voltage of the range. And the time for which one ampere would move the charge it takes
+    // in while that is positive: the magnetizing current makes the pulses sharper than the half sines of the tank.
+    CapacitorCurrent perAmpere{};
+    double chargeTime = 0.0;
+    if (d.rectifierType != RectifierType::CurrentDoubler) {
+        auto rectified = [&](const AN::SrcExactTank& solved) {
+            constexpr int kSamples = 100;   // of the half period
+            double mean = 0.0, square = 0.0, peak = 0.0, above = 0.0;
+            std::vector<double> currents;
+            for (int s = 0; s < kSamples; ++s) {
+                const auto state = solved.state(solved.halfPeriod * (s + 0.5) / kSamples);
+                const double current = std::fabs(state.i - state.im);
+                mean += current / kSamples;
+                square += current * current / kSamples;
+                peak = std::max(peak, current);
+                currents.push_back(current);
+            }
+            for (double current : currents) above += std::max(0.0, current - mean) / kSamples;
+            chargeTime = std::max(chargeTime, above / mean / (2.0 * solved.frequencyRatio * tank.resonantFrequency));
+            return CapacitorCurrent{std::sqrt(std::max(0.0, square / (mean * mean) - 1.0)), peak / mean};
+        };
+        perAmpere = rectified(*operatingTank);
+        if (!driveAtFsw)
+            for (double vin : {vinMin, vinMax}) {
+                if (vin == Vin) continue;
+                const auto at = operating(ratio, vin).branch.at_gain(required_gain(d, etaConv * Vbridge * vin / Vin));
+                if (at) perAmpere = worst_of(perAmpere, rectified(*at));   // none: refused when run there
+            }
+    }
     for (size_t i = 0; i < d.outputs.size(); ++i) {
         auto& leg = d.outputs[i];
         leg.outputCapacitorCurrent = d.rectifierType == RectifierType::CurrentDoubler
             ? inductor_fed(leg.voltage / (2.0 * lowestFrequency * leg.outputInductance))
-            : resonant_fed(leg.voltage / leg.loadResistance, lowestFrequency, d.resonantFrequency);
+            : CapacitorCurrent{perAmpere.rms * leg.voltage / leg.loadResistance, perAmpere.peakToPeak * leg.voltage / leg.loadResistance};
         leg.outputCapacitance = pinnedCout ? (*pinnedCout)[i]
             : d.rectifierType == RectifierType::CurrentDoubler
                 ? cfg::capacitance_for_ripple_current(d.config, leg.voltage / (2.0 * lowestFrequency * leg.outputInductance),
                                                       lowestFrequency, leg.voltage)
-                : cfg::capacitance_for_resonant_pulses(d.config, leg.voltage / leg.loadResistance, lowestFrequency,
-                                                       d.resonantFrequency, leg.voltage);
+                : std::max(cfg::capacitance_for_resonant_pulses(d.config, leg.voltage / leg.loadResistance, lowestFrequency,
+                                                                d.resonantFrequency, leg.voltage),
+                           cfg::capacitance_for_unfed_time(d.config, leg.voltage / leg.loadResistance, chargeTime, leg.voltage));
     }
     d.outputCapacitance = d.outputs[0].outputCapacitance;
     return d;
-}
-
-double solve_llc_operating_frequency(double requiredGain, double fmin, double fmax, double magnetizingInductance,
-                                     double seriesResonantInductance, double resonantCapacitance,
-                                     double reflectedLoadResistance) {
-    namespace AN = Kirchhoff::analytical;
-    // The scan/bisect/refuse logic is shared with CLLC/CLLLC (AN::solve_fha_operating_frequency); the LLC tank
-    // model is llc_fha_tank.
-    return AN::solve_fha_operating_frequency(
-        requiredGain, fmin, fmax,
-        [&](double f) {
-            const auto t = AN::llc_fha_tank(f, magnetizingInductance, seriesResonantInductance, resonantCapacitance,
-                                            reflectedLoadResistance);
-            return AN::FhaTankPoint{t.gain(), t.zinIm > 0.0};
-        },
-        "Lm " + num(magnetizingInductance) + " H, Lr " + num(seriesResonantInductance) + " H, Cr " +
-            num(resonantCapacitance) + " F, reflected load " + num(reflectedLoadResistance) + " ohm");
 }
 
 json build_llc_tas(const LlcDesign& d) {
@@ -378,35 +453,17 @@ json build_llc_tas(const LlcDesign& d) {
 
     const double n = d.turnsRatio;
 
-    // --- resonant-tank stresses (FHA, evaluated at the nominal point, driven at the operating frequency) ---
-    // The LLC tank is SINUSOIDAL, so every magnetic excitation here is a sine (label "sinusoidal",
-    // vRms=vPk/√2, vPkPk=2·vPk, offset 0). The bridge presents a ±Vdrive square (Vdrive = Vin/2 half-bridge,
-    // Vin full-bridge — ABT #91); its fundamental peak is (4/π)·Vdrive, rms 2√2·Vdrive/π. The primary/tank
-    // current carries the real load power (Pin/Vtank1_rms) plus the reactive magnetizing current (triangular,
-    // peak Vdrive·(T/4)/Lm).
-    // Operating frequency: LLC runs AT the tank resonance fr by default (M(fn=1)=1 -> spec, KH's intended
-    // improvement over MKF's off-resonance rectifier-test config). config.driveAtSwitchingFrequency=true
-    // instead drives at the REQUESTED switchingFrequency, so above/below-resonance operating points are
-    // produced — the embedded FHA gain, the tank/switch stresses and the gate stimulus all follow it (ABT #91).
-    // The operating frequency design_llc settled (fr, the FHA-solved frequency for a pinned ratio, or the
-    // requested switchingFrequency under driveAtSwitchingFrequency) — ABT #1503.
+    // --- resonant-tank stresses: the exact tank solution (ABT #4084), the one analytical_llc emits the transformer's
+    // windings from, so the ratings, the windings and the deck describe one current. The bridge presents a ±Vdrive square
+    // (Vdrive = Vin/2 half-bridge, Vin full-bridge, ABT #91). Evaluated at the frequency design_llc settled.
+    namespace AN = Kirchhoff::analytical;
     const double fr   = d.operatingFrequency, Tfr = 1.0 / fr;
     const double Vdrive = d.fullBridge ? d.inputVoltage : d.inputVoltage / 2.0;   // bridge-leg amplitude
-    const double Pin  = d.outputPower / d.efficiency;
     const double Iout = d.outputPower / d.outputVoltage;
-    // The rectifiers turn the tank's sine into the load currents whatever the tank's gain, so its real part follows from
-    // them (power over the bridge's voltage is that only at unity gain). A sine's rms is pi/(2*sqrt(2)) of its rectified
-    // mean, which is the load current; a voltage doubler takes it twice (one capacitor per half period), a current doubler
-    // half of it (its two inductors share it).
-    double rectifiedMean = 0.0;
-    for (const auto& leg : d.outputs) rectifiedMean += leg.power / leg.voltage / leg.turnsRatio;
-    if (d.rectifierType == RectifierType::VoltageDoubler) rectifiedMean *= 2.0;
-    if (d.rectifierType == RectifierType::CurrentDoubler) rectifiedMean *= 0.5;
-    const double IloadRms  = M_PI / (2.0 * std::sqrt(2.0)) * rectifiedMean / d.efficiency;   // real (in-phase) tank current
-    const double ImagPk    = Vdrive * (Tfr / 4.0) / d.magnetizingInductance;  // Lm triangle pk
-    const double ImagRms   = ImagPk / std::sqrt(3.0);
-    const double ItankRms  = std::sqrt(IloadRms * IloadRms + ImagRms * ImagRms);  // primary winding current
-    const double ItankPk   = std::sqrt(2.0) * ItankRms;                 // sinusoidal peak
+    const LlcTank tankCircuit = llc_tank(d, Vdrive);
+    const AN::SrcExactTank tank = AN::llc_exact_tank(fr / tankCircuit.resonantFrequency, tankCircuit.loadConductance, tankCircuit.network);
+    const double ItankRms  = tank.currentRms() * Vdrive / tankCircuit.impedance;   // primary winding current
+    const double ItankPk   = tank.currentPeak() * Vdrive / tankCircuit.impedance;
     const double ItankPkPk = 2.0 * ItankPk;
     const int wpo = rectifier_windings_per_output(d.rectifierType);  // 2 (CT) | 1 (FB/CD/VD)
     // Secondary rectifier current peak: a rectified half-sine of the reflected tank current, pk=(π/2)·Iout
@@ -460,21 +517,12 @@ json build_llc_tas(const LlcDesign& d) {
         const std::string side = req::isolation_side(1 + i);
         for (int w = 0; w < wpo; ++w) { isoSides.push_back(side); turnsRatios.push_back(d.outputs[i].turnsRatio); }
     }
-    // Transformer (T1) EMBEDDED excitations from the SINGLE FHA source (the SPICE-validated analytical LLC
-    // solver): its default rectifier is CENTER_TAPPED, matching the LLC default, so the winding structure
-    // (primary + wpo secondaries per output) lines up. bridgeVoltageFactor = 0.5 half-bridge | 1.0 full-bridge
-    // (ABT #91), evaluated at the operating frequency fr (= switchingFrequency when driveAtSwitchingFrequency
-    // is set, so the embedded winding excitations carry the actual off-resonance FHA gain). The resonant
-    // inductor Lr and the switch/diode ratings keep the inline tank FHA.
-    namespace AN = Kirchhoff::analytical;
+    // Transformer (T1) EMBEDDED excitations from the same exact tank solution (analytical_llc). bridgeVoltageFactor = 0.5
+    // half-bridge | 1.0 full-bridge (ABT #91), at the operating frequency.
     const AN::SrcRectifier rect = (d.rectifierType == RectifierType::CenterTapped)
                                   ? AN::SrcRectifier::CENTER_TAPPED : AN::SrcRectifier::FULL_BRIDGE;
     // analytical_llc's turnsRatios/V/I are PER OUTPUT; the CENTER_TAPPED rectifier splits each into two
     // secondary half-windings internally.
-    // CD/VD reflect the winding through an output doubler, so n was sized against the WINDING terminal, not
-    // the output terminal (VD doubles n, CD ~halves it). The solver reflects n·Vout_arg, so it must be fed
-    // the winding-terminal V/I (VD: Vo/2 & 2·Iout; CD: Vo/cdF & cdF·Iout) — passing the raw output V/I would
-    // solve the embedded tank/windings at 2×/~0.47× the real reflected operating point. FB/CT feed directly.
     std::vector<double> vEmbeds, iEmbeds, nEmbeds;
     for (const auto& leg : d.outputs) {
         const auto [vE, iE] = llc_winding_terminal(d, leg);
@@ -482,14 +530,14 @@ json build_llc_tas(const LlcDesign& d) {
     }
     const MAS::OperatingPoint aopT1 = AN::analytical_llc(d.inputVoltage, vEmbeds, iEmbeds, nEmbeds, fr,
                                                          d.magnetizingInductance, d.resonantInductance,
-                                                         d.resonantCapacitance, d.fullBridge ? 1.0 : 0.5, rect);
+                                                         d.resonantCapacitance, d.fullBridge ? 1.0 : 0.5, rect, llc_tank_circuit(d));
     const std::vector<json> windings = AN::excitations_processed(aopT1, "T1");
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, turnsRatios, isoSides,
         std::nullopt, 25.0, windings);
     // Leakage requirement (MAS field) instead of a raw coupling: L_leak = L_mag*(1-k^2) referred to
     // the magnetizing winding; the emitter recovers k = sqrt(1 - L_leak/L_mag).
-    { const double kCpl = cfg::get(d.config, "transformerCoupling", 0.999);
+    { const double kCpl = cfg::get(d.config, "transformerCoupling", kTransformerCoupling);
       // ABT #172: ONE leakage entry PER SECONDARY winding — the CIAS emitter maps entry i to
       // secondary i+1 and defaults missing entries to near-ideal coupling, so the old single
       // entry gave a center-tapped transformer asymmetric halves (KT1_01=0.999, KT1_02≈1).
@@ -505,7 +553,7 @@ json build_llc_tas(const LlcDesign& d) {
 
     // Bus split caps (establish the Vbus/2 midpoint the tank returns to).
     auto busCap = [&]() { json c; c["capacitor"] = json::object();
-        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "busSplitCap", 10e-6);
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "busSplitCap", kBusSplitCap);
         c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2; 
         // each takes half of the tank current, one way and the other
         req::state_capacitor_current(c["inputs"]["designRequirements"], {0.5 * ItankRms, ItankPk}, 0.5 * d.inputVoltage,

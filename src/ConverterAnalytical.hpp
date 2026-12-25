@@ -750,6 +750,24 @@ SrcExactTank src_exact_tank(double frequencyRatio, double loadConductance, const
 // M = 1 is the resonance. With a network the gain at F = 1 is that network's (src_exact_tank(1, r, network).gain);
 // a larger M is not reached above the resonance: it throws.
 double src_exact_frequency_ratio(double gain, double loadConductance, const SrcTankNetwork& network = {});
+// The LLC is the same tank with a magnetizing inductance small enough to carry energy, so that it also runs below its
+// resonance: there the rectifier stops conducting before the half period ends and Lm rings with the tank (the FREE mode).
+// Solved at the resonance and followed from there to `frequencyRatio` (ABT #4084).
+SrcExactTank llc_exact_tank(double frequencyRatio, double loadConductance, const SrcTankNetwork& network);
+struct FhaGainRange { double minimum, maximum; };
+// The LLC's regulation branch inside a band of frequency ratios: from the band's top down while the gain rises and the
+// tank current lags the bridge (ZVS).
+class LlcRegulationBranch {
+public:
+    LlcRegulationBranch(double minimumRatio, double maximumRatio, double loadConductance, const SrcTankNetwork& network);
+    std::optional<FhaGainRange> gains() const;                // empty: the band's top is not on the branch
+    std::optional<SrcExactTank> at_gain(double gain) const;   // the point that delivers `gain`; empty: not reached in the band
+    std::optional<SrcExactTank> lowest() const { return points.empty() ? std::nullopt : std::optional<SrcExactTank>(points.back()); }
+private:
+    double r;
+    SrcTankNetwork net;
+    std::vector<SrcExactTank> points;   // falling frequency, rising gain
+};
 
 // Series Resonant Converter (SRC) operating point from the exact tank solution above (ABOVE resonance only;
 // below resonance throws). The tank current is the state-plane solution at fsw into the reflected load
@@ -836,7 +854,6 @@ double solve_cllc_operating_frequency(double requiredGain, std::optional<double>
 // regulation design of the CLLLC sizes its turns ratio against it over the input range). An unstated upper end
 // reaches every gain down to 0 (above fr the gain falls monotonically to 0), so minimum is 0 then.
 // std::nullopt when the tank input is capacitive at the band's upper end (no regulation branch in the band).
-struct FhaGainRange { double minimum, maximum; };
 std::optional<FhaGainRange> cllc_regulation_gain_range(std::optional<double> fmin, std::optional<double> fmax,
                                                        double magnetizingInductance,
                                                        double primaryResonantInductance,
@@ -845,16 +862,12 @@ std::optional<FhaGainRange> cllc_regulation_gain_range(std::optional<double> fmi
                                                        double referredSecondaryResonantCapacitance,
                                                        double reflectedLoadResistance);
 
-// LLC resonant converter via the load-aware First-Harmonic Approximation (see LlcFhaTank). The primary
-// winding carries the sinusoidal tank current ILs = (4/pi)*k_bridge*Vin/|Zin|; the transformer winding voltage
-// is the +/-n*Vout square clamped by the rectifier, in phase with the voltage across Lm || Rac (so the tank
-// current lags it by arg(Zp), NOT by arg(Zin) — the bridge square also carries the Ls-Cr drop). The
-// magnetizing current is the Lm triangle; the secondary carries n*(ILs - ILm), scaled so its rectified mean is
-// the DC output current. Pushes Primary + per output either two center-tapped "Secondary i Half {1,2}"
-// half-windings or one full-bridge "Secondary i". The reflected load is the parallel combination of every
-// rail's Rac_i. The caller is responsible for choosing a switchingFrequency at which the tank gain actually
-// delivers the output (design_llc solves it); this function does not check it. `bridgeVoltageFactor` k_bridge
-// = 0.5 (half bridge) or 1.0 (full bridge). Throws on non-positive fsw / Lm / Ls / Cr / turns ratio.
+// LLC resonant converter operating point from the exact tank solution (llc_exact_tank), on both sides of the resonance:
+// Primary (the tank current, magnetizing current included, and Lm's voltage) and per output either one full-bridge
+// "Secondary i" or two centre-tapped "Secondary i Half {1,2}". The reflected load is every rail's, in parallel. The caller
+// chooses a switchingFrequency at which the tank delivers the output (design_llc solves it); this function does not check
+// it. `bridgeVoltageFactor` = 0.5 (half bridge) or 1.0 (full bridge). `circuit`: the converter's own (coupling, split
+// capacitors, diode drop); without one, the ideal circuit. Throws on non-positive fsw / Lm / Ls / Cr / ratio / load.
 MAS::OperatingPoint analytical_llc(double inputVoltage,
                                    const std::vector<double>& outputVoltages,
                                    const std::vector<double>& outputCurrents,
@@ -865,7 +878,7 @@ MAS::OperatingPoint analytical_llc(double inputVoltage,
                                    double resonantCapacitance,
                                    double bridgeVoltageFactor = 0.5,
                                    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED,
-                                   bool integratedResonantInductor = false);
+                                   const std::optional<SrcCircuit>& circuit = std::nullopt);
 
 // CLLC bidirectional resonant converter via the 4-state TIME-DOMAIN analysis (Sun et al. 2020 IEEE TPEL
 // 35(4):3491–3505). Unlike the LLC (single Cr resonance) the CLLC resonates on BOTH sides: a primary

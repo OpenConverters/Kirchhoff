@@ -76,6 +76,8 @@ TEST_CASE("advanced: LLC honors pinned resonant Lr (and Cr)", "[advanced][llc]")
     json spec = spec_for(400, 12, 120, 100000);
     spec["designRequirements"]["desiredResonantInductance"]["nominal"] = pinnedLr;
     spec["designRequirements"]["desiredResonantCapacitance"]["nominal"] = pinnedCr;
+    // This tank needs more than the default 200 kHz to regulate the whole 360-440 V range with one turns ratio (ABT #4006).
+    spec["config"]["resonantBandMax"] = 300e3;
 
     json tas = Kirchhoff::build_llc_tas(Kirchhoff::design_llc(spec));
     // Lr is its own single-winding magnetic named "Lr" — its magnetizingInductance is the resonant L.

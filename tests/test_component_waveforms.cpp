@@ -326,7 +326,7 @@ TEST_CASE("component_waveforms exposes the converter's own rails, not just its p
 // whose attached pins ALL have a known current, the currents drawn into those pins must sum to zero at
 // every sample. A wrong sign on any device kind breaks it at the first node that device touches.
 namespace {
-struct KclReport { int closedNodes = 0; double worst = 0.0; double scale = 0.0; std::string where; };  // worst = |sum| / sum|terms|
+struct KclReport { int closedNodes = 0; std::set<size_t> openSamples; double worst = 0.0; double scale = 0.0; std::string where; };  // worst = |sum| / sum|terms|
 
 KclReport kcl_closure(const json& tas, const json& j) {
     const json& sch = j.at("schematic");
@@ -388,6 +388,7 @@ KclReport kcl_closure(const json& tas, const json& j) {
             for (const auto& [key, sign] : terms) { sum += sign * cur.at(key).at(i); through += std::abs(cur.at(key).at(i)); }
             if (through < 0.02 * rep.scale) continue;   // a node idling between edges says nothing
             const double ratio = std::abs(sum) / through;
+            if (ratio >= 0.1) rep.openSamples.insert(i);
             if (ratio > rep.worst) {
                 rep.worst = ratio;
                 rep.where = node + " @sample " + std::to_string(i) + ":";
@@ -449,7 +450,11 @@ TEST_CASE("live-schematic signals close KCL on a transformer converter", "[compo
     INFO("closed nodes " << k.closedNodes << ", worst residual " << k.worst << " of the node current at " << k.where
          << ", largest current " << k.scale << " A");
     CHECK(k.closedNodes >= 3);
-    CHECK(k.worst < 0.1);
+    // A sample that falls on a switching edge catches the currents mid-change, so where the 128 samples fall against the
+    // edges decided this check (moving fsw by 0.1 % took the worst residual from 0.0006 to 0.85). At most one sample per
+    // edge of the period (two gates, on and off) may be open (Alf 2026-12-25); a wrong sign opens nearly every sample.
+    INFO("samples off by 10 % or more: " << k.openSamples.size());
+    CHECK(k.openSamples.size() <= 4);
 }
 
 // ── ABT #2731 / #2732: the web's default flyback (36/48/60 V -> 12 V, 24 W, 100 kHz, 1.5 kV isolation) ─────────

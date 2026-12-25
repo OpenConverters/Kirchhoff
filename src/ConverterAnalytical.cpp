@@ -3199,6 +3199,25 @@ SrcA src_expm(const SrcA& A, double t) {
     for (int k = 0; k < sq; ++k) E = src_mat_mul(E, E);
     return E;
 }
+// exp(A·t)·z without forming the matrix: the Taylor series on the vector, in pieces of ‖A·t‖∞ <= 1/2.
+SrcZ src_exp_apply(const SrcA& A, double t, SrcZ z) {
+    double nrm = 0.0;
+    for (int r = 0; r < kZ; ++r) { double s = 0.0; for (int k = 0; k < kZ; ++k) s += std::abs(A[r][k] * t); nrm = std::max(nrm, s); }
+    const int pieces = std::max(1, static_cast<int>(std::ceil(nrm / 0.5)));
+    for (int piece = 0; piece < pieces; ++piece) {
+        SrcZ term = z;
+        for (int n = 1; n <= 40; ++n) {
+            term = src_mat_vec(A, term);
+            double big = 0.0, size = 0.0;
+            for (int k = 0; k < kZ; ++k) {
+                term[k] *= t / pieces / n; z[k] += term[k];
+                big = std::max(big, std::abs(term[k])); size = std::max(size, std::abs(z[k]));
+            }
+            if (big <= 1e-18 * size) break;
+        }
+    }
+    return z;
+}
 double src_dot(const SrcZ& g, const SrcZ& z) { double s = 0.0; for (int k = 0; k < kZ; ++k) s += g[k] * z[k]; return s; }
 
 struct SrcGuard { SrcZ g; int next; };
@@ -3328,6 +3347,9 @@ struct SrcPwl {
                 throw std::invalid_argument("SRC tank: the current doubler's output current falls to zero inside the "
                                             "switching period (discontinuous conduction of its output inductors), which "
                                             "the model does not cover");
+            // One diode off: its inductor carries exactly the winding current.
+            if (mode == kCP) z[kL1] = z[kI] - z[kIm];
+            else if (mode == kCN) z[kL2] = -(z[kI] - z[kIm]);
             z[kW] = cd_w(mode, s, z[kV]);
             return;
         }
@@ -3349,6 +3371,8 @@ struct SrcPeriod { SrcZ z; int mode; std::vector<SrcSegment> segments; };
 // first half with halfOnly: the state just before the negative transition).
 SrcPeriod src_propagate(const SrcPwl& P, double gamma, SrcZ z, int mode, bool record, bool halfOnly = false) {
     constexpr int kStepsPerHalf = 128;   // event bracketing only: every event is located exactly inside its step
+    constexpr double kGuardZero = 1e-12;   // a guard this close to 0 is at 0 (rounding of states of order 1)
+    constexpr int kMaxChangesPerStep = 64; // far above any circuit's: only a search that creeps without advancing gets there
     const double h = gamma / kStepsPerHalf;
     SrcPeriod out;
     std::array<SrcA, 12> phiCache{};   // exp(A·h) per (mode, s)
@@ -3363,18 +3387,20 @@ SrcPeriod src_propagate(const SrcPwl& P, double gamma, SrcZ z, int mode, bool re
     auto close = [&](double t, double s) {
         if (record) out.segments.push_back({tSeg, t, mode, s, zSeg});
     };
-    // Takes the transitions a just-entered mode violates at once (zero-length modes), then opens the segment.
+    // Takes the transitions a just-entered mode violates at once (zero-length modes), then opens the segment. A clamp
+    // entered with winding current of the other sign is the other diode's: it conducts until that current is gone.
     auto settle = [&](double t, double s) {
         for (int k = 0; k < 8; ++k) {
             bool moved = false;
             for (const auto& gd : P.guards(mode)) {
-                if (src_dot(gd.g, z) < -1e-12) {
-                    mode = gd.next; P.enter(mode, s, z); moved = true; break;
+                if (src_dot(gd.g, z) < -kGuardZero) {
+                    mode = P.cd || mode == kFree0 ? gd.next : mode == kCP ? kCN : kCP;
+                    P.enter(mode, s, z); moved = true; break;
                 }
             }
             if (!moved) { tSeg = t; zSeg = z; return; }
         }
-        throw std::invalid_argument(std::string("SRC tank: the rectifier chatters between modes at ") + src_mode_name(mode) +
+        throw std::runtime_error(std::string("SRC tank: the rectifier chatters between modes at ") + src_mode_name(mode) +
                                     " (t " + std::to_string(t) + ", i " + std::to_string(z[kI]) + ", im " + std::to_string(z[kIm]) +
                                     ", w " + std::to_string(z[kW]) + ", v " + std::to_string(z[kV]) + ", M " + std::to_string(P.M) + ")");
     };
@@ -3389,12 +3415,12 @@ SrcPeriod src_propagate(const SrcPwl& P, double gamma, SrcZ z, int mode, bool re
         for (int step = 0; step < kStepsPerHalf; ++step) {
             double t = half * gamma + step * h;
             const double tEnd = half * gamma + (step + 1) * h;
+            int changes = 0;
             bool full = true;   // no event inside this step yet: it advances by the cached exp(A·h)
             while (t < tEnd) {
                 const double dt = full ? h : tEnd - t;
                 SrcA A = P.matrix(mode, s);
-                const SrcA Phi = full ? phi(mode, s) : src_expm(A, dt);
-                SrcZ z1 = src_mat_vec(Phi, z);
+                SrcZ z1 = full ? src_mat_vec(phi(mode, s), z) : src_exp_apply(A, dt, z);
                 // The earliest guard this sub-step violates.
                 const auto gs = P.guards(mode);
                 double best = dt; int bestK = -1;
@@ -3406,11 +3432,13 @@ SrcPeriod src_propagate(const SrcPwl& P, double gamma, SrcZ z, int mode, bool re
                     const double flo = std::max(0.0, src_dot(gs[k].g, z));
                     double x = (flo > 0.0) ? dt * flo / (flo - g1) : 0.5 * dt, xHit = hi;
                     for (int it = 0; it < 100; ++it) {
-                        const SrcZ zx = src_mat_vec(src_expm(A, x), z);
+                        const SrcZ zx = src_exp_apply(A, x, z);
                         const double fx = src_dot(gs[k].g, zx);
-                        if (fx < 0.0) { hi = x; xHit = x; } else { lo = x; }
-                        if (std::abs(fx) < 1e-15 || hi - lo < 1e-15 * std::max(1.0, gamma)) { xHit = x; break; }
                         const double dfx = src_dot(gs[k].g, src_mat_vec(A, zx));
+                        // A zero the guard rises through is the one this mode was entered at, not the one that ends it.
+                        const bool entry = std::abs(fx) < kGuardZero && dfx > 0.0;
+                        if (fx < 0.0 && !entry) { hi = x; xHit = x; } else { lo = x; }
+                        if ((std::abs(fx) < 1e-15 && !entry) || hi - lo < 1e-15 * std::max(1.0, gamma)) { xHit = x; break; }
                         double xn = (dfx != 0.0) ? x - fx / dfx : 0.5 * (lo + hi);
                         if (!(xn > lo && xn < hi)) xn = 0.5 * (lo + hi);
                         x = xn;
@@ -3419,9 +3447,12 @@ SrcPeriod src_propagate(const SrcPwl& P, double gamma, SrcZ z, int mode, bool re
                 }
                 if (bestK < 0) { z = z1; t = tEnd; continue; }
                 full = false;
-                z = src_mat_vec(src_expm(A, best), z);
+                z = src_exp_apply(A, best, z);
                 t += best;
                 close(t, s);
+                if (++changes > kMaxChangesPerStep)
+                    throw std::runtime_error(std::string("SRC tank: the rectifier changes mode without end at ") +
+                                             src_mode_name(mode) + " (t " + std::to_string(t) + ", M " + std::to_string(P.M) + ")");
                 mode = gs[bestK].next; P.enter(mode, s, z);
                 settle(t, s);
                 if (t >= tEnd) break;
@@ -3468,7 +3499,7 @@ struct SrcTankSolution {
         for (const auto& sg : segments) {
             if (t <= sg.t1 || &sg == &segments.back()) {
                 const SrcA A = P.matrix(sg.mode, sg.s);
-                const SrcZ z = src_mat_vec(src_expm(A, std::max(0.0, t - sg.t0)), sg.z0);
+                const SrcZ z = src_exp_apply(A, std::max(0.0, t - sg.t0), sg.z0);
                 const SrcZ dz = src_mat_vec(A, z);
                 const int clamp = sg.mode == kCP ? 1 : (sg.mode == kCN ? -1 : 0);
                 // The magnetizing node (the primary terminal) is Lm's voltage a·dim/dτ; without Lm it is w.
@@ -3483,8 +3514,9 @@ namespace {
 // The periodic steady state at (M, γ) for load r, solving either M (γ given) or γ (M given) with it: Newton on the
 // state at the positive bridge transition (i, v, im, and the current doubler's iL1 / iL2; see unpack) plus the unknown
 // parameter, residuals = periodicity and the output current balance. Starts from the bare tank's solution.
+// `startFrom`: a neighbouring solution of the same network to start from instead (continuation in frequency).
 std::shared_ptr<SrcTankSolution> src_network_steady_state(const SrcTankNetwork& net, double r, double M, double gamma,
-                                                          bool solveGain) {
+                                                          bool solveGain, const SrcTankSolution* startFrom = nullptr) {
     const bool cd = net.rectifier == SrcRectifier::CURRENT_DOUBLER;
     SrcZ z{}; z[kOne] = 1.0;
     {
@@ -3506,7 +3538,13 @@ std::shared_ptr<SrcTankSolution> src_network_steady_state(const SrcTankNetwork& 
         }
         z[kW] = -M;
     }
+    // Solved over half a period and its mirror: the current doubler (see below) and every continued solution (half the work).
+    const bool halfWave = cd || startFrom;
     int mode0 = kCN;
+    if (startFrom) {
+        z = startFrom->segments.front().z0; z[kQ] = 0.0;
+        mode0 = startFrom->segments.front().mode;
+    }
     double p = solveGain ? M : gamma;
     // Unknowns: the tank current (unless FREE0 without Lm, where it is 0), the Cr-series voltage, the magnetizing
     // current (with Lm, outside FREE0: in FREE0 the winding current is 0, so im = i), the parameter (w is ±M or
@@ -3559,15 +3597,15 @@ std::shared_ptr<SrcTankSolution> src_network_steady_state(const SrcTankNetwork& 
         return zz;
     };
     // The mode the solved stretch must end in: the start's (a period), its mirror (the doubler's half period).
-    auto endTarget = [&]() { return cd ? mirrorMode(mode0) : mode0; };
+    auto endTarget = [&]() { return halfWave ? mirrorMode(mode0) : mode0; };
     // residual: periodicity of the free state components + output current balance; also returns the end mode.
     auto residual = [&](const std::vector<double>& u, int& endMode) {
         SrcZ zz; double MM, gg;
         unpack(u, zz, MM, gg);
-        if (!(MM > 0.0) || !(gg > 0.0)) throw std::invalid_argument("SRC tank: the steady-state solve left the physical "
+        if (!(MM > 0.0) || !(gg > 0.0)) throw std::runtime_error("SRC tank: the steady-state solve left the physical "
                                                                    "range (gain or half period <= 0)");
         const SrcPwl P(net, MM);
-        if (cd) {
+        if (halfWave) {
             const SrcPeriod hp = src_propagate(P, gg, zz, mode0, false, true);
             endMode = hp.mode;
             const SrcZ zm = mirrorZ(hp.z);
@@ -3601,7 +3639,7 @@ std::shared_ptr<SrcTankSolution> src_network_steady_state(const SrcTankNetwork& 
             // doubler's half period: from the mirror of its end).
             SrcZ zz; double MM, gg; unpack(u, zz, MM, gg);
             const SrcPwl P(net, MM);
-            if (cd) {
+            if (halfWave) {
                 const SrcPeriod hp = src_propagate(P, gg, zz, mode0, false, true);
                 const double pp = u.back();
                 mode0 = mirrorMode(hp.mode);
@@ -3638,7 +3676,7 @@ std::shared_ptr<SrcTankSolution> src_network_steady_state(const SrcTankNetwork& 
             if (!(un.back() > 0.0)) continue;
             int em = 0;
             std::vector<double> Rn;
-            try { Rn = residual(un, em); } catch (const std::invalid_argument&) { continue; }
+            try { Rn = residual(un, em); } catch (const std::invalid_argument&) { continue; } catch (const std::runtime_error&) { continue; }
             if (norm(Rn) < norm(R) || em != endTarget()) { u = un; R = Rn; endMode = em; accepted = true; break; }
         }
         if (!accepted) break;
@@ -3869,19 +3907,98 @@ double src_exact_frequency_ratio(double gain, double loadConductance, const SrcT
     return F;
 }
 
+// ── LLC: the same tank on both sides of its resonance (ABT #4084) ──
+namespace {
+constexpr double kLlcFrequencyStep = 1.1;   // ratio between continuation steps: the Newton start of the next one only
+SrcExactTank llc_from(const SrcExactTank& start, double r, double frequencyRatio, const SrcTankNetwork& network) {
+    SrcExactTank tank = start;
+    double largest = kLlcFrequencyStep;
+    while (tank.frequencyRatio != frequencyRatio) {
+        const double step = frequencyRatio / tank.frequencyRatio;
+        const double next = step > largest ? tank.frequencyRatio * largest
+                          : step < 1.0 / largest ? tank.frequencyRatio / largest : frequencyRatio;
+        try {
+            tank = src_network_tank(src_network_steady_state(network, r, tank.gain, M_PI / next, true, tank.network.get()));
+        } catch (const std::runtime_error&) {   // not found from this far: from nearer
+            largest = std::sqrt(largest);
+            if (largest <= 1.0 + 1e-4) throw;
+            continue;
+        }
+        tank.frequencyRatio = next;
+    }
+    return tank;
+}
+}  // namespace
+
+SrcExactTank llc_exact_tank(double frequencyRatio, double loadConductance, const SrcTankNetwork& network) {
+    if (!network.magnetizingRatio) throw std::invalid_argument("llc_exact_tank: the LLC tank needs its magnetizing inductance");
+    if (!(frequencyRatio > 0.0)) throw std::invalid_argument("llc_exact_tank: the frequency ratio must be > 0");
+    return llc_from(src_exact_tank(1.0, loadConductance, network), loadConductance, frequencyRatio, network);
+}
+
+LlcRegulationBranch::LlcRegulationBranch(double minimumRatio, double maximumRatio, double loadConductance,
+                                         const SrcTankNetwork& network) : r(loadConductance), net(network) {
+    if (!(minimumRatio > 0.0) || !(maximumRatio >= minimumRatio))
+        throw std::invalid_argument("LLC tank: the switching band must satisfy 0 < fmin <= fmax");
+    // From the band's point nearest the resonance up to its top, then down.
+    points.push_back(llc_exact_tank(std::clamp(1.0, minimumRatio, maximumRatio), r, net));
+    while (points.back().frequencyRatio < maximumRatio)
+        points.push_back(llc_from(points.back(), r, std::min(maximumRatio, points.back().frequencyRatio * kLlcFrequencyStep), net));
+    std::reverse(points.begin(), points.end());
+    for (size_t k = 0; k < points.size(); ++k)
+        if (!(points[k].initialCurrent < 0.0) || (k > 0 && !(points[k].gain > points[k - 1].gain))) {   // it ends above the resonance
+            points.resize(k);
+            return;
+        }
+    double step = kLlcFrequencyStep;
+    while (points.back().frequencyRatio > minimumRatio && step > 1.0 + 1e-4) {
+        const SrcExactTank last = points.back();
+        const SrcExactTank tank = llc_from(last, r, std::max(minimumRatio, last.frequencyRatio / step), net);
+        if (tank.initialCurrent < 0.0 && tank.gain > last.gain) points.push_back(tank);
+        else step = std::sqrt(step);
+    }
+}
+
+std::optional<FhaGainRange> LlcRegulationBranch::gains() const {
+    if (points.empty()) return std::nullopt;
+    return FhaGainRange{points.front().gain, points.back().gain};
+}
+
+std::optional<SrcExactTank> LlcRegulationBranch::at_gain(double gain) const {
+    if (points.empty() || gain < points.front().gain || gain > points.back().gain) return std::nullopt;
+    // The frequency is the unknown; from the branch's point just below that gain: the curve flattens towards its peak, where
+    // a frequency step from above would have no slope to follow.
+    const SrcExactTank& below = *std::prev(std::upper_bound(points.begin(), points.end(), gain,
+        [](double g, const SrcExactTank& p) { return g < p.gain; }));
+    SrcExactTank tank = below;
+    for (double part = 1.0; tank.gain != gain;) {   // of the way left: all of it, or less where that is not found
+        const double next = part == 1.0 ? gain : tank.gain + part * (gain - tank.gain);
+        try {
+            tank = src_network_tank(src_network_steady_state(net, r, next, tank.halfPeriod, false, tank.network.get()));
+            part = 1.0;
+        } catch (const std::runtime_error&) {
+            part /= 2.0;
+            if (part < 1e-3) throw;
+        }
+    }
+    return tank;
+}
+
 namespace {
 // analytical_src's waveforms from a tank solved through its circuit (ABT #2179): the primary carries the tank current
 // (Lm's current included), the windings follow the clamp through each commutation (±n·Vout while a diode conducts,
 // the convention of the bare tank's ±n·Vout square), and each secondary carries its share of the transformer current
 // (centre-tapped: the conducting half's diode; full bridge: the rail's single winding).
-MAS::OperatingPoint analytical_src_through_circuit(const SrcExactTank& tank,
+// `outputGain` is the gain the stated output voltages stand for in the windings' swing, `delivered` the part of the
+// tank's rectified current the outputs take.
+MAS::OperatingPoint analytical_src_through_circuit(const SrcExactTank& tank, double outputGain, double delivered,
                                                    const std::vector<double>& outputVoltages,
                                                    const std::vector<double>& outputCurrents,
                                                    const std::vector<double>& turnsRatios, double fsw, double w0,
                                                    double R0, double Vg, SrcRectifier rectifier) {
     using Lbl = MAS::WaveformLabel;
     const int N = 256, totalSamples = N + 1;
-    const double dt = 1.0 / fsw / N, M = tank.gain;
+    const double dt = 1.0 / fsw / N, M = outputGain;
     const size_t nOutputs = outputVoltages.size();
     std::vector<double> time(totalSamples);
     std::vector<SrcExactTank::State> st(totalSamples);
@@ -3910,7 +4027,7 @@ MAS::OperatingPoint analytical_src_through_circuit(const SrcExactTank& tank,
             std::vector<double> i1(totalSamples), i2(totalSamples), v1(totalSamples), v2(totalSamples);
             for (int k = 0; k < totalSamples; ++k) {
                 const auto& x = st[k];
-                const double ideal = (x.i - x.im) * Vg / R0 * n * share;        // this rail's transformer current
+                const double ideal = (x.i - x.im) * Vg / R0 * n * share * delivered;        // this rail's transformer current
                 i1[k] = x.clamp > 0 ? ideal : 0.0;
                 i2[k] = x.clamp < 0 ? ideal : 0.0;   // the second half's SOURCE current (dot reference, as the bare tank's)
                 v1[k] = v2[k] = Vout * x.w / M;
@@ -3920,7 +4037,7 @@ MAS::OperatingPoint analytical_src_through_circuit(const SrcExactTank& tank,
         } else {
             std::vector<double> iS(totalSamples), vS(totalSamples);
             for (int k = 0; k < totalSamples; ++k) {
-                iS[k] = (st[k].i - st[k].im) * Vg / R0 * n * share;
+                iS[k] = (st[k].i - st[k].im) * Vg / R0 * n * share * delivered;
                 vS[k] = Vout * st[k].w / M;
             }
             push(operatingPoint, iS, vS, "Secondary " + std::to_string(j));
@@ -3975,7 +4092,7 @@ MAS::OperatingPoint analytical_src(double inputVoltage,
         ? src_exact_tank(Lambda, R0 * reflectedConductance, src_tank_network(*circuit, Lr, Cr, Vg, turnsRatios))
         : src_exact_tank(Lambda, R0 * reflectedConductance);
     const double w0 = 2.0 * M_PI * fr;
-    if (circuit) return analytical_src_through_circuit(tank, outputVoltages, outputCurrents, turnsRatios,
+    if (circuit) return analytical_src_through_circuit(tank, tank.gain, 1.0, outputVoltages, outputCurrents, turnsRatios,
                                                        fsw, w0, R0, Vg, rectifier);
 
     const int N = 256;
@@ -4259,133 +4376,36 @@ MAS::OperatingPoint analytical_llc(double inputVoltage,
                                    double resonantCapacitance,
                                    double bridgeVoltageFactor,
                                    SrcRectifier rectifier,
-                                   bool integratedResonantInductor) {
-    using Lbl = MAS::WaveformLabel;
-    (void)integratedResonantInductor;   // in FHA the winding-current shapes do not depend on Ls integration
+                                   const std::optional<SrcCircuit>& circuit) {
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         outputVoltages.size() != turnsRatios.size())
         throw std::invalid_argument("analytical_llc: outputVoltages/outputCurrents/turnsRatios "
                                     "must be non-empty and equal length");
-    const double fsw = switchingFrequency;
-    if (fsw <= 0) throw std::invalid_argument("analytical_llc: switching frequency must be > 0");
-    const double Ls = seriesResonantInductance, Cr = resonantCapacitance, Lm = magnetizingInductance;
-    if (Lm <= 0) throw std::invalid_argument("analytical_llc: magnetizing inductance must be > 0");
-    if (Ls <= 0 || Cr <= 0) throw std::invalid_argument("analytical_llc: resonant Ls/Cr must be > 0");
-    const double k_bridge = bridgeVoltageFactor;
-    const double n_main = turnsRatios[0];
-    if (n_main <= 0) throw std::invalid_argument("analytical_llc: turns ratio must be > 0");
-
-    const size_t nOutputs = outputVoltages.size();
-    const double Vout0 = outputVoltages[0], Iout0 = outputCurrents[0];
-    if (Vout0 <= 0 || Iout0 <= 0) throw std::invalid_argument("analytical_llc: main output V/I must be > 0");
-    const double Vo = n_main * Vout0;                                    // reflected output (magnetizing clamp)
-    // FHA AC-equivalent load: every rail reflects Rac_i = (8/pi^2)*n_i^2*Rload_i to the primary and the tank sees
-    // them in PARALLEL (single output: Rac = (8/pi^2)*n^2*Vout/Iout).
-    double reflectedConductance = 0.0;
+    if (!(switchingFrequency > 0)) throw std::invalid_argument("analytical_llc: switching frequency must be > 0");
+    const double Ls = seriesResonantInductance, Cr = resonantCapacitance;
+    if (!(magnetizingInductance > 0)) throw std::invalid_argument("analytical_llc: magnetizing inductance must be > 0");
+    if (!(Ls > 0) || !(Cr > 0)) throw std::invalid_argument("analytical_llc: resonant Ls/Cr must be > 0");
+    if (!(bridgeVoltageFactor > 0) || !(inputVoltage > 0))
+        throw std::invalid_argument("analytical_llc: the input voltage and the bridge factor must be > 0");
+    double reflectedConductance = 0.0;   // every rail's DC resistance referred through its ratio, in parallel
     for (size_t i = 0; i < outputVoltages.size(); ++i) {
-        if (!(outputVoltages[i] > 0) || !(outputCurrents[i] > 0) || !(turnsRatios[i] > 0)) continue;
-        const double rac_i = (8.0 / (M_PI * M_PI)) * turnsRatios[i] * turnsRatios[i] * outputVoltages[i] / outputCurrents[i];
-        reflectedConductance += 1.0 / rac_i;
+        if (!(outputVoltages[i] > 0) || !(outputCurrents[i] > 0) || !(turnsRatios[i] > 0))
+            throw std::invalid_argument("analytical_llc: output " + std::to_string(i) +
+                                        " needs a positive voltage, current and turns ratio");
+        reflectedConductance += outputCurrents[i] / (outputVoltages[i] * turnsRatios[i] * turnsRatios[i]);
     }
-    const double Rac = 1.0 / reflectedConductance;
-
-    const double w = 2.0 * M_PI * fsw;
-    const LlcFhaTank tank = llc_fha_tank(fsw, Lm, Ls, Cr, Rac);
-    const double Zin_mag = std::hypot(tank.zinRe, tank.zinIm);
-    // The winding voltage (+/-n*Vout square) is in phase with the voltage across Lm || Rac, which leads the tank
-    // current by arg(Zp). (arg(Zin) is the lag behind the BRIDGE square; the two coincide only at resonance.
-    // Using arg(Zin) off resonance put the winding voltage out of phase with the current it transfers: the
-    // primary v*i no longer matched the delivered power — ABT #1503.)
-    const double phi = std::atan2(tank.zpIm, tank.zpRe);
-
-    const double Vin_fund_pk = (4.0 / M_PI) * k_bridge * inputVoltage;
-    const double ILs_pk = (Zin_mag > 0) ? Vin_fund_pk / Zin_mag : 0.0;
-
-    // Magnetizing current: Lm sees +/-Vo square -> triangle, peak = Vo*(Thalf)/(2*Lm).
-    const double Thalf = 1.0 / (2.0 * fsw);
-    const double ILm_pk = Vo * Thalf / (2.0 * Lm);
-
-    const int N = 256;
-    const int totalSamples = 2 * N + 1;
-    const double period = 1.0 / fsw;
-    const double dt = period / (2 * N);
-    std::vector<double> time_full(totalSamples), ILs_full(totalSamples), ILm_full(totalSamples),
-        Vpri_full(totalSamples);
-    for (int k = 0; k < totalSamples; ++k) {
-        const double t = k * dt;
-        const double theta = w * t;
-        time_full[k] = t;
-        ILs_full[k] = ILs_pk * std::sin(theta - phi);
-        double thetaMod = std::fmod(theta, 2.0 * M_PI);
-        if (thetaMod < 0) thetaMod += 2.0 * M_PI;
-        if (thetaMod < M_PI) {                       // +Vo half: iLm ramps -ILm_pk -> +ILm_pk
-            ILm_full[k] = -ILm_pk + 2.0 * ILm_pk * (thetaMod / M_PI);
-            Vpri_full[k] = +Vo;
-        } else {                                     // -Vo half: iLm ramps +ILm_pk -> -ILm_pk
-            ILm_full[k] = ILm_pk - 2.0 * ILm_pk * ((thetaMod - M_PI) / M_PI);
-            Vpri_full[k] = -Vo;
-        }
-    }
-
-    MAS::OperatingPoint operatingPoint;
-    // Primary: resonant tank current ILs + clamped +/-Vo transformer voltage.
-    {
-        MAS::Waveform iW; iW.set_ancillary_label(Lbl::CUSTOM); iW.set_data(ILs_full); iW.set_time(time_full);
-        MAS::Waveform vW; vW.set_ancillary_label(Lbl::CUSTOM); vW.set_data(Vpri_full); vW.set_time(time_full);
-        operatingPoint.get_mutable_excitations_per_winding().push_back(
-            WP::complete_excitation(iW, vW, fsw, "Primary"));
-    }
-    // Secondaries: rectified reflected tank current I_sec = n*(ILs - ILm)*share. CT -> two half-windings
-    // (each conducts one polarity); FB -> one bipolar winding.
-    double total_g = 0.0;
-    for (size_t i = 0; i < nOutputs; ++i)
-        if (outputVoltages[i] > 0 && outputCurrents[i] > 0) total_g += outputCurrents[i] / outputVoltages[i];
-    if (total_g <= 0) total_g = 1.0;
-    for (size_t outputIdx = 0; outputIdx < nOutputs; ++outputIdx) {
-        double n_i = turnsRatios[outputIdx]; if (n_i <= 0) n_i = 1.0;
-        const double Vout_i = outputVoltages[outputIdx], Iout_i = outputCurrents[outputIdx];
-        const double share = (Vout_i > 0 && Iout_i > 0) ? (Iout_i / Vout_i) / total_g
-                                                        : (outputIdx == 0 ? 1.0 : 0.0);
-        // Enforce the known DC output: FHA captures the fundamental of the diode current but not its exact
-        // conduction phase, so the raw rectified reflected current n*(ILs-ILm) does not integrate to Iout.
-        // Scale it so its rectified (full-wave) average equals Iout_i — the boundary condition the output
-        // capacitor physically imposes. (The primary tank current ILs is untouched; it is SPICE-validated.)
-        double rawOutAvg = 0.0;
-        for (int k = 0; k < totalSamples; ++k)
-            rawOutAvg += std::abs((ILs_full[k] - ILm_full[k]) * share * n_i);
-        rawOutAvg /= totalSamples;
-        const double secScale = (rawOutAvg > 1e-12) ? (Iout_i / rawOutAvg) : 1.0;
-        if (rectifier == SrcRectifier::CENTER_TAPPED) {
-            for (size_t halfIdx = 0; halfIdx < 2; ++halfIdx) {
-                std::vector<double> iSecData(totalSamples, 0.0), vSecData(totalSamples, 0.0);
-                for (int k = 0; k < totalSamples; ++k) {
-                    const double Id = (ILs_full[k] - ILm_full[k]) * share;
-                    // MAS convention: both halves in the dot reference (voltage in phase with the primary);
-                    // half 2 conducts the negative polarity, so its SOURCE current is negative.
-                    const double Id_half = (halfIdx == 0) ? std::max(0.0, Id) : std::min(0.0, Id);
-                    iSecData[k] = Id_half * n_i * secScale;
-                    vSecData[k] = (Vpri_full[k] >= 0 ? +Vout_i : -Vout_i);
-                }
-                MAS::Waveform iW; iW.set_ancillary_label(Lbl::CUSTOM); iW.set_data(iSecData); iW.set_time(time_full);
-                MAS::Waveform vW; vW.set_ancillary_label(Lbl::CUSTOM); vW.set_data(vSecData); vW.set_time(time_full);
-                operatingPoint.get_mutable_excitations_per_winding().push_back(
-                    WP::complete_excitation(iW, vW, fsw, "Secondary " + std::to_string(outputIdx) +
-                                                         " Half " + std::to_string(halfIdx + 1)));
-            }
-        } else {
-            std::vector<double> iSecData(totalSamples, 0.0), vSecData(totalSamples, 0.0);
-            for (int k = 0; k < totalSamples; ++k) {
-                iSecData[k] = (ILs_full[k] - ILm_full[k]) * share * n_i * secScale;
-                vSecData[k] = (Vpri_full[k] >= 0 ? +Vout_i : -Vout_i);
-            }
-            MAS::Waveform iW; iW.set_ancillary_label(Lbl::CUSTOM); iW.set_data(iSecData); iW.set_time(time_full);
-            MAS::Waveform vW; vW.set_ancillary_label(Lbl::CUSTOM); vW.set_data(vSecData); vW.set_time(time_full);
-            operatingPoint.get_mutable_excitations_per_winding().push_back(
-                WP::complete_excitation(iW, vW, fsw, "Secondary " + std::to_string(outputIdx)));
-        }
-    }
-    // The square-wave bridge drives every switch at half the period: the model's switch duty is 0.5.
-    return with_model_duty(std::move(operatingPoint), 0.5);
+    // Without a stated circuit: the ideal one (the magnetizing inductance, no leakage, no diode drop).
+    SrcCircuit tankCircuit;
+    if (circuit) tankCircuit = *circuit;
+    else { tankCircuit.magnetizingInductance = magnetizingInductance; tankCircuit.rectifier = rectifier; }
+    const double R0 = std::sqrt(Ls / Cr), Vg = bridgeVoltageFactor * inputVoltage, w0 = 1.0 / std::sqrt(Ls * Cr);
+    const SrcTankNetwork network = src_tank_network(tankCircuit, Ls, Cr, Vg, turnsRatios);
+    const SrcExactTank tank = llc_exact_tank(2.0 * M_PI * switchingFrequency / w0, R0 * reflectedConductance, network);
+    // Driven at the full bridge voltage: with a stated efficiency the tank takes in more than the outputs do. The primary
+    // carries that, each secondary its stated output current; the windings swing the output voltage and its diodes' drop.
+    const double outputGain = tank.gain - (network.rectifier == SrcRectifier::FULL_BRIDGE ? 2.0 : 1.0) * network.diodeDrop;
+    return analytical_src_through_circuit(tank, outputGain, turnsRatios[0] * outputVoltages[0] / (outputGain * Vg), outputVoltages, outputCurrents, turnsRatios, switchingFrequency, w0, R0, Vg,
+                                          rectifier);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -428,7 +428,6 @@ TEST_CASE("capacitors state the ripple current they carry", "[promises][capacito
     };
     const std::vector<Rail> one{{12.0, 24.0}}, two{{12.0, 24.0}, {5.0, 5.0}};
     const json none = json::object();
-    const json band{{"resonantBandMin", kFsw}, {"resonantBandMax", kFsw}};
 #define KH_SECTION(name, topology, ...) SECTION(name) { check(Kirchhoff::design_##topology, Kirchhoff::build_##topology##_tas, __VA_ARGS__); }
     using Names = std::set<std::string>;
     KH_SECTION("forward", forward, one, none, Names({"Cout"}), 0.95, 1.05)
@@ -453,13 +452,46 @@ TEST_CASE("capacitors state the ripple current they carry", "[promises][capacito
     KH_SECTION("Weinberg", weinberg, one, none, Names({"Cout"}), 0.95, 1.05)
     KH_SECTION("four-switch buck-boost, boost", fsbb, {{72.0, 72.0}}, none, Names({"Cout"}), 0.95, 1.05)
     KH_SECTION("four-switch buck-boost, buck", fsbb, one, none, Names({"Cout"}), 0.95, 1.05)
-    KH_SECTION("LLC", llc, one, band, Names({"Cout", "Cr", "Chi", "Clo"}), 0.95, 1.05)
-    KH_SECTION("LLC, voltage doubler", llc, one, (json{{"rectifierType", "voltageDoubler"}, {"resonantBandMin", kFsw}, {"resonantBandMax", kFsw}}), Names({"Cohi", "Colo", "Cr", "Chi", "Clo"}), 0.95, 1.05)
+    KH_SECTION("LLC", llc, one, (json{{"inductanceRatio", 3.0}}), Names({"Cout", "Cr", "Chi", "Clo"}), 0.95, 1.05)
+    KH_SECTION("LLC, voltage doubler", llc, one, (json{{"rectifierType", "voltageDoubler"}, {"inductanceRatio", 3.0}}), Names({"Cohi", "Colo", "Cr", "Chi", "Clo"}), 0.95, 1.05)
     KH_SECTION("SRC", src, one, none, Names({"Cout", "Cr", "Chi", "Clo"}), 0.95, 1.05)
-    // At one input voltage: over a range each input still gets its own ratio and tank (ABT #4006).
+    // At one input voltage: away from it the CLLC still misses its output (ABT #4084).
     KH_SECTION("CLLC", cllc, one, none, Names({"Cout", "Cr1", "Cr2"}), 0.95, 1.15, true)   // its output sits 6 % low
     KH_SECTION("CLLLC", clllc, one, none, Names({"Cout", "Cr1", "Cr2"}), 0.95, 1.05)
 #undef KH_SECTION
+}
+
+// One converter for the whole input range (ABT #4006): the transformer and the tank do not depend on which input voltage
+// of the range the operating point states, and a range no ratio covers is refused.
+TEST_CASE("LLC, CLLC, CLLLC: one transformer and tank over the input range", "[promises][input_range]") {
+    const auto check = [](auto design, auto parts, json config) {
+        const std::vector<double> nominalParts = parts(design(spec(kVinNom, {{12.0, 24.0}}, config)));
+        for (double vin : {kVinMin, kVinMax}) {
+            const std::vector<double> at = parts(design(spec(vin, {{12.0, 24.0}}, config)));
+            REQUIRE(at.size() == nominalParts.size());
+            for (size_t i = 0; i < at.size(); ++i) {
+                INFO("Vin " << vin << " part " << i << ": " << at[i] << ", at the nominal input " << nominalParts[i]);
+                CHECK(std::abs(at[i] - nominalParts[i]) <= 1e-9 * nominalParts[i]);
+            }
+        }
+    };
+    const auto twoSided = [](const auto& d) {
+        return std::vector<double>{d.turnsRatio, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
+                                   d.secondaryResonantInductance, d.secondaryResonantCapacitance, d.outputCapacitance};
+    };
+    const auto llc = [](const auto& d) {
+        return std::vector<double>{d.turnsRatio, d.magnetizingInductance, d.resonantInductance, d.resonantCapacitance, d.outputCapacitance};
+    };
+    SECTION("LLC") { check(Kirchhoff::design_llc, llc, json::object()); }
+    SECTION("CLLC") { check(Kirchhoff::design_cllc, twoSided, json::object()); }
+    SECTION("CLLLC") { check(Kirchhoff::design_clllc, twoSided, json::object()); }
+    SECTION("the default LLC tank cannot cover 20-60 V") {
+        for (double vin : {20.0, kVinNom, kVinMax}) {
+            json wide = spec(vin, {{12.0, 24.0}}, json::object());
+            wide["designRequirements"]["inputVoltage"]["minimum"] = 20.0;
+            CHECK_THROWS_AS(Kirchhoff::design_llc(wide), std::invalid_argument);
+        }
+    }
 }
 
 // The resonant converters: at the lowest frequency they run at, which is the resonance here. The dead time shortens the

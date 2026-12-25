@@ -116,7 +116,7 @@ TEST_CASE("NRMSE gate: LLC tank current — analytical vs ngspice", "[nrmse][llc
     }
     json spec = spec_for(400, 12, 120, 100000);   // Telecom-120W reference
     Kirchhoff::LlcDesign d = Kirchhoff::design_llc(spec);
-    const double fdrive = d.resonantFrequency;    // the deck runs at fr
+    const double fdrive = d.operatingFrequency;   // the deck's
 
     // --- ngspice first: settle the real circuit and read the actual operating point ---
     json tas = Kirchhoff::build_llc_tas(d);
@@ -134,7 +134,7 @@ TEST_CASE("NRMSE gate: LLC tank current — analytical vs ngspice", "[nrmse][llc
     MAS::OperatingPoint op = Kirchhoff::analytical::analytical_llc(
         d.inputVoltage, {vout}, {iout}, {d.turnsRatio},
         fdrive, d.magnetizingInductance, d.resonantInductance, d.resonantCapacitance,
-        0.5, Kirchhoff::analytical::SrcRectifier::CENTER_TAPPED);
+        0.5, Kirchhoff::analytical::SrcRectifier::CENTER_TAPPED, Kirchhoff::llc_tank_circuit(d));
     REQUIRE(op.get_excitations_per_winding().size() >= 1);
     auto pri = op.get_excitations_per_winding()[0].get_current();
     REQUIRE(pri.has_value());

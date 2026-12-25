@@ -125,6 +125,8 @@ TEST_CASE("schema: CLLC asymmetric tank ratios and the switching-frequency band"
     CHECK(inBand.operatingFrequency > inBand.resonantFrequency);
     json below = spec(400, 48, 480, 200e3);
     below["config"]["maxSwitchingFrequency"] = 210e3;
+    // The headroom ratio, stated: an unstated one would now be moved to suit this band (ABT #4006).
+    below["designRequirements"]["turnsRatios"] = json::array({{{"nominal", 400.0 / (1.08 * 48.0)}}});
     CHECK_THROWS_WITH(Kirchhoff::design_cllc(below), ContainsSubstring("no switching frequency in the band delivers the output"));
 }
 

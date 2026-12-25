@@ -1,4 +1,5 @@
 #include "Cllc.hpp"
+#include "RangeTurnsRatio.hpp"
 #include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
@@ -105,10 +106,6 @@ CllcDesign design_cllc(const json& tasInputs) {
     // high circulating current, ~50% efficiency (abt #62). Sizing ~8% gain headroom puts the nominal point
     // just ABOVE fr on the efficient monotonic edge: the regulator trims frequency DOWN toward fr to cover
     // losses while staying near resonance. The realized headroom n flows into the pinned turnsRatio below.
-    double n = req::conversion_efficiency(dr) * Vin / (cfg::get(d.config, "gainHeadroom", kGainHeadroom) * Vo);
-    // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
-    // the duty-derived value so the rest of the stage is sized around the fixed transformer.
-    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(n);
     // Tank resonance and drive frequency (ABT #1539). By default the CLLC's designRequirements.switchingFrequency IS
     // the tank resonance and design_cllc solves the drive frequency from the tank gain (below). With
     // config.driveAtSwitchingFrequency the caller forces the drive: switchingFrequency is then the frequency both
@@ -133,18 +130,11 @@ CllcDesign design_cllc(const json& tasInputs) {
         throw std::invalid_argument("design_cllc: bridgeType '" + cfg::get_str(d.config, "bridgeType", "") +
                                     "' is not modelled; Kirchhoff's CLLC has a full-bridge primary");
 
-    // Everything downstream is referred through the transformer the stage is built around: the pinned ratio when
-    // the magnetic is chosen (I-know-the-design / della-Pollock pass 2), else the design ratio n. Sizing Ro and the
-    // secondary tank with the unpinned n instead left the tank asymmetric for a pinned ratio (a = n_pinned²·Lr2/Lr1
-    // = 1.17 at n = 0.97 where 1 was asked, ABT #1537).
-    const double N = d.turnsRatio;
+    // The tank built around the ratio N.
+    const double Rload = Vo * Vo / d.outputPower;
+    const double wr = 2.0 * M_PI * fr;
     // Infineon FHA: Ro = 8N²/π²·Rload, Cr1 = 1/(2π·Q·fr·Ro), Lr1 = 1/((2π·fr)²·Cr1), Lm = k·Lr1.
     // Symmetric tank (a=b=1): Lr2 = Lr1/N², Cr2 = N²·Cr1.  (MKF Cllc::calculate_resonant_parameters)
-    const double Rload = Vo * Vo / d.outputPower;
-    const double Ro = (8.0 * N * N / (M_PI * M_PI)) * Rload;
-    const double wr = 2.0 * M_PI * fr;
-    d.primaryResonantCapacitance = 1.0 / (2.0 * M_PI * cfg::get(d.config, "qualityFactor", kQualityFactor) * fr * Ro);
-    d.primaryResonantInductance = 1.0 / (wr * wr * d.primaryResonantCapacitance);
     const auto pinnedLm = req::provided_inductance(dr);
     // della-Pollock resonant tank CO-DESIGN: the closed-loop realize pins Lm to the REALIZED magnetizing
     // inductance of the chosen transformer core (sized for a saturation margin, so typically larger than
@@ -157,10 +147,6 @@ CllcDesign design_cllc(const json& tasInputs) {
     // the pinned transformer is fixed. (No pin → original Q·Ro sizing stands; the mkf_equivalence ideal
     // deck never pins Lm and is unchanged.)
     const double kRatio = cfg::get(d.config, "inductanceRatio", kInductanceRatio);
-    if (pinnedLm) {
-        d.primaryResonantInductance = *pinnedLm / kRatio;
-        d.primaryResonantCapacitance = 1.0 / (wr * wr * d.primaryResonantInductance);
-    }
     // Explicit tank pins (ABT #1538), the CLLC counterpart of the LLC's desiredResonantInductance /
     // desiredResonantCapacitance: Lr1 / Cr1 through those same keys, Lr2 / Cr2 (physical, Vout side) through
     // desiredSecondaryResonantInductance / desiredSecondaryResonantCapacitance. They win over the Q and the pinned-Lm
@@ -178,15 +164,6 @@ CllcDesign design_cllc(const json& tasInputs) {
         if (pin && !(*pin > 0.0))
             throw std::invalid_argument(std::string("design_cllc: designRequirements.") + key + " must be > 0; got " +
                                         num(*pin));
-    if (pinnedLr1) d.primaryResonantInductance = *pinnedLr1;
-    if (pinnedCr1) d.primaryResonantCapacitance = *pinnedCr1;
-    if (pinnedLr1 && !pinnedCr1) d.primaryResonantCapacitance = 1.0 / (wr * wr * d.primaryResonantInductance);
-    if (pinnedCr1 && !pinnedLr1) d.primaryResonantInductance = 1.0 / (wr * wr * d.primaryResonantCapacitance);
-    if (pinnedLr1 && pinnedCr1)
-        d.resonantFrequency =
-            1.0 / (2.0 * M_PI * std::sqrt(d.primaryResonantInductance * d.primaryResonantCapacitance));
-    // Unpinned Lm keeps the design ratio k against the primary tank as it ends up (pinned or sized).
-    d.magnetizingInductance = pinnedLm.value_or(kRatio * d.primaryResonantInductance);
     // Tank asymmetry (MAS cllcResonant.resonantInductorRatio a = n²·Lr2/Lr1, resonantCapacitorRatio
     // b = Cr2/(n²·Cr1); symmetric a = b = 1). symmetricDesign (deprecated) must agree with the ratios.
     const double a = cfg::get(d.config, "resonantInductorRatio", 1.0);
@@ -201,8 +178,59 @@ CllcDesign design_cllc(const json& tasInputs) {
                                         " contradicts resonantInductorRatio=" + std::to_string(a) +
                                         ", resonantCapacitorRatio=" + std::to_string(b));
     }
-    d.secondaryResonantInductance = pinnedLr2.value_or(a * d.primaryResonantInductance / (N * N));
-    d.secondaryResonantCapacitance = pinnedCr2.value_or(b * N * N * d.primaryResonantCapacitance);
+    auto size_tank = [&](CllcDesign& s, double ratio) {
+        const double Ro = (8.0 * ratio * ratio / (M_PI * M_PI)) * Rload;
+        s.primaryResonantCapacitance = 1.0 / (2.0 * M_PI * cfg::get(d.config, "qualityFactor", kQualityFactor) * fr * Ro);
+        s.primaryResonantInductance = 1.0 / (wr * wr * s.primaryResonantCapacitance);
+        if (pinnedLm) {
+            s.primaryResonantInductance = *pinnedLm / kRatio;
+            s.primaryResonantCapacitance = 1.0 / (wr * wr * s.primaryResonantInductance);
+        }
+        if (pinnedLr1) s.primaryResonantInductance = *pinnedLr1;
+        if (pinnedCr1) s.primaryResonantCapacitance = *pinnedCr1;
+        if (pinnedLr1 && !pinnedCr1) s.primaryResonantCapacitance = 1.0 / (wr * wr * s.primaryResonantInductance);
+        if (pinnedCr1 && !pinnedLr1) s.primaryResonantInductance = 1.0 / (wr * wr * s.primaryResonantCapacitance);
+        if (pinnedLr1 && pinnedCr1)
+            s.resonantFrequency =
+                1.0 / (2.0 * M_PI * std::sqrt(s.primaryResonantInductance * s.primaryResonantCapacitance));
+        // Unpinned Lm keeps the design ratio k against the primary tank as it ends up (pinned or sized).
+        s.magnetizingInductance = pinnedLm.value_or(kRatio * s.primaryResonantInductance);
+        s.secondaryResonantInductance = pinnedLr2.value_or(a * s.primaryResonantInductance / (ratio * ratio));
+        s.secondaryResonantCapacitance = pinnedCr2.value_or(b * ratio * ratio * s.primaryResonantCapacitance);
+    };
+
+    // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides the
+    // range-derived value so the rest of the stage is sized around the fixed transformer. Otherwise one ratio for the
+    // whole input range (ABT #4006): the headroom ratio of the nominal input, moved only as far as the tank needs to
+    // regulate every input inside the band; a range no ratio covers is refused. Without a range, or driven at a stated
+    // frequency (the output is then a result), the headroom ratio is kept.
+    const double efficiency = req::conversion_efficiency(dr), headroom = cfg::get(d.config, "gainHeadroom", kGainHeadroom);
+    const bool ranged = vinMin < vinMax;
+    const double vinNom = ranged ? PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::NOMINAL) : Vin;
+    if (const auto pinnedN = req::provided_turns_ratio(dr, 0)) {
+        d.turnsRatio = *pinnedN;
+    } else {
+        d.turnsRatio = efficiency * vinNom / (headroom * Vo);
+        if (ranged && !driveAtFsw) {
+            RangeTurnsRatioRequest request{"design_cllc", Vo, vinMin, vinNom, vinMax, d.turnsRatio,
+                                           "a gain headroom of " + num(headroom) + " at the nominal " + num(vinNom) + " V",
+                                           cfg::get_str(d.config, "powerFlowDirection", "forward") == "reverse"};
+            d.turnsRatio = range_turns_ratio(request, [&](double ratio, double vin) {
+                CllcDesign s = d;
+                size_tank(s, ratio);
+                return two_sided_regulation_check("design_cllc", d.config, request.reverse, ratio, efficiency, vin, Vo,
+                                                  d.outputPower, s.magnetizingInductance, s.primaryResonantInductance,
+                                                  s.primaryResonantCapacitance, s.secondaryResonantInductance,
+                                                  s.secondaryResonantCapacitance);
+            });
+        }
+    }
+    // Everything downstream is referred through the transformer the stage is built around: the pinned ratio when
+    // the magnetic is chosen (I-know-the-design / della-Pollock pass 2), else the design ratio n. Sizing Ro and the
+    // secondary tank with the unpinned n instead left the tank asymmetric for a pinned ratio (a = n_pinned²·Lr2/Lr1
+    // = 1.17 at n = 0.97 where 1 was asked, ABT #1537).
+    const double N = d.turnsRatio;
+    size_tank(d, N);
     // A pinned secondary element and a stated ratio for it are two statements of the same thing: they must agree.
     if (pinnedLr2 && d.config.contains("resonantInductorRatio")) {
         const double aPinned = N * N * *pinnedLr2 / d.primaryResonantInductance;

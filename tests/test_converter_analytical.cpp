@@ -2025,6 +2025,7 @@ TEST_CASE("design_push_pull: pinned turns ratio feasibility and duty agreement",
 // FHA gain meets the output, or throw.
 #include "Llc.hpp"
 #include "ComponentRequirements.hpp"
+#include "NgspiceRunner.hpp"
 
 namespace {
 nlohmann::json llc_1503_spec(double turnsRatio, const char* bridgeType) {
@@ -2061,17 +2062,52 @@ WindingPower winding_power(const nlohmann::json& exc) {
     const double T = t.back().get<double>() - t.front().get<double>();
     return {p / T, std::sqrt(i2 / T)};
 }
+struct TwoSidedDeckRun { double vDelivered, pSource, pLoad; };
+TwoSidedDeckRun run_two_sided_deck(const nlohmann::json& tas, double fsw, double vSource, const char* sourceBranch,
+                                   const char* deliveredNode, double loadResistance, double stopTime = 0.016);
+// The design against its own simulation (Alf 2026-12-25: not against the sine approximation, which is up to 14 % off
+// here). The deck carries no losses for the stated efficiency, so its rail is the design's with the losses put back:
+// (Vout + 2·Vd)/η − 2·Vd. The resonant inductor is simulated as its own part (integrated: ABT #1545, open).
+void check_llc_simulated(nlohmann::json spec, double inputVoltage, double tolerance) {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice: the simulated output is not checked"); return; }
+    spec["operatingPoints"].at(0)["inputVoltage"] = inputVoltage;
+    spec["config"]["integratedResonantInductor"] = false;
+    const Kirchhoff::LlcDesign d = Kirchhoff::design_llc(spec);
+    const TwoSidedDeckRun deck = run_two_sided_deck(Kirchhoff::build_llc_tas(d), d.operatingFrequency, inputVoltage,
+                                                    "vvin#branch", "vout", d.loadResistance);
+    const double eta = spec.at("designRequirements").at("efficiency").get<double>(), Vd = d.outputs.at(0).diodeDrop;
+    const double lossless = (d.outputVoltage + 2.0 * Vd) / eta - 2.0 * Vd;
+    INFO("Vin " << inputVoltage << " V, fsw " << d.operatingFrequency << " Hz: designed " << d.outputVoltage
+         << " V, without the stated losses " << lossless << " V, simulated " << deck.vDelivered << " V");
+    CHECK(deck.vDelivered == Catch::Approx(lossless).epsilon(tolerance));
+}
 }  // namespace
+
+TEST_CASE("LLC design ends when the rectifier current starts a conduction interval at zero and returns to it (ABT #4084)",
+          "[analytical][llc][abt4084]") {
+    // 400 V -> 48 V / 20 A at 100 kHz, input +-5 %. One solver step has the winding current enter the clamp at 4e-16 and
+    // fall back through zero in the same step: the search took the entry for the exit and never advanced (it ran 15 h).
+    nlohmann::json s;
+    auto& dr = s["designRequirements"];
+    dr["inputVoltage"] = {{"nominal", 400.0}, {"minimum", 380.0}, {"maximum", 420.0}};
+    dr["switchingFrequency"] = {{"nominal", 100e3}};
+    dr["efficiency"] = 1.0;
+    dr["outputs"] = nlohmann::json::array({{{"name", "out"}, {"voltage", {{"nominal", 48.0}}}}});
+    s["operatingPoints"] = nlohmann::json::array({{{"inputVoltage", 400.0}, {"outputs", nlohmann::json::array({{{"power", 960.0}}})}}});
+    const Kirchhoff::LlcDesign d = Kirchhoff::design_llc(s);
+    CHECK(d.operatingFrequency > 0.0);
+    CHECK(d.outputVoltage == Catch::Approx(48.0));
+}
 
 TEST_CASE("LLC pinned n=3, full bridge, 425 V -> 90 V: no frequency in the band reaches it, so it throws (ABT #1503)",
           "[analytical][llc][abt1503]") {
-    // Needed gain n·(Vout+2Vd)/(η·Vin) ≈ 0.67; the tank reaches only ≈[0.83, 1.40] over 100–300 kHz.
+    // Needed gain n·(Vout+2Vd)/(η·Vin) ≈ 0.67; the tank reaches no less than 0.754 up to 300 kHz.
     const std::string out = Kirchhoff::api::process_converter("llc", llc_1503_spec(3.0, "fullBridge").dump(), "analytical");
     INFO(out.substr(0, 600));
     REQUIRE(out.rfind("Exception:", 0) == 0);
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("pinned turns ratio 3 cannot deliver 90 V from 425 V"));
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("needs a tank gain of 0.668"));
-    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("only reaches [0.830"));
+    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("only reaches [0.7539"));
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("[100000, 300000] Hz"));
 }
 
@@ -2094,23 +2130,16 @@ TEST_CASE("LLC pinned turns ratio: the operating point is solved in the band, me
             CHECK(d.operatingFrequency >= 100e3);
             CHECK(d.operatingFrequency <= 300e3);
             CHECK((d.operatingFrequency < d.resonantFrequency) == c.belowResonance);
-            // ... and the FHA gain there delivers the output: Vout = M·η·k·Vin/n − 2·Vd.
-            const double Rac = 8.0 / (M_PI * M_PI) * c.n * c.n * Vout / Iout;
-            const double M = Kirchhoff::analytical::llc_fha_tank(d.operatingFrequency, d.magnetizingInductance,
-                                                                 d.resonantInductance, d.resonantCapacitance, Rac).gain();
-            CHECK(M * eta * c.k * Vin / c.n - 2.0 * Vd == Catch::Approx(Vout).epsilon(0.001));
+            // ... and the converter delivers the output there: Vout = M·η·k·Vin/n − 2·Vd, and simulated.
+            CHECK(d.requiredGain * eta * c.k * Vin / c.n - 2.0 * Vd == Catch::Approx(Vout).epsilon(0.001));
+            check_llc_simulated(spec, Vin, 0.01);
 
             const std::string raw = Kirchhoff::api::process_converter("llc", spec.dump(), "analytical");
             INFO(raw.substr(0, 400));
-            if (c.n == 3.0) {
-                // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171).
-                // llc_1503_spec's range is 350-425 V: behind the half bridge n=3 needs a tank gain of 1.62 at 350 V,
-                // above the 1.40 the band reaches, so the converter is refused at that end of its range.
-                REQUIRE(raw.rfind("Exception:", 0) == 0);
-                CHECK_THAT(raw, Catch::Matchers::ContainsSubstring("cannot be evaluated at the input voltage 350 V"));
-                CHECK_THAT(raw, Catch::Matchers::ContainsSubstring("pinned turns ratio 3 cannot deliver 90 V from 350 V"));
-                continue;
-            }
+            // At 350 V, the low end of llc_1503_spec's range, n=3 behind the half bridge needs a gain of 1.62: the sine
+            // approximation reached 1.40, the tank reaches 1.76 (Alf 2026-12-25: "Accept it at 350 V"; near the peak the
+            // simulated output is 3.4 % low).
+            if (c.n == 3.0) check_llc_simulated(spec, 350.0, 0.05);
             REQUIRE(raw.rfind("Exception:", 0) != 0);
             const nlohmann::json out = nlohmann::json::parse(raw);
             // The diagnostics report the frequency the converter runs at, and the 180 kHz tank.
@@ -2124,15 +2153,15 @@ TEST_CASE("LLC pinned turns ratio: the operating point is solved in the band, me
             const WindingPower sec = winding_power(exc.at(1));
             INFO("fsw " << d.operatingFrequency << " Hz, P_pri " << pri.power << " W, P_sec " << sec.power
                  << " W, I_sec,rms " << sec.currentRms << " A, Vd " << Vd << " V");
-            // Secondary: the rectifier delivers Pout (its current is scaled to Iout; the residual is the part of
-            // the reflected current that FHA puts outside the voltage's polarity — measured ≈1 %).
-            CHECK(sec.power == Catch::Approx(Pout).epsilon(0.02));
+            // Secondary: the winding feeds the rectifier: Pout plus its two conducting diodes.
+            CHECK(sec.power == Catch::Approx(Pout * (1.0 + 2.0 * Vd / Vout)).epsilon(0.02));
             // Primary: the transformer carries Pout/η plus the rectifier conduction loss (the gain was solved
-            // for Vout + 2·Vd), i.e. Pout/η·(1 + 2·Vd/Vout); FHA's sinusoidal current against the square winding
-            // voltage and the triangular magnetizing current leave ≈1 % — 2 % tolerance.
+            // for Vout + 2·Vd), i.e. Pout/η·(1 + 2·Vd/Vout).
             CHECK(pri.power == Catch::Approx(Pout / eta * (1.0 + 2.0 * Vd / Vout)).epsilon(0.02));
             // A full-bridge rectifier's winding current is ≈ the half-sine family: rms = π/(2√2)·Iout ≈ 40.7 A.
-            CHECK(sec.currentRms == Catch::Approx(M_PI / (2.0 * std::sqrt(2.0)) * Iout).epsilon(0.03));
+            // Below the resonance it conducts in shorter, higher pulses.
+            if (!c.belowResonance)
+                CHECK(sec.currentRms == Catch::Approx(M_PI / (2.0 * std::sqrt(2.0)) * Iout).epsilon(0.03));
         }
     }
 }
@@ -2156,10 +2185,9 @@ TEST_CASE("LLC half bridge whose pinned ratio covers its whole input range: diag
     CHECK(d.resonantCapacitance == Catch::Approx(129.4e-9).epsilon(0.002));
     CHECK(d.operatingFrequency >= 100e3);
     CHECK(d.operatingFrequency <= 300e3);
-    const double Rac = 8.0 / (M_PI * M_PI) * n * n * Vout / Iout;
-    const double M = Kirchhoff::analytical::llc_fha_tank(d.operatingFrequency, d.magnetizingInductance,
-                                                         d.resonantInductance, d.resonantCapacitance, Rac).gain();
+    const double M = d.requiredGain;
     CHECK(M * eta * k * Vin / n - 2.0 * Vd == Catch::Approx(Vout).epsilon(0.001));
+    for (const double vin : {350.0, 425.0}) check_llc_simulated(spec, vin, 0.01);
 
     // Both ends of the range are evaluated by process_converter; neither refuses.
     const std::string raw = Kirchhoff::api::process_converter("llc", spec.dump(), "analytical");
@@ -2177,7 +2205,7 @@ TEST_CASE("LLC half bridge whose pinned ratio covers its whole input range: diag
     INFO("fsw " << d.operatingFrequency << " Hz, M " << M << ", P_pri " << pri.power << " W, P_sec " << sec.power
          << " W, I_sec,rms " << sec.currentRms << " A, Vd " << Vd << " V");
     // The same balance (and tolerances) as the ABT #1503 cases above.
-    CHECK(sec.power == Catch::Approx(Pout).epsilon(0.02));
+    CHECK(sec.power == Catch::Approx(Pout * (1.0 + 2.0 * Vd / Vout)).epsilon(0.02));
     CHECK(pri.power == Catch::Approx(Pout / eta * (1.0 + 2.0 * Vd / Vout)).epsilon(0.02));
     CHECK(sec.currentRms == Catch::Approx(M_PI / (2.0 * std::sqrt(2.0)) * Iout).epsilon(0.03));
 }
@@ -2353,13 +2381,14 @@ TEST_CASE("CLLLC pinned N=4, 400 V -> 48 V: no frequency in the band reaches gai
 TEST_CASE("CLLC reverse power flow: the Vout-side drive solves its own frequency and balances power (ABT #1503)",
           "[analytical][cllc][reverse][abt1503]") {
     // Reverse: the 48 V side drives Lr2/Cr2 with Lm/N² and delivers 400 V through 1/N. The engine-sized ratio
-    // (N = η·Vin/(1.08·Vout)) needs gain Vin/(η·N·Vout) = 1.08/η² there — below resonance.
+    // starts at N = η·Vin/(1.08·Vout), which needs gain 1.08/η² = 1.197 there, and is raised until the tank also regulates
+    // the 420 V end of the 380-420 V range (ABT #4006): gain 1.134 at 400 V — below resonance.
     nlohmann::json spec = two_sided_1503_spec(0.0);
     spec["config"]["powerFlowDirection"] = "reverse";
     const Kirchhoff::CllcDesign d = Kirchhoff::design_cllc(spec);
     const double Vin = 400.0, Vout = 48.0, P = 480.0, eta = 0.95, N = d.turnsRatio;
     CHECK(d.requiredGain == Catch::Approx(Vin / (eta * N * Vout)));
-    CHECK(d.requiredGain == Catch::Approx(1.08 / (eta * eta)));
+    CHECK(d.requiredGain == Catch::Approx(1.134).epsilon(1e-3));
     CHECK(d.operatingFrequency >= 70e3);
     CHECK(d.operatingFrequency < d.resonantFrequency);
     const double RacLv = 8.0 / (M_PI * M_PI) * Vin * Vin / (N * N * P);
@@ -2419,9 +2448,8 @@ nlohmann::json two_sided_1525_spec(double turnsRatio, double efficiency) {
 namespace {
 // The design's own deck, run in-process (libngspice): output voltage and the source / load power averaged over
 // the last 20 switching periods. `deliveredNode` is Vout forward, Vin in reverse (the HV rail is the load).
-struct TwoSidedDeckRun { double vDelivered, pSource, pLoad; };
 TwoSidedDeckRun run_two_sided_deck(const nlohmann::json& tas, double fsw, double vSource, const char* sourceBranch,
-                                   const char* deliveredNode, double loadResistance, double stopTime = 0.016) {
+                                   const char* deliveredNode, double loadResistance, double stopTime) {
     // 16 ms: past the output capacitor's start-up ring against the tank (~0.5 kHz, decaying over ~10 ms), so the
     // averages are the steady state rather than a phase of that ring.
     nlohmann::json settled = tas;
@@ -3083,13 +3111,10 @@ TEST_CASE("LLC driveAtSwitchingFrequency: the forced frequency reaches the deck 
             CHECK(d.operatingFrequency == c.fsw);
             CHECK(d.loadResistance == Catch::Approx(Rload));
             // The rail is the tank's: n·(Vo + 2·Vd) = M·η·k·Vin (full-bridge rectifier), power V²/R.
-            const double Rac = 8.0 / (M_PI * M_PI) * n * n * Rload;
-            const double M = Kirchhoff::analytical::llc_fha_tank(c.fsw, d.magnetizingInductance, d.resonantInductance,
-                                                                 d.resonantCapacitance, Rac).gain();
-            CHECK(d.requiredGain == Catch::Approx(M));
+            const double M = d.requiredGain;
             CHECK(d.outputVoltage == Catch::Approx(M * eta * k * Vin / n - 2.0 * Vd).epsilon(1e-9));
             CHECK(d.outputPower == Catch::Approx(d.outputVoltage * d.outputVoltage / Rload).epsilon(1e-9));
-            if (c.side == 0) CHECK(M == Catch::Approx(1.0).epsilon(1e-9));
+            check_llc_simulated(spec, Vin, 0.01);
             if (c.side < 0) CHECK(M > 1.02);   // below resonance the LLC boosts
             if (c.side > 0) CHECK(M < 0.98);   // above resonance it bucks
             // The 90 V target is NOT met (n 3 half bridge at 180 kHz gives ~68 V) and nothing throws or re-solves.
@@ -3111,7 +3136,7 @@ TEST_CASE("LLC driveAtSwitchingFrequency: the forced frequency reaches the deck 
             INFO("fsw " << c.fsw << ": M " << M << ", Vout " << d.outputVoltage << " V, Pout " << d.outputPower
                  << " W, P_pri " << pri.power << " W, P_sec " << sec.power << " W");
             // Power balance of the analytical point at the delivered rail (as the #1503 checks).
-            CHECK(sec.power == Catch::Approx(d.outputPower).epsilon(0.02));
+            CHECK(sec.power == Catch::Approx(d.outputPower * (1.0 + 2.0 * Vd / d.outputVoltage)).epsilon(0.02));
             CHECK(pri.power == Catch::Approx(d.outputPower / eta * (1.0 + 2.0 * Vd / d.outputVoltage)).epsilon(0.02));
         }
     }
@@ -3395,3 +3420,73 @@ TEST_CASE("SRC: a resonant frequency without the flag, or a forced point below r
     }
 }
 
+
+// ── ABT #4084 / #4090: the LLC on its exact tank ──
+namespace {
+nlohmann::json llc_range_spec(double low, double nominal, double high, double vin, double vout, double power, const nlohmann::json& config) {
+    nlohmann::json s;
+    auto& dr = s["designRequirements"];
+    dr["efficiency"] = 1.0;
+    dr["inputVoltage"] = {{"minimum", low}, {"nominal", nominal}, {"maximum", high}};
+    dr["switchingFrequency"] = {{"nominal", 100e3}};
+    dr["outputs"] = nlohmann::json::array({{{"name", "out"}, {"voltage", {{"nominal", vout}}}}});
+    s["operatingPoints"] = nlohmann::json::array({{{"inputVoltage", vin}, {"outputs", nlohmann::json::array({{{"power", power}}})}}});
+    s["config"] = config;
+    return s;
+}
+double llc_simulated_output(const Kirchhoff::LlcDesign& d, double vin) {
+    // Settled: ten output time constants, at least 4 ms.
+    return run_two_sided_deck(Kirchhoff::build_llc_tas(d), d.operatingFrequency, vin, "vvin#branch", "vout", d.loadResistance,
+                              std::max(4e-3, 10.0 * d.loadResistance * d.outputCapacitance)).vDelivered;
+}
+}  // namespace
+
+TEST_CASE("LLC: one design delivers its output over the whole input range, with every rectifier (ABT #4084, #4090)",
+          "[ngspice][llc][abt4084][abt4090]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice: skipped"); return; }
+    // 36-60 V -> 12 V / 24 W: the sine approximation put 13.38 / 12.07 / 11.23 V at 36 / 48 / 60 V, and the voltage
+    // doubler's tank, sized as if its winding carried the output's own load, 11.47 V at 36 V.
+    for (const char* rectifier : {"centerTapped", "fullBridge", "voltageDoubler", "currentDoubler"})
+        for (const double vin : {36.0, 48.0, 60.0}) {
+            DYNAMIC_SECTION(rectifier << " " << vin << " V") {
+                const Kirchhoff::LlcDesign d =
+                    Kirchhoff::design_llc(llc_range_spec(36, 48, 60, vin, 12, 24, {{"rectifierType", rectifier}}));
+                CHECK(llc_simulated_output(d, vin) == Catch::Approx(12.0).epsilon(0.015));
+            }
+        }
+}
+
+TEST_CASE("LLC with a single switching frequency: the turns ratio is the one that gives the output there (ABT #4084)",
+          "[ngspice][llc][abt4084]") {
+    nlohmann::json s = llc_range_spec(48, 48, 48, 48, 12, 24, {{"resonantBandMin", 100e3}, {"resonantBandMax", 100e3}});
+    s["designRequirements"]["inputVoltage"] = {{"nominal", 48.0}};
+    const Kirchhoff::LlcDesign d = Kirchhoff::design_llc(s);
+    CHECK(d.operatingFrequency == Catch::Approx(100e3).epsilon(1e-9));
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice: the simulated output is not checked"); return; }
+    CHECK(llc_simulated_output(d, 48.0) == Catch::Approx(12.0).epsilon(0.015));
+}
+
+TEST_CASE("LLC: every design in a wide grid is solved or refused with a reason, never a solver failure (ABT #4084)",
+          "[analytical][llc][abt4084]") {
+    int solved = 0, refused = 0;
+    for (const char* rectifier : {"centerTapped", "fullBridge", "voltageDoubler", "currentDoubler"})
+        for (const char* bridge : {"halfBridge", "fullBridge"})
+            for (const double q : {0.2, 0.8})
+                for (const double ratio : {3.0, 8.0})
+                    for (const auto& range : {std::array<double, 2>{36, 60}, std::array<double, 2>{360, 440}, std::array<double, 2>{200, 400}})
+                        for (const double vout : {12.0, 48.0}) {
+                            const double low = range[0], high = range[1], nominal = 0.5 * (low + high);
+                            const nlohmann::json s = llc_range_spec(low, nominal, high, low, vout, 480.0,
+                                {{"rectifierType", rectifier}, {"bridgeType", bridge}, {"qualityFactor", q}, {"inductanceRatio", ratio}});
+                            try {
+                                const Kirchhoff::LlcDesign d = Kirchhoff::design_llc(s);
+                                CHECK(d.outputVoltage == Catch::Approx(vout));
+                                ++solved;
+                            } catch (const std::invalid_argument& e) {   // the design's own refusals name design_llc
+                                INFO(s.dump());
+                                CHECK_THAT(std::string(e.what()), Catch::Matchers::StartsWith("design_llc: "));
+                                ++refused;
+                            }
+                        }
+    CHECK(solved > refused);
+}

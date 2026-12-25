@@ -144,7 +144,7 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
         iout = vout / (baseRload / lf);
         auto op = Kirchhoff::analytical::analytical_llc(dd.inputVoltage, {vout}, {iout}, {dd.turnsRatio},
                      fdrive, dd.magnetizingInductance, dd.resonantInductance, dd.resonantCapacitance,
-                     0.5, Kirchhoff::analytical::SrcRectifier::CENTER_TAPPED);
+                     0.5, Kirchhoff::analytical::SrcRectifier::CENTER_TAPPED, Kirchhoff::llc_tank_circuit(dd));
         trms = analytical_tank_rms(op);
         const auto& wf = op.get_excitations_per_winding()[0].get_current()->get_waveform();
         std::vector<double> aVal = wf->get_data(); const std::size_t N = 256;
