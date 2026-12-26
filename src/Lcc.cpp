@@ -21,33 +21,49 @@ using nlohmann::json;
 namespace analytical {
 namespace {
 
-using State = std::array<double, 4>;   // tank current i, series-cap voltage vs, parallel-cap voltage vp, magnetizing im
+// tank current i, series-cap voltage vs, parallel-cap voltage vp, magnetizing im, and the rectifier current ir through
+// c.rectifierLeakage. Without that leakage ir is i − im while the clamp holds vp, no state of its own: N is 4.
+template <std::size_t N> using State = std::array<double, N>;
+template <std::size_t N> constexpr bool kLeaky = N == 5;
+// The current into the rectifier while it conducts.
+double rectifier_current(const State<4>& x) { return x[0] - x[3]; }
+double rectifier_current(const State<5>& x) { return x[4]; }
 enum Mode { kOpen = 0, kClampPos = 1, kClampNeg = -1 };
 constexpr int kStepsPerHalf = 800;
 
-State derivative(const LccCircuit& c, const State& x, int mode, double vb) {
-    State d;
+template <std::size_t N>
+State<N> derivative(const LccCircuit& c, const State<N>& x, int mode, double vb) {
+    State<N> d;
     d[0] = (vb - x[1] - x[2]) / c.seriesInductance;
     d[1] = x[0] / c.seriesCapacitance;
-    d[2] = (mode == kOpen) ? (x[0] - x[3]) / c.parallelCapacitance : 0.0;
+    if constexpr (kLeaky<N>) d[2] = (x[0] - x[3] - x[4]) / c.parallelCapacitance;
+    else d[2] = (mode == kOpen) ? (x[0] - x[3]) / c.parallelCapacitance : 0.0;
     d[3] = x[2] / c.magnetizingInductance;
+    if constexpr (kLeaky<N>) d[4] = (mode == kOpen) ? 0.0 : (x[2] - mode * c.clampVoltage) / c.rectifierLeakage;
     return d;
 }
 
-State rk4(const LccCircuit& c, const State& x, int mode, double vb, double h) {
-    auto add = [](const State& a, const State& b, double s) { State r; for (int k = 0; k < 4; ++k) r[k] = a[k] + s * b[k]; return r; };
-    const State k1 = derivative(c, x, mode, vb);
-    const State k2 = derivative(c, add(x, k1, h / 2), mode, vb);
-    const State k3 = derivative(c, add(x, k2, h / 2), mode, vb);
-    const State k4 = derivative(c, add(x, k3, h), mode, vb);
-    State r;
-    for (int k = 0; k < 4; ++k) r[k] = x[k] + h / 6.0 * (k1[k] + 2 * k2[k] + 2 * k3[k] + k4[k]);
+template <std::size_t N>
+State<N> rk4(const LccCircuit& c, const State<N>& x, int mode, double vb, double h) {
+    auto add = [](const State<N>& a, const State<N>& b, double s) { State<N> r; for (std::size_t k = 0; k < N; ++k) r[k] = a[k] + s * b[k]; return r; };
+    const State<N> k1 = derivative(c, x, mode, vb);
+    const State<N> k2 = derivative(c, add(x, k1, h / 2), mode, vb);
+    const State<N> k3 = derivative(c, add(x, k2, h / 2), mode, vb);
+    const State<N> k4 = derivative(c, add(x, k3, h), mode, vb);
+    State<N> r;
+    for (std::size_t k = 0; k < N; ++k) r[k] = x[k] + h / 6.0 * (k1[k] + 2 * k2[k] + 2 * k3[k] + k4[k]);
     return r;
 }
 
 // The conduction state a point implies: clamped while the parallel cap sits at ±Vc and the rectifier current
-// i − im flows into the clamp; open otherwise.
-int mode_of(const LccCircuit& c, State& x) {
+// i − im flows into the clamp; open otherwise. Behind a leakage the clamp is on while that leakage carries current, and
+// turns on when the parallel cap passes ±Vc.
+template <std::size_t N>
+int mode_of(const LccCircuit& c, State<N>& x) {
+    if constexpr (kLeaky<N>) {
+        if (x[4] != 0.0) return x[4] > 0 ? kClampPos : kClampNeg;
+        return x[2] > c.clampVoltage ? kClampPos : x[2] < -c.clampVoltage ? kClampNeg : kOpen;
+    }
     const double ir = x[0] - x[3];
     if (x[2] >= c.clampVoltage && ir > 0) { x[2] = c.clampVoltage; return kClampPos; }
     if (x[2] <= -c.clampVoltage && ir < 0) { x[2] = -c.clampVoltage; return kClampNeg; }
@@ -55,15 +71,18 @@ int mode_of(const LccCircuit& c, State& x) {
 }
 
 // The event a step crosses, as a signed function that rises through zero at the event.
-double event_fn(const LccCircuit& c, const State& x, int mode, int which) {
+template <std::size_t N>
+double event_fn(const LccCircuit& c, const State<N>& x, int mode, int which) {
     if (mode == kOpen) return which > 0 ? x[2] - c.clampVoltage : -(x[2] + c.clampVoltage);
-    return mode == kClampPos ? -(x[0] - x[3]) : (x[0] - x[3]);
+    const double ir = rectifier_current(x);
+    return mode == kClampPos ? -ir : ir;
 }
 
-struct Sample { double t; State x; int mode; };
+template <std::size_t N> struct Sample { double t; State<N> x; int mode; };
 
 // Integrate the +Vb half period from x0. Records every step end and every event when `rec` is given.
-State half_period(const LccCircuit& c, State x, std::vector<Sample>* rec) {
+template <std::size_t N>
+State<N> half_period(const LccCircuit& c, State<N> x, std::vector<Sample<N>>* rec) {
     const double Th = 0.5 / c.switchingFrequency, h = Th / kStepsPerHalf, vb = c.busVoltage;
     int mode = mode_of(c, x);
     double t = 0.0;
@@ -71,12 +90,18 @@ State half_period(const LccCircuit& c, State x, std::vector<Sample>* rec) {
     for (int s = 0; s < kStepsPerHalf; ++s) {
         double remaining = h;
         for (int guard = 0; remaining > 0 && guard < 8; ++guard) {
-            const State xn = rk4(c, x, mode, vb, remaining);
+            const State<N> xn = rk4(c, x, mode, vb, remaining);
             int hit = 0;
             double gOld = 0;
             for (int which : (mode == kOpen ? std::array<int, 2>{1, -1} : std::array<int, 2>{1, 1})) {
                 const double g0 = event_fn(c, x, mode, which), g1 = event_fn(c, xn, mode, which);
                 if (g0 < 0 && g1 >= 0) { hit = which; gOld = g0; break; }
+            }
+            if constexpr (kLeaky<N>) {
+                if (!hit && mode != kOpen && x[4] == 0.0 && mode * xn[4] < 0) {
+                    mode = kOpen;   // vp touched ±Vc and turned back within the step: the leakage never took current
+                    continue;
+                }
             }
             if (!hit) { x = xn; t += remaining; remaining = 0; break; }
             (void)gOld;
@@ -91,7 +116,10 @@ State half_period(const LccCircuit& c, State x, std::vector<Sample>* rec) {
             // the event instant in the old mode too: entering a clamp, the rectifier current steps from zero to
             // the capacitor current, and a single post-switch sample would smear that step over a whole interval
             if (rec) rec->push_back({t, x, mode});
-            if (mode == kOpen) { mode = hit > 0 ? kClampPos : kClampNeg; x[2] = hit > 0 ? c.clampVoltage : -c.clampVoltage; }
+            if constexpr (kLeaky<N>) {
+                if (mode == kOpen) mode = hit > 0 ? kClampPos : kClampNeg;
+                else { x[4] = 0.0; mode = mode_of(c, x); }
+            } else if (mode == kOpen) { mode = hit > 0 ? kClampPos : kClampNeg; x[2] = hit > 0 ? c.clampVoltage : -c.clampVoltage; }
             else mode = kOpen;
             if (rec) rec->push_back({t, x, mode});
         }
@@ -101,28 +129,31 @@ State half_period(const LccCircuit& c, State x, std::vector<Sample>* rec) {
 }
 
 // Half-wave antisymmetry: the steady state satisfies x(T/2) = −x(0).
-State residual(const LccCircuit& c, const State& x0) {
-    const State x1 = half_period(c, x0, nullptr);
-    State r;
-    for (int k = 0; k < 4; ++k) r[k] = x1[k] + x0[k];
+template <std::size_t N>
+State<N> residual(const LccCircuit& c, const State<N>& x0) {
+    const State<N> x1 = half_period<N>(c, x0, nullptr);
+    State<N> r;
+    for (std::size_t k = 0; k < N; ++k) r[k] = x1[k] + x0[k];
     return r;
 }
 
-bool solve4(std::array<std::array<double, 4>, 4> A, State b, State& out) {
-    for (int col = 0; col < 4; ++col) {
+template <std::size_t N>
+bool solve_linear(std::array<State<N>, N> A, State<N> b, State<N>& out) {
+    constexpr int n = static_cast<int>(N);
+    for (int col = 0; col < n; ++col) {
         int p = col;
-        for (int r = col + 1; r < 4; ++r) if (std::fabs(A[r][col]) > std::fabs(A[p][col])) p = r;
+        for (int r = col + 1; r < n; ++r) if (std::fabs(A[r][col]) > std::fabs(A[p][col])) p = r;
         if (std::fabs(A[p][col]) < 1e-300) return false;
         std::swap(A[p], A[col]); std::swap(b[p], b[col]);
-        for (int r = col + 1; r < 4; ++r) {
+        for (int r = col + 1; r < n; ++r) {
             const double f = A[r][col] / A[col][col];
-            for (int k = col; k < 4; ++k) A[r][k] -= f * A[col][k];
+            for (int k = col; k < n; ++k) A[r][k] -= f * A[col][k];
             b[r] -= f * b[col];
         }
     }
-    for (int r = 3; r >= 0; --r) {
+    for (int r = n - 1; r >= 0; --r) {
         double s = b[r];
-        for (int k = r + 1; k < 4; ++k) s -= A[r][k] * out[k];
+        for (int k = r + 1; k < n; ++k) s -= A[r][k] * out[k];
         out[r] = s / A[r][r];
     }
     return true;
@@ -130,32 +161,35 @@ bool solve4(std::array<std::array<double, 4>, 4> A, State b, State& out) {
 
 // Steady-state initial condition: settle by repeated half periods (the rectifier is the only damping, so the
 // tank rings down slowly), then Newton on the antisymmetry residual with a finite-difference Jacobian.
-State periodic_state(const LccCircuit& c, State x, int settle) {
+template <std::size_t N>
+State<N> periodic_state(const LccCircuit& c, State<N> x, int settle) {
     const double iScale = c.busVoltage / std::sqrt(c.seriesInductance / c.seriesCapacitance);
-    const State scale{iScale, c.busVoltage, c.busVoltage, iScale};
-    auto norm = [&](const State& r) { double m = 0; for (int k = 0; k < 4; ++k) m = std::max(m, std::fabs(r[k]) / scale[k]); return m; };
+    State<N> scale;
+    scale.fill(iScale);
+    scale[1] = scale[2] = c.busVoltage;
+    auto norm = [&](const State<N>& r) { double m = 0; for (std::size_t k = 0; k < N; ++k) m = std::max(m, std::fabs(r[k]) / scale[k]); return m; };
     for (int k = 0; k < settle; ++k) {
-        State y = half_period(c, x, nullptr);
+        State<N> y = half_period<N>(c, x, nullptr);
         for (double& v : y) v = -v;
         x = y;
     }
-    State r = residual(c, x);
+    State<N> r = residual(c, x);
     for (int it = 0; it < 40 && norm(r) > 1e-10; ++it) {
-        std::array<std::array<double, 4>, 4> J{};
-        for (int j = 0; j < 4; ++j) {
-            State xp = x;
+        std::array<State<N>, N> J{};
+        for (std::size_t j = 0; j < N; ++j) {
+            State<N> xp = x;
             const double dx = 1e-7 * scale[j];
             xp[j] += dx;
-            const State rp = residual(c, xp);
-            for (int i = 0; i < 4; ++i) J[i][j] = (rp[i] - r[i]) / dx;
+            const State<N> rp = residual(c, xp);
+            for (std::size_t i = 0; i < N; ++i) J[i][j] = (rp[i] - r[i]) / dx;
         }
-        State step{};
-        State neg; for (int k = 0; k < 4; ++k) neg[k] = -r[k];
-        if (!solve4(J, neg, step)) break;
+        State<N> step{};
+        State<N> neg; for (std::size_t k = 0; k < N; ++k) neg[k] = -r[k];
+        if (!solve_linear(J, neg, step)) break;
         double lambda = 1.0;
         for (int ls = 0; ls < 20; ++ls) {
-            State xt; for (int k = 0; k < 4; ++k) xt[k] = x[k] + lambda * step[k];
-            const State rt = residual(c, xt);
+            State<N> xt; for (std::size_t k = 0; k < N; ++k) xt[k] = x[k] + lambda * step[k];
+            const State<N> rt = residual(c, xt);
             if (norm(rt) < norm(r)) { x = xt; r = rt; break; }
             lambda *= 0.5;
         }
@@ -167,20 +201,22 @@ State periodic_state(const LccCircuit& c, State x, int settle) {
     return x;
 }
 
-} // namespace
-
-LccSteadyState solve_lcc(const LccCircuit& c, const std::array<double, 4>* guess) {
-    if (!(c.busVoltage > 0) || !(c.clampVoltage > 0) || !(c.seriesInductance > 0) || !(c.seriesCapacitance > 0) ||
-        !(c.parallelCapacitance > 0) || !(c.magnetizingInductance > 0) || !(c.switchingFrequency > 0))
-        throw std::invalid_argument("solve_lcc: every element, Vb, Vc and fs must be > 0");
-    State x0;
+template <std::size_t N>
+LccSteadyState solve_states(const LccCircuit& c, const State<5>* guess) {
+    State<N> x0;
     try {
-        x0 = guess ? periodic_state(c, *guess, 0) : periodic_state(c, State{0, 0, 0, 0}, 300);
+        if (guess) {
+            State<N> warm;
+            std::copy_n(guess->begin(), N, warm.begin());
+            x0 = periodic_state(c, warm, 0);
+        } else {
+            x0 = periodic_state(c, State<N>{}, 300);
+        }
     } catch (const std::runtime_error&) {
         if (!guess) throw;
-        x0 = periodic_state(c, State{0, 0, 0, 0}, 300);   // the warm start was too far: settle from rest
+        x0 = periodic_state(c, State<N>{}, 300);   // the warm start was too far: settle from rest
     }
-    std::vector<Sample> rec;
+    std::vector<Sample<N>> rec;
     half_period(c, x0, &rec);
     LccSteadyState s;
     s.period = 1.0 / c.switchingFrequency;
@@ -188,14 +224,15 @@ LccSteadyState solve_lcc(const LccCircuit& c, const std::array<double, 4>* guess
     for (int half = 0; half < 2; ++half) {
         const double sign = half ? -1.0 : 1.0;
         for (size_t k = (half ? 1 : 0); k < rec.size(); ++k) {
-            const Sample& p = rec[k];
+            const Sample<N>& p = rec[k];
             s.time.push_back(p.t + half * Th);
             s.bridgeVoltage.push_back(sign * c.busVoltage);
             s.tankCurrent.push_back(sign * p.x[0]);
             s.seriesCapacitorVoltage.push_back(sign * p.x[1]);
             s.parallelCapacitorVoltage.push_back(sign * p.x[2]);
             s.magnetizingCurrent.push_back(sign * p.x[3]);
-            s.rectifierCurrent.push_back(p.mode == kOpen ? 0.0 : sign * (p.x[0] - p.x[3]));
+            s.rectifierCurrent.push_back(p.mode == kOpen ? 0.0 : sign * rectifier_current(p.x));
+            s.rectifierVoltage.push_back(sign * (p.mode == kOpen ? p.x[2] : p.mode * c.clampVoltage));
         }
     }
     double acc = 0;
@@ -203,15 +240,26 @@ LccSteadyState solve_lcc(const LccCircuit& c, const std::array<double, 4>* guess
         acc += 0.5 * (std::fabs(s.rectifierCurrent[k]) + std::fabs(s.rectifierCurrent[k - 1])) * (s.time[k] - s.time[k - 1]);
     s.rectifierCurrentMean = acc / s.period;
     s.tankCurrentAtTurnOff = rec.back().x[0];
-    s.initialState = x0;
+    s.initialState = {};
+    std::copy(x0.begin(), x0.end(), s.initialState.begin());
     return s;
+}
+
+} // namespace
+
+LccSteadyState solve_lcc(const LccCircuit& c, const std::array<double, 5>* guess) {
+    if (!(c.busVoltage > 0) || !(c.clampVoltage > 0) || !(c.seriesInductance > 0) || !(c.seriesCapacitance > 0) ||
+        !(c.parallelCapacitance > 0) || !(c.magnetizingInductance > 0) || !(c.switchingFrequency > 0) ||
+        !(c.rectifierLeakage >= 0))
+        throw std::invalid_argument("solve_lcc: every element, Vb, Vc and fs must be > 0 (the rectifier's leakage >= 0)");
+    return c.rectifierLeakage > 0 ? solve_states<5>(c, guess) : solve_states<4>(c, guess);
 }
 
 LccLoadedState solve_lcc_loaded(LccCircuit c, double R) {
     if (!(R > 0)) throw std::invalid_argument("solve_lcc_loaded: the load resistance must be > 0");
     // f(Vc) = R·mean|irect|(Vc) − Vc falls monotonically: positive near 0, negative once Vc is above the voltage the
     // tank can ring Cp up to (no conduction at all). Bracket, then Illinois regula falsi.
-    std::optional<std::array<double, 4>> warm;
+    std::optional<State<5>> warm;
     auto f = [&](double vc, LccSteadyState* out) {
         c.clampVoltage = vc;
         LccSteadyState s = solve_lcc(c, warm ? &*warm : nullptr);
@@ -249,18 +297,20 @@ constexpr double kCapacitanceRatio = 1.0;
 constexpr double kResonanceRatio = 1.6;
 constexpr double kInductanceRatio = 10.0;
 constexpr double kDeadTime = 0.02;
+constexpr double kTransformerCoupling = 0.999;   // primary to secondary, as LLC and SRC (config transformerCoupling)
 constexpr double kOutputRipple = 0.01;
 constexpr double kNodeCapFraction = 0.005;   // each rectifier-node numerical cap, as a fraction of Cp (secondary-referred)
 
 // The tank normalised to a unit clamp-side load (R_eff' = 1 Ω) and a unit bus: every impedance scales with
 // R_eff', so the gain M = Vc/Vb at a frequency is a pure number of (Q, Cp/Cs, fs/fr, Lm/Lr).
-struct Normalised { double Lr, Cs, Cp, Lm; };
-Normalised normalised_tank(double Q, double A, double lmRatio, double fr) {
+// Lk is the leakage between Cp and the rectifier (Cp on the primary; 0 on the secondary, where it is part of Lr).
+struct Normalised { double Lr, Cs, Cp, Lm, Lk; };
+Normalised normalised_tank(double Q, double A, double lmRatio, double lkRatio, double fr) {
     const double Rac = 8.0 / (M_PI * M_PI), Zr = Q * Rac, w0 = 2.0 * M_PI * fr;
-    return {Zr / w0, 1.0 / (w0 * Zr), A / (w0 * Zr), lmRatio * Zr / w0};
+    return {Zr / w0, 1.0 / (w0 * Zr), A / (w0 * Zr), lmRatio * Zr / w0, lkRatio * lmRatio * Zr / w0};
 }
 analytical::LccLoadedState unit_gain(const Normalised& t, double f) {
-    analytical::LccCircuit c{1.0, 0.0, t.Lr, t.Cs, t.Cp, t.Lm, f};
+    analytical::LccCircuit c{1.0, 0.0, t.Lr, t.Cs, t.Cp, t.Lm, f, t.Lk};
     return analytical::solve_lcc_loaded(c, 1.0);
 }
 
@@ -357,14 +407,24 @@ LccDesign design_lcc(const json& tasInputs) {
     const double voPlusVd = Vo + 2.0 * d.diodeDrop;   // full-bridge rectifier: two diodes in the path
     d.loadResistance = Vo * Vo / d.outputPower;
     const double fr = fSpec / ratio;
-    const Normalised t = normalised_tank(Q, A, lmRatio, fr);
+    // The transformer (self inductance L_p, coupling kc) is exactly two inductors and an ideal ratio, taken so that the
+    // leakage falls on the side of Cp the tank can use:
+    //  - Cp on the secondary: L_p (1 − kc²) in series with Lr, then kc² L_p across Cp, ratio kc·Np/Ns. The tank's Lr is
+    //    the sum; the discrete part is what the leakage leaves.
+    //  - Cp on the primary: L_p across Cp, ratio (Np/Ns)/kc, and L_p (1 − kc²)/kc² between Cp and the rectifier.
+    const double kc = cfg::get(d.config, "transformerCoupling", kTransformerCoupling);
+    if (!(kc > 0) || !(kc <= 1))
+        throw std::invalid_argument(std::string(who) + "transformerCoupling must be in (0, 1]");
+    const double ratioOfWinding = d.parallelOnSecondary ? kc : 1.0 / kc;   // the tank's n per Np/Ns
+    const double leak = (1.0 - kc * kc) / (kc * kc);                        // per the tank's Lm, on either side
+    const Normalised t = normalised_tank(Q, A, lmRatio, d.parallelOnSecondary ? 0.0 : leak, fr);
 
     // Turns ratio from the gain at the spec frequency, or — pinned — the frequency that gives its gain.
     const std::optional<double> pinnedN = req::provided_turns_ratio(dr, 0);
     const double gainAtSpec = unit_gain(t, fSpec).clampVoltage;
     if (pinnedN) {
         if (!(*pinnedN > 0)) throw std::invalid_argument(std::string(who) + "a pinned turns ratio must be > 0");
-        d.turnsRatio = *pinnedN;
+        d.turnsRatio = *pinnedN * ratioOfWinding;
         d.switchingFrequency = frequency_for_gain(t, d.turnsRatio * voPlusVd / (k * d.inputVoltage), fSpec, fr, who);
     } else {
         d.turnsRatio = gainAtSpec * k * d.inputVoltage / voPlusVd;
@@ -376,6 +436,15 @@ LccDesign design_lcc(const json& tasInputs) {
     d.seriesInductance = t.Lr * Reff;
     d.seriesCapacitance = t.Cs / Reff;
     d.magnetizingInductance = t.Lm * Reff;
+    d.windingTurnsRatio = n / ratioOfWinding;
+    d.windingInductance = d.parallelOnSecondary ? d.magnetizingInductance / (kc * kc) : d.magnetizingInductance;
+    d.leakageInductance = (1.0 - kc * kc) * d.windingInductance;
+    d.rectifierLeakage = t.Lk * Reff;
+    d.discreteSeriesInductance = d.seriesInductance - (d.parallelOnSecondary ? d.leakageInductance : 0.0);
+    if (!(d.discreteSeriesInductance > 0))
+        throw std::invalid_argument(std::string(who) + "the transformer's leakage (" + std::to_string(d.leakageInductance * 1e6) +
+            " uH at transformerCoupling " + std::to_string(kc) + ") alone reaches the tank's Lr (" +
+            std::to_string(d.seriesInductance * 1e6) + " uH): raise transformerCoupling or lower inductanceRatio");
     const double cpPrimary = t.Cp / Reff;
     d.parallelCapacitance = d.parallelOnSecondary ? cpPrimary * n * n : cpPrimary;
     // The rectifier's junction capacitance is part of the tank (ABT #1678): a real 2 kV bridge's tens of pF are tens
@@ -454,7 +523,7 @@ json build_lcc_tas(const LccDesign& d) {
     const double cpPrimary = d.parallelOnSecondary ? d.parallelCapacitance / (n * n) : d.parallelCapacitance;
     auto circuit = [&](double vin, double fs) {
         return AN::LccCircuit{k * vin, n * voPlusVd, d.seriesInductance, d.seriesCapacitance, cpPrimary,
-                              d.magnetizingInductance, fs};
+                              d.magnetizingInductance, fs, d.rectifierLeakage};
     };
     // The operating point (embedded) and the Vin_min corner (lowest frequency, largest tank current: ratings).
     const AN::LccSteadyState ss = AN::solve_lcc(circuit(d.inputVoltage, f));
@@ -469,33 +538,38 @@ json build_lcc_tas(const LccDesign& d) {
 
     auto wave = [&](const std::vector<double>& data) {
         MAS::Waveform w; w.set_ancillary_label(Lbl::CUSTOM); w.set_data(data); w.set_time(ss.time); return w; };
-    // Lr: the tank current, and the voltage across it (bridge − Cs − Cp).
+    // Lr: the tank current, and its share of the voltage across the tank's inductance (bridge − Cs − Cp): the rest is
+    // the leakage's, inside T1's primary (Cp on the secondary).
+    const double discrete = d.discreteSeriesInductance / d.seriesInductance;
     std::vector<double> vLr(ss.time.size());
-    for (size_t i = 0; i < ss.time.size(); ++i) vLr[i] = ss.bridgeVoltage[i] - ss.seriesCapacitorVoltage[i] - ss.parallelCapacitorVoltage[i];
+    for (size_t i = 0; i < ss.time.size(); ++i) vLr[i] = discrete * (ss.bridgeVoltage[i] - ss.seriesCapacitorVoltage[i] - ss.parallelCapacitorVoltage[i]);
     MAS::OperatingPoint opLr;
     opLr.get_mutable_excitations_per_winding().push_back(WP::complete_excitation(wave(ss.tankCurrent), wave(vLr), f, "Primary"));
     // The steady state is solved for a square-wave bridge: every switch runs at half the period (ABT #2134).
     constexpr double kModelSwitchDuty = 0.5;
     opLr = AN::with_model_duty(std::move(opLr), kModelSwitchDuty);
     json lr; lr["magnetic"] = json::object();
-    lr["inputs"] = req::magnetic_inputs(d.seriesInductance, 0.05, {}, {"primary"}, std::nullopt, 25.0,
+    lr["inputs"] = req::magnetic_inputs(d.discreteSeriesInductance, 0.05, {}, {"primary"}, std::nullopt, 25.0,
                                         AN::excitations_processed(opLr, "Lr"));
     // T1: with Cp on the secondary the whole tank current enters the primary; with Cp on the primary only the
     // magnetizing and rectifier currents do. The secondary carries n·(primary − magnetizing).
-    std::vector<double> iPri(ss.time.size()), iSec(ss.time.size()), vSec(ss.time.size());
+    std::vector<double> iPri(ss.time.size()), iSec(ss.time.size()), vPri(ss.time.size()), vSec(ss.time.size());
     for (size_t i = 0; i < ss.time.size(); ++i) {
         iPri[i] = d.parallelOnSecondary ? ss.tankCurrent[i] : ss.magnetizingCurrent[i] + ss.rectifierCurrent[i];
         iSec[i] = n * (iPri[i] - ss.magnetizingCurrent[i]);
-        vSec[i] = ss.parallelCapacitorVoltage[i] / n;
+        vPri[i] = ss.parallelCapacitorVoltage[i] + vLr[i] * (1.0 - discrete) / discrete;
+        vSec[i] = ss.rectifierVoltage[i] / n;
     }
     MAS::OperatingPoint opT1;
-    opT1.get_mutable_excitations_per_winding().push_back(WP::complete_excitation(wave(iPri), wave(ss.parallelCapacitorVoltage), f, "Primary"));
+    opT1.get_mutable_excitations_per_winding().push_back(WP::complete_excitation(wave(iPri), wave(vPri), f, "Primary"));
     opT1.get_mutable_excitations_per_winding().push_back(WP::complete_excitation(wave(iSec), wave(vSec), f, "Secondary 0"));
     opT1 = AN::with_model_duty(std::move(opT1), kModelSwitchDuty);
     json t1; t1["magnetic"] = json::object();
     // Lm is part of the tank (it shunts Cp), so it is a nominal value with a tolerance, not a floor.
-    t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, {n}, {"primary", "secondary"}, std::nullopt, 25.0,
+    t1["inputs"] = req::magnetic_inputs(d.windingInductance, 0.1, {d.windingTurnsRatio}, {"primary", "secondary"}, std::nullopt, 25.0,
                                         AN::excitations_processed(opT1, "T1"));
+    // The leakage is part of the tank too: a nominal value.
+    if (d.leakageInductance > 0) req::set_leakage_requirement(t1["inputs"], {d.leakageInductance}, "nominal");
 
     auto cap = [](double c, double v, const char* role) { json j; j["capacitor"] = json::object();
         j["inputs"]["designRequirements"]["capacitance"]["nominal"] = c;

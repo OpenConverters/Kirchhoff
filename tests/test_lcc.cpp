@@ -67,7 +67,7 @@ Kirchhoff::analytical::LccCircuit circuit_of(const Kirchhoff::LccDesign& d, doub
     const double n = d.turnsRatio;
     return {(d.fullBridge ? 1.0 : 0.5) * vin, n * (d.outputVoltage + 2.0 * d.diodeDrop), d.seriesInductance,
             d.seriesCapacitance, d.parallelOnSecondary ? d.parallelCapacitance / (n * n) : d.parallelCapacitance,
-            d.magnetizingInductance, f};
+            d.magnetizingInductance, f, d.rectifierLeakage};
 }
 
 const double kVin = 400, kVout = 2000, kPower = 200, kFsw = 100e3;
