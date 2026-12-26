@@ -158,10 +158,16 @@ enum class AssemblerErrorReason {
                                        // ground / node 0, not on a supply rail, not unconnected, and not exactly one
                                        // resistor to the analog ground with nothing else on it (a divider, a resistor to a
                                        // rail, several resistors, a capacitor beside the resistor, another part)
-    StrapLevelUnknown                  // the pin is tied to a supply rail and its level cannot be told high: the rail's
+    StrapLevelUnknown,                 // the pin is tied to a supply rail and its level cannot be told high: the rail's
                                        // steady level before the part starts is not known (an output rail, a rail with no
                                        // known source), the record prints no tiedHigh threshold for the pin (fields() also
                                        // names electrical.configurationPins[<i>]), or the rail's least level is below it
+    ClamplessSoftStartNeedsInitialConditions // Alf ruling 233: a catalogue controller's soft start charges its pin from a
+                                       // current source with no printed clampVoltage (CTAS SoftStartModel, ruling 225:
+                                       // LM5117 / LM25117), so the pin has no DC operating point, and the deck would solve
+                                       // one: the document states no simulation.initialConditions (no uic), or
+                                       // initialStateMode OPERATING_POINT_HELD. fields() = {"stage.ref.<SS pin>",
+                                       // "simulation.initialConditions"}
 };
 
 class AssemblerError : public std::runtime_error {

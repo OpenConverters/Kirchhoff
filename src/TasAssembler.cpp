@@ -2840,6 +2840,19 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     const bool useIcDeck = !sim.value("initialConditions", json::array()).empty();
     const bool skipsOperatingPoint =
         useIcDeck && options.initialStateMode == InitialStateMode::SKIP_OPERATING_POINT;
+    // Alf ruling 233: a soft start charged by a current source with no printed clampVoltage (CTAS SoftStartModel, ruling 225:
+    // LM5117 / LM25117 7.3.6) rises without limit, so its pin has no DC operating point ("singular matrix" at the solve). A
+    // deck that solves one (no initial conditions, hence no uic; or OPERATING_POINT_HELD) is refused; with uic it runs. A
+    // resistive charge settles at its source and a clamped one at its clamp: both have one. pinField = "stage.ref.<pin>".
+    auto refuse_clampless_soft_start = [&](const CTAS::SoftStartModel& ss, const std::string& pinField) {
+        if (skipsOperatingPoint || ss.clampVoltage || ss.chargeResistance) return;
+        throw AssemblerError(AssemblerErrorReason::ClamplessSoftStartNeedsInitialConditions,
+                             {pinField, "simulation.initialConditions"},
+                             "TasAssembler: the soft start on '" + pinField + "' charges at its printed current with no "
+                             "clamp, so the pin has no DC operating point, and this deck would solve one: the document "
+                             "states no simulation.initialConditions to start the transient from (uic), or "
+                             "initialStateMode OPERATING_POINT_HELD solves the operating point first");
+    };
     // The source card of one pwm stimulus. A statically-held switch (dutyCycle 1.0 / 0.0, e.g. an FSBB leg kept
     // ON in the buck/boost region, or a gate held OFF) is a constant DC drive: a PULSE with ton == period
     // glitches at every period boundary (fall coincident with the next rise), briefly opening the switch.
@@ -3232,6 +3245,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                     for (const auto& [pin, port] : fp.pinPorts)
                         if (port == p) fourSwitchGateNets.push_back(ctlPins.at(pin));
                 }
+                // Its leaf always charges the soft-start pin (CTAS four_switch_buck_boost: Iss on port ss).
+                if (const auto ss = lowering_of(sname, cname, [&] { return CTAS::soft_start(data); }))
+                    refuse_clampless_soft_start(*ss, sname + "." + cname + "." + ss->pin);
                 const std::string agndNet = ground(GroundRole::Analog).first;
                 std::string vccNet;
                 for (const auto& [pin, port] : fp.pinPorts) if (port == "vcc") vccNet = ctlPins.at(pin);
@@ -3965,6 +3981,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                             if (!ctlPins.count(p)) continue;
                             const auto ss = lowering_of(sname, cname, [&] { return CTAS::soft_start(data); });
                             if (!ss || ss->pin != p) continue;
+                            refuse_clampless_soft_start(*ss, sname + "." + cname + "." + p);
                             no_direct_port("ss");
                             pinAlias[{cname, p}].push_back("ss");
                             ctx.ctas.softStart = true;

@@ -21,6 +21,8 @@
 //   [polynomialRC] TPS40210's printed R_T(f_SW, C_T) solved for f_SW at the circuit's R_T / C_T (ABT #3049, ruling 43)
 //   [ruling225] a soft start printed without a clamp or an offset (LM5117 form) charges SS unclamped and runs from the
 //               document's initial conditions (Alf ruling 225, CTAS 9c0c8c3)
+//   [ruling233] the same pin in a deck that solves the operating point (no initial conditions): typed refusal
+//               ClamplessSoftStartNeedsInitialConditions (Alf ruling 233)
 //
 // Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
 // LM3478 R_T curve and part-form block; the pins[] tables, LM3478's errorAmplifier and referenceVoltage (copied from
@@ -2646,6 +2648,38 @@ TEST_CASE("A soft start printed without a clamp or offset (LM5117 form) assemble
     // 10 uA into 100 pF = 0.1 V/us, straight through the 5 V at which the clamped record stops: no clamp in the law.
     CHECK(value_at(r, ss, 7.5e-5) - value_at(r, ss, 5.5e-5) == Approx(2.0).margin(0.02));
     CHECK(value_at(r, ss, 7.5e-5) > 6.0);
+}
+
+// Alf ruling 233: the same clampless deck without the document's initial conditions solves a DC operating point, which the
+// pin does not have ("singular matrix: check node xctl.ss"): refused, typed, before any deck is written.
+namespace {
+// NEW fixture: clampless_soft_start_deck() with simulation.initialConditions removed (nothing else changed).
+json clampless_soft_start_deck_without_initial_conditions() {
+    json t = clampless_soft_start_deck();
+    t["simulation"].erase("initialConditions");
+    return t;
+}
+}  // namespace
+
+TEST_CASE("A soft start printed without a clamp is refused in a deck that solves the operating point (no initial conditions)",
+          "[abt2730][softstart][ruling233][refusal]") {
+    const json t = clampless_soft_start_deck_without_initial_conditions();
+    REQUIRE_FALSE(t.at("simulation").contains("initialConditions"));
+    const auto e = assembler_error(t);
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::ClamplessSoftStartNeedsInitialConditions);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.SS", "simulation.initialConditions"});
+    // initialStateMode OPERATING_POINT_HELD keeps the conditions as .ic and still solves the operating point: refused too.
+    Kirchhoff::AssemblyOptions held;
+    held.initialStateMode = Kirchhoff::InitialStateMode::OPERATING_POINT_HELD;
+    CHECK(assembler_error(clampless_soft_start_deck(), held).reason() ==
+          Kirchhoff::AssemblerErrorReason::ClamplessSoftStartNeedsInitialConditions);
+    // The api's coded envelope names the reason.
+    const std::string s = Kirchhoff::api::assemble_ngspice_circuit(t.dump(), R"({"origin":"REQUIREMENTS"})", "", {});
+    const std::string prefix = "Exception: ";
+    REQUIRE(s.rfind(prefix, 0) == 0);
+    const json a = json::parse(s.substr(prefix.size())).at("error");
+    CHECK(a.at("code") == "ASSEMBLER_REFUSAL");
+    CHECK(a.at("data").at("reason") == "ClamplessSoftStartNeedsInitialConditions");
 }
 
 namespace {

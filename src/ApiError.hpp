@@ -81,7 +81,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(SynchronizationSourceAmbiguous) X(SynchronizationLoop) X(SynchronizationSourceClockless) \
     X(SynchronizationFrequencyUnknown) X(SlaveErrorAmplifierNotModelled) \
     X(ErrorAmplifierDisableUndetermined) X(DeviceCurrentsUnknown) X(InvalidAssemblyOption) \
-    X(ComponentNotSchemaConformant) X(RegulatedOutputVoltageUnknown) X(UnsupportedStrap) X(StrapLevelUnknown)
+    X(ComponentNotSchemaConformant) X(RegulatedOutputVoltageUnknown) X(UnsupportedStrap) X(StrapLevelUnknown) \
+    X(ClamplessSoftStartNeedsInitialConditions)
 #define KH_CTAS_REASONS(X) X(MissingBehavioralModel) X(MissingDatasheetField) X(InvalidDatasheetValue) \
     X(MissingCircuitValue) X(OutOfCurveRange) X(Unsupported) X(InvalidCircuitValue) X(DesignValueOnPart) \
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \

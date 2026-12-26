@@ -167,6 +167,8 @@ TEST_CASE("The configuration-strap kinds and assembler reasons of ruling 218 are
     CHECK(std::string(kapi::reason_name(K::Open)) == "Open");
     CHECK(std::string(kapi::reason_name(Kirchhoff::AssemblerErrorReason::UnsupportedStrap)) == "UnsupportedStrap");
     CHECK(std::string(kapi::reason_name(Kirchhoff::AssemblerErrorReason::StrapLevelUnknown)) == "StrapLevelUnknown");
+    CHECK(std::string(kapi::reason_name(Kirchhoff::AssemblerErrorReason::ClamplessSoftStartNeedsInitialConditions)) ==
+          "ClamplessSoftStartNeedsInitialConditions");
 }
 
 TEST_CASE("The reasons SAS 78aeae7 and CIAS 1fa284e added for an integratedDriver MOSFET are named",
