@@ -640,14 +640,14 @@ TEST_CASE("extract(NGSPICE): the CLLLC I-know default at 380 V reaches its stead
         return;
     }
     // The web's CLLLC "I know the design I want" default (Lm 350 uH, n 8, Lr1 50 uH, Cr1 33 nF, 90-150 kHz band,
-    // nominal 120 kHz) evaluated at 380 V: the engine solves 103.6 kHz, below the 123.9 kHz tank resonance. The run
+    // nominal 120 kHz) evaluated at 380 V: the engine solves 105.6 kHz, below the 123.9 kHz tank resonance. The run
     // settles within ~2 ms (its output holds to +-3 mV over 60 ms) with a stationary ~6 kHz beat on the secondary
     // current; it was refused as "did not reach steady state within 0.032 s (winding 1 still changes by 5.49 %)".
     const std::string spec = R"KH({"designRequirements":{"inputType":"dc","inputVoltage":{"minimum":380,"maximum":420},"switchingFrequency":{"nominal":120000},"outputs":[{"name":"out","voltage":{"nominal":48},"regulation":"voltage"}],"efficiency":0.95,"magnetizingInductance":{"nominal":0.00035},"turnsRatios":[{"nominal":8}]},"operatingPoints":[{"name":"full_load","inputVoltage":380,"ambientTemperature":25,"outputs":[{"name":"out","power":240}]}],"config":{"resonantBandMin":90000,"resonantBandMax":150000,"primarySeriesInductance":5e-05,"primaryResonantCapacitance":3.3e-08}})KH";
     const std::string analytical = Kirchhoff::api::process_converter("clllc", spec, "analytical");
     REQUIRE(analytical.rfind("Exception:", 0) != 0);
     const double fsw = json::parse(analytical).at("diagnostics").at("switchingFrequency").get<double>();
-    CHECK(fsw == Catch::Approx(103.6e3).epsilon(0.002));
+    CHECK(fsw == Catch::Approx(105.6e3).epsilon(0.002));
     const std::string out = Kirchhoff::api::process_converter("clllc", spec, "ngspice");
     INFO(out.substr(0, 400));
     REQUIRE(out.rfind("Exception:", 0) != 0);

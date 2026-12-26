@@ -12,6 +12,7 @@
 #include <optional>
 #include <sstream>
 #include <set>
+#include <tuple>
 #include <string>
 #include <vector>
 #include "IdealGateDrive.hpp"
@@ -30,7 +31,8 @@ constexpr double kSenseResistance = 0.01;  // in-line current-sense resistor in 
 // The SR controller's law is modelled on TI UCC24612 (datasheet SLUSCM5A, Rev. A, Feb 2018, p. 6, 6.5 Electrical
 // Characteristics, MOSFET VOLTAGE SENSING): the SR turns off when its drain-source voltage rises through
 // VTHVGOFF = -9 mV (typ, VD rising, TJ = 25 C), i.e. BEFORE its current reverses. A conducting SR has
-// VDS = -i * R_DS(on), so on the in-line sense signal (i * Rsense) that level is |VTHVGOFF| * Rsense / R_DS(on).
+// VDS = -i * R_DS(on), so that level is the current |VTHVGOFF| / R_DS(on), with the R_DS(on) the design asks for
+// (synchronous_turn_off): the deck's 10 mOhm ideal switch put it at 0.9 A at any load, half a 2 A output (ABT #4084).
 // The turn-on side does not map: the part turns on when the BODY DIODE pulls VDS below VTHVGON = -240 mV, a
 // near-zero current, and its minimum on-time (tON(min) 375 ns typ, p. 7) holds it on until the current exceeds the
 // turn-off level. The CTAS synchronousRectifier law (one threshold and a hysteresis per comparator) has no
@@ -69,6 +71,143 @@ static std::pair<std::optional<double>, std::optional<double>> two_sided_band(co
                                     "] Hz is not a band (need min <= max)");
     return {fmin, fmax};
 }
+
+SynchronousTurnOff synchronous_turn_off(const json& config, double ratedPower, double receivingVoltage) {
+    const double lossFraction = cfg::rds_on_loss_fraction(config);
+    if (!(lossFraction > 0.0) || !(ratedPower > 0.0) || !(receivingVoltage > 0.0))
+        throw std::invalid_argument("synchronous_turn_off: the rectifier's on-resistance needs a positive rdsOnLossFraction, power "
+                                    "and output voltage; got " + num(lossFraction) + ", " + num(ratedPower) + " W, " +
+                                    num(receivingVoltage) + " V");
+    const double rms = M_PI / (2.0 * std::sqrt(2.0)) * ratedPower / receivingVoltage;   // a full-wave rectified sine's
+    const double onResistance = lossFraction * ratedPower / (rms * rms);
+    return {-kSrTurnOffDrainSourceVoltage / onResistance, cfg::kSrTurnOffHysteresis / onResistance};
+}
+
+TwoSidedTank two_sided_tank(const json& config, bool reverse, double turnsRatio, double drivingVoltage, double receivingVoltage,
+                            double outputPower, double magnetizingInductance, double primaryResonantInductance,
+                            double primaryResonantCapacitance, double secondaryResonantInductance,
+                            double secondaryResonantCapacitance, double ratedPower) {
+    const double ratio = reverse ? 1.0 / turnsRatio : turnsRatio, ratio2 = ratio * ratio;   // driving over receiving winding
+    const double Lm = reverse ? magnetizingInductance * ratio2 : magnetizingInductance;
+    const double Ld = reverse ? secondaryResonantInductance : primaryResonantInductance;      // the driving side's
+    const double Cd = reverse ? secondaryResonantCapacitance : primaryResonantCapacitance;
+    const double Lr = reverse ? primaryResonantInductance : secondaryResonantInductance;      // the receiving side's
+    const double Cr = reverse ? primaryResonantCapacitance : secondaryResonantCapacitance;
+    const double R0 = std::sqrt(Ld / Cd);
+    TwoSidedTank tank{R0, 1.0 / (2.0 * M_PI * std::sqrt(Ld * Cd)),
+                      R0 * outputPower / (ratio2 * receivingVoltage * receivingVoltage), {}};
+    auto& net = tank.network;
+    net.rectifier = analytical::SrcRectifier::FULL_BRIDGE;
+    net.magnetizingRatio = Lm / Ld;
+    net.leakageRatio = ratio2 * Lr / Ld;
+    net.secondaryCapacitanceRatio = Cr / ratio2 / Cd;
+    net.diodeDrop = ratio * req::rectifier_drop(config, outputPower / receivingVoltage) / drivingVoltage;
+    if (reverse) {   // the body diodes alone: no current is above the level
+        constexpr double never = std::numeric_limits<double>::infinity();
+        net.synchronous = analytical::SrcTankNetwork::Synchronous{never, never};
+    } else {
+        const double onResistance = req::kIdealSwitchOnResistance;
+        const double toNormalised = R0 / (ratio * drivingVoltage);   // a receiving-side ampere
+        net.secondaryResistance = ratio2 * (2.0 * onResistance + cfg::get(config, "senseResistance", kSenseResistance)) / R0;
+        const SynchronousTurnOff off = synchronous_turn_off(config, ratedPower, receivingVoltage);
+        net.synchronous = analytical::SrcTankNetwork::Synchronous{(off.current + off.hysteresis) * toNormalised,
+                                                                  (off.current - off.hysteresis) * toNormalised};
+    }
+    return tank;
+}
+
+TwoSidedWindings two_sided_windings(const json& config, bool reverse, double turnsRatio, double inputVoltage, double outputVoltage,
+                                    double outputPower, double operatingFrequency, double magnetizingInductance,
+                                    double primaryResonantInductance, double primaryResonantCapacitance,
+                                    double secondaryResonantInductance, double secondaryResonantCapacitance) {
+    namespace AN = Kirchhoff::analytical;
+    const double n = turnsRatio;
+    const double driving = reverse ? outputVoltage : inputVoltage, receiving = reverse ? inputVoltage : outputVoltage;
+    const auto network = two_sided_tank(config, reverse, n, driving, receiving, outputPower, magnetizingInductance,
+                                        primaryResonantInductance, primaryResonantCapacitance, secondaryResonantInductance,
+                                        secondaryResonantCapacitance, outputPower).network;
+    TwoSidedWindings w{};
+    if (!reverse) {
+        w.operatingPoint = AN::analytical_cllc(driving, {receiving}, {outputPower / receiving}, {n}, operatingFrequency,
+            magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance, secondaryResonantInductance,
+            secondaryResonantCapacitance, 1.0, AN::SrcRectifier::FULL_BRIDGE, network);
+    } else {
+        // Reverse (ABT #85): the same circuit with its sides exchanged, so the model's [driving, receiving] windings are
+        // T1's [secondary (Vout), primary (Vin)]. The primary is the PASSIVE winding and the secondary the SOURCE (MAS);
+        // the solve has the driven one passive, so both currents change sign. Voltages are in the common dot reference.
+        MAS::OperatingPoint raw = AN::analytical_cllc(driving, {receiving}, {outputPower / receiving}, {1.0 / n},
+            operatingFrequency, magnetizingInductance / (n * n), secondaryResonantInductance, secondaryResonantCapacitance,
+            primaryResonantInductance, primaryResonantCapacitance, 1.0, AN::SrcRectifier::FULL_BRIDGE, network);
+        auto& ex = raw.get_mutable_excitations_per_winding();
+        MAS::OperatingPointExcitation vinW = ex.at(1), voutW = ex.at(0);
+        vinW.set_name(std::string("Primary"));
+        voutW.set_name(std::string("Secondary 0"));
+        w.operatingPoint.get_mutable_excitations_per_winding().push_back(AN::with_negated_current(vinW));
+        w.operatingPoint.get_mutable_excitations_per_winding().push_back(AN::with_negated_current(voutW));
+        // The reordered operating point is a new one: carry the driving bridge's model duty over to it, so
+        // diagnostics.dutyCycle reports it (ABT #2134).
+        const std::optional<AN::ModelDuty> duty = AN::model_duty_of(raw);
+        if (!duty) throw std::runtime_error("two_sided_windings: the reverse-flow solve registered no switch duty");
+        w.operatingPoint = AN::with_model_duty(std::move(w.operatingPoint), *duty);
+    }
+    auto current = [&](size_t winding) {
+        const auto processed = w.operatingPoint.get_excitations_per_winding().at(winding).get_current().value().get_processed().value();
+        return std::make_pair(processed.get_rms().value(), processed.get_peak().value());
+    };
+    std::tie(w.inputSideRms, w.inputSidePeak) = current(0);
+    std::tie(w.outputSideRms, w.outputSidePeak) = current(1);
+    return w;
+}
+
+namespace {
+// The tank as the DRIVING bridge sees it. Forward: the Vin side drives Lr1/Cr1, Lm, and Lr2/Cr2 referred up by
+// N², into Rac = (8/π²)·N²·Vout²/P. Reverse: the Vout side drives Lr2/Cr2, Lm/N², and Lr1/Cr1 referred down,
+// into (8/π²)·Vin²/(N²·P). Required gain = delivered rail referred to the driver / (η·driving bus).
+struct DrivenTank { double Lm, Lr1, Cr1, Lr2p, Cr2p, Rac, requiredGain, ratioAtResonance; };
+DrivenTank driven_tank(bool reverse, double N, double eta, double inputVoltage, double outputVoltage,
+                       double outputPower, double magnetizingInductance, double primaryResonantInductance,
+                       double primaryResonantCapacitance, double secondaryResonantInductance,
+                       double secondaryResonantCapacitance) {
+    DrivenTank t{};
+    if (!reverse) {
+        t.Lm = magnetizingInductance;
+        t.Lr1 = primaryResonantInductance; t.Cr1 = primaryResonantCapacitance;
+        t.Lr2p = secondaryResonantInductance * N * N; t.Cr2p = secondaryResonantCapacitance / (N * N);
+        t.Rac = (8.0 / (M_PI * M_PI)) * N * N * outputVoltage * outputVoltage / outputPower;
+        t.requiredGain = N * outputVoltage / (eta * inputVoltage);
+        t.ratioAtResonance = eta * inputVoltage / outputVoltage;   // gain 1: n = η·Vin/Vout
+    } else {
+        t.Lm = magnetizingInductance / (N * N);
+        t.Lr1 = secondaryResonantInductance; t.Cr1 = secondaryResonantCapacitance;
+        t.Lr2p = primaryResonantInductance / (N * N); t.Cr2p = primaryResonantCapacitance * N * N;
+        t.Rac = (8.0 / (M_PI * M_PI)) * inputVoltage * inputVoltage / (N * N * outputPower);
+        t.requiredGain = inputVoltage / (eta * N * outputVoltage);
+        t.ratioAtResonance = inputVoltage / (eta * outputVoltage);
+    }
+    return t;
+}
+// Its regulation branch over the switching band. An unstated lower end is the no-load resonance of Lr1 + Lm with Cr1 (the
+// loaded gain peak lies above it); an unstated upper end goes as far up as the wanted gain needs.
+analytical::LlcRegulationBranch two_sided_branch(std::optional<double> fmin, std::optional<double> fmax, double gain,
+                                                 const TwoSidedTank& tank, TwoSidedBranches* branches) {
+    auto solve = [&](double lo, double hi) {
+        if (branches)
+            for (const auto& b : branches->solved)
+                if (b.lowest == lo && b.highest == hi && b.loadConductance == tank.loadConductance && b.network == tank.network)
+                    return b.branch;
+        analytical::LlcRegulationBranch branch(lo, hi, tank.loadConductance, tank.network);
+        if (branches) branches->solved.push_back({lo, hi, tank.loadConductance, tank.network, branch});
+        return branch;
+    };
+    const double lowest = fmin ? *fmin / tank.resonantFrequency : 1.0 / std::sqrt(1.0 + *tank.network.magnetizingRatio);
+    double highest = fmax ? *fmax / tank.resonantFrequency : 2.0 * std::max(1.0, lowest);
+    for (;; highest *= 2.0) {
+        analytical::LlcRegulationBranch branch = solve(lowest, highest);
+        const auto reached = branch.gains();
+        if (fmax || !reached || reached->minimum <= gain) return branch;
+    }
+}
+}  // namespace
 
 CllcDesign design_cllc(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
@@ -207,6 +346,7 @@ CllcDesign design_cllc(const json& tasInputs) {
     const double efficiency = req::conversion_efficiency(dr), headroom = cfg::get(d.config, "gainHeadroom", kGainHeadroom);
     const bool ranged = vinMin < vinMax;
     const double vinNom = ranged ? PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::NOMINAL) : Vin;
+    TwoSidedBranches branches;
     if (const auto pinnedN = req::provided_turns_ratio(dr, 0)) {
         d.turnsRatio = *pinnedN;
     } else {
@@ -221,7 +361,7 @@ CllcDesign design_cllc(const json& tasInputs) {
                 return two_sided_regulation_check("design_cllc", d.config, request.reverse, ratio, efficiency, vin, Vo,
                                                   d.outputPower, s.magnetizingInductance, s.primaryResonantInductance,
                                                   s.primaryResonantCapacitance, s.secondaryResonantInductance,
-                                                  s.secondaryResonantCapacitance);
+                                                  s.secondaryResonantCapacitance, &branches);
             });
         }
     }
@@ -251,9 +391,9 @@ CllcDesign design_cllc(const json& tasInputs) {
     d.loadResistance = Rload;
     // Output capacitor for the lowest frequency the converter runs at. Pinned (config.outputCapacitance): as given.
     const auto pinnedCout = cfg::pinned_part(d.config, "outputCapacitance", "CLLC");
-    auto outputCapacitanceFrom = [&](double lowestFrequency) {
-        d.outputCapacitorCurrent = resonant_fed(Vo / Rload, lowestFrequency, fr);
-        return pinnedCout.value_or(cfg::capacitance_for_resonant_pulses(d.config, Vo / Rload, lowestFrequency, fr, Vo)); };
+    auto size_output_capacitor = [&](const RectifiedRipple& ripple) {
+        d.outputCapacitorCurrent = {ripple.perAmpere.rms * Vo / Rload, ripple.perAmpere.peakToPeak * Vo / Rload};
+        d.outputCapacitance = pinnedCout.value_or(cfg::capacitance_for_unfed_time(d.config, Vo / Rload, ripple.chargeTime, Vo)); };
     // Power-flow direction (ABT #85). "reverse" makes the Vout side the source and delivers to the Vin side;
     // the tank/turns-ratio sizing is unchanged (symmetric bidirectional design), only the deck wiring flips.
     const std::string dir = cfg::get_str(d.config, "powerFlowDirection", "forward");
@@ -267,8 +407,8 @@ CllcDesign design_cllc(const json& tasInputs) {
 
     if (driveAtFsw) {
         // Forced drive (ABT #1539, "I know the design I want"): both bridges switch at switchingFrequency and the
-        // output is what the two-sided FHA tank delivers there into the design load. No re-solve, no throw for
-        // missing the Vout target; a capacitive tank input (no ZVS, outside the FHA regulation branch) throws.
+        // output is what the exact tank delivers there into the design load. No re-solve, no throw for
+        // missing the Vout target; a capacitive tank input (no ZVS) throws.
         namespace AN = Kirchhoff::analytical;
         if (d.reverse)
             throw std::invalid_argument("design_cllc: config.driveAtSwitchingFrequency with reverse power flow is not "
@@ -280,21 +420,23 @@ CllcDesign design_cllc(const json& tasInputs) {
                                         " Hz lies outside the band [" + (fmin ? num(*fmin) : std::string("-")) +
                                         ", " + (fmax ? num(*fmax) : std::string("-")) + "] Hz");
         const double RacDrive = (8.0 * N * N / (M_PI * M_PI)) * Rload;
-        const auto tank = AN::cllc_fha_tank(fsw, d.magnetizingInductance, d.primaryResonantInductance,
-                                            d.primaryResonantCapacitance, d.secondaryResonantInductance * N * N,
-                                            d.secondaryResonantCapacitance / (N * N), RacDrive);
-        if (!(tank.zinIm > 0.0))
+        const TwoSidedTank tank = two_sided_tank(d.config, false, N, req::conversion_efficiency(dr) * Vin, Vo, d.outputPower,
+            d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance,
+            d.secondaryResonantCapacitance, d.outputPower);
+        const double at = fsw / tank.resonantFrequency;
+        const auto point = AN::llc_exact_tank(at, tank.loadConductance, tank.network);
+        if (!(point.initialCurrent < 0.0))
             throw std::invalid_argument(
                 "design_cllc: driven at " + num(fsw) + " Hz the tank input is capacitive (Lm " +
                 num(d.magnetizingInductance) + " H, Lr1 " + num(d.primaryResonantInductance) + " H, Cr1 " +
                 num(d.primaryResonantCapacitance) + " F, Lr2 " + num(d.secondaryResonantInductance) + " H, Cr2 " +
                 num(d.secondaryResonantCapacitance) + " F, turns ratio " + num(N) + ", reflected load " +
-                num(RacDrive) + " ohm): the bridge loses ZVS and the FHA operating point is not physical. Raise the "
-                "operating frequency above the gain peak");
-        const double M = tank.gain();
+                num(RacDrive) + " ohm): the bridge loses ZVS and the operating point is not physical. Raise the "
+                "operating frequency");
+        const double M = point.gain;
         const double delivered = M * req::conversion_efficiency(dr) * Vin / N;
         d.operatingFrequency = fsw;
-        d.outputCapacitance = outputCapacitanceFrom(fsw);
+        size_output_capacitor(rectified_ripple(point, tank.resonantFrequency));
         d.requiredGain = M;
         d.outputVoltage = delivered;
         d.outputPower = delivered * delivered / Rload;
@@ -315,84 +457,65 @@ CllcDesign design_cllc(const json& tasInputs) {
                           num(cfg::get(d.config, "gainHeadroom", kGainHeadroom)),
         d.config, d.reverse, d.turnsRatio, req::conversion_efficiency(dr), Vin, Vo, d.outputPower, d.resonantFrequency,
         d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
-        d.secondaryResonantInductance, d.secondaryResonantCapacitance);
+        d.secondaryResonantInductance, d.secondaryResonantCapacitance, &branches);
     d.operatingFrequency = op.operatingFrequency;
     d.requiredGain = op.requiredGain;
-    d.outputCapacitance = outputCapacitanceFrom(
-        two_sided_lowest_frequency(
-            "design_cllc", d.config, d.reverse, d.turnsRatio, req::conversion_efficiency(dr), vinMin, vinMax, Vo, d.outputPower,
-            d.operatingFrequency, d.resonantFrequency, d.magnetizingInductance, d.primaryResonantInductance,
-            d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance));
+    size_output_capacitor(two_sided_output_ripple(
+        "design_cllc", d.config, op, d.reverse, d.turnsRatio, req::conversion_efficiency(dr), vinMin, vinMax, Vo, d.outputPower,
+        d.resonantFrequency, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
+        d.secondaryResonantInductance, d.secondaryResonantCapacitance, &branches));
     return d;
 }
-
-namespace {
-// The tank as the DRIVING bridge sees it. Forward: the Vin side drives Lr1/Cr1, Lm, and Lr2/Cr2 referred up by
-// N², into Rac = (8/π²)·N²·Vout²/P. Reverse: the Vout side drives Lr2/Cr2, Lm/N², and Lr1/Cr1 referred down,
-// into (8/π²)·Vin²/(N²·P). Required gain = delivered rail referred to the driver / (η·driving bus).
-struct DrivenTank { double Lm, Lr1, Cr1, Lr2p, Cr2p, Rac, requiredGain, ratioAtResonance; };
-DrivenTank driven_tank(bool reverse, double N, double eta, double inputVoltage, double outputVoltage,
-                       double outputPower, double magnetizingInductance, double primaryResonantInductance,
-                       double primaryResonantCapacitance, double secondaryResonantInductance,
-                       double secondaryResonantCapacitance) {
-    DrivenTank t{};
-    if (!reverse) {
-        t.Lm = magnetizingInductance;
-        t.Lr1 = primaryResonantInductance; t.Cr1 = primaryResonantCapacitance;
-        t.Lr2p = secondaryResonantInductance * N * N; t.Cr2p = secondaryResonantCapacitance / (N * N);
-        t.Rac = (8.0 / (M_PI * M_PI)) * N * N * outputVoltage * outputVoltage / outputPower;
-        t.requiredGain = N * outputVoltage / (eta * inputVoltage);
-        t.ratioAtResonance = eta * inputVoltage / outputVoltage;   // gain 1: n = η·Vin/Vout
-    } else {
-        t.Lm = magnetizingInductance / (N * N);
-        t.Lr1 = secondaryResonantInductance; t.Cr1 = secondaryResonantCapacitance;
-        t.Lr2p = primaryResonantInductance / (N * N); t.Cr2p = primaryResonantCapacitance * N * N;
-        t.Rac = (8.0 / (M_PI * M_PI)) * inputVoltage * inputVoltage / (N * N * outputPower);
-        t.requiredGain = inputVoltage / (eta * N * outputVoltage);
-        t.ratioAtResonance = inputVoltage / (eta * outputVoltage);
-    }
-    return t;
-}
-}  // namespace
 
 TwoSidedRegulationCheck two_sided_regulation_check(
     const std::string& who, const json& config, bool reverse, double turnsRatio, double efficiency,
     double inputVoltage, double outputVoltage, double outputPower, double magnetizingInductance,
     double primaryResonantInductance, double primaryResonantCapacitance, double secondaryResonantInductance,
-    double secondaryResonantCapacitance) {
+    double secondaryResonantCapacitance,
+    TwoSidedBranches* branches) {
     if (!(turnsRatio > 0) || !(efficiency > 0) || !(inputVoltage > 0) || !(outputVoltage > 0) || !(outputPower > 0))
         throw std::invalid_argument(who + ": turns ratio, efficiency, voltages and power must all be > 0");
     const auto [fmin, fmax] = two_sided_band(who, config);
     const DrivenTank t = driven_tank(reverse, turnsRatio, efficiency, inputVoltage, outputVoltage, outputPower,
                                      magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
                                      secondaryResonantInductance, secondaryResonantCapacitance);
-    return TwoSidedRegulationCheck{
-        t.requiredGain, Kirchhoff::analytical::cllc_regulation_gain_range(fmin, fmax, t.Lm, t.Lr1, t.Cr1, t.Lr2p,
-                                                                          t.Cr2p, t.Rac)};
+    const auto tank = two_sided_tank(config, reverse, turnsRatio, efficiency * (reverse ? outputVoltage : inputVoltage),
+                                     reverse ? inputVoltage : outputVoltage, outputPower, magnetizingInductance,
+                                     primaryResonantInductance, primaryResonantCapacitance, secondaryResonantInductance,
+                                     secondaryResonantCapacitance, outputPower);
+    const auto branch = two_sided_branch(fmin, fmax, t.requiredGain, tank, branches);
+    auto reached = branch.gains();
+    if (reached && !fmax) reached->minimum = 0.0;   // above the resonance the gain falls to 0
+    return TwoSidedRegulationCheck{t.requiredGain, reached};
 }
 
-double two_sided_lowest_frequency(
-    const std::string& who, const json& config, bool reverse, double turnsRatio, double efficiency,
-    double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
-    double operatingFrequency, double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
-    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance) {
-    double lowest = operatingFrequency;
+RectifiedRipple two_sided_output_ripple(
+    const std::string& who, const json& config, const TwoSidedOperatingPoint& operating, bool reverse, double turnsRatio,
+    double efficiency, double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
+    double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
+    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance,
+    TwoSidedBranches* branches) {
+    auto of = [&](const TwoSidedOperatingPoint& op) {
+        return rectified_ripple(op.tank, op.operatingFrequency / op.tank.frequencyRatio);
+    };
+    RectifiedRipple worst = of(operating);
     for (double vin : {minimumInputVoltage, maximumInputVoltage})
         if (two_sided_regulation_check(who, config, reverse, turnsRatio, efficiency, vin, outputVoltage, outputPower,
                                        magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
-                                       secondaryResonantInductance, secondaryResonantCapacitance).regulates())
-            lowest = std::min(lowest, two_sided_resonant_operating_point(
+                                       secondaryResonantInductance, secondaryResonantCapacitance, branches).regulates())
+            worst = worst_of(worst, of(two_sided_resonant_operating_point(
                 who, "turns ratio", config, reverse, turnsRatio, efficiency, vin, outputVoltage, outputPower,
                 resonantFrequency, magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
-                secondaryResonantInductance, secondaryResonantCapacitance).operatingFrequency);
-    return lowest;
+                secondaryResonantInductance, secondaryResonantCapacitance, branches)));
+    return worst;
 }
 
 TwoSidedOperatingPoint two_sided_resonant_operating_point(
     const std::string& who, const std::string& ratioOrigin, const json& config, bool reverse,
     double turnsRatio, double efficiency, double inputVoltage, double outputVoltage, double outputPower,
     double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
-    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance) {
+    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance,
+    TwoSidedBranches* branches) {
     namespace AN = Kirchhoff::analytical;
     const double N = turnsRatio, eta = efficiency, fr = resonantFrequency;
     if (!(N > 0) || !(eta > 0) || !(inputVoltage > 0) || !(outputVoltage > 0) || !(outputPower > 0) || !(fr > 0))
@@ -405,26 +528,134 @@ TwoSidedOperatingPoint two_sided_resonant_operating_point(
     const double requiredGain = t.requiredGain, ratioAtResonance = t.ratioAtResonance;
     // Only a symmetric tank (secondary referred to the driver equal to the primary) has gain 1 at resonance.
     const bool symmetricTank = std::abs(Lr2p - Lr1) <= 1e-9 * Lr1 && std::abs(Cr2p - Cr1) <= 1e-9 * Cr1;
-    TwoSidedOperatingPoint op{fr, requiredGain};
-    // At fr the requirement is already met (a unity-gain ratio behind a symmetric tank): run there, unsolved.
-    const double gainAtResonance = AN::cllc_fha_tank(fr, Lm, Lr1, Cr1, Lr2p, Cr2p, Rac).gain();
-    const bool frInBand = (!fmin || fr >= *fmin) && (!fmax || fr <= *fmax);
-    if (frInBand && std::abs(gainAtResonance - requiredGain) <= 1e-9 * requiredGain) return op;
-    try {
-        op.operatingFrequency = AN::solve_cllc_operating_frequency(requiredGain, fmin, fmax, Lm, Lr1, Cr1, Lr2p, Cr2p, Rac);
-    } catch (const std::invalid_argument& e) {
-        throw std::invalid_argument(
-            who + ": the " + ratioOrigin + " " + num(N) + " cannot deliver " +
-            (reverse ? num(inputVoltage) + " V to the HV side from " + num(outputVoltage) + " V (reverse power flow)"
-                     : num(outputVoltage) + " V from " + num(inputVoltage) + " V") +
-            ": " + e.what() +
-            (symmetricTank ? ". A turns ratio of " + num(ratioAtResonance) +
-                                 " gives the output at the tank resonance (" + num(fr) + " Hz)"
-                           : std::string(". The tank is asymmetric (secondary referred Lr2 " + num(Lr2p) + " H, Cr2 " +
-                                         num(Cr2p) + " F against Lr1 " + num(Lr1) + " H, Cr1 " + num(Cr1) +
-                                         " F), so its gain at resonance is not 1")));
-    }
-    return op;
+    const TwoSidedTank tank = two_sided_tank(config, reverse, turnsRatio, efficiency * (reverse ? outputVoltage : inputVoltage),
+                                     reverse ? inputVoltage : outputVoltage, outputPower, magnetizingInductance,
+                                     primaryResonantInductance, primaryResonantCapacitance, secondaryResonantInductance,
+                                     secondaryResonantCapacitance, outputPower);
+    const auto branch = two_sided_branch(fmin, fmax, requiredGain, tank, branches);
+    if (const auto at = branch.at_gain(requiredGain))
+        return {at->frequencyRatio * tank.resonantFrequency, requiredGain, *at};
+    const auto reached = branch.gains();
+    throw std::invalid_argument(
+        who + ": the " + ratioOrigin + " " + num(N) + " cannot deliver " +
+        (reverse ? num(inputVoltage) + " V to the HV side from " + num(outputVoltage) + " V (reverse power flow)"
+                 : num(outputVoltage) + " V from " + num(inputVoltage) + " V") +
+        ": no switching frequency in the band delivers the output: it needs a tank gain of " + num(requiredGain) + ", but the tank over the switching band [" +
+        (fmin ? num(*fmin) : std::string("-")) + ", " + (fmax ? num(*fmax) : std::string("-")) + "] Hz " +
+        (reached ? "only reaches [" + num(reached->minimum) + ", " + num(reached->maximum) + "]"
+                 : std::string("has a capacitive input at the band's top")) +
+        " (Lm " + num(Lm) + " H, Lr1 " + num(Lr1) + " H, Cr1 " + num(Cr1) + " F, Lr2 referred " + num(Lr2p) +
+        " H, Cr2 referred " + num(Cr2p) + " F, reflected load " + num(Rac) + " ohm)" +
+        (symmetricTank ? ". A turns ratio of " + num(ratioAtResonance) +
+                             " gives the output at the tank resonance (" + num(fr) + " Hz)"
+                       : std::string(". The tank is asymmetric (secondary referred Lr2 " + num(Lr2p) + " H, Cr2 " +
+                                     num(Cr2p) + " F against Lr1 " + num(Lr1) + " H, Cr1 " + num(Cr1) +
+                                     " F), so its gain at resonance is not 1")));
+}
+
+namespace {
+// The forward state the design predicts with the SR conducting, at t = 0 (the leading diagonal Q1/Q4's turn-on edge):
+// the output rail and every state of the resonant tank, from the exact tank the design is solved on (two_sided_tank).
+struct SrConductingState {
+    double outputVoltage;            // Vout
+    double primaryCurrent;           // Lr1 = T1 winding 0, positive c1_mid -> pri_top -> node_b
+    double secondaryCurrent;         // Lr2, positive sec_p -> l2_mid -> Cr2 -> senseP -> Rsense -> senseM
+    double primaryCapacitorVoltage;  // Cr1: v(node_a) - v(c1_mid)
+    double secondaryCapacitorVoltage;// Cr2: v(l2_mid) - v(senseP)
+};
+SrConductingState sr_conducting_state(const std::string& who, const json& config, double N, double Vin, double outputVoltage,
+                                      double loadResistance, double operatingFrequency, double D, double Lm, double Lr1,
+                                      double Cr1, double Lr2, double Cr2, double ratedPower) {
+    if (!(D > 0) || !(D <= 0.5))
+        throw std::invalid_argument(who + ": the SR-conducting tank state needs a switch duty in (0, 0.5], got "
+                                    + std::to_string(D));
+    const TwoSidedTank circuit = two_sided_tank(config, false, N, Vin, outputVoltage, outputVoltage * outputVoltage / loadResistance,
+                                                Lm, Lr1, Cr1, Lr2, Cr2, ratedPower);
+    const auto tank = analytical::llc_exact_tank(operatingFrequency / circuit.resonantFrequency, circuit.loadConductance, circuit.network);
+    // The bridge square is commutated by the tank current only on the inductive branch (the one the frequency solve
+    // picks): there the current at each turn-OFF edge drives the body diodes across, so the square's half-waves end at
+    // the turn-off edges, not at the delayed turn-on edges.
+    if (!(tank.initialCurrent < 0.0))
+        throw std::invalid_argument(who + ": the tank input is not inductive at " + std::to_string(operatingFrequency)
+                                    + " Hz; the bridge square (and the SR-conducting tank state) is not defined by the drive");
+    // Q1/Q4 turn on at t = 0 and off at D/f, so the positive half-wave of v(node_a, node_b) began (1/2 - D)/f before.
+    const auto at = tank.state(2.0 * tank.halfPeriod * (0.5 - D));
+    const double amperes = Vin / circuit.impedance;
+    SrConductingState st{};
+    st.outputVoltage = tank.gain * Vin / N;
+    st.primaryCurrent = at.i * amperes;
+    st.secondaryCurrent = (at.i - at.im) * amperes * N;
+    st.primaryCapacitorVoltage = at.v * Vin;
+    st.secondaryCapacitorVoltage = at.v2 * Vin / N;
+    return st;
+}
+}  // namespace
+
+json two_sided_conducting_start(const std::string& who, const json& tas, const json& cell, const std::string& stage, const json& config,
+                                double turnsRatio, double inputVoltage, double outputVoltage, double loadResistance,
+                                double operatingFrequency, double switchDuty, double magnetizingInductance,
+                                double primaryResonantInductance, double primaryResonantCapacitance,
+                                double secondaryResonantInductance, double secondaryResonantCapacitance, double ratedPower) {
+    const double rSense = cfg::get(config, "senseResistance", kSenseResistance);
+    const SrConductingState st = sr_conducting_state(who, config, turnsRatio, inputVoltage, outputVoltage, loadResistance, operatingFrequency,
+                                                     switchDuty, magnetizingInductance, primaryResonantInductance,
+                                                     primaryResonantCapacitance, secondaryResonantInductance, secondaryResonantCapacitance,
+                                                     ratedPower);
+    // The IC node of a cell net: the inter-stage connection of its port, or "clllcPower.<net>" for an internal net.
+    auto net_of = [&](const char* component, const char* pinName) -> std::string {
+        for (const auto& c : cell.at("connections"))
+            for (const auto& ep : c.at("endpoints"))
+                if (ep.value("component", std::string()) == component && ep.value("pin", std::string()) == pinName)
+                    return c.at("name").get<std::string>();
+        throw std::logic_error(who + ": no net on " + component + "." + pinName);
+    };
+    auto ic_node = [&](const std::string& net) -> std::string {
+        for (const auto& c : cell.at("connections")) {
+            if (c.at("name").get<std::string>() != net) continue;
+            for (const auto& ep : c.at("endpoints")) {
+                if (!ep.contains("port")) continue;
+                for (const auto& w : tas.at("topology").at("interStageConnections"))
+                    for (const auto& e : w.at("endpoints"))
+                        if (e.value("stage", std::string()) == stage && e.value("port", std::string()) == ep.at("port"))
+                            return w.at("name").get<std::string>();
+                throw std::logic_error(who + ": port of net " + net + " is on no inter-stage connection");
+            }
+            return stage + "." + net;
+        }
+        throw std::logic_error(who + ": no net " + net);
+    };
+    json ics = json::array();
+    auto v = [&](const std::string& net, double volts) { ics.push_back({{"node", ic_node(net)}, {"voltage", volts}}); };
+    auto i = [&](const char* component, int winding, double amps) {
+        ics.push_back({{"stage", stage}, {"component", component}, {"winding", winding}, {"current", amps}}); };
+    auto has = [&](const char* component) {
+        for (const auto& c : cell.at("components")) if (c.at("name") == component) return true;
+        return false; };
+    const bool positive = st.secondaryCurrent >= 0.0;   // QE/QH rectify (senseM at Vout) or QF/QG (node_d at Vout)
+    const double vSenseM = positive ? st.outputVoltage : 0.0, vNodeD = positive ? 0.0 : st.outputVoltage;
+    const double vSenseP = vSenseM + st.secondaryCurrent * rSense;
+    v(net_of("Cout", "1"), st.outputVoltage);
+    v(net_of("Cr1", "1"), inputVoltage);                                   // node_a: Q1 conducting
+    v(net_of("Cr1", "2"), inputVoltage - st.primaryCapacitorVoltage);
+    v(net_of("T1", "primary_end"), 0.0);                                     // node_b: Q4 conducting
+    v(net_of("Cr2", "2"), vSenseP);
+    v(net_of("Cr2", "1"), vSenseP + st.secondaryCapacitorVoltage);
+    v(net_of("Clegc", "1"), vSenseM);
+    v(net_of("Clegd", "1"), vNodeD);
+    // The transformer terminals behind a separate resonant inductor. The winding voltage follows from the two loops,
+    //   Vin - vCr1 = Lr1*di1 + Vm,  Vm/N = Lr2*di2 + vCr2 + v(senseP, node_d),  Vm = Lm*(di1 - di2/N).
+    const double n = turnsRatio, secondaryLoop = st.secondaryCapacitorVoltage + vSenseP - vNodeD;
+    const double windingVoltage =
+        ((inputVoltage - st.primaryCapacitorVoltage) / primaryResonantInductance + secondaryLoop / (n * secondaryResonantInductance))
+        / (1.0 / magnetizingInductance + 1.0 / primaryResonantInductance + 1.0 / (n * n * secondaryResonantInductance));
+    if (has("Lr1")) v(net_of("T1", "primary_start"), windingVoltage);
+    if (has("Lr2")) v(net_of("T1", "secondary1_start"), vNodeD + windingVoltage / n);
+    if (has("Csns")) v(net_of("Csns", "1"), vSenseM);                                         // the snubber across the bridge input
+    i("T1", 0, st.primaryCurrent);
+    i("T1", 1, -st.secondaryCurrent);
+    if (has("Lr1")) i("Lr1", 0, st.primaryCurrent);
+    if (has("Lr2")) i("Lr2", 0, st.secondaryCurrent);
+    return ics;
 }
 
 json build_cllc_tas(const CllcDesign& d) {
@@ -467,33 +698,14 @@ json build_cllc_tas(const CllcDesign& d) {
         dr["powerRating"] = (i2r_ < v2r_ ? i2r_ : v2r_);
         return j; };
 
-    // --- resonant-tank stresses (FHA, evaluated at the nominal point, operated AT resonance fr) ---
-    // CLLC is a FULL bridge both sides, so the primary tank sees a ±Vin square (fund. rms 2√2·Vin/π).
-    // Tank is SINUSOIDAL → every magnetic excitation is a sine ("sinusoidal", vRms=vPk/√2, vPkPk=2·vPk,
-    // offset 0). Primary tank current = real load current (Pin/Vtank1_rms) + reactive magnetizing
-    // (Lm sees ±Vin, triangle peak Vin·(T/4)/Lm). The secondary tank/winding carries the reflected real
-    // load current ×n (n=Vin/Vo>1 here).
-    // Evaluated at the OPERATING frequency design_cllc settled (fr when the ratio gives the output there, else the
-    // FHA-solved frequency in the band — ABT #1503); the tank itself still resonates at d.resonantFrequency.
-    const double fr   = d.operatingFrequency, Tfr = 1.0 / fr;
-    // The DRIVING bus sets the tank fundamental: forward drives the Vin side, reverse drives the Vout side
-    // (ABT #85). The symmetric tank makes the sizing identical — only WHICH winding is the driver (carrying
-    // the real load current + the magnetizing current) vs the receiver (carrying the reflected real load
-    // current) flips. ItankX names the Vin-side winding + primary tank Lr1; IsecX the Vout-side winding + Lr2.
-    const double Vdrive        = d.reverse ? d.outputVoltage : d.inputVoltage;
-    // The receiving bridge rectifies the tank's sine into the current its bus takes, whatever the tank's gain; the driving
-    // winding carries it through the ratio, with the losses. (Power over the driving voltage is that only at unity gain.)
-    const double Vreceive      = d.reverse ? d.inputVoltage : d.outputVoltage;
-    const double IrecvRms      = M_PI / (2.0 * std::sqrt(2.0)) * d.outputPower / Vreceive;
-    const double IloadRms      = IrecvRms * (d.reverse ? n : 1.0 / n) / d.efficiency;   // real current in the driving winding
-    const double LmDrive       = d.reverse ? d.magnetizingInductance / (n * n) : d.magnetizingInductance;  // Lm ref. to driver
-    const double ImagPk        = Vdrive * (Tfr / 4.0) / LmDrive;            // Lm triangle pk (driver side)
-    const double ImagRms       = ImagPk / std::sqrt(3.0);
-    const double IdriveRms     = std::sqrt(IloadRms * IloadRms + ImagRms * ImagRms);  // driving winding total
-    const double ItankRms  = d.reverse ? IrecvRms : IdriveRms;             // Vin-side winding (Lr1 + Q1..Q4)
-    const double ItankPk   = std::sqrt(2.0) * ItankRms, ItankPkPk = 2.0 * ItankPk;
-    const double IsecRms   = d.reverse ? IdriveRms : IrecvRms;             // Vout-side winding (Lr2 + Qa..Qd)
-    const double IsecPk    = std::sqrt(2.0) * IsecRms, IsecPkPk = 2.0 * IsecPk;
+    // --- resonant-tank stresses: the exact tank at the operating frequency (ABT #4084), the solution the transformer's
+    // excitations below come from. ItankX: the Vin side (primary winding, Lr1, primary bridge); IsecX: the Vout side.
+    const double fr = d.operatingFrequency;
+    const TwoSidedWindings windings = two_sided_windings(
+        d.config, d.reverse, n, d.inputVoltage, d.outputVoltage, d.outputPower, fr, d.magnetizingInductance,
+        d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance);
+    const double ItankRms = windings.inputSideRms, ItankPk = windings.inputSidePeak, ItankPkPk = 2.0 * ItankPk;
+    const double IsecRms = windings.outputSideRms, IsecPk = windings.outputSidePeak, IsecPkPk = 2.0 * IsecPk;
     // Resonant-inductor winding voltages (sinusoidal at fr): each Lr sees i·Z (Z=2π·fr·L). The TRANSFORMER
     // winding voltages come from the embedded analytical excitations below, not an inline reflected clamp.
     const double Zr1    = 2.0 * M_PI * fr * d.primaryResonantInductance;
@@ -543,55 +755,12 @@ json build_cllc_tas(const CllcDesign& d) {
 
     // Transformer: primary Lpri = Lm, single secondary, turnsRatios=[n], K=0.9999.
     // 2 physical windings = turnsRatios.size()+1: primary (tank current) + secondary (reflected ×n).
-    // Transformer (T1) EMBEDDED excitations from the SINGLE FHA source (the SPICE-validated analytical CLLC
-    // solver): full-bridge drive (bridgeVoltageFactor=1.0) -> primary + single secondary (2 windings),
-    // matching. Lr1/Lr2 (primary/secondary resonant inductors) and the switch/diode ratings keep the inline
-    // tank FHA (they are not transformer windings). (CLLC FHA is ~0.25 NRMSE off-unity — documented limit.)
+    // Transformer (T1) excitations: the exact tank's windings.
     namespace AN = Kirchhoff::analytical;
     std::vector<std::string> isoSides{"primary", "secondary"};
-    MAS::OperatingPoint aopT1;
-    if (!d.reverse) {
-        // Forward: the Vin-side full bridge drives (bridgeVoltageFactor=1.0) -> primary + single secondary.
-        const double IoutT = d.outputPower / d.outputVoltage;
-        aopT1 = AN::analytical_cllc(d.inputVoltage, {d.outputVoltage}, {IoutT}, {n}, fr,
-            d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
-            d.secondaryResonantInductance, d.secondaryResonantCapacitance, 1.0, AN::SrcRectifier::FULL_BRIDGE);
-    } else {
-        // Reverse (ABT #85): the Vout (LV) side drives and power flows to the Vin (HV) side. Reflect the FHA
-        // about the symmetric tank — the driving tank is the Vout-side tank (Lr2/Cr2), Lm is referred to the
-        // Vout winding (Lm/n²), and the driver->receiver turns ratio is 1/n. analytical_cllc returns
-        // [Primary(driver = Vout winding), Secondary(receiver = Vin winding)]; T1's physical windings are
-        // [primary(Vin), secondary(Vout)], so place the receiver excitation on the primary and the driver on
-        // the secondary (reorder to physical winding order before capture, so the registry stays consistent).
-        const double IinT = d.outputPower / d.inputVoltage;
-        MAS::OperatingPoint raw = AN::analytical_cllc(d.outputVoltage, {d.inputVoltage}, {IinT}, {1.0 / n}, fr,
-            d.magnetizingInductance / (n * n), d.secondaryResonantInductance, d.secondaryResonantCapacitance,
-            d.primaryResonantInductance, d.primaryResonantCapacitance, 1.0, AN::SrcRectifier::FULL_BRIDGE);
-        auto& ex = raw.get_mutable_excitations_per_winding();
-        if (ex.size() >= 2) {
-            MAS::OperatingPointExcitation vinW = ex[1];   vinW.set_name(std::string("Primary"));       // Vin = receiver
-            MAS::OperatingPointExcitation voutW = ex[0];  voutW.set_name(std::string("Secondary 0"));  // Vout = driver
-            // MAS convention: the primary-side (Vin) winding is PASSIVE and the secondary (Vout) winding SOURCE.
-            // The raw solve modelled the Vout winding as the driven primary (passive) and the Vin winding as
-            // its load (source), so both currents flip sign when the windings return to their physical
-            // sides. Voltages are already in the common dot reference and stay as they are.
-            vinW = Kirchhoff::analytical::with_negated_current(vinW);
-            voutW = Kirchhoff::analytical::with_negated_current(voutW);
-            aopT1.get_mutable_excitations_per_winding().push_back(vinW);
-            aopT1.get_mutable_excitations_per_winding().push_back(voutW);
-        } else {
-            aopT1 = raw;   // degenerate (shouldn't happen for a full-bridge rectifier) — keep as-is
-        }
-        // The reordered operating point is a new one: carry the driving bridge's model duty (registered by the
-        // reflected solve) over to it, so diagnostics.dutyCycle reports it (ABT #2134).
-        const std::optional<AN::ModelDuty> rawDuty = AN::model_duty_of(raw);
-        if (!rawDuty)
-            throw std::runtime_error("build_cllc_tas: the reverse-flow solve registered no switch duty");
-        aopT1 = AN::with_model_duty(std::move(aopT1), *rawDuty);
-    }
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, {n}, isoSides,
-        std::nullopt, 25.0, AN::excitations_processed(aopT1, "T1"));
+        std::nullopt, 25.0, AN::excitations_processed(windings.operatingPoint, "T1"));
     // MAS cllcResonant.integratedResonantInductor1/2 (default true): the resonant inductor realised as the
     // transformer's own leakage. The transformer must then REALISE that leakage, primary-referred:
     // Lr1 (primary side) + n²·Lr2 (secondary side); the discrete Lr1/Lr2 are folded out of the cell below.
@@ -703,12 +872,10 @@ json build_cllc_tas(const CllcDesign& d) {
     // one CLLLC uses. The assembler lowers its agnostic behavioural law (CTAS controller.behavioral) into two
     // comparators that read the tank-current sign across Rsense (senseP/senseM) and gate the two rectifying
     // diagonals (gA/gB), so the SR follows the tank current at any operating frequency (ABT #1525).
-    // Commutation level on the sense signal: UCC24612's turn-off VDS through the SR switches' own R_DS(on) (Qa..Qd
-    // are simulated with reqSec's onResistance) onto the sense resistor; the hysteresis (cfg::kSrTurnOffHysteresis, VDS) is scaled the same way.
-    const double srSenseScale = cfg::get(d.config, "senseResistance", kSenseResistance)
-                              / reqSec.at("onResistance").get<double>();
-    const double srThreshold = -kSrTurnOffDrainSourceVoltage * srSenseScale;
-    const double srHysteresis = cfg::kSrTurnOffHysteresis * srSenseScale;
+    // Commutation level on the sense signal: the turn-off current (synchronous_turn_off) through the sense resistor.
+    const SynchronousTurnOff srOff = synchronous_turn_off(d.config, d.outputPower, d.outputVoltage);
+    const double rSense = cfg::get(d.config, "senseResistance", kSenseResistance);
+    const double srThreshold = srOff.current * rSense, srHysteresis = srOff.hysteresis * rSense;
     auto syncRect = [&]() { json j; json& b = j["controller"]["behavioral"];
         b["controlScheme"] = "synchronousRectifier"; b["topology"] = "fullBridge"; b["sensing"] = "current";
         b["hysteresis"] = srHysteresis; b["driveHigh"] = 5.0; b["driveLow"] = 0.0; b["threshold"] = srThreshold;
@@ -820,7 +987,14 @@ json build_cllc_tas(const CllcDesign& d) {
     // dividers, then again at the first edge: the 400 V -> 48 V / 1 kW preset aborted at 0.3 ns ("Timestep too small
     // ... vvin#branch"), and started from the all-off state it crawled at ps steps for 16 minutes. Forward the HV rail
     // is the source and the LV rail the precharged output; reverse, the other way round — the node levels are the same.
-    {
+    // Forward, in the state the design predicts with the SR conducting, the CLLLC's start (two_sided_conducting_start): from an
+    // empty tank a light load falls into the state where the SR stays off (ABT #4084).
+    if (!d.reverse) {
+        tas["simulation"]["initialConditions"] = two_sided_conducting_start(
+            "build_cllc_tas", tas, cell, "cllcCell", d.config, d.turnsRatio, d.inputVoltage, d.outputVoltage, d.loadResistance,
+            d.operatingFrequency, d.switchDuty, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
+            d.secondaryResonantInductance, d.secondaryResonantCapacitance, d.outputPower);
+    } else {
         const double vHv = d.reverse ? deliverV : d.inputVoltage, vLv = d.reverse ? d.outputVoltage : deliverV;
         json ic; ic["node"] = d.reverse ? "Vin" : "Vout"; ic["voltage"] = deliverV;
         json ics = json::array({ic});

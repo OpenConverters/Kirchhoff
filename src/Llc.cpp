@@ -1,5 +1,6 @@
 #include "Llc.hpp"
 #include "RangeTurnsRatio.hpp"
+#include "RectifiedRipple.hpp"
 #include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
@@ -327,14 +328,14 @@ LlcDesign design_llc(const json& tasInputs) {
         // target; only a non-physical point (capacitive tank input, or a rail that cannot be positive) throws.
         d.operatingFrequency = d.switchingFrequency;
         const double at = d.operatingFrequency / tank.resonantFrequency;
-        const auto point = AN::LlcRegulationBranch(at, std::max(at, 1.0), tank.loadConductance, tank.network).lowest();
-        if (!point || std::abs(point->frequencyRatio - at) > 1e-6 * at)
+        const auto point = AN::llc_exact_tank(at, tank.loadConductance, tank.network);
+        if (!(point.initialCurrent < 0.0))
             throw std::invalid_argument(
                 "design_llc: driven at " + num(d.operatingFrequency) + " Hz the tank input is capacitive (Lm " +
                 num(d.magnetizingInductance) + " H, Lr " + num(d.resonantInductance) + " H, Cr " +
                 num(d.resonantCapacitance) + " F, reflected load " + num(tank.impedance / tank.loadConductance) +
-                " ohm): the bridge loses ZVS. Raise the operating frequency above the gain peak");
-        const double M = point->gain;
+                " ohm): the bridge loses ZVS. Raise the operating frequency");
+        const double M = point.gain;
         operatingTank = point;
         d.requiredGain = M;
         // The rail each secondary delivers at gain M: its winding is clamped at M·η·Vbridge/n_i.
@@ -385,29 +386,15 @@ LlcDesign design_llc(const json& tasInputs) {
     CapacitorCurrent perAmpere{};
     double chargeTime = 0.0;
     if (d.rectifierType != RectifierType::CurrentDoubler) {
-        auto rectified = [&](const AN::SrcExactTank& solved) {
-            constexpr int kSamples = 100;   // of the half period
-            double mean = 0.0, square = 0.0, peak = 0.0, above = 0.0;
-            std::vector<double> currents;
-            for (int s = 0; s < kSamples; ++s) {
-                const auto state = solved.state(solved.halfPeriod * (s + 0.5) / kSamples);
-                const double current = std::fabs(state.i - state.im);
-                mean += current / kSamples;
-                square += current * current / kSamples;
-                peak = std::max(peak, current);
-                currents.push_back(current);
-            }
-            for (double current : currents) above += std::max(0.0, current - mean) / kSamples;
-            chargeTime = std::max(chargeTime, above / mean / (2.0 * solved.frequencyRatio * tank.resonantFrequency));
-            return CapacitorCurrent{std::sqrt(std::max(0.0, square / (mean * mean) - 1.0)), peak / mean};
-        };
-        perAmpere = rectified(*operatingTank);
+        RectifiedRipple ripple = rectified_ripple(*operatingTank, tank.resonantFrequency);
         if (!driveAtFsw)
             for (double vin : {vinMin, vinMax}) {
                 if (vin == Vin) continue;
                 const auto at = operating(ratio, vin).branch.at_gain(required_gain(d, etaConv * Vbridge * vin / Vin));
-                if (at) perAmpere = worst_of(perAmpere, rectified(*at));   // none: refused when run there
+                if (at) ripple = worst_of(ripple, rectified_ripple(*at, tank.resonantFrequency));   // none: refused when run there
             }
+        perAmpere = ripple.perAmpere;
+        chargeTime = ripple.chargeTime;
     }
     for (size_t i = 0; i < d.outputs.size(); ++i) {
         auto& leg = d.outputs[i];

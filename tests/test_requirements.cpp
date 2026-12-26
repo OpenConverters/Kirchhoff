@@ -103,7 +103,7 @@ size_t timepoint_budget(const std::string& tag) {
         {"ahb", 460000},   // measured max 353793
         {"boost", 188000},   // measured max 143936
         {"buck", 128000},   // measured max 98408
-        {"cllc", 162000},   // measured max 124432
+        {"cllc", 212000},   // measured max 162790 (2026-12-26: exact-tank design, SR turn-off level from its own switch)
         {"cuk", 130000},   // measured max 99374
         {"dab", 2207000},   // measured max 1696980
         {"flyback", 176000},   // measured max 135053

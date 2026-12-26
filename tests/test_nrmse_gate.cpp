@@ -38,6 +38,17 @@ json spec_for(double vin, double vout, double power, double fsw, double eta = 1.
 
 // Run the analytical SRC solver and the ngspice deck for the same design; compare the resonant tank
 // current (analytical "Primary" winding vs the Lr branch current) via the phase-invariant NRMSE.
+namespace {
+// The circuit the CLLC / CLLLC deck has (its rectifier switches, their controller's level, the sense resistor), for the
+// solver's waveform at the output the deck settled at (Alf 2026-12-25).
+template <class D>
+Kirchhoff::analytical::SrcTankNetwork two_sided_network(const D& x, double vo, double io) {
+    return Kirchhoff::two_sided_tank(x.config, false, x.turnsRatio, x.inputVoltage, vo, vo * io, x.magnetizingInductance,
+                                     x.primaryResonantInductance, x.primaryResonantCapacitance, x.secondaryResonantInductance,
+                                     x.secondaryResonantCapacitance, x.outputPower).network;
+}
+}  // namespace
+
 TEST_CASE("NRMSE gate: SRC tank current — analytical vs ngspice", "[nrmse][src]") {
     if (!Kirchhoff::ngspice_in_process_available()) {
         WARN("Kirchhoff built without libngspice — skipping NRMSE gate");
@@ -205,7 +216,8 @@ TEST_CASE("NRMSE gate: CLLC tank current — analytical vs ngspice", "[nrmse][cl
     MAS::OperatingPoint op = Kirchhoff::analytical::analytical_cllc(
         d.inputVoltage, {vout}, {iout}, {d.turnsRatio},
         fdrive, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
-        d.secondaryResonantInductance, d.secondaryResonantCapacitance, 1.0);
+        d.secondaryResonantInductance, d.secondaryResonantCapacitance, 1.0,
+        Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE, two_sided_network(d, vout, iout));
     REQUIRE(op.get_excitations_per_winding().size() == 2);
     auto pri = op.get_excitations_per_winding()[0].get_current();
     REQUIRE(pri.has_value());
@@ -280,7 +292,8 @@ TEST_CASE("NRMSE gate: CLLLC tank current — analytical vs ngspice", "[nrmse][c
     MAS::OperatingPoint op = Kirchhoff::analytical::analytical_clllc(
         d.inputVoltage, {vout}, {iout}, {d.turnsRatio},
         fdrive, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
-        d.secondaryResonantInductance, d.secondaryResonantCapacitance, 1.0);
+        d.secondaryResonantInductance, d.secondaryResonantCapacitance, 1.0,
+        Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE, two_sided_network(d, vout, iout));
     REQUIRE(op.get_excitations_per_winding().size() == 2);
     auto pri = op.get_excitations_per_winding()[0].get_current();
     REQUIRE(pri.has_value());
@@ -356,7 +369,8 @@ TEST_CASE("NRMSE gate: resonant secondary winding rms vs ngspice", "[nrmse][seco
         auto r = Kirchhoff::run_ngspice_in_process(deck); REQUIRE(r.success);
         double vo = r.average("v(vout)", r.time.back()-T, r.time.back()).value_or(0);
         double io = vo/(d.outputVoltage/(d.outputPower/d.outputVoltage));
-        auto op = Kirchhoff::analytical::analytical_clllc(d.inputVoltage,{vo},{io},{d.turnsRatio},f,d.magnetizingInductance,d.primaryResonantInductance,d.primaryResonantCapacitance,d.secondaryResonantInductance,d.secondaryResonantCapacitance,1.0);
+        auto op = Kirchhoff::analytical::analytical_clllc(d.inputVoltage,{vo},{io},{d.turnsRatio},f,d.magnetizingInductance,d.primaryResonantInductance,d.primaryResonantCapacitance,d.secondaryResonantInductance,d.secondaryResonantCapacitance,1.0,
+            Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE, two_sided_network(d, vo, io));
         double ratio = anaRms(op,1) / settledRms(r.time, r.vectors.at("l.xclllcpower.lt1_sec1#branch"), T);
         std::cerr << "[SEC] CLLLC secondary rms ratio = " << ratio << "\n";
         CHECK(ratio == Catch::Approx(1.0).margin(0.12));
@@ -367,7 +381,8 @@ TEST_CASE("NRMSE gate: resonant secondary winding rms vs ngspice", "[nrmse][seco
         auto r = Kirchhoff::run_ngspice_in_process(Kirchhoff::tas_to_ngspice(Kirchhoff::build_cllc_tas(d), ideal)); REQUIRE(r.success);
         double vo = r.average("v(vout)", r.time.back()-T, r.time.back()).value_or(0);
         double io = vo/(d.outputVoltage/(d.outputPower/d.outputVoltage));
-        auto op = Kirchhoff::analytical::analytical_cllc(d.inputVoltage,{vo},{io},{d.turnsRatio},f,d.magnetizingInductance,d.primaryResonantInductance,d.primaryResonantCapacitance,d.secondaryResonantInductance,d.secondaryResonantCapacitance,1.0);
+        auto op = Kirchhoff::analytical::analytical_cllc(d.inputVoltage,{vo},{io},{d.turnsRatio},f,d.magnetizingInductance,d.primaryResonantInductance,d.primaryResonantCapacitance,d.secondaryResonantInductance,d.secondaryResonantCapacitance,1.0,
+            Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE, two_sided_network(d, vo, io));
         double ratio = anaRms(op,1) / settledRms(r.time, r.vectors.at("l.xcllccell.lt1_sec1#branch"), T);
         std::cerr << "[SEC] CLLC secondary rms ratio = " << ratio << "  (off-unity FHA limit)\n";
         CHECK(ratio == Catch::Approx(1.0).margin(0.25));

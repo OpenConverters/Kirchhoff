@@ -22,6 +22,8 @@
 #include "ConverterAnalytical.hpp"   // analytical::FhaGainRange
 #include "Fidelity.hpp"
 
+#include "RectifiedRipple.hpp"
+
 namespace Kirchhoff {
 
 struct CllcDesign {
@@ -58,27 +60,60 @@ struct CllcDesign {
 };
 
 /**
- * @brief The operating frequency of a two-sided (CLLC / CLLLC) resonant tank: the frequency at which the FHA tank
- *        gain (analytical::cllc_fha_tank) delivers the output with turns ratio n — ABT #1503. The tank resonance
+ * @brief The receiving-side current [A] at which the synchronous rectifier's controller turns a switch off, and its hysteresis:
+ *        the controller's drain-source levels over the on-resistance the design asks for at its rated load.
+ */
+struct SynchronousTurnOff { double current, hysteresis; };
+SynchronousTurnOff synchronous_turn_off(const nlohmann::json& config, double ratedPower, double receivingVoltage);
+
+/**
+ * @brief The driven tank of a two-sided (CLLC / CLLLC) converter through its own circuit, as the deck has it (ABT #4084),
+ *        normalised to its driven side for analytical::llc_exact_tank. Forward, the Vin side drives and the receiving
+ *        bridge is synchronous: its switches and the sense resistor in series with the tank above the controller's turn-off
+ *        level, the body diodes below it. Reverse, the Vout side drives and the primary's body diodes rectify.
+ * @param drivingVoltage The driving bus the network is normalised with (the design's, less its efficiency; the full one
+ *        for the waveforms).
+ * @param outputPower The load the tank delivers. @param ratedPower The load the synchronous rectifier's switches are bought for.
+ */
+struct TwoSidedTank { double impedance, resonantFrequency, loadConductance; analytical::SrcTankNetwork network; };
+TwoSidedTank two_sided_tank(
+    const nlohmann::json& config, bool reverse, double turnsRatio, double drivingVoltage, double receivingVoltage,
+    double outputPower, double magnetizingInductance, double primaryResonantInductance, double primaryResonantCapacitance,
+    double secondaryResonantInductance, double secondaryResonantCapacitance, double ratedPower);
+
+// The regulation branches one design has solved: the ratio's choice over the input range, the operating frequency and the
+// lowest frequency ask for the same ones, and each takes about 10 ms. Passed along by the design; never outlives it.
+struct TwoSidedBranches {
+    struct Solved {
+        double lowest, highest, loadConductance;
+        analytical::SrcTankNetwork network;
+        analytical::LlcRegulationBranch branch;
+    };
+    std::vector<Solved> solved;
+};
+/**
+ * @brief The operating frequency of a two-sided (CLLC / CLLLC) resonant tank: the frequency at which the exact
+ *        tank's gain (analytical::LlcRegulationBranch) delivers the output with turns ratio n — ABT #1503. The tank resonance
  *        fr is kept when the gain there already meets the requirement; otherwise the frequency is solved inside the
  *        switching band (config minSwitchingFrequency/maxSwitchingFrequency, or their aliases resonantBandMin/
- *        resonantBandMax; an unstated end is bounded by the tank's physics, see solve_cllc_operating_frequency).
+ *        resonantBandMax; an unstated end is bounded by the tank's own physics).
  *        Reverse power flow drives the Vout-side tank (Lr2/Cr2) with Lm/n² and delivers Vin through 1/n.
  * @param who "design_cllc" / "design_clllc" (message prefix); ratioOrigin describes n ("pinned", ...).
  * @throws std::invalid_argument naming the required gain, the reachable gain range, and the turns ratio that
  *         would deliver the output at resonance, when no frequency in the band delivers it.
  */
-struct TwoSidedOperatingPoint { double operatingFrequency, requiredGain; };
+struct TwoSidedOperatingPoint { double operatingFrequency, requiredGain; analytical::SrcExactTank tank; };
 TwoSidedOperatingPoint two_sided_resonant_operating_point(
     const std::string& who, const std::string& ratioOrigin, const nlohmann::json& config, bool reverse,
     double turnsRatio, double efficiency, double inputVoltage, double outputVoltage, double outputPower,
     double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
-    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance);
+    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance,
+    TwoSidedBranches* branches = nullptr);
 
 /**
  * @brief Whether a two-sided (CLLC / CLLLC) tank can regulate one operating point: the gain the delivered rail needs
  *        (as two_sided_resonant_operating_point states it) and the gains the tank reaches on its regulation (ZVS)
- *        branch inside the switching band (analytical::cllc_regulation_gain_range; std::nullopt: no such branch).
+ *        branch inside the switching band (analytical::LlcRegulationBranch; std::nullopt: no such branch).
  *        The operating-frequency solve succeeds exactly when requiredGain lies inside the reachable range.
  */
 struct TwoSidedRegulationCheck {
@@ -90,18 +125,42 @@ TwoSidedRegulationCheck two_sided_regulation_check(
     const std::string& who, const nlohmann::json& config, bool reverse, double turnsRatio, double efficiency,
     double inputVoltage, double outputVoltage, double outputPower, double magnetizingInductance,
     double primaryResonantInductance, double primaryResonantCapacitance, double secondaryResonantInductance,
-    double secondaryResonantCapacitance);
+    double secondaryResonantCapacitance,
+    TwoSidedBranches* branches = nullptr);
 
 /**
- * @brief The lowest frequency a two-sided resonant converter runs at over its input range: the lowest of the operating
- *        frequency and the ones that deliver the output at either end of the range (Vin_min forward, Vin_max reverse).
- *        An input the tank cannot deliver the output from (two_sided_regulation_check) sets none.
+ * @brief What the output capacitor of a two-sided converter carries per ampere of load, at the worst of the operating point
+ *        and the two ends of the input range. An input the tank cannot deliver the output from sets none.
  */
-double two_sided_lowest_frequency(
-    const std::string& who, const nlohmann::json& config, bool reverse, double turnsRatio, double efficiency,
-    double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
-    double operatingFrequency, double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
+RectifiedRipple two_sided_output_ripple(
+    const std::string& who, const nlohmann::json& config, const TwoSidedOperatingPoint& operating, bool reverse, double turnsRatio,
+    double efficiency, double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
+    double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
+    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance,
+    TwoSidedBranches* branches = nullptr);
+
+/**
+ * @brief The transformer's winding excitations of a two-sided converter from its exact tank, [Vin side, Vout side] with MAS's
+ *        signs (primary passive, secondary source), and the current each side's tank, bridge and winding carry.
+ */
+struct TwoSidedWindings {
+    MAS::OperatingPoint operatingPoint;
+    double inputSideRms, inputSidePeak, outputSideRms, outputSidePeak;
+};
+TwoSidedWindings two_sided_windings(
+    const nlohmann::json& config, bool reverse, double turnsRatio, double inputVoltage, double outputVoltage, double outputPower,
+    double operatingFrequency, double magnetizingInductance, double primaryResonantInductance,
     double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance);
+
+/**
+ * @brief The forward deck's initial conditions: the exact tank's state at t = 0 (the leading diagonal's turn-on edge) with the
+ *        synchronous rectifier conducting, for the power cell `cell` of stage `stage`.
+ */
+nlohmann::json two_sided_conducting_start(
+    const std::string& who, const nlohmann::json& tas, const nlohmann::json& cell, const std::string& stage,
+    const nlohmann::json& config, double turnsRatio, double inputVoltage, double outputVoltage, double loadResistance,
+    double operatingFrequency, double switchDuty, double magnetizingInductance, double primaryResonantInductance,
+    double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance, double ratedPower);
 
 /**
  * @brief Design a symmetric CLLC bidirectional resonant converter (full bridge both sides).

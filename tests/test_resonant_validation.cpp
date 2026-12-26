@@ -183,6 +183,14 @@ TEST_CASE("resonant validation grid: LLC (FHA baseline)", "[resval][llc]") {
 
 // Shared body for the two-sided (CLLC/CLLLC) FB solvers across the freq x load grid.
 namespace {
+// The circuit the CLLC / CLLLC deck has (its rectifier switches, their controller's level, the sense resistor), for the
+// solver's waveform at the output the deck settled at (Alf 2026-12-25).
+template <class D>
+Kirchhoff::analytical::SrcTankNetwork two_sided_network(const D& x, double vo, double io) {
+    return Kirchhoff::two_sided_tank(x.config, false, x.turnsRatio, x.inputVoltage, vo, vo * io, x.magnetizingInductance,
+                                     x.primaryResonantInductance, x.primaryResonantCapacitance, x.secondaryResonantInductance,
+                                     x.secondaryResonantCapacitance, x.outputPower).network;
+}
 template <class DesignT, class BuildT, class AnaT>
 void run_two_sided(const char* name, DesignT d, BuildT buildTas, AnaT analyticalFn, const std::string& tankVec, bool trap, double worstBound,
                    std::optional<double> maxTimeStep) {
@@ -253,7 +261,8 @@ TEST_CASE("resonant validation grid: CLLC (FHA baseline)", "[resval][cllc]") {
     run_two_sided("CLLC", d,
         [](const Kirchhoff::CllcDesign& x){ return Kirchhoff::build_cllc_tas(x); },
         [](const Kirchhoff::CllcDesign& x, double vo, double io, double f){
-            return Kirchhoff::analytical::analytical_cllc(x.inputVoltage,{vo},{io},{x.turnsRatio},f,x.magnetizingInductance,x.primaryResonantInductance,x.primaryResonantCapacitance,x.secondaryResonantInductance,x.secondaryResonantCapacitance,1.0); },
+            return Kirchhoff::analytical::analytical_cllc(x.inputVoltage,{vo},{io},{x.turnsRatio},f,x.magnetizingInductance,x.primaryResonantInductance,x.primaryResonantCapacitance,x.secondaryResonantInductance,x.secondaryResonantCapacitance,1.0,
+                Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE, two_sided_network(x, vo, io)); },
         "l.xcllccell.llr1_pri#branch", false, /*worstBound=*/1.60, /*maxTimeStep=*/std::nullopt);   // FHA off-unity worst ~1.37
 }
 
@@ -263,7 +272,8 @@ TEST_CASE("resonant validation grid: CLLLC (FHA baseline)", "[resval][clllc]") {
     run_two_sided("CLLLC", d,
         [](const Kirchhoff::ClllcDesign& x){ return Kirchhoff::build_clllc_tas(x); },
         [](const Kirchhoff::ClllcDesign& x, double vo, double io, double f){
-            return Kirchhoff::analytical::analytical_clllc(x.inputVoltage,{vo},{io},{x.turnsRatio},f,x.magnetizingInductance,x.primaryResonantInductance,x.primaryResonantCapacitance,x.secondaryResonantInductance,x.secondaryResonantCapacitance,1.0); },
+            return Kirchhoff::analytical::analytical_clllc(x.inputVoltage,{vo},{io},{x.turnsRatio},f,x.magnetizingInductance,x.primaryResonantInductance,x.primaryResonantCapacitance,x.secondaryResonantInductance,x.secondaryResonantCapacitance,1.0,
+                Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE, two_sided_network(x, vo, io)); },
         "l.xclllcpower.llr1_pri#branch", true, /*worstBound=*/0.75, /*maxTimeStep=*/kGridMaxTimeStep);   // FHA off-resonance worst ~0.57
 }
 

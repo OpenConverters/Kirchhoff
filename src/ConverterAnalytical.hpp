@@ -699,9 +699,29 @@ struct SrcTankNetwork {
     double diodeDrop = 0.0;
     // CURRENT_DOUBLER: each of its two (equal) output inductors referred to the primary, n²·Lo/Lr. 0 otherwise.
     double outputInductanceRatio = 0.0;
+    // The CLLC/CLLLC (ABT #4084): a second resonant capacitor in series with the secondary winding, Cr2 referred to the
+    // primary over Cr (its resonant inductor Lr2 adds to leakageRatio), and the resistance of that branch over R0.
+    std::optional<double> secondaryCapacitanceRatio;
+    double secondaryResistance = 0.0;
+    // A synchronous rectifier (full bridge): its switches conduct while the winding current is above synchronousOn /
+    // Off (turn-on / turn-off level, normalised), without a drop; below it their body diodes do, with diodeDrop each. M is
+    // then the output alone, n·Vo/Vg.
+    struct Synchronous {
+        double on, off;
+        bool operator==(const Synchronous& o) const { return on == o.on && off == o.off; }
+    };
+    std::optional<Synchronous> synchronous;
     bool bare() const {
         return capacitanceRatio == 1.0 && !magnetizingRatio && leakageRatio == 0.0 && diodeDrop == 0.0 &&
+               !secondaryCapacitanceRatio && secondaryResistance == 0.0 && !synchronous &&
                rectifier != SrcRectifier::CURRENT_DOUBLER;
+    }
+    bool operator==(const SrcTankNetwork& o) const {
+        return capacitanceRatio == o.capacitanceRatio && magnetizingRatio == o.magnetizingRatio &&
+               leakageRatio == o.leakageRatio && rectifier == o.rectifier && diodeDrop == o.diodeDrop &&
+               outputInductanceRatio == o.outputInductanceRatio &&
+               secondaryCapacitanceRatio == o.secondaryCapacitanceRatio &&
+               secondaryResistance == o.secondaryResistance && synchronous == o.synchronous;
     }
 };
 // The same circuit in physical units, as the converter states it (the deck's values).
@@ -737,7 +757,8 @@ struct SrcExactTank {
     // voltage w (/Vg, referred to the primary; ±M while a diode conducts), the primary terminal voltage vp (/Vg: Lm's,
     // which differs from w by the secondary leakage's drop) and whether a diode clamps w (+1 / −1) or none conducts
     // (0). The bare tank: im = 0, vp = w = ±M.
-    struct State { double i, v, im, w, vp; int clamp; };
+    // v2: the second resonant capacitor's voltage (referred, /Vg; 0 without one).
+    struct State { double i, v, im, w, vp; int clamp; double v2; };
     State state(double tau) const;
 };
 // The tank point at frequency ratio F into the normalised reflected load conductance r = R0/(n²·Rload) (> 0)
@@ -803,65 +824,6 @@ struct LlcFhaTank {
 LlcFhaTank llc_fha_tank(double frequency, double magnetizingInductance, double seriesResonantInductance,
                         double resonantCapacitance, double reflectedLoadResistance);
 
-// The two-sided CLLC / CLLLC tank under the First-Harmonic Approximation — the ONE model the operating-frequency
-// solve (design_cllc / design_clllc) and the waveform solvers (analytical_cllc / analytical_clllc) use. The
-// driving-side series Lr1-Cr1 branch feeds Lm in parallel with the receiving-side series Lr2-Cr2 branch (referred
-// to the driving side: Lr2' = Lr2*n^2, Cr2' = Cr2/n^2) in series with the reflected AC load Rac:
-//   Zsec = Rac + j*(w*Lr2' - 1/(w*Cr2')),  Zp = (j*w*Lm) || Zsec,  Zin = j*(w*Lr1 - 1/(w*Cr1)) + Zp
-//   gain M = |Zp| * Rac / (|Zin| * |Zsec|)
-// M is the ratio of the fundamental across Rac (the rectifier input, referred to the driving side) to the
-// fundamental of the driving bridge square. With the LLC tank's Xsec = 0 it reduces to LlcFhaTank's |Zp|/|Zin|.
-// When both branches resonate at w (a symmetric tank at fr) they cancel and M = 1 for every load.
-struct CllcFhaTank {
-    double zsecRe, zsecIm; // Zsec = Rac + jXsec'
-    double zpRe, zpIm;     // Zp = jXLm || Zsec
-    double zinRe, zinIm;   // Zin = jXpri + Zp
-    double gain() const;   // |Zp|*Rac / (|Zin|*|Zsec|)
-};
-CllcFhaTank cllc_fha_tank(double frequency, double magnetizingInductance,
-                          double primaryResonantInductance, double primaryResonantCapacitance,
-                          double referredSecondaryResonantInductance, double referredSecondaryResonantCapacitance,
-                          double reflectedLoadResistance);
-
-// The FHA gain and the sign of the tank input reactance at one frequency (what the operating-frequency solve needs).
-struct FhaTankPoint { double gain; bool inductiveInput; };
-
-// Find the switching frequency in [fmin, fmax] at which a resonant tank's FHA gain equals requiredGain — the
-// operating-frequency solve shared by LLC, CLLC and CLLLC (ABT #1503). The band is scanned log-spaced (2000
-// points) and the HIGHEST bracketing root bisected: the right-hand side of the gain peak is the inductive (ZVS)
-// branch the converter is regulated on. `tankDescription` names the tank values for the error message.
-// @throws std::invalid_argument naming the required gain and the gain range the band reaches when no frequency in
-//         the band gives it, or when the only solution leaves the tank input capacitive.
-double solve_fha_operating_frequency(double requiredGain, double fmin, double fmax,
-                                     const std::function<FhaTankPoint(double)>& tankAt,
-                                     const std::string& tankDescription);
-
-// The CLLC / CLLLC operating-frequency solve over a switching band whose ends may be unstated (std::nullopt).
-// A stated end is honoured as given. An unstated lower end is the tank's no-load resonance
-// 1/(2*pi*sqrt((Lr1+Lm)*Cr1)) (the gain peak of any load lies above it); an unstated upper end is found by
-// doubling from 2*fr until the gain falls below requiredGain (the gain falls monotonically to 0 above fr) — the
-// physics of the tank bounds the search, not an invented band. Throws as solve_fha_operating_frequency does.
-double solve_cllc_operating_frequency(double requiredGain, std::optional<double> fmin, std::optional<double> fmax,
-                                      double magnetizingInductance,
-                                      double primaryResonantInductance, double primaryResonantCapacitance,
-                                      double referredSecondaryResonantInductance,
-                                      double referredSecondaryResonantCapacitance,
-                                      double reflectedLoadResistance);
-
-// The gains a CLLC / CLLLC tank reaches on its regulation branch inside the switching band: the inductive (ZVS)
-// stretch of the band that ends at its upper end, sampled on the same 2000-point log grid, with the same unstated-
-// end rules, as solve_cllc_operating_frequency. Every gain in [minimum, maximum] is one that solve finds (the
-// regulation design of the CLLLC sizes its turns ratio against it over the input range). An unstated upper end
-// reaches every gain down to 0 (above fr the gain falls monotonically to 0), so minimum is 0 then.
-// std::nullopt when the tank input is capacitive at the band's upper end (no regulation branch in the band).
-std::optional<FhaGainRange> cllc_regulation_gain_range(std::optional<double> fmin, std::optional<double> fmax,
-                                                       double magnetizingInductance,
-                                                       double primaryResonantInductance,
-                                                       double primaryResonantCapacitance,
-                                                       double referredSecondaryResonantInductance,
-                                                       double referredSecondaryResonantCapacitance,
-                                                       double reflectedLoadResistance);
-
 // LLC resonant converter operating point from the exact tank solution (llc_exact_tank), on both sides of the resonance:
 // Primary (the tank current, magnetizing current included, and Lm's voltage) and per output either one full-bridge
 // "Secondary i" or two centre-tapped "Secondary i Half {1,2}". The reflected load is every rail's, in parallel. The caller
@@ -880,25 +842,14 @@ MAS::OperatingPoint analytical_llc(double inputVoltage,
                                    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED,
                                    const std::optional<SrcCircuit>& circuit = std::nullopt);
 
-// CLLC bidirectional resonant converter via the 4-state TIME-DOMAIN analysis (Sun et al. 2020 IEEE TPEL
-// 35(4):3491–3505). Unlike the LLC (single Cr resonance) the CLLC resonates on BOTH sides: a primary
-// series tank (Cr1+Lr1) and a secondary series tank (Lr2+Cr2) flank the magnetizing Lm, so the steady
-// state needs a 4-vector x = [i_Lr1, i_Lm, v_Cr1, v_Cr2_pri] (both cap voltages are independent), not the
-// LLC's 3-vector. The secondary tank is referred to the primary (Lr2_pri = Lr2·n², Cr2_pri = Cr2/n²); the
-// ODE is a block-antidiagonal 4×4 linear system propagated in closed form via a 2×2 eigendecomposition,
-// with the same event-driven P_POS/P_NEG/F sub-states as the LLC. Steady state is the half-wave
-// antisymmetry x(Thalf) = −x(0), solved by a multi-start damped-Picard iteration (physically-motivated
-// cap-voltage seeds, per-seed sanity bounds, best-residual kept). Pushes Primary (tank current i_Lr1 +
-// magnetizing voltage VLm) + one full-bridge "Secondary 0" (I_sec = n·(i_Lr1 − i_Lm), V_sec = VLm/n) —
-// exactly MKF's winding set. `rectifier` = CENTER_TAPPED instead splits the secondary into two polarity
-// half-windings (family-consistent with analytical_llc/_src; MKF CLLC itself is single-winding full-wave).
-// `bridgeVoltageFactor` k_bridge = 1.0 (full bridge, the CLLC default) or 0.5 (half bridge). Ported from
-// MKF converter_models/Cllc.cpp: the cllc4_* machinery (:735-1081) + process_operating_point_for_input_
-// voltage (:1087, forward branch). MKF's ZVS / mode-classification diagnostics, the extra-component (Cr/Lr)
-// waveforms, the dead 3-state collapsed path (is_asymmetric is always true), and REVERSE power flow are
-// omitted (KH has no power-flow-direction input; design_cllc is forward-only). Throws on non-positive fsw /
-// Lm / turns ratio / any tank value, and on an infeasible conversion gain n·Vout/(k·Vin) ∉ [0.5, 3.0]
-// (MKF's M_req guard) or a non-converging solve (mirroring MKF's own guards — no fabricated defaults).
+// CLLC / CLLLC bidirectional resonant converters: one circuit, a series tank (Cr1 + Lr1) and a second one (Lr2 + Cr2) on
+// the other side of the magnetizing inductance. The exact piecewise-linear steady state of that tank at
+// `switchingFrequency` (llc_exact_tank with the secondary capacitor, ABT #4084), into the load outputVoltages[0] /
+// outputCurrents[0]. Primary: the tank current and Lm's voltage; secondary: n·(i_Lr1 − i_Lm), the output current's
+// rectified source, and Lm's voltage over n (the resonant inductors are outside the transformer). CENTER_TAPPED splits
+// it into two half windings. `bridgeVoltageFactor`: 1.0 full bridge, 0.5 half bridge. `network`: the converter's circuit
+// (two_sided_circuit); without it the ideal one, no drops. Reverse power flow: call it with the two sides exchanged.
+// Throws on a non-positive input, and where the tank input is capacitive.
 MAS::OperatingPoint analytical_cllc(double inputVoltage,
                                     const std::vector<double>& outputVoltages,
                                     const std::vector<double>& outputCurrents,
@@ -910,38 +861,21 @@ MAS::OperatingPoint analytical_cllc(double inputVoltage,
                                     double secondaryResonantInductance,
                                     double secondaryResonantCapacitance,
                                     double bridgeVoltageFactor = 1.0,
-                                    SrcRectifier rectifier = SrcRectifier::FULL_BRIDGE);
-
-// CLLLC bidirectional resonant converter via the 4-state RK4 AFFINE-PROPAGATOR TDA (a symmetric CLLC-with-
-// two-caps: both the primary Cr1-Lr1 tank AND the secondary Lr2-Cr2 tank flank the magnetizing Lm). The
-// steady state is the 4-vector x = [i_Lr1, i_Lr2, v_Cr1, v_Cr2] (i_Lm derived as i_Lr1 − i_Lr2/n by
-// ampere-turn balance; Lr2/Cr2 kept as ACTUAL secondary-side values with n entering the coupled-inductance
-// matrix explicitly). Unlike the LLC/CLLC event-driven closed-form solvers, MKF's CLLLC integrates the
-// linear tank ODE with RK4: because the half-period propagator P is affine (P(x0) = M·x0 + g), it measures
-// g and the four columns of M in five RK4 passes then solves the half-wave-antisymmetry (M+I)·x0 = −g by
-// 4×4 Gaussian elimination — an exact (modulo RK4 truncation) steady state in six passes, no Newton/Picard.
-// A 1 mΩ ESR on Lr1/Lr2 keeps (M+I) non-singular even for a lossless tank at exact resonance. Pushes
-// Primary (tank current i_Lr1 + magnetizing voltage v_pri = Lm·di_Lm/dt) + one full-bridge "Secondary 0"
-// (current = i_Lr2, voltage = v_pri/n) — exactly MKF's winding set. `rectifier` = CENTER_TAPPED instead
-// splits the secondary current into two polarity half-windings (family-consistent with analytical_llc/
-// _cllc/_src). `bridgeVoltageFactor` sets BOTH bridges (1.0 full bridge, the CLLLC default; 0.5 half
-// bridge). Ported from MKF converter_models/Clllc.cpp: the Clllc* RK4 machinery (:356-494) +
-// process_operating_point_for_input_voltage (:606, forward branch). MKF's ZVS / mode / current-sharing
-// diagnostics, the extra-component (Cr/Lr) waveforms, and REVERSE power flow (KH has no power-flow-direction
-// input; design_clllc is forward-only) are omitted. Throws on non-positive fsw / Lm / turns ratio / any tank
-// value / HV or LV bus voltage (mirroring MKF's guards — no fabricated defaults).
+                                    SrcRectifier rectifier = SrcRectifier::FULL_BRIDGE,
+                                    const std::optional<SrcTankNetwork>& network = std::nullopt);
 MAS::OperatingPoint analytical_clllc(double inputVoltage,
-                                     const std::vector<double>& outputVoltages,
-                                     const std::vector<double>& outputCurrents,
-                                     const std::vector<double>& turnsRatios,
-                                     double switchingFrequency,
-                                     double magnetizingInductance,
-                                     double primaryResonantInductance,
-                                     double primaryResonantCapacitance,
-                                     double secondaryResonantInductance,
-                                     double secondaryResonantCapacitance,
-                                     double bridgeVoltageFactor = 1.0,
-                                     SrcRectifier rectifier = SrcRectifier::FULL_BRIDGE);
+                                    const std::vector<double>& outputVoltages,
+                                    const std::vector<double>& outputCurrents,
+                                    const std::vector<double>& turnsRatios,
+                                    double switchingFrequency,
+                                    double magnetizingInductance,
+                                    double primaryResonantInductance,
+                                    double primaryResonantCapacitance,
+                                    double secondaryResonantInductance,
+                                    double secondaryResonantCapacitance,
+                                    double bridgeVoltageFactor = 1.0,
+                                    SrcRectifier rectifier = SrcRectifier::FULL_BRIDGE,
+                                    const std::optional<SrcTankNetwork>& network = std::nullopt);
 
 // ── Phase 6: three-phase AC-input PFC (Vienna rectifier) ─────────────────────
 // Vienna rectifier — a 3-phase, 3-level unidirectional boost PFC. The magnetic is the PER-PHASE boost

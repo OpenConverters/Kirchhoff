@@ -352,7 +352,13 @@ TEST_CASE("output capacitors hold the ripple they are sized for over the input r
 // A capacitor's requirements state the ripple current it must carry, for the input voltage where it is largest: what the
 // simulation puts through it. `low` and `high` bound stated / simulated rms.
 namespace {
-double capacitor_rms(const Settled& s, const std::string& name) {
+// The frequency a design is simulated at: a resonant converter's own, the requested one for the others.
+template <class D, class = void> struct SimulatedFrequency { static double of(const D&) { return kFsw; } };
+template <class D> struct SimulatedFrequency<D, std::void_t<decltype(std::declval<const D&>().operatingFrequency)>> {
+    static double of(const D& d) { return d.operatingFrequency; }
+};
+
+double capacitor_rms(const Settled& s, const std::string& name, double frequency) {
     std::string lower = "c" + name;   // the device in its brick's subcircuit: @c.x<brick>.c<name>[i]
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
     const std::vector<double>* current = nullptr;
@@ -365,10 +371,11 @@ double capacitor_rms(const Settled& s, const std::string& name) {
     // transformer's, not the converter's. Each cycle about its own mean: the lossless circuit also swings slowly.
     double sum = 0.0;
     std::vector<double> cycle(400);
-    for (int k = 0; k < kWindow; ++k) {
+    const int cycles = static_cast<int>(kWindow / kFsw * frequency);
+    for (int k = 0; k < cycles; ++k) {
         double mean = 0.0;
         for (std::size_t p = 0; p < cycle.size(); ++p) {
-            const double t = s.from + (k + (p + 0.5) / cycle.size()) / kFsw;
+            const double t = s.from + (k + (p + 0.5) / cycle.size()) / frequency;
             const auto i = static_cast<std::size_t>(std::lower_bound(s.run.time.begin(), s.run.time.end(), t) - s.run.time.begin());
             REQUIRE((i > 0 && i < s.run.time.size()));
             const double w = (t - s.run.time[i - 1]) / (s.run.time[i] - s.run.time[i - 1]);
@@ -381,7 +388,7 @@ double capacitor_rms(const Settled& s, const std::string& name) {
         for (std::size_t p = 0; p < kept; ++p) square += (cycle[p] - mean) * (cycle[p] - mean) / kept;
         sum += std::sqrt(square);
     }
-    return sum / kWindow;
+    return sum / cycles;
 }
 std::map<std::string, json> stated_capacitors(const json& tas) {
     std::map<std::string, json> found;
@@ -410,7 +417,7 @@ TEST_CASE("capacitors state the ripple current they carry", "[promises][capacito
                 if (!stated.count(name) || dr.at("minimumRippleCurrent") > stated.at(name).at("minimumRippleCurrent")) stated[name] = dr;
             const Settled s = simulate(tas, d.loadResistance * d.outputCapacitance);
             for (const auto& name : names) {
-                const double rms = capacitor_rms(s, name);
+                const double rms = capacitor_rms(s, name, SimulatedFrequency<std::decay_t<decltype(d)>>::of(d));
                 UNSCOPED_INFO("at Vin " << vin << " (output " << s.mean("v(Vout)") << " V) " << name << " carries " << rms << " A");
                 worst[name] = std::max(worst[name], rms);
             }

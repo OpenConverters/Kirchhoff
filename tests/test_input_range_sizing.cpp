@@ -27,6 +27,10 @@
 #include "Clllc.hpp"
 #include "DimensionJson.hpp"
 #include "ConverterAnalytical.hpp"
+#include "Cllc.hpp"
+#include "Fidelity.hpp"
+#include "NgspiceRunner.hpp"
+#include "TasAssembler.hpp"
 #include "KirchhoffConfig.hpp"
 
 using json = nlohmann::json;
@@ -547,6 +551,25 @@ json clllc_pinned(json spec, const json& designDiagnostics) {
     return spec;
 }
 
+// The design against its own simulation (Alf 2026-12-25). The deck carries no losses for the stated efficiency, so it delivers
+// the design's rail over that efficiency; in reverse that rail has no capacitor of its own in the deck and gets 10 uF here.
+void check_clllc_simulated(const Kirchhoff::ClllcDesign& d, double efficiency) {
+    json tas = Kirchhoff::build_clllc_tas(d);
+    for (auto& an : tas.at("simulation").at("analyses"))
+        if (an.value("type", "") == "transient") an["stopTime"] = 0.030;
+    std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
+    if (d.reverse) {
+        const auto end = deck.rfind(".end");
+        REQUIRE(end != std::string::npos);
+        deck.insert(end, "Cbus Vin 0 10u\n");
+    }
+    const auto r = Kirchhoff::run_ngspice_in_process(deck);
+    REQUIRE(r.success);
+    const auto delivered = r.average(d.reverse ? "vin" : "vout", r.time.back() - 100.0 / d.operatingFrequency, r.time.back());
+    REQUIRE(delivered.has_value());
+    CHECK_THAT(*delivered, WithinRel((d.reverse ? d.inputVoltage : d.outputVoltage) / efficiency, 0.01));
+}
+
 void check_clllc_design_then_pin(const std::string& direction) {
     const json design = run("clllc", clllc_web_spec(400.0, direction));
     const auto dDesign = Kirchhoff::design_clllc(clllc_web_spec(400.0, direction));
@@ -557,27 +580,12 @@ void check_clllc_design_then_pin(const std::string& direction) {
         require_same_design(design, r, "control/U1");
         const auto d = Kirchhoff::design_clllc(spec);
         CHECK(d.turnsRatio == dDesign.turnsRatio);
-        // Regulated inside the 90-150 kHz band: the FHA gain of the pinned tank at the solved operating frequency
-        // delivers exactly the 48 V target (forward) or the input-side rail (reverse).
+        // Regulated inside the 90-150 kHz band, and the simulated tank delivers the 48 V target (forward) or the input-side
+        // rail (reverse).
         CHECK(d.operatingFrequency >= 90e3);
         CHECK(d.operatingFrequency <= 150e3);
         CHECK(r.at("diagnostics").at("switchingFrequency").get<double>() == d.operatingFrequency);
-        const double N = d.turnsRatio, eta = 0.95;
-        if (direction != "reverse") {
-            const double Rac = (8.0 / (M_PI * M_PI)) * N * N * 48.0 * 48.0 / 240.0;
-            const double M = Kirchhoff::analytical::cllc_fha_tank(d.operatingFrequency, d.magnetizingInductance,
-                                 d.primaryResonantInductance, d.primaryResonantCapacitance,
-                                 d.secondaryResonantInductance * N * N, d.secondaryResonantCapacitance / (N * N), Rac)
-                                 .gain();
-            CHECK_THAT(M * eta * vin / N, WithinRel(48.0, 1e-6));
-        } else {
-            const double Rac = (8.0 / (M_PI * M_PI)) * vin * vin / (N * N * 240.0);
-            const double M = Kirchhoff::analytical::cllc_fha_tank(d.operatingFrequency, d.magnetizingInductance / (N * N),
-                                 d.secondaryResonantInductance, d.secondaryResonantCapacitance,
-                                 d.primaryResonantInductance / (N * N), d.primaryResonantCapacitance * N * N, Rac)
-                                 .gain();
-            CHECK_THAT(M * eta * N * 48.0, WithinRel(vin, 1e-6));
-        }
+        check_clllc_simulated(d, 0.95);
     }
 }
 
@@ -607,32 +615,42 @@ TEST_CASE("CLLLC: an input range no turns ratio covers inside the band is refuse
 }
 TEST_CASE("CLLLC: the ratio sits the stated gain margin inside the end of the working window nearest unity",
           "[input-range][clllc]") {
-    // Alf 2026-11-01: "End nearest unity, with a margin". The unity-at-nominal ratio 0.95*400/48 = 7.91667 cannot
-    // deliver 48 V from 380 V; the ratios that regulate 380-420 V inside 90-150 kHz end at 7.76453 on that side (the
-    // 380 V corner at the 1.0324 peak of the regulation branch). The design takes that end, stepped inside by
-    // cfg::kClllcRatioGainMargin, so the 380 V corner needs exactly peak/(1 + margin) and the 420 V corner keeps at
-    // least the margin above the lowest gain of the band. (The geometric middle of the window gave 7.581.)
-    const auto d = Kirchhoff::design_clllc(clllc_web_spec(400.0));
-    const double N = d.turnsRatio, m = Kirchhoff::cfg::kClllcRatioGainMargin;
-    const double Rac = (8.0 / (M_PI * M_PI)) * N * N * 48.0 * 48.0 / 240.0;
-    const auto reach = Kirchhoff::analytical::cllc_regulation_gain_range(
-        90e3, 150e3, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
-        d.secondaryResonantInductance * N * N, d.secondaryResonantCapacitance / (N * N), Rac);
-    REQUIRE(reach);
-    const auto gain_at = [&](double vin) { return N * 48.0 / (0.95 * vin); };
-    CHECK_THAT(gain_at(380.0), WithinRel(reach->maximum / (1.0 + m), 1e-9));
-    CHECK(gain_at(420.0) >= reach->minimum * (1.0 + m));
-    CHECK(N < 0.95 * 400.0 / 48.0);
-    CHECK_THAT(N, WithinRel(7.61228, 1e-5));
+    // Alf 2026-11-01: "End nearest unity, with a margin". Over 350-450 V (Alf 2026-12-25: 380-420 V no longer needs a
+    // shifted ratio) the unity-at-nominal ratio 0.95*400/48 = 7.91667 leaves the 350 V corner less than
+    // cfg::kClllcRatioGainMargin under the tank's peak. The design steps down until that corner needs exactly
+    // peak/(1 + margin), and the 450 V corner keeps at least the margin above the lowest gain of the band.
+    json s = clllc_web_spec(400.0);
+    s["designRequirements"]["inputVoltage"] = {{"minimum", 350.0}, {"maximum", 450.0}};
+    const auto d = Kirchhoff::design_clllc(s);
+    const double m = Kirchhoff::cfg::kClllcRatioGainMargin;
+    const auto at = [&](double vin) {
+        const auto chk = Kirchhoff::two_sided_regulation_check(
+            "design_clllc", s.at("config"), false, d.turnsRatio, 0.95, vin, 48.0, 240.0, d.magnetizingInductance,
+            d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance);
+        REQUIRE(chk.reachable);
+        return chk;
+    };
+    const auto low = at(350.0), high = at(450.0);
+    CHECK_THAT(low.requiredGain, WithinRel(low.reachable->maximum / (1.0 + m), 1e-6));
+    CHECK(high.requiredGain >= high.reachable->minimum * (1.0 + m));
+    CHECK(d.turnsRatio < 0.95 * 400.0 / 48.0);
+    // Both ends deliver in simulation with the ratio kept.
+    for (double vin : {350.0, 450.0}) {
+        INFO("at " << vin << " V");
+        json end = s;
+        end["operatingPoints"][0]["inputVoltage"] = vin;
+        const auto e = Kirchhoff::design_clllc(end);
+        CHECK_THAT(e.turnsRatio, WithinRel(d.turnsRatio, 1e-9));
+        check_clllc_simulated(e, 0.95);
+    }
 }
 
 TEST_CASE("CLLLC: a range whose working ratios cannot keep the gain margin at both ends is refused",
           "[input-range][clllc]") {
-    // 380-425 V: the ratios that regulate every input lie in [7.49028, 7.76453], a 3.7 % window, narrower than the
-    // 2 % margin at both ends.
-    json s = clllc_web_spec(402.5);
-    s["designRequirements"]["inputVoltage"] = {{"minimum", 380.0}, {"maximum", 425.0}};
+    // 340-460 V (Alf 2026-12-25: 380-425 V works): a 2.1 % window, narrower than the 2 % margin at both ends.
+    json s = clllc_web_spec(400.0);
+    s["designRequirements"]["inputVoltage"] = {{"minimum", 340.0}, {"maximum", 460.0}};
     const std::string e = run_error("clllc", s);
-    CHECK_THAT(e, ContainsSubstring("over the whole input range [380, 425] V inside the switching band lie in [7.49028, 7.76453]"));
+    CHECK_THAT(e, ContainsSubstring("over the whole input range [340, 460] V inside the switching band lie in ["));
     CHECK_THAT(e, ContainsSubstring("too narrow to keep a 2 % gain margin at both ends"));
 }
