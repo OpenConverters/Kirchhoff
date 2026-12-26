@@ -35,8 +35,8 @@ void check_push_pull_duty(double N, double voPlusVd, double vinMin, bool nPinned
                                     std::to_string(neededDuty) + " > 0.5 at Vin_min = " + std::to_string(vinMin) +
                                     " V; the maximum turns ratio is Vin_min/(Vo+Vd) = " +
                                     std::to_string(maximumTurnsRatio));
-    if (nPinned && config.is_object() && config.contains("maxDutyCycle")) {
-        const double pinnedDuty = config.at("maxDutyCycle").get<double>();
+    if (nPinned && cfg::has(config, "maxDutyCycle")) {
+        const double pinnedDuty = cfg::get(config, "maxDutyCycle", 0.0);
         if (std::fabs(neededDuty - pinnedDuty) > kDutyAgreement * pinnedDuty)
             throw std::invalid_argument("design_push_pull: " + which + ": pinned maxDutyCycle = " +
                                         std::to_string(pinnedDuty) + " and pinned turns ratio N = " +

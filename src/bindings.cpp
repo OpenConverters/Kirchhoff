@@ -695,6 +695,14 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           py::arg("topology"), py::arg("spec"),
           "Design and assemble in one call, returning the full document set.");
 
+    m.def("unused_settings",
+          [unwrap](const std::string& topology, const json& spec) {
+              return unwrap(Kirchhoff::api::unused_settings(topology, spec.dump()));
+          },
+          py::arg("topology"), py::arg("spec"),
+          "The names in spec['config'] this design never reads: it is made without them.\n"
+          "An unknown name or a value of the wrong type raises instead (UNKNOWN_SETTING, SETTING_WRONG_TYPE).");
+
     m.def("determine_pfc_mode",
           [unwrap](const json& spec, double inductance) {
               return unwrap(Kirchhoff::api::determine_pfc_mode(spec.dump(), inductance));

@@ -96,8 +96,8 @@ ClllcDesign design_clllc(const json& tasInputs) {
     // and the tank resonates where they do; the operating frequency is solved from that tank below, or the design
     // throws (ABT #1538 — before the solve existed both had to resonate at fr within 1%, so the web's 50 uH / 33 nF
     // I-know seed, 123.9 kHz against 120 kHz, could not be honoured).
-    const bool hasL = d.config.contains("primarySeriesInductance");
-    const bool hasC = d.config.contains("primaryResonantCapacitance");
+    const bool hasL = cfg::has(d.config, "primarySeriesInductance");
+    const bool hasC = cfg::has(d.config, "primaryResonantCapacitance");
     const double pinnedLr1 = hasL ? cfg::get(d.config, "primarySeriesInductance", 0.0) : 0.0;
     const double pinnedCr1 = hasC ? cfg::get(d.config, "primaryResonantCapacitance", 0.0) : 0.0;
     if ((hasL && !(pinnedLr1 > 0)) || (hasC && !(pinnedCr1 > 0)))
@@ -179,7 +179,7 @@ ClllcDesign design_clllc(const json& tasInputs) {
     d.turnsRatio = N;
     size_tank(d, N);
     // MAS clllcResonant.primaryResonantFrequency states the tank resonance: it must agree with the tank.
-    if (d.config.contains("primaryResonantFrequency") &&
+    if (cfg::has(d.config, "primaryResonantFrequency") &&
         std::abs(cfg::get(d.config, "primaryResonantFrequency", d.resonantFrequency) - d.resonantFrequency) >
             1e-3 * d.resonantFrequency)
         throw std::invalid_argument("design_clllc: primaryResonantFrequency " +

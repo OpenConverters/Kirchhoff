@@ -51,6 +51,7 @@ EMSCRIPTEN_BINDINGS(kirchhoff) {
     em::function("design_tas", &api::design_tas);
     // design + the FULL analytical waveforms (per-magnetic MAS::OperatingPoint, out-of-band from the TAS)
     em::function("design_tas_full", &api::design_tas_full);
+    em::function("unused_settings", &api::unused_settings);
     // generic assemble -> deck, and run the deck (ngspice-in-wasm)
     // Each run-or-assemble export has a second form (embind overloads by argument count) whose LAST argument is the
     // analysis junction temperature (junction_temperature_of): the forms without it state none.

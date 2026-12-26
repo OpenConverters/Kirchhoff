@@ -494,7 +494,7 @@ ActiveClampFlybackDesign design_active_clamp_flyback(const json& tasInputs) {
     // idle transformer before Q1 turns on).
     json fcfg = config;
     fcfg["mode"] = comp ? "ccm" : "dcm";
-    if (!fcfg.contains("maxDutyCycle")) fcfg["maxDutyCycle"] = kDefaultMaxDuty;
+    if (!cfg::has(fcfg, "maxDutyCycle")) fcfg["maxDutyCycle"] = kDefaultMaxDuty;
     spec["config"] = fcfg;
     d.flyback = design_flyback(spec);
     if (d.flyback.outputs.size() != 1)

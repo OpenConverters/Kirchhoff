@@ -17,6 +17,8 @@
 // each has a documented meaning and is itself overridable. The rules make the auxiliary values SCALE with
 // the converter (a snubber on an 800 V bus must differ from one on a 5 V rail) instead of a fixed literal.
 
+#include "ConfigSettings.hpp"
+
 #include <nlohmann/json.hpp>
 #include <cmath>
 #include <algorithm>
@@ -33,15 +35,19 @@ using nlohmann::json;
 
 // The config object is tasInputs["config"] (may be absent/empty). Designs extract it once and carry it on
 // the Design struct so the build stage can read it too.
+// An unknown name or a value of the wrong type is refused here (ConfigSettings.hpp).
 inline json object_of(const json& tasInputs) {
-    return tasInputs.is_object() ? tasInputs.value("config", json::object()) : json::object();
+    json config = tasInputs.is_object() ? tasInputs.value("config", json::object()) : json::object();
+    check_settings(config);
+    return config;
 }
 
 // Read config[key] if the user supplied it; otherwise return the principled/derived fallback.
 inline double get(const json& config, const char* key, double fallback) {
-    if (config.is_object() && config.contains(key) && config.at(key).is_number())
-        return config.at(key).get<double>();
-    return fallback;
+    const json* v = find(config, key);
+    if (!v) return fallback;
+    check_kind(key, *v, SettingKind::NUMBER);
+    return v->get<double>();
 }
 
 // String variant of get(...) — for categorical design knobs supplied as strings (e.g. "rectifierType":
@@ -49,17 +55,27 @@ inline double get(const json& config, const char* key, double fallback) {
 // topology passes its principled default; the user may override via the config object. Comparison is
 // done case-insensitively by the consumer (see rectifierType parsing in the resonant/bridge topologies).
 inline std::string get_str(const json& config, const char* key, const char* fallback) {
-    if (config.is_object() && config.contains(key) && config.at(key).is_string())
-        return config.at(key).get<std::string>();
-    return fallback;
+    const json* v = find(config, key);
+    if (!v) return fallback;
+    check_kind(key, *v, SettingKind::TEXT);
+    return v->get<std::string>();
 }
 
 // Boolean variant of get(...) — for on/off design-variant flags (e.g. "coupledInductor", "bidirectional",
-// "isolated"). Accepts a JSON boolean; anything else keeps the topology's principled default.
+// "isolated"). Absent keeps the topology's principled default.
 inline bool get_bool(const json& config, const char* key, bool fallback) {
-    if (config.is_object() && config.contains(key) && config.at(key).is_boolean())
-        return config.at(key).get<bool>();
-    return fallback;
+    const json* v = find(config, key);
+    if (!v) return fallback;
+    check_kind(key, *v, SettingKind::FLAG);
+    return v->get<bool>();
+}
+
+// config "rectifier": "diode" (the default) or "synchronous". Any other word throws; it used to mean a diode.
+inline bool synchronous_rectifier(const json& config) {
+    const std::string s = get_str(config, "rectifier", "diode");
+    if (s == "synchronous") return true;
+    if (s == "diode") return false;
+    throw std::invalid_argument("Kirchhoff: unknown rectifier '" + s + "' (diode or synchronous)");
 }
 
 // Primary-bridge topology flag (ABT #91). Parses config[key] = "halfBridge" (default) | "fullBridge"
@@ -182,8 +198,8 @@ inline double snubber_cap(const json& in, double P, double Vblock, double fsw) {
     const double eps = get(in, "snubberEnergyFrac", kSnubberEnergyFrac);
     // config.snubberCap pins every energy-budget snubber to one value (ABT #2160: a design evaluated at another
     // input voltage keeps its snubbers). A pin that is not a positive, finite number throws.
-    if (in.is_object() && in.contains("snubberCap")) {
-        const json& v = in.at("snubberCap");
+    if (const json* pin = find(in, "snubberCap")) {
+        const json& v = *pin;
         if (!v.is_number() || !(v.get<double>() > 0.0) || !std::isfinite(v.get<double>()))
             throw std::invalid_argument("config.snubberCap must be a positive, finite capacitance in F, got " + v.dump());
         return v.get<double>();
@@ -293,8 +309,8 @@ inline double ripple_ratio(const json& in, double dflt) { return get(in, "ripple
 //     ripple wins (the larger inductance), so the ripple ratio holds AND the peak stays under the cap.
 inline double max_current_ripple(const json& in, double rippleRatio, double rippleReferenceCurrent,
                                  double averageInductorCurrent, const char* who, bool rippleRatioExplicit = false) {
-    if (in.is_object() && in.contains("maximumSwitchCurrent") && in.at("maximumSwitchCurrent").is_number()) {
-        const double cap = in.at("maximumSwitchCurrent").get<double>();
+    if (has(in, "maximumSwitchCurrent")) {
+        const double cap = get(in, "maximumSwitchCurrent", 0.0);
         if (cap <= averageInductorCurrent)
             throw std::invalid_argument(std::string(who) + ": maximumSwitchCurrent (" + std::to_string(cap)
                 + " A) <= average inductor current (" + std::to_string(averageInductorCurrent)
@@ -309,20 +325,16 @@ inline double max_current_ripple(const json& in, double rippleRatio, double ripp
 // Topologies whose inductor sizing can absorb the current cap use max_current_ripple above; every other design
 // checks its resulting stress here and THROWS, naming the stress and the limit, when the design exceeds it.
 inline void check_maximum_switch_current(const json& in, double peakSwitchCurrent, const char* who) {
-    if (!in.is_object() || !in.contains("maximumSwitchCurrent")) return;
-    if (!in.at("maximumSwitchCurrent").is_number())
-        throw std::invalid_argument(std::string(who) + ": maximumSwitchCurrent must be a number (A)");
-    const double cap = in.at("maximumSwitchCurrent").get<double>();
+    if (!has(in, "maximumSwitchCurrent")) return;
+    const double cap = get(in, "maximumSwitchCurrent", 0.0);
     if (peakSwitchCurrent > cap)
         throw std::invalid_argument(std::string(who) + ": the design's peak switch current " +
                                     std::to_string(peakSwitchCurrent) + " A exceeds maximumSwitchCurrent " +
                                     std::to_string(cap) + " A");
 }
 inline void check_maximum_drain_source_voltage(const json& in, double drainSourceStress, const char* who) {
-    if (!in.is_object() || !in.contains("maximumDrainSourceVoltage")) return;
-    if (!in.at("maximumDrainSourceVoltage").is_number())
-        throw std::invalid_argument(std::string(who) + ": maximumDrainSourceVoltage must be a number (V)");
-    const double cap = in.at("maximumDrainSourceVoltage").get<double>();
+    if (!has(in, "maximumDrainSourceVoltage")) return;
+    const double cap = get(in, "maximumDrainSourceVoltage", 0.0);
     if (drainSourceStress > cap)
         throw std::invalid_argument(std::string(who) + ": the switch drain-source stress " +
                                     std::to_string(drainSourceStress) + " V exceeds maximumDrainSourceVoltage " +
@@ -373,8 +385,9 @@ inline double tran_max_timestep(const json& in, double dflt = 5e-8) { return get
 // resonant converters). config "forcedDeadTime" (s, >= 0) sets the dead time between complementary switches.
 // Absent -> std::nullopt (the topology derives them). Present but malformed -> THROWS (never ignored).
 inline std::optional<double> forced_duty_cycle(const json& in) {
-    if (!in.is_object() || !in.contains("forcedDutyCycle")) return std::nullopt;
-    const json& v = in.at("forcedDutyCycle");
+    const json* pin = find(in, "forcedDutyCycle");
+    if (!pin) return std::nullopt;
+    const json& v = *pin;
     if (!v.is_number())
         throw std::invalid_argument("Duty Cycle: the value sent is not a number.");
     const double d = v.get<double>();
@@ -384,8 +397,9 @@ inline std::optional<double> forced_duty_cycle(const json& in) {
     return d;
 }
 inline std::optional<double> forced_dead_time(const json& in) {
-    if (!in.is_object() || !in.contains("forcedDeadTime")) return std::nullopt;
-    const json& v = in.at("forcedDeadTime");
+    const json* pin = find(in, "forcedDeadTime");
+    if (!pin) return std::nullopt;
+    const json& v = *pin;
     if (!v.is_number())
         throw std::invalid_argument("Dead Time: the value sent is not a number.");
     const double t = v.get<double>();
@@ -409,16 +423,18 @@ inline double checked_pin_value(const json& v, const std::string& context, const
     return x;
 }
 inline std::optional<double> pinned_part(const json& in, const char* key, const std::string& context) {
-    if (!in.is_object() || !in.contains(key)) return std::nullopt;
-    return checked_pin_value(in.at(key), context, key);
+    const json* v = find(in, key);
+    if (!v) return std::nullopt;
+    return checked_pin_value(*v, context, key);
 }
 // A per-output part (one output filter per rail): a single number pins a single-output design; an array pins
 // every rail, one value per output, in output order. A number for a multi-output design, or an array of the
 // wrong length, cannot be honoured and throws.
 inline std::optional<std::vector<double>> pinned_parts_per_output(const json& in, const char* key, size_t outputs,
                                                                   const std::string& context) {
-    if (!in.is_object() || !in.contains(key)) return std::nullopt;
-    const json& v = in.at(key);
+    const json* pin = find(in, key);
+    if (!pin) return std::nullopt;
+    const json& v = *pin;
     std::vector<double> out;
     if (v.is_array()) {
         if (v.size() != outputs)

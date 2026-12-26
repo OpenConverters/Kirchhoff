@@ -17,7 +17,7 @@
 //                         storedLimit, windingStep, windingStepLimit, outputDrift, driftLimit, driftPeriods,
 //                         simulatedTime; STEADY_STATE_NOT_REACHED: windingChange, windingChangeLimit,
 //                         winding, simulatedTime; DEAD_TIME_INFEASIBLE: onFraction, deadFraction,
-//                         switchingFrequency); {} for UNCLASSIFIED.
+//                         switchingFrequency; UNKNOWN_SETTING, SETTING_WRONG_TYPE: setting); {} for UNCLASSIFIED.
 //                         A family's typed refusal (*_REFUSAL codes, ABT #2730) carries {"reason": the family's
 //                         reason enumerator name, "fields": [document paths]}; CATALOGUE_URI_REFUSAL adds
 //                         "failures": [{component, uri, reason, matches}]. Switch on code + data.reason.
@@ -142,7 +142,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_ERROR_CODES(X) X(UNCLASSIFIED) X(FORWARD_DUTY_ABOVE_RESET_LIMIT) X(NOT_STEADY_STATE) X(ASSEMBLER_REFUSAL) \
     X(CONTROLLER_CONVERSION_REFUSAL) X(CATALOGUE_URI_REFUSAL) X(SEMICONDUCTOR_CONVERSION_REFUSAL) \
     X(RESISTOR_CONVERSION_REFUSAL) X(MAGNETIC_CONVERSION_REFUSAL) X(CIRCUIT_CONVERSION_REFUSAL) X(CAPACITOR_CONVERSION_REFUSAL) \
-    X(STEADY_STATE_NOT_REACHED) X(DEAD_TIME_INFEASIBLE)
+    X(STEADY_STATE_NOT_REACHED) X(DEAD_TIME_INFEASIBLE) X(UNKNOWN_SETTING) X(SETTING_WRONG_TYPE)
 
 // reason_name(r): the enumerator's name; nullptr only for a value that is not an enumerator. Never throws.
 // reason_values(tag): every (name, value) pair, in declaration order (PyKirchhoff binds these as Python enums).
@@ -208,6 +208,9 @@ inline nlohmann::json error_data(const KirchhoffError& e) {
         case KirchhoffErrorCode::STEADY_STATE_NOT_REACHED:
         case KirchhoffErrorCode::DEAD_TIME_INFEASIBLE:
             return nlohmann::json(e.fields());
+        case KirchhoffErrorCode::UNKNOWN_SETTING:
+        case KirchhoffErrorCode::SETTING_WRONG_TYPE:
+            return {{"setting", e.setting()}};
         case KirchhoffErrorCode::UNCLASSIFIED:   // never thrown (the constructor refuses it); it has no fields
         case KirchhoffErrorCode::ASSEMBLER_REFUSAL:
         case KirchhoffErrorCode::CONTROLLER_CONVERSION_REFUSAL:

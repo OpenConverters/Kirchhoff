@@ -56,7 +56,7 @@ AcfDesign design_acf(const json& tasInputs) {
     d.diodeDrop = Io * kIdealSwRon;
     const double Dmax = cfg::get(d.config, "operatingDutyCycle", kDuty);   // MAX forward duty, occurs at Vin_min
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
-    d.deadTimeStated = d.config.contains("deadTimeFraction");
+    d.deadTimeStated = cfg::has(d.config, "deadTimeFraction");
 
     // Turns ratio at the MIN-Vin corner with the max duty: n = Vin_min·Dmax/(Vo+Vd) (MKF sizing). The forward
     // interval the solver derives is t1 = (Vo+Vd)·n·period/Vin, so the maximum duty Dmax lands at Vin_min.
@@ -136,7 +136,7 @@ AcfDesign design_acf(const json& tasInputs) {
     // config.forcedDutyCycle drives the main switch at exactly that duty, and the rails it delivers into the
     // requested loads become the result (DutyPin.hpp). The stage above stays sized from the requested rails.
     if (const auto deadTime = cfg::forced_dead_time(d.config)) {
-        if (d.config.contains("deadTimeFraction"))
+        if (cfg::has(d.config, "deadTimeFraction"))
             throw std::invalid_argument("Dead Time: the design states both a dead time and a dead-time fraction; "
                                         "give only one.");
         d.deadFraction = *deadTime * Fs;

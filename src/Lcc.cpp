@@ -452,8 +452,8 @@ LccDesign design_lcc(const json& tasInputs) {
     // exceeds the tank's Cp.
     {
         double cj = 0;
-        if (d.config.is_object() && d.config.contains("rectifierJunctionCapacitance")) {
-            const json& v = d.config.at("rectifierJunctionCapacitance");
+        if (cfg::has(d.config, "rectifierJunctionCapacitance")) {
+            const json& v = cfg::at(d.config, "rectifierJunctionCapacitance");
             if (!v.is_number() || !(v.get<double>() >= 0))
                 throw std::invalid_argument(std::string(who) + "config.rectifierJunctionCapacitance must be a number >= 0 (F, per diode)");
             cj = v.get<double>();

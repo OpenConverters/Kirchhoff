@@ -52,7 +52,7 @@ SepicDesign design_sepic(const json& tasInputs) {
 
     const double iout = d.outputPower / d.outputVoltage, fsw = d.switchingFrequency;
     // MKF Sepic variant: synchronous rectifier (low-side MOSFET replacing D1), driven complementary to Q1.
-    d.synchronousRectifier = (cfg::get_str(d.config, "rectifier", "diode") == std::string("synchronous"));
+    d.synchronousRectifier = cfg::synchronous_rectifier(d.config);
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", 0.01);
     // Coupled-inductor variant (ABT #89): L1 + L2 on one core (1:1) with mutual coupling k.
     d.coupledInductor = cfg::get_bool(d.config, "coupledInductor", false);

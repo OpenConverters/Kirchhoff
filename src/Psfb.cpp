@@ -69,7 +69,7 @@ PsfbDesign design_psfb(const json& tasInputs) {
     const double largestDuty = cfg::get(d.config, "maximumPhaseShift", 1.0);   // ratio of the half period
     const double vSizing = vinMin;
     // MAS maximumPhaseShift (ratio of the half period): the commanded phase shift must not exceed it.
-    if (d.config.contains("maximumPhaseShift") && Dcmd > cfg::get(d.config, "maximumPhaseShift", 1.0))
+    if (cfg::has(d.config, "maximumPhaseShift") && Dcmd > cfg::get(d.config, "maximumPhaseShift", 1.0))
         throw std::invalid_argument("design_psfb: the commanded phase shift (duty " + std::to_string(Dcmd) +
                                     ") exceeds maximumPhaseShift " +
                                     std::to_string(cfg::get(d.config, "maximumPhaseShift", 1.0)));
@@ -94,9 +94,8 @@ PsfbDesign design_psfb(const json& tasInputs) {
     // or config["seriesInductance"]) fixes the commutation inductor and the duty-loss iteration
     // below sizes the turns ratio around THAT value (ABT #100 P3).
     std::optional<double> pinnedLr = req::provided_series_inductance(dr);
-    if (!pinnedLr && d.config.is_object() && d.config.contains("seriesInductance") &&
-        d.config.at("seriesInductance").is_number())
-        pinnedLr = d.config.at("seriesInductance").get<double>();
+    if (!pinnedLr && cfg::has(d.config, "seriesInductance"))
+        pinnedLr = cfg::get(d.config, "seriesInductance", 0.0);
     if (pinnedLr) {
         if (!(*pinnedLr > 0.0))
             throw std::invalid_argument("design_psfb: pinned seriesInductance must be > 0, got " +
@@ -144,7 +143,7 @@ PsfbDesign design_psfb(const json& tasInputs) {
     // Lo by 2x for the target ripple ratio.
     d.outputInductance = Vo * (1.0 - lowestDeff) / (2.0 * Fs * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io);
     // MAS outputInductance (0 = let the design size it): an explicit output filter inductance is used as given.
-    if (d.config.contains("outputInductance") && cfg::get(d.config, "outputInductance", 0.0) != 0.0) {
+    if (cfg::has(d.config, "outputInductance") && cfg::get(d.config, "outputInductance", 0.0) != 0.0) {
         d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
         if (!(d.outputInductance > 0)) throw std::invalid_argument("design_psfb: outputInductance must be > 0 H");
     }

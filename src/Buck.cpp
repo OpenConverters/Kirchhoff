@@ -61,7 +61,7 @@ BuckDesign design_buck(const json& tasInputs) {
     // Freewheel rectifier variant (config-gated, no schema change; default = diode for back-compat).
     // "synchronous" replaces the freewheeling diode with a low-side MOSFET (abt #67) — lower conduction
     // loss (I^2*Rds vs I*Vf) -> higher efficiency.
-    d.synchronousRectifier = (cfg::get_str(d.config, "rectifier", "diode") == std::string("synchronous"));
+    d.synchronousRectifier = cfg::synchronous_rectifier(d.config);
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", 0.01);   // 1% of the period per dead band
     // Interleaving (ABT #1437): N cells share the rails, each carrying Iout/N. Everything a CELL is sized
     // for below uses the per-phase current; N = 1 is the ordinary single-phase buck, unchanged.
@@ -72,7 +72,7 @@ BuckDesign design_buck(const json& tasInputs) {
     if (d.levels > 2) {
         if (d.phaseCount > 1)
             throw std::invalid_argument("design_buck: an interleaved FCML (phaseCount > 1 with levels > 2) is not modelled");
-        if (d.config.contains("rectifier") && cfg::get_str(d.config, "rectifier", "") != std::string("synchronous"))
+        if (cfg::has(d.config, "rectifier") && cfg::get_str(d.config, "rectifier", "") != std::string("synchronous"))
             throw std::invalid_argument("design_buck: an FCML is synchronous by construction (complementary pairs); "
                                         "rectifier '" + cfg::get_str(d.config, "rectifier", "") + "' contradicts levels > 2");
         d.synchronousRectifier = true;
@@ -94,7 +94,7 @@ BuckDesign design_buck(const json& tasInputs) {
     const double iout = d.outputPower / d.outputVoltage / N;   // per phase
     // Ripple-ratio rule by default; config "maximumSwitchCurrent" instead sizes L so the peak inductor/
     // switch current (Iout + ΔIL/2) lands exactly on the cap (ABT #95). The buck inductor average is Iout.
-    const double maxCurrentRipple = cfg::max_current_ripple(d.config, rippleRatio, iout, iout, "design_buck", d.config.contains("rippleRatio"));
+    const double maxCurrentRipple = cfg::max_current_ripple(d.config, rippleRatio, iout, iout, "design_buck", cfg::has(d.config, "rippleRatio"));
     d.inductance = req::provided_inductance(dr).value_or(
         d.outputVoltage * (vinMax - d.outputVoltage) / (maxCurrentRipple * d.switchingFrequency * vinMax));
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;

@@ -58,8 +58,8 @@ RectifierDrop rectifier_diode_drop(const json& config, double current) {
 
     json part;
     std::optional<double> tj;
-    if (config.is_object() && config.contains("rectifierDiode")) {
-        const json& b = config.at("rectifierDiode");
+    if (cfg::has(config, "rectifierDiode")) {
+        const json& b = cfg::at(config, "rectifierDiode");
         if (!b.is_object() || !b.contains("part") || !b.at("part").is_object())
             throw RectifierDiodeException(RectifierDiodeError::BindingMalformed, "config.rectifierDiode.part",
                 "config.rectifierDiode must be {\"part\": <PEAS diode document>, \"junctionTemperature\": <degC>}, "

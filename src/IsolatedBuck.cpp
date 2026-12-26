@@ -224,7 +224,7 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
     // one is refused rather than modelled with a drop nobody stated. The duty moves with the dead times' volt-seconds
     // (analytical::isolated_buck_dead_times), so the deck is driven at the duty the model runs.
     if (const auto deadTime = cfg::forced_dead_time(d.config)) {
-        if (d.config.contains("deadTimeFraction"))
+        if (cfg::has(d.config, "deadTimeFraction"))
             throw std::invalid_argument("Dead Time: the design states both a dead time and a dead-time fraction; "
                                         "give only one.");
         if (*deadTime > 0.0) {

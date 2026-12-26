@@ -98,7 +98,7 @@ HardSwitchedBridgeDesign design_bridge(const json& tasInputs, bool fullBridge) {
     const double ripple = cfg::get(d.config, "inductorRippleRatio", kRippleRatio);
     const double tFall = (cd ? 1.0 - dAtVinMax : 0.5 - dAtVinMax) * T;
     d.outputInductance = voPlusVd * tFall / (ripple * iShare);
-    if (d.config.contains("outputInductance")) {
+    if (cfg::has(d.config, "outputInductance")) {
         d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
         if (!(d.outputInductance > 0)) throw std::invalid_argument(std::string(who) + "outputInductance must be > 0 H");
     }

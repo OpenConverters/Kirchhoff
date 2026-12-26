@@ -53,7 +53,7 @@ CukDesign design_cuk(const json& tasInputs) {
 
     const double iout = d.outputPower / d.outputVoltageMag, fsw = d.switchingFrequency;
     // MKF Cuk variant: synchronous rectifier (MOSFET replacing the catch diode D1), complementary to Q1.
-    d.synchronousRectifier = (cfg::get_str(d.config, "rectifier", "diode") == std::string("synchronous"));
+    d.synchronousRectifier = cfg::synchronous_rectifier(d.config);
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", 0.01);
     // Coupled-inductor variant (ABT #89): L1 + L2 on one core (1:1) with mutual coupling k.
     d.coupledInductor = cfg::get_bool(d.config, "coupledInductor", false);
@@ -79,7 +79,7 @@ CukDesign design_cuk(const json& tasInputs) {
     // MAS cuk.bidirectional: both switches active so power can flow either way; it implies (and requires) the
     // synchronous rectifier, and a reverse operating point requires it. Absent = not stated (reverse still
     // only needs the synchronous rectifier, as before).
-    if (d.config.contains("bidirectional")) {
+    if (cfg::has(d.config, "bidirectional")) {
         const bool bidirectional = cfg::get_bool(d.config, "bidirectional", false);
         if (bidirectional && !d.synchronousRectifier)
             throw std::invalid_argument("design_cuk: bidirectional=true requires the synchronous rectifier "
@@ -161,7 +161,7 @@ CukDesign design_cuk(const json& tasInputs) {
             return iout * (1.0 - dutyAt(vin)) / (dVC1b * fsw); };
         d.secondaryCouplingCapacitance = worst(c1bAt);
         // An explicit secondary coupling capacitance (MAS cuk.couplingCapacitanceSecondary) is used as given.
-        if (d.config.contains("couplingCapacitanceSecondary")) {
+        if (cfg::has(d.config, "couplingCapacitanceSecondary")) {
             const double cb = cfg::get(d.config, "couplingCapacitanceSecondary", 0.0);
             if (!(cb > 0))
                 throw std::invalid_argument("design_cuk: couplingCapacitanceSecondary must be > 0 F");

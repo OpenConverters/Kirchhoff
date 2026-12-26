@@ -158,12 +158,12 @@ AhbDesign design_ahb(const json& tasInputs) {
         const double Dhigh = dutyAt(vinMax);
         d.outputInductance = Vo * (1.0 - 2.0 * Dhigh * (1.0 - Dhigh)) / (cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io * Fs);
         // MAS asymmetricHalfBridge.outputInductance: an explicit output filter inductance is used as given.
-        if (d.config.contains("outputInductance")) {
+        if (cfg::has(d.config, "outputInductance")) {
             d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
             if (!(d.outputInductance > 0)) throw std::invalid_argument("design_ahb: outputInductance must be > 0 H");
         }
     }
-    if (d.ahbFlyback && d.config.contains("outputInductance"))
+    if (d.ahbFlyback && cfg::has(d.config, "outputInductance"))
         throw std::invalid_argument("design_ahb: the ahbFlyback rectifier feeds Cout directly — it has no output "
                                     "inductor, so outputInductance cannot be honoured");
 
@@ -175,7 +175,7 @@ AhbDesign design_ahb(const json& tasInputs) {
     const double dVCb = std::max(0.05 * VCb, 1e-3);
     d.dcBlockingCapacitance = IpriPk * Dlow / (Fs * dVCb);
     // MAS asymmetricHalfBridge.dcBlockingCapacitance: an explicit Cb is used as given.
-    if (d.config.contains("dcBlockingCapacitance")) {
+    if (cfg::has(d.config, "dcBlockingCapacitance")) {
         d.dcBlockingCapacitance = cfg::get(d.config, "dcBlockingCapacitance", 0.0);
         if (!(d.dcBlockingCapacitance > 0)) throw std::invalid_argument("design_ahb: dcBlockingCapacitance must be > 0 F");
     }
@@ -352,7 +352,7 @@ json build_ahb_tas(const AhbDesign& d) {
     // MAS asymmetricHalfBridge.leakageInductance / useLeakageInductance: with the leakage used (for ZVS, the
     // default) the transformer must REALISE the stated primary leakage; without it the leakage is a parasitic
     // bounded by the stated value.
-    if (d.config.contains("leakageInductance")) {
+    if (cfg::has(d.config, "leakageInductance")) {
         const bool useLeakage = cfg::get_bool(d.config, "useLeakageInductance", true);
         req::set_leakage_requirement(xfmr["inputs"], {cfg::get(d.config, "leakageInductance", 0.0)},
                                      useLeakage ? "nominal" : "maximum");
@@ -360,7 +360,7 @@ json build_ahb_tas(const AhbDesign& d) {
     // MAS asymmetricHalfBridge.inputVoltageStepRange: a line step ΔVin adds D·ΔVin·Tsw of volt-seconds before
     // the loop and Cb re-settle (MKF AHB plan §5.5, (T2)): the worst-case magnetizing peak rises by
     // D·ΔVin·Tsw/(2·Lm). Emitted as a second T1 operating point so the core is sized for the transient peak.
-    if (d.config.contains("inputVoltageStepRange")) {
+    if (cfg::has(d.config, "inputVoltageStepRange")) {
         const double dVin = cfg::get(d.config, "inputVoltageStepRange", 0.0);
         if (!(dVin >= 0)) throw std::invalid_argument("design_ahb: inputVoltageStepRange must be >= 0 V");
         req::append_primary_shifted_operating_point(xfmr["inputs"], Dn * dVin * Tsw / (2.0 * Lm),

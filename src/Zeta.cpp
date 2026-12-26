@@ -51,7 +51,7 @@ ZetaDesign design_zeta(const json& tasInputs) {
 
     const double iout = d.outputPower / d.outputVoltage, fsw = d.switchingFrequency;
     // MKF Zeta variant: synchronous rectifier (MOSFET replacing the catch diode D1), complementary to Q1.
-    d.synchronousRectifier = (cfg::get_str(d.config, "rectifier", "diode") == std::string("synchronous"));
+    d.synchronousRectifier = cfg::synchronous_rectifier(d.config);
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", 0.01);
     // Coupled-inductor variant (ABT #89): L1 + L2 on one core (1:1) with mutual coupling k.
     d.coupledInductor = cfg::get_bool(d.config, "coupledInductor", false);
@@ -70,7 +70,7 @@ ZetaDesign design_zeta(const json& tasInputs) {
     // Ripple-ratio rule by default; config "maximumSwitchCurrent" instead sizes L1 so the peak primary
     // inductor current (iL1avg + ΔIL1/2) lands exactly on the cap (ABT #95).
     const double dIL1 = cfg::max_current_ripple(d.config, cfg::get(d.config, "l1RippleRatio", kRippleRatioL1),
-                                                iL1avg, iL1avg, "design_zeta", d.config.contains("l1RippleRatio"));
+                                                iL1avg, iL1avg, "design_zeta", cfg::has(d.config, "l1RippleRatio"));
     // A pinned magnetizing inductance (the chosen L1 — design around the magnetic) overrides the sizing.
     d.inductanceL1 = req::provided_inductance(dr).value_or(vinMax * dMax / (dIL1 * fsw));
     // L2, Cc, Cout from their ripple targets (both inductors see Vin·D during ON). One design over the whole input

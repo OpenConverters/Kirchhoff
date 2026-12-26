@@ -47,7 +47,14 @@ KH_API std::string design_tas(const std::string& topology, const std::string& sp
 // component name (e.g. "T1"). This is how time-domain waveforms for the custom-label families
 // (resonant / phase-shift / half-bridge) reach a frontend without an ngspice run — out-of-band, so the
 // TAS document itself stays minimal and schema-valid.
+// And "unusedSettings": see unused_settings.
 KH_API std::string design_tas_full(const std::string& topology, const std::string& specJson);
+
+// The names in spec.config this design never read, e.g. ["inductorRippleRatio"] for a buck given its ripple under both
+// names (ABT #3971): the design is made without them. process_converter reports the same list as
+// diagnostics.unusedSettings; this is for a caller of design_tas, whose TAS document has no place for it. A name
+// Kirchhoff does not have, or a value of the wrong type, is refused instead (UNKNOWN_SETTING, SETTING_WRONG_TYPE).
+KH_API std::string unused_settings(const std::string& topology, const std::string& specJson);
 
 // Assemble any TAS into a runnable deck. `fidelityJson` selects component models, e.g. {"origin":"REQUIREMENTS"}.
 KH_API std::string generate_ngspice_circuit(const std::string& tasJson, const std::string& fidelityJson);

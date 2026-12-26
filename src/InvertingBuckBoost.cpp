@@ -48,7 +48,7 @@ InvertingBuckBoostDesign design_inverting_buck_boost(const json& tasInputs) {
     if (mode != "ccm" && mode != "dcm")
         throw std::invalid_argument("design_inverting_buck_boost: config.mode must be 'ccm' or 'dcm', got '" + mode + "'");
     d.dcm = (mode == "dcm");
-    d.synchronousRectifier = (cfg::get_str(d.config, "rectifier", "diode") == std::string("synchronous"));
+    d.synchronousRectifier = cfg::synchronous_rectifier(d.config);
     if (d.dcm && d.synchronousRectifier)
         // A complementary-driven synchronous FET conducts negative current once the inductor runs dry, which
         // forces CCM: the two requests contradict each other.
@@ -78,7 +78,7 @@ InvertingBuckBoostDesign design_inverting_buck_boost(const json& tasInputs) {
         const double iAvgAtVinMax = iout / (1.0 - dMaxVin);
         const double ripple = cfg::max_current_ripple(d.config, cfg::ripple_ratio(d.config, 0.4), iAvgAtVinMax,
                                                       iAvgAtVinMax, "design_inverting_buck_boost",
-                                                      d.config.contains("rippleRatio"));
+                                                      cfg::has(d.config, "rippleRatio"));
         d.inductance = req::provided_inductance(dr).value_or(
             d.inputVoltageMax * dMaxVin / (ripple * fsw));
     }

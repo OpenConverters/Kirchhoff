@@ -175,10 +175,10 @@ FlybackDesign design_flyback(const json& tasInputs) {
     };
 
     std::optional<double> minimumFrequency;
-    if (d.config.contains("minimumSwitchingFrequency")) {
-        if (!d.config.at("minimumSwitchingFrequency").is_number())
+    if (cfg::has(d.config, "minimumSwitchingFrequency")) {
+        if (!cfg::at(d.config, "minimumSwitchingFrequency").is_number())
             throw std::invalid_argument("design_flyback: config.minimumSwitchingFrequency must be a number (Hz)");
-        minimumFrequency = d.config.at("minimumSwitchingFrequency").get<double>();
+        minimumFrequency = cfg::at(d.config, "minimumSwitchingFrequency").get<double>();
         if (!(*minimumFrequency > 0.0))
             throw std::invalid_argument("design_flyback: config.minimumSwitchingFrequency must be > 0");
         if (!variableFrequency)

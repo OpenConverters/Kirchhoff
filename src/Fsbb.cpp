@@ -65,7 +65,7 @@ FsbbDesign design_fsbb(const json& tasInputs) {
     // MAS fourSwitchBuckBoost.bidirectional: the controller allows reverse flow. A reverse operating point
     // needs it; the forward operating point's waveforms do not depend on it (the four switches are active in
     // either case).
-    if (d.config.contains("bidirectional") && !cfg::get_bool(d.config, "bidirectional", false) && d.reverse)
+    if (cfg::has(d.config, "bidirectional") && !cfg::get_bool(d.config, "bidirectional", false) && d.reverse)
         throw std::invalid_argument("design_fsbb: a reverse power-flow operating point needs bidirectional=true");
     // MAS fourSwitchBuckBoost.controlMode: Kirchhoff's buck-boost-band model is the LM5176 peak-current duty
     // assignment (split-PWM with the fsbbSplitRatio split). The other controllers assign the band duties
@@ -146,7 +146,7 @@ FsbbDesign design_fsbb(const json& tasInputs) {
     // worst over the input range: buck (the triangular inductor ripple, dVo = dIL/(8*Fs*C)) at Vin_max; boost and the
     // buck-boost band, where the output is fed only part of the period and Cout alone carries the load for the rest,
     // dVo = Io*D/(Fs*C), at the lowest input of each. Pinned (config.outputCapacitance): as given.
-    if (d.config.contains("outputVoltageRippleRatio") && d.config.contains("outputCapacitance"))
+    if (cfg::has(d.config, "outputVoltageRippleRatio") && cfg::has(d.config, "outputCapacitance"))
         throw std::invalid_argument("design_fsbb: give either outputVoltageRippleRatio or outputCapacitance, not both");
     if (const auto pinned = cfg::pinned_part(d.config, "outputCapacitance", "Four-switch buck-boost")) {
         d.outputCapacitance = *pinned;

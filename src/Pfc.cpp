@@ -154,7 +154,7 @@ PfcDesign design_pfc(const json& tasInputs) {
     d.bipolar         = (d.topologyVariant == "totemPole");
     // MAS powerFactorCorrection.wideBandgapSwitch: a CCM totem-pole needs wide-bandgap switches (Si body-diode
     // reverse recovery on the slow leg is prohibitive), so the combination is refused.
-    if (d.config.contains("wideBandgapSwitch") && !cfg::get_bool(d.config, "wideBandgapSwitch", false) &&
+    if (cfg::has(d.config, "wideBandgapSwitch") && !cfg::get_bool(d.config, "wideBandgapSwitch", false) &&
         d.topologyVariant == "totemPole" && d.mode == "ccm")
         throw std::invalid_argument("design_pfc: a CCM totem-pole PFC requires wideBandgapSwitch=true");
     // Supported-variant gate (mirrors MKF PowerFactorCorrection::validate_topology_variant :46). An
@@ -165,7 +165,7 @@ PfcDesign design_pfc(const json& tasInputs) {
             throw std::invalid_argument("design_pfc: interleaved topologyVariant requires numberOfPhases "
                                         "in {2,3}, got " + std::to_string(d.numberOfPhases));
     } else {
-        if (d.config.contains("numberOfPhases") && std::llround(cfg::get(d.config, "numberOfPhases", 1.0)) != 1)
+        if (cfg::has(d.config, "numberOfPhases") && std::llround(cfg::get(d.config, "numberOfPhases", 1.0)) != 1)
             throw std::invalid_argument("design_pfc: numberOfPhases " +
                                         std::to_string(cfg::get(d.config, "numberOfPhases", 1.0)) +
                                         " needs topologyVariant interleavedBoost; the '" + d.topologyVariant +

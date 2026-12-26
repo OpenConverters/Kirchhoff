@@ -14,6 +14,7 @@
 // These are REQUIREMENTS (minimum ratings / maximum allowed parasitics), not a chosen part. The
 // component object itself (semiconductor/capacitor/magnetic) stays empty until a part is sourced.
 
+#include "ConfigSettings.hpp"
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -39,8 +40,8 @@ constexpr double ESR_RIPPLE_FRACTION = 0.005;  // ESR ripple-voltage budget = 0.
 // "diodeVoltageDrop", mapped from the MAS topology schemas' diodeVoltageDrop) gets exactly that FIXED drop,
 // independent of current: a caller-stated input, not a default. Throws on a malformed or negative value.
 inline std::optional<double> fixed_diode_drop(const json& config) {
-    if (!config.is_object() || !config.contains("diodeVoltageDrop")) return std::nullopt;
-    const json& v = config.at("diodeVoltageDrop");
+    if (!cfg::has(config, "diodeVoltageDrop")) return std::nullopt;
+    const json& v = cfg::at(config, "diodeVoltageDrop");
     if (!v.is_number())
         throw std::invalid_argument("config.diodeVoltageDrop must be a number (volts), got " + v.dump());
     const double vd = v.get<double>();

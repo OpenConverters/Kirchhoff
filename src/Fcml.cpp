@@ -16,8 +16,8 @@ namespace Kirchhoff {
 using nlohmann::json;
 
 int fcml_levels(const json& config, const char* who) {
-    if (!config.is_object() || !config.contains("levels")) return 2;
-    const json& v = config.at("levels");
+    if (!cfg::has(config, "levels")) return 2;
+    const json& v = cfg::at(config, "levels");
     if (!v.is_number()) throw std::invalid_argument(std::string(who) + ": config.levels must be a number");
     const double x = v.get<double>();
     if (x != std::floor(x) || x < 2 || x > 6)

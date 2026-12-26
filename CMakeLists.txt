@@ -508,6 +508,10 @@ target_link_libraries(test_winding_convention PRIVATE kirchhoff Catch2::Catch2Wi
 # MAS topology-schema fields Kirchhoff honours natively (fixed diode drop, stress limits, leakage folds, ...).
 add_executable(test_schema_knobs tests/test_schema_knobs.cpp)
 target_link_libraries(test_schema_knobs PRIVATE kirchhoff Catch2::Catch2WithMain)
+# config names: unknown and mistyped ones refused, unread ones reported (ABT #3971).
+add_executable(test_config_settings tests/test_config_settings.cpp src/KirchhoffApi.cpp)
+target_link_libraries(test_config_settings PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_config_settings PRIVATE KH_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 # Shared waveform comparison methods (common grid, edge-aware, periodic, decimation, phase wrap; ABT #2721).
 add_executable(test_waveform_compare tests/test_waveform_compare.cpp)

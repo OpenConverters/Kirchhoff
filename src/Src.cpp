@@ -129,7 +129,7 @@ SrcDesign design_src(const json& tasInputs) {
     // A spec without a range has Vin_min = its operating input, so it is unchanged.
     const double VbridgeSizing = cfg::get(d.config, "bridgeFactor", kBridge) * vinMin;
     const double Ghr = cfg::get(d.config, "gainHeadroom", kGainHeadroom);
-    if (d.config.contains("cdOutputFactor"))
+    if (cfg::has(d.config, "cdOutputFactor"))
         throw std::invalid_argument("design_src: config.cdOutputFactor is not an SRC parameter: the current doubler's output "
                                     "is solved through the tank circuit (its output inductors included), not scaled by a "
                                     "factor");
@@ -140,7 +140,7 @@ SrcDesign design_src(const json& tasInputs) {
     // switchingFrequency, and the output voltage is what the tank gain delivers there (below).
     const bool driveAtFsw = cfg::get_bool(d.config, "driveAtSwitchingFrequency", false);
     double fr = d.switchingFrequency;
-    if (d.config.contains("resonantFrequency")) {
+    if (cfg::has(d.config, "resonantFrequency")) {
         const double frStated = cfg::get(d.config, "resonantFrequency", 0.0);
         if (!(frStated > 0.0))
             throw std::invalid_argument("design_src: config.resonantFrequency must be > 0; got " + std::to_string(frStated));
@@ -222,7 +222,7 @@ SrcDesign design_src(const json& tasInputs) {
     // switching frequency, with an isolation transformer and a diode rectifier. Spec fields are checked against
     // that model and refused with the reason when they ask for something else.
     // The switching band bounds the frequency the bridge is driven at (= fr unless driveAtSwitchingFrequency).
-    if (d.config.contains("minSwitchingFrequency") || d.config.contains("maxSwitchingFrequency")) {
+    if (cfg::has(d.config, "minSwitchingFrequency") || cfg::has(d.config, "maxSwitchingFrequency")) {
         const double fmin = cfg::get(d.config, "minSwitchingFrequency", 0.0);
         const double fmax = cfg::get(d.config, "maxSwitchingFrequency", std::numeric_limits<double>::infinity());
         const double fsw = d.switchingFrequency;
@@ -388,7 +388,7 @@ SrcDesign design_src(const json& tasInputs) {
                 " V output: the turns ratio " + num(d.turnsRatio) + " is sized for the range minimum " + num(vinMin) +
                 " V, and the SRC can only step down from there");
         const double fOp = analytical::src_exact_frequency_ratio(Mt, loadConductance(), tankNetwork) * tankF0;
-        if (d.config.contains("maxSwitchingFrequency")) {
+        if (cfg::has(d.config, "maxSwitchingFrequency")) {
             const double fmax = cfg::get(d.config, "maxSwitchingFrequency", 0.0);
             if (fOp > fmax)
                 throw std::invalid_argument(
@@ -397,7 +397,7 @@ SrcDesign design_src(const json& tasInputs) {
                     " Hz the tank still delivers " + num(railAtGain(tankGainAt(fmax))) +
                     " V of the " + num(Vo) + " V output");
         }
-        if (d.config.contains("minSwitchingFrequency") && fOp < cfg::get(d.config, "minSwitchingFrequency", 0.0))
+        if (cfg::has(d.config, "minSwitchingFrequency") && fOp < cfg::get(d.config, "minSwitchingFrequency", 0.0))
             throw std::invalid_argument("design_src: the operating frequency " + num(fOp) + " Hz at the input voltage " +
                                         num(Vin) + " V lies below the switching band minimum " +
                                         num(cfg::get(d.config, "minSwitchingFrequency", 0.0)) + " Hz");

@@ -168,7 +168,7 @@ LlcDesign design_llc(const json& tasInputs) {
     // ABT #1503 — it was never forwarded, so the tank always resonated at the band's geometric mean), else the
     // geometric mean of the band.
     double fr = std::sqrt(bandMin * bandMax);
-    if (d.config.contains("resonantFrequency")) {
+    if (cfg::has(d.config, "resonantFrequency")) {
         fr = cfg::get(d.config, "resonantFrequency", fr);
         if (!(fr > 0.0))
             throw std::invalid_argument("design_llc: config.resonantFrequency must be > 0; got " + std::to_string(fr));
@@ -177,7 +177,7 @@ LlcDesign design_llc(const json& tasInputs) {
     // Driven at the operating point's switching frequency (MAS operating points state it), that frequency must
     // lie inside the regulation band [resonantBandMin, resonantBandMax].
     if (cfg::get_bool(d.config, "driveAtSwitchingFrequency", false) &&
-        (d.config.contains("resonantBandMin") || d.config.contains("resonantBandMax"))) {
+        (cfg::has(d.config, "resonantBandMin") || cfg::has(d.config, "resonantBandMax"))) {
         const double fmin = cfg::get(d.config, "resonantBandMin", kFmin), fmax = cfg::get(d.config, "resonantBandMax", kFmax);
         if (!(d.switchingFrequency >= fmin && d.switchingFrequency <= fmax))
             throw std::invalid_argument("design_llc: the operating switching frequency " +

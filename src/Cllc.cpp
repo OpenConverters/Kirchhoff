@@ -52,7 +52,7 @@ constexpr double kGainHeadroom    = 1.08;  // size n for M=1 at fr -> 1.08·Vo, 
 static std::pair<std::optional<double>, std::optional<double>> two_sided_band(const std::string& who,
                                                                                const json& config) {
     auto bandEnd = [&](const char* masKey, const char* aliasKey) -> std::optional<double> {
-        const bool hasMas = config.contains(masKey), hasAlias = config.contains(aliasKey);
+        const bool hasMas = cfg::has(config, masKey), hasAlias = cfg::has(config, aliasKey);
         if (!hasMas && !hasAlias) return std::nullopt;
         const double vMas = hasMas ? cfg::get(config, masKey, 0.0) : 0.0;
         const double vAlias = hasAlias ? cfg::get(config, aliasKey, 0.0) : 0.0;
@@ -252,7 +252,7 @@ CllcDesign design_cllc(const json& tasInputs) {
     // result. A resonantFrequency that differs from switchingFrequency without the flag states two tank resonances.
     const bool driveAtFsw = cfg::get_bool(d.config, "driveAtSwitchingFrequency", false);
     double fr = d.switchingFrequency;
-    if (d.config.contains("resonantFrequency")) {
+    if (cfg::has(d.config, "resonantFrequency")) {
         const double frStated = cfg::get(d.config, "resonantFrequency", 0.0);
         if (!(frStated > 0.0))
             throw std::invalid_argument("design_cllc: config.resonantFrequency must be > 0; got " + num(frStated));
@@ -309,7 +309,7 @@ CllcDesign design_cllc(const json& tasInputs) {
     const double b = cfg::get(d.config, "resonantCapacitorRatio", 1.0);
     if (!(a > 0) || !(b > 0))
         throw std::invalid_argument("design_cllc: resonantInductorRatio and resonantCapacitorRatio must be > 0");
-    if (d.config.contains("symmetricDesign")) {
+    if (cfg::has(d.config, "symmetricDesign")) {
         const bool symmetric = cfg::get_bool(d.config, "symmetricDesign", true);
         const bool ratiosSymmetric = (a == 1.0 && b == 1.0);
         if (symmetric != ratiosSymmetric)
@@ -372,14 +372,14 @@ CllcDesign design_cllc(const json& tasInputs) {
     const double N = d.turnsRatio;
     size_tank(d, N);
     // A pinned secondary element and a stated ratio for it are two statements of the same thing: they must agree.
-    if (pinnedLr2 && d.config.contains("resonantInductorRatio")) {
+    if (pinnedLr2 && cfg::has(d.config, "resonantInductorRatio")) {
         const double aPinned = N * N * *pinnedLr2 / d.primaryResonantInductance;
         if (std::abs(aPinned - a) > 1e-6 * a)
             throw std::invalid_argument("design_cllc: desiredSecondaryResonantInductance " + num(*pinnedLr2) +
                                         " H gives resonantInductorRatio n²·Lr2/Lr1 = " + num(aPinned) +
                                         ", but config.resonantInductorRatio is " + num(a));
     }
-    if (pinnedCr2 && d.config.contains("resonantCapacitorRatio")) {
+    if (pinnedCr2 && cfg::has(d.config, "resonantCapacitorRatio")) {
         const double bPinned = *pinnedCr2 / (N * N * d.primaryResonantCapacitance);
         if (std::abs(bPinned - b) > 1e-6 * b)
             throw std::invalid_argument("design_cllc: desiredSecondaryResonantCapacitance " + num(*pinnedCr2) +

@@ -244,7 +244,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
         /*lmIsMinimum=*/true);
     // MAS weinberg.couplingCoefficientMain: the main transformer's coupling — its leakage requirement, per
     // primary-to-winding pair, L_leak = (1 − k²)·Lm (the relation the deck emitter inverts).
-    if (d.config.contains("couplingCoefficientMain")) {
+    if (cfg::has(d.config, "couplingCoefficientMain")) {
         const double kMain = cfg::get(d.config, "couplingCoefficientMain", 0.99);
         if (!(kMain > 0.0 && kMain <= 1.0))
             throw std::invalid_argument("build_weinberg_tas: couplingCoefficientMain must be in (0, 1]");

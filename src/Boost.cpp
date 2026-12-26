@@ -71,7 +71,7 @@ BoostDesign design_boost(const json& tasInputs) {
     // Output rectifier variant (config-gated, no schema change; default = diode for back-compat).
     // "synchronous" replaces the high-side output diode with a high-side MOSFET (abt #67) — lower
     // conduction loss (I^2*Rds vs I*Vf) -> higher efficiency.
-    d.synchronousRectifier = (cfg::get_str(d.config, "rectifier", "diode") == std::string("synchronous"));
+    d.synchronousRectifier = cfg::synchronous_rectifier(d.config);
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", 0.01);   // 1% of the period per dead band
     // Interleaving (ABT #1437): N cells share the rails, each carrying Iout/N; N = 1 is unchanged.
     d.phaseCount = phase_count(d.config, "design_boost");
@@ -81,7 +81,7 @@ BoostDesign design_boost(const json& tasInputs) {
     if (d.levels > 2) {
         if (d.phaseCount > 1)
             throw std::invalid_argument("design_boost: an interleaved FCML (phaseCount > 1 with levels > 2) is not modelled");
-        if (d.config.contains("rectifier") && cfg::get_str(d.config, "rectifier", "") != std::string("synchronous"))
+        if (cfg::has(d.config, "rectifier") && cfg::get_str(d.config, "rectifier", "") != std::string("synchronous"))
             throw std::invalid_argument("design_boost: an FCML is synchronous by construction (complementary pairs); "
                                         "rectifier '" + cfg::get_str(d.config, "rectifier", "") + "' contradicts levels > 2");
         d.synchronousRectifier = true;
@@ -119,7 +119,7 @@ BoostDesign design_boost(const json& tasInputs) {
     // switch current (Iin + ΔIL/2) lands exactly on the cap (ABT #95). The boost inductor is the INPUT
     // inductor: its average at the vinMax sizing corner is Iin = Pout/(η·vinMax).
     const double iLavg = d.outputPower / (d.efficiency * vinMax) / N;    // per phase
-    const double maxCurrentRipple = cfg::max_current_ripple(d.config, rippleRatio, iout, iLavg, "design_boost", d.config.contains("rippleRatio"));
+    const double maxCurrentRipple = cfg::max_current_ripple(d.config, rippleRatio, iout, iLavg, "design_boost", cfg::has(d.config, "rippleRatio"));
     d.inductance = req::provided_inductance(dr).value_or(
         vinMax * (d.outputVoltage - vinMax) / (maxCurrentRipple * d.switchingFrequency * d.outputVoltage));
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;

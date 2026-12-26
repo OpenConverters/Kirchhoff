@@ -19,8 +19,8 @@ constexpr double kDefaultMaxDuty = 0.45;
 TwoSwitchFlybackDesign design_two_switch_flyback(const json& tasInputs) {
     json spec = tasInputs;
     json config = cfg::object_of(spec);
-    if (config.contains("maxDutyCycle")) {
-        const double dMax = config.at("maxDutyCycle").get<double>();
+    if (cfg::has(config, "maxDutyCycle")) {
+        const double dMax = cfg::get(config, "maxDutyCycle", 0.0);
         if (!(dMax < 0.5))
             throw std::invalid_argument("design_two_switch_flyback: config.maxDutyCycle must be < 0.5 (at 0.5 the "
                 "reflected voltage reaches Vin,min and the clamp diodes return the stored energy to the input), got "

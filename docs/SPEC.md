@@ -268,8 +268,12 @@ The main magnetic is pinned through `designRequirements.magnetizingInductance` a
 
 ## 4. `config` — optional design knobs
 
-`spec.config` is an object of overrides; omit any to take the principled default. All are numbers except
-the two string knobs. Global (all topologies) knobs:
+`spec.config` is an object of overrides; omit any to take the principled default. The names and their types are
+listed in `src/ConfigSettings.hpp` (`cfg::kSettings`). A name that is not there is refused (`UNKNOWN_SETTING`), and so
+is a value of the wrong type (`SETTING_WRONG_TYPE`); both carry the name in `data.setting`. A listed name that the
+chosen converter does not read is not refused: the design is made without it and `process_converter` reports it in
+`diagnostics.unusedSettings` (`design_tas_full` in `unusedSettings`, `design_tas` callers through
+`unused_settings(topology, spec)`). Global (all topologies) knobs:
 
 | key | default | meaning |
 |---|---|---|

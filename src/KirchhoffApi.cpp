@@ -204,14 +204,14 @@ void validate_switch_timing_pins(const std::string& topology, const json& spec) 
     const json config = Kirchhoff::cfg::object_of(spec);
     static const char* const kDutyPinnable[] = {"flyback", "forward", "two_switch_forward", "acf", "push_pull",
                                                 "isolated_buck_boost", "isolated_buck"};
-    if (config.contains("forcedDutyCycle") &&
+    if (cfg::has(config, "forcedDutyCycle") &&
         std::none_of(std::begin(kDutyPinnable), std::end(kDutyPinnable),
                      [&](const char* t) { return topology == t; }))
         throw std::invalid_argument("Duty Cycle: the " + topology + " design does not take a fixed duty cycle "
                                     "(it is available for the flyback, forward, two-switch forward, active clamp "
                                     "forward, push-pull, isolated buck-boost and isolated buck). Leave the Duty "
                                     "Cycle empty.");
-    if (config.contains("forcedDeadTime") && topology != "acf" && topology != "isolated_buck") {
+    if (cfg::has(config, "forcedDeadTime") && topology != "acf" && topology != "isolated_buck") {
         if (topology == "isolated_buck_boost")
             throw std::invalid_argument("Dead Time: the isolated buck-boost has no complementary switch, so a dead "
                                         "time does not apply. Leave the Dead Time empty.");
@@ -553,11 +553,23 @@ std::string design_tas(const std::string& topology, const std::string& spec) {
 
 std::string design_tas_full(const std::string& topology, const std::string& spec) {
     return guarded([&] {
-        json tas = build_tas_for(topology, json::parse(spec));
+        const json specJson = json::parse(spec);
+        const Kirchhoff::cfg::SettingReads reads;
+        json tas = build_tas_for(topology, specJson);
         return json{
             {"tas", std::move(tas)},
             {"analyticalWaveforms", captured_waveforms_json()},
+            {"unusedSettings", reads.unread(Kirchhoff::cfg::object_of(specJson))},
         }.dump();
+    });
+}
+
+std::string unused_settings(const std::string& topology, const std::string& spec) {
+    return guarded([&] {
+        const json specJson = json::parse(spec);
+        const Kirchhoff::cfg::SettingReads reads;
+        build_tas_for(topology, specJson);
+        return json(reads.unread(Kirchhoff::cfg::object_of(specJson))).dump();
     });
 }
 
@@ -964,7 +976,9 @@ std::string determine_pfc_mode(const std::string& spec, double inductance) {
 std::string process_converter(const std::string& topology, const std::string& spec, const std::string& engine) {
     return guarded([&] {
         const json specJson = json::parse(spec);
+        const Kirchhoff::cfg::SettingReads reads;
         json tas = build_tas_for(topology, specJson);
+        const std::vector<std::string> unusedSettings = reads.unread(Kirchhoff::cfg::object_of(specJson));
         json analyticalWaveforms = captured_waveforms_json();
         json diag = Kirchhoff::diagnostics(tas);
         report_model_duty(diag, topology);   // reads this build's capture registry: before anything else runs
@@ -973,6 +987,7 @@ std::string process_converter(const std::string& topology, const std::string& sp
         json inputsJson = mainInputs;
         json opJson = op;
         add_duty_pin_diagnostics(diag, topology, specJson);
+        diag["unusedSettings"] = unusedSettings;
         // The full TAS is returned, so every extra component (output inductor, resonant Lr/Cr, output Co)
         // is already present as its own stage — no separate extra-components extraction needed in HS.
         return json{

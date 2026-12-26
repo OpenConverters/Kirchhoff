@@ -50,7 +50,7 @@ DabDesign design_dab(const json& tasInputs) {
     // (the defining DPS constraint); an explicit dabInnerPhaseShift2Deg always wins. Bounds [0, 90) — 90°
     // collapses the half-cycle to zero width (Huang 2018 / standard TPS literature).
     const double d1deg = cfg::get(config, "dabInnerPhaseShift1Deg", 0.0);
-    std::string modType = config.value("dabModulationType", std::string{});
+    std::string modType = cfg::get_str(config, "dabModulationType", "");
     for (char& ch : modType) ch = (char)std::toupper((unsigned char)ch);
     const double d2deg = cfg::get(config, "dabInnerPhaseShift2Deg", modType == "DPS" ? d1deg : 0.0);
     // The modulation label must describe the inner shifts it comes with (Huang 2018): SPS D1 = D2 = 0; EPS
@@ -115,9 +115,8 @@ DabDesign design_dab(const json& tasInputs) {
     // instead of the modulation-derived one (ABT #95 item 5). std::optional (never an in-band sentinel)
     // records whether a pin was supplied.
     std::optional<double> pinnedLr = req::provided_series_inductance(dr);
-    if (!pinnedLr && config.is_object() && config.contains("seriesInductance") &&
-        config.at("seriesInductance").is_number())
-        pinnedLr = config.at("seriesInductance").get<double>();
+    if (!pinnedLr && cfg::has(config, "seriesInductance"))
+        pinnedLr = cfg::get(config, "seriesInductance", 0.0);
     d.seriesInductancePinned = pinnedLr.has_value();
     if (pinnedLr) {
         if (!(*pinnedLr > 0.0))
@@ -154,7 +153,7 @@ DabDesign design_dab(const json& tasInputs) {
 
     // The phase shift at the operating input: the stated one at the lowest input, elsewhere the one that carries the
     // rated power through that series inductance. The power rises with the shift up to 90 degrees.
-    const bool openLoopAsStated = config.contains("dabPhaseShiftDeg") && vinMin == vinMax;
+    const bool openLoopAsStated = cfg::has(config, "dabPhaseShiftDeg") && vinMin == vinMax;
     auto phaseShiftAt = [&](double vin) {   // degrees
         if (openLoopAsStated || (!pinnedLr && vin == vinMin)) return d3deg;   // the shift that sized the inductor
         auto inductanceFor = [&](double phase) {   // the series inductance that carries P at this shift
@@ -348,8 +347,8 @@ json build_dab_tas(const DabDesign& d) {
     // transformer's leakage requirement. With the leakage folded in as the tank (useLeakageInductance) a single
     // output's value IS the series inductance, so it must agree with it.
     // (An empty list states no leakage requirement.)
-    if (d.config.contains("perSecondaryLeakage") && !d.config.at("perSecondaryLeakage").empty()) {
-        const json& psl = d.config.at("perSecondaryLeakage");
+    if (cfg::has(d.config, "perSecondaryLeakage") && !cfg::at(d.config, "perSecondaryLeakage").empty()) {
+        const json& psl = cfg::at(d.config, "perSecondaryLeakage");
         if (!psl.is_array() || psl.size() != d.outputs.size())
             throw std::invalid_argument("build_dab_tas: perSecondaryLeakage needs one value per output (" +
                                         std::to_string(d.outputs.size()) + ")");

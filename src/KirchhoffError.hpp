@@ -51,6 +51,10 @@ enum class KirchhoffErrorCode : int {
     // switches of a leg would overlap, e.g. a bridge's switchDutyFraction above 0.5). It replaces a silent clamp of a
     // complement's duty to 0 (Buck, Boost, Fsbb). fields(): onFraction, deadFraction, switchingFrequency [Hz].
     DEAD_TIME_INFEASIBLE = 12,
+    // config names a setting Kirchhoff does not have (cfg::kSettings), or gives one a value of the wrong type. setting()
+    // is its name.
+    UNKNOWN_SETTING = 13,
+    SETTING_WRONG_TYPE = 14,
 };
 
 // The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
@@ -78,6 +82,8 @@ inline const char* to_string(KirchhoffErrorCode code) noexcept {
         case KirchhoffErrorCode::CAPACITOR_CONVERSION_REFUSAL: return "CAPACITOR_CONVERSION_REFUSAL";
         case KirchhoffErrorCode::STEADY_STATE_NOT_REACHED: return "STEADY_STATE_NOT_REACHED";
         case KirchhoffErrorCode::DEAD_TIME_INFEASIBLE: return "DEAD_TIME_INFEASIBLE";
+        case KirchhoffErrorCode::UNKNOWN_SETTING: return "UNKNOWN_SETTING";
+        case KirchhoffErrorCode::SETTING_WRONG_TYPE: return "SETTING_WRONG_TYPE";
     }
     return nullptr;
 }
@@ -110,6 +116,13 @@ public:
             throw std::logic_error("KirchhoffError: FORWARD_DUTY_ABOVE_RESET_LIMIT carries required/limit/"
                                    "maximumTurnsRatio, not named fields");
     }
+    // A refusal of one config setting, by name.
+    KirchhoffError(KirchhoffErrorCode code, const std::string& message, std::string setting)
+        : std::invalid_argument(message), code_(code), required_(0.0), limit_(0.0), maximumTurnsRatio_(0.0),
+          setting_(std::move(setting)) {
+        if (code != KirchhoffErrorCode::UNKNOWN_SETTING && code != KirchhoffErrorCode::SETTING_WRONG_TYPE)
+            throw std::logic_error("KirchhoffError: only the setting codes carry a setting's name");
+    }
     // The same refusal, its code and numbers intact, with context put ahead of its message (a caller that adds where
     // the refusal happened must not turn it back into an uncoded exception).
     KirchhoffError with_context(const std::string& context) const {
@@ -122,11 +135,13 @@ public:
     double limit() const noexcept { return limit_; }
     double maximumTurnsRatio() const noexcept { return maximumTurnsRatio_; }
     const std::map<std::string, double>& fields() const noexcept { return fields_; }
+    const std::string& setting() const noexcept { return setting_; }
 
 private:
     KirchhoffErrorCode code_;
     double required_, limit_, maximumTurnsRatio_;
     std::map<std::string, double> fields_;
+    std::string setting_;
 };
 
 }  // namespace Kirchhoff
