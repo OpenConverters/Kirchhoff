@@ -1070,6 +1070,23 @@ static json slope_ramp_json(const CTAS::SlopeRamp& r) {
     case CTAS::SlopeRamp::Kind::PerCycleFromPin: j["pin"] = r.pin; j["gain"] = r.gain; break;
     case CTAS::SlopeRamp::Kind::Slope: j["rate"] = r.rate; break;
     case CTAS::SlopeRamp::Kind::ProgrammedByResistor: j["pin"] = r.pin; j["k"] = r.k; break;
+    case CTAS::SlopeRamp::Kind::CurrentRampByResistor: {
+        j["pin"] = r.pin;
+        j["k"] = r.k;
+        const char* at = nullptr;
+        switch (r.reachedAt) {
+        case CTAS::SlopeRamp::ReachedAt::OscillatorOnTime: at = "oscillatorOnTime"; break;
+        }
+        if (!at) throw std::logic_error("slope_ramp_json: unknown CTAS::SlopeRamp::ReachedAt enumerator");
+        j["reachedAt"] = at;
+        break;
+    }
+    case CTAS::SlopeRamp::Kind::PinCurrentPerCycle:
+        if (!r.pinCurrentAmplitude)
+            throw std::logic_error("slope_ramp_json: a PinCurrentPerCycle ramp without its pinCurrentAmplitude");
+        j["pin"] = r.pin;
+        j["pinCurrentAmplitude"] = *r.pinCurrentAmplitude;
+        break;
     }
     return j;
 }
@@ -2417,6 +2434,54 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         controller_clock;
     // (stage, ref) of every controller whose clock was computed from its R_T / C_T -> where it lies in the sheet's range.
     std::map<std::pair<std::string, std::string>, CTAS::FrequencyRangeStatus> clockRangeStatus;
+    // A time a controller programs by a resistor (CTAS TimingProgramming, e.g. an activeClamp delay): the one resistor from
+    // the record's pin to one of its configurations' far ends (absent = the analog ground: agnd pins, else ground, else
+    // pgnd, or node 0), exactly one resistor on exactly one configuration. Throws MissingField (pin not wired),
+    // AmbiguousTimingComponent, ProgrammingComponentNotFound; never a default.
+    auto programmed_timing = [&](const std::string& sname, const std::string& cname, const json& data,
+                                 const CTAS::TimingProgramming& t) -> CTAS::CtasContext::ProgrammedTiming {
+        const std::map<std::string, std::string> own = deckNets.pins_of(sname, cname);
+        if (!own.count(t.pin))
+            throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + t.pin},
+                                 "TasAssembler: the time of controller '" + cname + "' is programmed on its pin '" +
+                                 t.pin + "', which is not wired");
+        std::set<std::string> analogGround{"0"};
+        for (const char* fn : {"agnd", "ground", "pgnd"}) {
+            const std::vector<std::string> gp = controller_pins_of(data, fn);
+            for (const auto& p : gp) if (const auto it = own.find(p); it != own.end()) analogGround.insert(it->second);
+            if (!gp.empty()) break;
+        }
+        std::vector<std::pair<size_t, DeckNets::Terminal>> found;
+        for (size_t i = 0; i < t.configurations.size(); ++i) {
+            const std::string& fe = t.configurations[i].farEndPin;
+            if (!fe.empty() && !own.count(fe)) continue;   // that far end is not wired: not this one
+            for (const auto& term : deckNets.terminals_on(own.at(t.pin))) {
+                if (term.stage == sname && term.component == cname) continue;
+                const json& d = *deckData.at({term.stage, term.component});
+                if (!d.is_object() || !d.contains("resistor")) continue;
+                for (const auto& [rp, rn] : deckNets.pins_of(term.stage, term.component)) {
+                    if (rp == term.pin) continue;
+                    if (fe.empty() ? analogGround.count(rn) > 0 : rn == own.at(fe)) found.push_back({i, term});
+                }
+            }
+        }
+        std::vector<std::string> fields{sname + "." + cname + "." + t.pin};
+        if (found.size() > 1)
+            throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, fields,
+                                 "TasAssembler: several resistors program the pin '" + t.pin + "' of controller '" +
+                                 cname + "'");
+        if (found.empty())
+            throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, fields,
+                                 "TasAssembler: no resistor runs from the pin '" + t.pin + "' of controller '" +
+                                 cname + "' to a far end its record states");
+        const DeckNets::Terminal& term = found.front().second;
+        const std::optional<double> v = lowering_of(term.stage, term.component, [&] {
+            return passive_value(term.component, *deckData.at({term.stage, term.component}), "resistor"); });
+        if (!v)
+            throw AssemblerError(AssemblerErrorReason::MissingField, {term.stage + "." + term.component + ".resistance"},
+                                 "TasAssembler: resistor '" + term.component + "' has no single resistance");
+        return {found.front().first, *v};
+    };
     // The CtasContext of a controller's oscillator: the R_T / C_T on its programming pin, or the clock of the controller
     // whose sync output drives it (CtasContext::synchronizedFrequency). That controller has no clock, or a variable-
     // frequency law whose steady-state frequency no fixed clock can follow: SynchronizationSourceClockless.
@@ -2429,6 +2494,19 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         c.timingPinUnprogrammed = t.unprogrammed;
         c.onTimeResistance = t.onResistance;
         c.offTimeResistance = t.offResistance;
+        // An onOffTimeR law whose times are corrected by the activeClamp output delay (UCC2897A SLUS829G Eq 2-5): the
+        // clock itself needs the delay resistor (CtasContext::clampDelayProgramming), not only the clamp output.
+        if (c.onTimeResistance || c.offTimeResistance) {
+            const json& data = *deckData.at({sname, cname});
+            const std::optional<CTAS::OnOffTimeOscillator> o =
+                lowering_of(sname, cname, [&] { return CTAS::on_off_time_oscillator(data); });
+            if (o && (o->on.delaySign != 0 || o->off.delaySign != 0)) {
+                const std::optional<CTAS::ActiveClampGateDrive> a =
+                    lowering_of(sname, cname, [&] { return CTAS::active_clamp_gate_drive(data); });
+                if (a && a->delayProgramming)
+                    c.clampDelayProgramming = programmed_timing(sname, cname, data, *a->delayProgramming);
+            }
+        }
         if (t.syncController.empty()) {
             c.timingResistance = t.resistance;
             c.timingCapacitance = t.capacitance;
@@ -3471,14 +3549,23 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 if ((derived->slopeRamp = lowering_of(sname, cname, [&] { return CTAS::slope_ramp(data); }))) {
                     const CTAS::SlopeRamp& sr = *derived->slopeRamp;
                     if (sr.kind == CTAS::SlopeRamp::Kind::PerCycleFromPin
-                        || sr.kind == CTAS::SlopeRamp::Kind::ProgrammedByResistor) {
+                        || sr.kind == CTAS::SlopeRamp::Kind::ProgrammedByResistor
+                        || sr.kind == CTAS::SlopeRamp::Kind::CurrentRampByResistor
+                        || sr.kind == CTAS::SlopeRamp::Kind::PinCurrentPerCycle) {
                         if (!ctlPins.count(sr.pin))
                             throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + sr.pin},
                                                  "TasAssembler: the slope-ramp pin '" + sr.pin + "' of controller '" + cname +
                                                  "' is not wired");
                     }
                     if (sr.kind == CTAS::SlopeRamp::Kind::PerCycleFromPin) wire_to_analog_ground(sr.pin, "rampInP", "rampInM");
-                    if (sr.kind == CTAS::SlopeRamp::Kind::ProgrammedByResistor) {
+                    // PinCurrentPerCycle (Alf ruling 235, LM5045 SLOPE): the ramp current flows out of the pin into the
+                    // design's own network, which the leaf sees between the pin and the analog ground; no resistor is read.
+                    if (sr.kind == CTAS::SlopeRamp::Kind::PinCurrentPerCycle)
+                        wire_to_analog_ground(sr.pin, "slopeCurrentP", "slopeCurrentM");
+                    // ProgrammedByResistor sets a voltage rate, CurrentRampByResistor (Alf ruling 230, UCC2897A RSLOPE) the
+                    // current out of the current-sense pin: both read the one resistor from the pin to the analog ground.
+                    if (sr.kind == CTAS::SlopeRamp::Kind::ProgrammedByResistor
+                        || sr.kind == CTAS::SlopeRamp::Kind::CurrentRampByResistor) {
                         derived->slopeResistor = resistor_to_ground(sr.pin, ground(GroundRole::Analog).first);
                         ctx.ctas.slopeResistance = derived->slopeResistor->value;
                         consumedPins.insert({cname, sr.pin});
@@ -3668,38 +3755,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 // A programmed time reads the resistor from the record's pin to one of its configurations' far ends
                 // (absent = the analog ground): exactly one resistor, on exactly one configuration.
                 auto programmed = [&](const CTAS::TimingProgramming& t) -> CTAS::CtasContext::ProgrammedTiming {
-                    if (!ctlPins.count(t.pin))
-                        throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + t.pin},
-                                             "TasAssembler: the time of controller '" + cname + "' is programmed on its pin '" +
-                                             t.pin + "', which is not wired");
-                    const std::string agndNet = ground(GroundRole::Analog).first;
-                    std::vector<std::pair<size_t, DeckNets::Terminal>> found;
-                    for (size_t i = 0; i < t.configurations.size(); ++i) {
-                        const std::string& fe = t.configurations[i].farEndPin;
-                        if (!fe.empty() && !ctlPins.count(fe)) continue;   // that far end is not wired: not this one
-                        for (const auto& term : passives_on(ctlPins.at(t.pin), "resistor"))
-                            for (const auto& [rp, rn] : deckNets.pins_of(term.stage, term.component)) {
-                                if (rp == term.pin) continue;
-                                if (fe.empty() ? (rn == agndNet || rn == "0") : rn == ctlPins.at(fe)) found.push_back({i, term});
-                            }
-                    }
-                    std::vector<std::string> fields{sname + "." + cname + "." + t.pin};
-                    if (found.size() > 1)
-                        throw AssemblerError(AssemblerErrorReason::AmbiguousTimingComponent, fields,
-                                             "TasAssembler: several resistors program the pin '" + t.pin + "' of controller '" +
-                                             cname + "'");
-                    if (found.empty())
-                        throw AssemblerError(AssemblerErrorReason::ProgrammingComponentNotFound, fields,
-                                             "TasAssembler: no resistor runs from the pin '" + t.pin + "' of controller '" +
-                                             cname + "' to a far end its record states");
-                    const DeckNets::Terminal& term = found.front().second;
-                    const std::optional<double> v = lowering_of(term.stage, term.component, [&] {
-                        return passive_value(term.component, *deckData.at({term.stage, term.component}), "resistor"); });
-                    if (!v)
-                        throw AssemblerError(AssemblerErrorReason::MissingField, {term.stage + "." + term.component + ".resistance"},
-                                             "TasAssembler: resistor '" + term.component + "' has no single resistance");
+                    const CTAS::CtasContext::ProgrammedTiming p = programmed_timing(sname, cname, data, t);
                     consumedPins.insert({cname, t.pin});
-                    return {found.front().first, *v};
+                    return p;
                 };
                 auto wire_second = [&](const CTAS::GateDriveLevels& g, const std::string& outPort) {
                     for (const auto& [pin, port] : g.pinPorts) {

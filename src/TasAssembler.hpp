@@ -48,7 +48,8 @@ enum class AssemblerErrorReason {
                                  // combined); fields() names the pin
     ControllerGroundAmbiguous,   // the controller's ground pins sit on different nets; fields() names them
     ConflictingPinWiring,        // a part-form controller is wired by both a datasheet pin and the leaf port that pin
-                                 // becomes (isenseP / isenseM / rampInP / rampInM); fields() names the leaf port
+                                 // becomes (isenseP / isenseM / rampInP / rampInM / slopeCurrentP / slopeCurrentM);
+                                 // fields() names the leaf port
     NoReferencePeriod,           // no pwm stimulus, no line frequency and not exactly one rendered controller
                                  // frequency; fields() names the controllers left out of the deck ("stage.ref")
     PinNotExposed,               // a brick wires a component pin its lowered leaf does not have (e.g. a catalogue

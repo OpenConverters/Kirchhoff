@@ -96,7 +96,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 // Where a controller's computed frequency lies in its sheet's range: not a refusal, the label of
 // DerivedControllerValues::frequencyRangeStatus (ABT #3049, ruling 50).
 // The slope ramp a peak-current part adds: the label of DerivedControllerValues::slopeRamp.
-#define KH_CTAS_SLOPE_RAMP_KINDS(X) X(None) X(PerCycle) X(PerCycleFromPin) X(Slope) X(ProgrammedByResistor)
+#define KH_CTAS_SLOPE_RAMP_KINDS(X) X(None) X(PerCycle) X(PerCycleFromPin) X(Slope) X(ProgrammedByResistor) X(CurrentRampByResistor) \
+    X(PinCurrentPerCycle)
 // A wired pin the deck does not simulate: the label of DerivedControllerValues::unsimulatedPins.
 #define KH_CTAS_UNSIMULATED_FUNCTIONS(X) X(OverloadRestart) X(SyncOutput) X(InrushCurrentLimit) \
     X(DisconnectCircuitBreaker) X(DisconnectSwitchOnDetection)

@@ -424,6 +424,12 @@ target_compile_definitions(test_abt3543 PRIVATE KH_CTAS_DIR="${CMAKE_CURRENT_SOU
 add_executable(test_ctas_gaps1221 tests/test_ctas_gaps1221.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_ctas_gaps1221 PRIVATE kirchhoff Catch2::Catch2WithMain)
 target_compile_definitions(test_ctas_gaps1221 PRIVATE KH_CTAS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/deps/CTAS")
+# The CTAS slope ramps that are currents (Alf rulings 230, 235): UCC2897A from the TAS catalogue row, LM5045 from the pinned
+# CTAS fixture. The catalogue directory is required (KH_TAS_CATALOGUE_DIR); the tests FAIL without it, they never skip.
+add_executable(test_slope_ramp_kinds tests/test_slope_ramp_kinds.cpp src/KirchhoffApi.cpp)
+target_link_libraries(test_slope_ramp_kinds PRIVATE kirchhoff Catch2::Catch2WithMain)
+target_compile_definitions(test_slope_ramp_kinds PRIVATE KH_CTAS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/deps/CTAS"
+                           KH_TAS_CATALOGUE_DIR="${KH_TAS_CATALOGUE_DIR}")
 
 # The api's coded error envelope: every family reason enumerator crosses by name; the report never throws.
 add_executable(test_api_error tests/test_api_error.cpp)
