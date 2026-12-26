@@ -113,10 +113,10 @@ _REAL_MOSFET = {"semiconductor": {"mosfet": {"manufacturerInfo": {"name": "T", "
     "part": {"partNumber": "TESTFET", "technology": "Si"},
     "electrical": {"drainSourceVoltage": 650, "onResistance": 0.02, "continuousDrainCurrent": 30,
                    "gateThresholdVoltage": {"nominal": 3.0}, "totalGateCharge": 1.5e-7,
-                   "outputCapacitance": 1e-9, "bodyDiodeForwardVoltage": 0.9}}}}}}
+                   "outputCapacitance": 1e-9, "bodyDiodeForwardVoltage": {"nominal": 0.9}}}}}}}
 _REAL_DIODE = {"semiconductor": {"diode": {"manufacturerInfo": {"name": "T", "datasheetInfo": {
     "part": {"partNumber": "TESTDIODE", "technology": "SiC"},
-    "electrical": {"reverseVoltage": 650, "forwardVoltage": 0.8, "forwardCurrent": 10,
+    "electrical": {"reverseVoltage": 650, "forwardVoltage": {"nominal": 0.8}, "forwardCurrent": 10,
                    "junctionCapacitance": 1e-9}}}}}}
 
 

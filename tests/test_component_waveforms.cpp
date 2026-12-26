@@ -15,6 +15,7 @@
 #include "NgspiceRunner.hpp"
 #include "DatasheetModels.hpp"
 #include "SasConverter.hpp"
+#include "DimensionJson.hpp"   // PEAS::resolve_dimensional_values (V_F is a dimensionWithTolerance, ruling 231)
 #include "TasAssembler.hpp"
 
 #include <cmath>
@@ -104,9 +105,13 @@ TEST_CASE("realize_tas derives real-conduction semiconductor models from require
     // no fabricated parasitics
     CHECK_FALSE(qElec.contains("outputCapacitance"));
     CHECK_FALSE(qElec.contains("bodyDiodeForwardVoltage"));
-    CHECK(d1.at("data").at("semiconductor").at("diode").at("manufacturerInfo").at("datasheetInfo")
-            .at("electrical").at("forwardVoltage").get<double>()
+    CHECK(PEAS::resolve_dimensional_values(d1.at("data").at("semiconductor").at("diode").at("manufacturerInfo")
+            .at("datasheetInfo").at("electrical").at("forwardVoltage"), PEAS::DimensionalValues::MAXIMUM)
           == Catch::Approx(d1.at("data").at("inputs").at("designRequirements").at("maximumForwardVoltage").get<double>()));
+    // stored as a schema-valid dimensionWithTolerance: the requirement's MAXIMUM bound, nothing else (ruling 231)
+    CHECK(d1.at("data").at("semiconductor").at("diode").at("manufacturerInfo").at("datasheetInfo").at("electrical")
+              .at("forwardVoltage")
+          == json{{"maximum", d1.at("data").at("inputs").at("designRequirements").at("maximumForwardVoltage")}});
 
     // idempotent: a second pass changes nothing
     CHECK(Kirchhoff::derive_datasheet_models(real) == real);

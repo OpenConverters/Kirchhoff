@@ -60,7 +60,9 @@ bool derive_diode(json& diode, const json& dr) {
     if (!req_num(dr, "maximumForwardVoltage", vf)) return false;
 
     json elec;
-    elec["forwardVoltage"] = vf;
+    // V_F is a PEAS dimensionWithTolerance (ruling 231); the requirement is a MAXIMUM forward voltage, so it is
+    // stored as the maximum bound, not as a nominal.
+    elec["forwardVoltage"] = json{{"maximum", vf}};
     double v;
     if (req_num(dr, "ratedReverseVoltage", v)) elec["reverseVoltage"] = v;
     if (req_num(dr, "ratedForwardCurrent", v)) elec["forwardCurrent"] = v;
