@@ -19,6 +19,8 @@
 //   [settings]  AssemblyOptions::controllers: gate rails and vendor-model values the record does not state
 //   [modepin]   a logic mode pin tied to a level its record does not list
 //   [polynomialRC] TPS40210's printed R_T(f_SW, C_T) solved for f_SW at the circuit's R_T / C_T (ABT #3049, ruling 43)
+//   [ruling225] a soft start printed without a clamp or an offset (LM5117 form) charges SS unclamped and runs from the
+//               document's initial conditions (Alf ruling 225, CTAS 9c0c8c3)
 //
 // Records: CTAS/tests/fixtures/{lm3478,tps40200}.json (exact TAS/data rows). TEST INPUTS, marked where set: the
 // LM3478 R_T curve and part-form block; the pins[] tables, LM3478's errorAmplifier and referenceVoltage (copied from
@@ -2573,6 +2575,77 @@ TEST_CASE("The soft-start pin is wired to the amplifier's reference: COMP stays 
     const auto e = assembler_error(bare);
     CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::PinNotExposed);
     CHECK(e.fields() == std::vector<std::string>{"ctl.U1.SS"});
+}
+
+// ----------------------------------------------------------------- a soft start printed without a clamp (ruling 225)
+// Alf ruling 225 (2026-12-25, CTAS 9c0c8c3): LM5117 SNVS698 / LM25117 7.3.6 print the 10 uA soft-start current and that the
+// part "regulates the FB pin to the SS pin voltage or the internal 0.8-V reference, whichever is lower", and neither an SS
+// clamp nor an offset. Such a pin charges at its full current with no clamp, the amplifier regulates to min(V_ref, V(SS)),
+// and the pin has no DC operating point of its own: the deck runs from the document's initial conditions (uic).
+namespace {
+// supplied_part() (LM5122 as catalogued, CTAS/tests/fixtures/lm5122.json) with the softStart block of the LM5117 / LM5117-Q1
+// rows of TAS/data/controllers.ndjson (179d9a8), as CTAS's own [ruling225] test does: 7 / 10 / 12 uA into SS, reference
+// lowerOfSoftStartAndReference, no clampVoltage, no referenceOffset. TEST INPUTS, the clamped deck's above: COMP's high
+// level 2.8 V, FB on the 0.12 V divider, 100 pF from COMP to FB; 100 pF on SS (the clamped test: 1 nF) so that V(SS) runs
+// past the 5 V that test clamps at within 80 us; started from VOUT = 7.6 V.
+json clampless_soft_start_part() {
+    json part = supplied_part();
+    electrical(part)["softStart"] = {{"pin", "SS"},
+                                     {"chargeCurrent", {{"minimum", 7e-6}, {"nominal", 10e-6}, {"maximum", 12e-6}}},
+                                     {"reference", "lowerOfSoftStartAndReference"}};
+    electrical(part)["errorAmplifier"]["outputLevels"]["high"] = {{"referencePin", "AGND"}, {"level", {{"minimum", 2.8}}}};
+    return part;
+}
+json clampless_soft_start_deck() {
+    json t = own_supply_deck(clampless_soft_start_part());
+    json& c = stage_of(t, "ctl")["circuit"];
+    drop_pin(net_of(c, "err"), "U1", "errP");
+    drop_pin(net_of(c, "gnd"), "U1", "errM");
+    c["components"].push_back(comp("Cc", capacitor_seed(100e-12)));
+    c["components"].push_back(comp("Css", capacitor_seed(100e-12)));
+    for (const json& e : {json{{"component", "U1"}, {"pin", "FB"}}, json{{"component", "Cc"}, {"pin", "1"}}})
+        net_of(c, "err")["endpoints"].push_back(e);
+    net_of(c, "gnd")["endpoints"].push_back({{"component", "Css"}, {"pin", "2"}});
+    c["connections"].push_back(net("comp", {{"U1", "COMP"}, {"Cc", "2"}}));
+    c["connections"].push_back(net("ss", {{"U1", "SS"}, {"Css", "1"}}));
+    t["simulation"]["initialConditions"] = json::array({{{"node", "Vout"}, {"voltage", 7.6}}});
+    t["simulation"]["analyses"][0]["stopTime"] = 8e-5;
+    return t;
+}
+}  // namespace
+
+TEST_CASE("A soft start printed without a clamp or offset (LM5117 form) assembles and charges SS unclamped from the initial "
+          "conditions", "[abt2730][softstart][ruling225][simulated]") {
+    std::string d;
+    const auto v = only_derived(assemble(clampless_soft_start_deck(), &d));
+    CHECK(v.softStartPin == "SS");
+    INFO(d);
+    CHECK(d.find(" uic\n") != std::string::npos);   // the run starts from initial conditions, no operating point
+    // The leaf's laws: the printed current alone, behind the supply's lockout (no clamp term), and an amplifier error of
+    // min(V_ref, V(SS)) - V(FB) with no offset added to V(SS) (CTAS soft_start_current / add_error_amplifier, 9c0c8c3).
+    CHECK(d.find("BU1_Iss GND ss I=V(U1__supplyOk,0)*((1e-05))\n") != std::string::npos);
+    CHECK(d.find("min((1.2),V(ss,GND))-V") != std::string::npos);
+    CHECK(d.find("V(ss,GND)+(") == std::string::npos);
+    const auto r = run(d);
+    const auto &vcc = vector_of(r, "xctl.vcc"), &ss = vector_of(r, "xctl.ss"), &comp = vector_of(r, "xctl.comp"),
+               &fb = vector_of(r, "xctl.err");
+    size_t supply = 0, up = 0;
+    while (supply < vcc.size() && vcc[supply] < 4.0) ++supply;
+    while (up < comp.size() && comp[up] < 0.26) ++up;       // the printed low level is 0.25 V
+    REQUIRE(supply < vcc.size());
+    REQUIRE(up < comp.size());
+    INFO("supply at " << r.time[supply] << " s, V(SS) " << ss[supply] << " V; COMP up at " << r.time[up] << " s, V(SS) "
+         << ss[up] << " V, V(FB) " << fb[up] << " V");
+    // SS waits for the lockout: charged from t = 0 it would be at 0.1 V/us x 6.5 us = 0.65 V when VCC reaches 4 V.
+    CHECK(ss[supply] < 0.01);
+    // COMP leaves its low level once V(SS) passes V(FB) (7.6 V / 63 = 0.12 V). At 0.1 V/us (ten times the clamped test's
+    // ramp) V(SS) is up to 10 mV past V(FB) by then.
+    CHECK(fb[up] == Approx(7.6 / 63.0).margin(0.01));
+    CHECK(ss[up] > fb[up]);
+    CHECK(ss[up] - fb[up] < 0.01);
+    // 10 uA into 100 pF = 0.1 V/us, straight through the 5 V at which the clamped record stops: no clamp in the law.
+    CHECK(value_at(r, ss, 7.5e-5) - value_at(r, ss, 5.5e-5) == Approx(2.0).margin(0.02));
+    CHECK(value_at(r, ss, 7.5e-5) > 6.0);
 }
 
 namespace {
