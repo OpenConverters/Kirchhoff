@@ -368,7 +368,9 @@ TEST_CASE("totem-pole bridgeless PFC: bipolar true-sine deck holds the bus with 
 
     // LOAD-ROBUSTNESS sweep: the ONE designed controller (300 W) must hold the bus near target across a
     // 0.5×–2× load range (150–600 W). The bipolar true-sine current loop keeps near-unity PF at every load.
-    const double tstop = 12.5e-3, tstep = 5e-7, t0 = 10e-3, t1 = 12.5e-3;
+    // Measured once the bus has settled, 50 ms in: the bus capacitor follows the 5 % ripple (ABT #3973, 15 uF here, was
+    // 220 uF), so a doubled load pulls the bus to 315 V before the 40 Hz voltage loop brings it back.
+    const double tstop = 52.5e-3, tstep = 5e-7, t0 = 50e-3, t1 = 52.5e-3;
     for (double pload : {150.0, 300.0, 600.0}) {
         const double rload = vout * vout / pload;
         std::string out = run_ngspice(make_deck(base, tstop, tstep, t0, t1, rload),
@@ -483,9 +485,11 @@ TEST_CASE("single-phase boost PFC: 400 Hz line/load sweep vs the independent ora
     // (2) LOAD-ROBUSTNESS sweep: ONE fixed design (120 V / 300 W), run across a 0.5×–2× load range. The
     //     fixed controller must hold the bus near target at every load (it was DESIGNED, not tuned to one
     //     operating point) — each load cross-checked against the oracle. Rload(P) = Vout^2 / P.
+    //     Measured once the bus has settled, 50 ms in: with the capacitor the 5 % ripple asks for (15 uF, was 220 uF;
+    //     ABT #3973) a doubled load pulls the bus to 315 V before the 40 Hz voltage loop brings it back.
     for (double pout : {150.0, 300.0, 600.0}) {
         const double rload = 400.0 * 400.0 / pout;
-        Point p = run_pfc(120.0, 400.0, f, 300.0, rload, tstop, tstep, t0, t1,
+        Point p = run_pfc(120.0, 400.0, f, 300.0, rload, 52.5e-3, tstep, 50e-3, 52.5e-3,
                           "load_" + std::to_string((int)pout));
         (void)p;
     }

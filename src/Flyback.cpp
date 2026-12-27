@@ -255,7 +255,6 @@ FlybackDesign design_flyback(const json& tasInputs) {
     const double worstDuty = (mode == "ccm") ? Vor / (vinMin + Vor) : energyDuty(vinMin, fswWorst);
     const double chargeFraction = (mode == "ccm") ? worstDuty : std::pow(1.0 - 0.5 * worstDuty * vinMin / auxV, 2);
     d.outputCapacitance = iout * chargeFraction / (fswWorst * cfg::output_ripple_fraction(d.config) * d.outputVoltage);
-    d.inputCapacitance = 10e-6;
 
     // Per-output legs (multi-output: N isolated secondaries, ABT #86). All secondaries see the same
     // magnetizing flux at the shared duty, so each rail's ratio n_i = Np/Ns_i is scaled so that the
@@ -288,6 +287,20 @@ FlybackDesign design_flyback(const json& tasInputs) {
     if (const auto pinned = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "Flyback")) {
         for (size_t i = 0; i < d.outputs.size(); ++i) d.outputs[i].outputCapacitance = (*pinned)[i];
         d.outputCapacitance = d.outputs[0].outputCapacitance;
+    }
+    // Input capacitor: it gives what the switch draws above the converter's mean input current, most at Vin_min. The
+    // switch current ramps by dI around Iin/D: while it stays above Iin the charge is Iin*(1 - D)*T, otherwise the part of
+    // the ramp above it, (Ipeak - Iin)^2*t_on/(2*dI). 5 % of Vin_min by default (TI SLUA535 eq. 62).
+    {
+        double totalPower = 0.0;
+        for (const auto& leg : d.outputs) totalPower += leg.power;
+        const double iin = totalPower / (d.efficiency * vinMin), onTime = worstDuty / fswWorst;
+        const double ramp = vinMin * onTime / d.magnetizingInductance;
+        const double peak = iin / worstDuty + 0.5 * ramp;
+        const double charge = (peak - ramp >= iin) ? iin * (1.0 - worstDuty) / fswWorst
+                                                   : (peak - iin) * (peak - iin) * onTime / (2.0 * ramp);
+        d.inputCapacitance = cfg::pinned_part(d.config, "inputCapacitance", "design_flyback")
+            .value_or(cfg::capacitance_for_charge(d.config, "inputRippleFraction", 0.05, charge, vinMin, "design_flyback"));
     }
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives the switch at exactly that duty;
     // the rails it delivers into the requested loads become the result (DutyPin.hpp). A boundary or quasi-resonant

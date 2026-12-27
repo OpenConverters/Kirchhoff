@@ -16,14 +16,8 @@ using nlohmann::json;
 
 namespace {
 double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
-constexpr double kBusCapacitance  = 470e-6;
 constexpr double kSenseResistance = 0.1;
 constexpr double kPi              = 3.14159265358979323846;
-// Zero-sequence modulation factor α: the dimensionless transconductance (gm = α/Rsense) of the Vienna
-// hysteretic rail-balancing path. The switched zero-sequence current injection has no clean closed form,
-// so α is identified ONCE from the validated 400 Hz / 600 W operating point and held; the balancing gain
-// then scales correctly with C, Rsense and line frequency for every other design (see design_vienna).
-constexpr double kBalanceModulation = 4.0;
 } // namespace
 
 ViennaDesign design_vienna(const json& tasInputs) {
@@ -80,23 +74,33 @@ ViennaDesign design_vienna(const json& tasInputs) {
     d.referenceGain = d.senseResistance * pin / (3.0 * d.inputVoltageRms * d.inputVoltageRms);
     d.boostInductance = req::provided_inductance(dr).value_or(
         (d.outputVoltage * 0.5) / (4.0 * d.switchingFrequency * dIL));   // pinned L (design around the magnetic) wins
-    // Hysteresis on m = V(phase)·(iref − iL·Rsense): a ±dIL/2 band at the line peak (m-band ∝ |v|).
-    d.currentHysteresis = 0.5 * dIL * d.senseResistance * vpeak;
-    d.busCapacitance = cfg::get(d.config, "busCapacitance", kBusCapacitance);
+    // Hysteresis on m = sign(V(phase))·(iref − iL·Rsense): a ±dIL/2 band over the whole line cycle.
+    d.currentHysteresis = 0.5 * dIL * d.senseResistance;
+    // Rail capacitors. The midpoint takes the current of each phase while its switch is on, sum(-m|sin|*I*sin) over the
+    // three phases (m = Vpeak/(Vbus/2)): a pulse of alternating sign every sixth of the line period, each of charge
+    // (sqrt(3)/2 - pi/6)*m*I/w. Both rail capacitors share it, so each rail moves q/(2C) peak to peak.
+    const double railCharge = (std::sqrt(3.0) / 2.0 - kPi / 6.0) * (vpeak / (0.5 * d.outputVoltage)) * iPeak /
+                              (2.0 * kPi * d.lineFrequency);
+    // For the bus the two are in series: C/2 holds it up.
+    const double seriesForRipple = 0.5 * railCharge / (2.0 * cfg::bus_ripple_fraction(d.config, "design_vienna") *
+                                                       0.5 * d.outputVoltage);
+    d.busCapacitance = cfg::pinned_part(d.config, "busCapacitance", "design_vienna").value_or(
+        2.0 * cfg::bus_capacitance(d.config, seriesForRipple, d.outputPower, d.outputVoltage, "design_vienna"));
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;
 
-    // ── Active rail-balancing loop (DERIVED, not a fixed magic gain). The loop bal = −kbal·∫(busP+busN)dt
-    // adds a common (zero-sequence) term to every phase current reference. Model: the common term bal [V]
-    // offsets each phase's sensed-current reference by bal/Rsense [A]; its zero-sequence part charges the
-    // rail-pair imbalance δ=(busP+busN)/2 across the rail caps C — a second-order (cap × integrator)
-    // balance plant whose natural frequency is ω_bal = √(kbal·gm/C), gm = α/Rsense the zero-sequence
-    // modulation transconductance. Placing ω_bal a few times BELOW the line frequency (so the slow
-    // balancing does not distort the per-phase current shaping or fight the 2·fline ripple) gives
-    //     kbal = ω_bal²·C·Rsense/α,   ω_bal = 2π·fline/6.
-    // Everything scales with the design; only the dimensionless α is empirically identified (see above).
+    // ── Active rail-balancing loop. bal = −kp·x − ki·∫x dt, x = busP + busN, is added to every phase current reference:
+    // a common current bal/Rsense per phase. A phase feeds the + rail while its voltage is positive and the − rail while
+    // it is negative, for the share |v|/(Vbus/2) of the time, so the three common currents move x by
+    //     C·dx/dt = 3·<|v|>/(Vbus/2)·bal/Rsense = α·bal/Rsense,   α = 6·M/π,   M = Vpeak/(Vbus/2),
+    // against a load pole 2/(Rload·C): each rail is fed at constant power, so the higher one takes less current. The gains place both poles at w0, the bandwidth of the bus loop below, or at half
+    // the load pole where that is faster: critically damped with any capacitor.
     // The common term is bounded to ±50% of the per-phase current-reference peak (anti-windup rail).
-    const double wBal = 2.0 * kPi * d.lineFrequency / 6.0;
-    d.balanceGain  = wBal * wBal * d.busCapacitance * d.senseResistance / cfg::get(d.config, "balanceModulation", kBalanceModulation);
+    const double modulation = cfg::get(d.config, "balanceModulation", 6.0 * (vpeak / (0.5 * d.outputVoltage)) / kPi);
+    const double wLoad = 2.0 / (d.loadResistance * d.busCapacitance);
+    const double wBal = std::max(2.0 * kPi * d.lineFrequency / 3.0, 0.5 * wLoad);
+    const double perVoltSecond = d.busCapacitance * d.senseResistance / modulation;
+    d.balanceGain = wBal * wBal * perVoltSecond;
+    d.balanceProportionalGain = (2.0 * wBal - wLoad) * perVoltSecond;
     d.balanceClamp = 0.5 * d.referenceGain * (d.inputVoltageRms * std::sqrt(2.0));   // the operating reference peak
 
     // ── Outer voltage loop: a DESIGNED PI compensator (mirrors design_pfc; derived from the plant). The
@@ -265,19 +269,21 @@ json build_vienna_tas(const ViennaDesign& d) {
     }
 
     // ──────────── CONTROL stage (swappable): per-phase current shaping + outer VOLTAGE loop ────────────
-    // INNER per-phase current loop: gate the switch on V(phase)·(g·V(phase) − iL·Rsense) > 0 — same sign as
-    // sign(v)·error, which handles the Vienna polarity flip. The error is
+    // INNER per-phase current loop: gate the switch on sign(V(phase))·(g·V(phase) − iL·Rsense) > 0, the sign handling
+    // the Vienna polarity flip: two comparators tell the polarity of the phase voltage. (The error used to be multiplied
+    // by V(phase) itself: with a fixed hysteresis the current band grew as 1/|v| towards every zero crossing, 15-30 %
+    // current distortion at 400 Hz and a power factor that jumped between runs, ABT #1414.) The error is
     //   err = V(nL) − (1−g)·V(phase) = g·V(phase) − iL·Rsense          (V(nL) = V(phase) − iL·Rsense),
     // so the leg emulates a conductance g/Rsense and holds iL ≈ g·V(phase)/Rsense → unity PF. It is formed
-    // from g·V(phase) (a multiplier) summed with (V(nL) − V(phase)) (a difference); multiply the result by
-    // V(phase) (a multiplier) and a hysteretic comparator gates the switch.
+    // from g·V(phase) (a multiplier) summed with (V(nL) − V(phase)) (a difference); multiply the result by the
+    // polarity (a multiplier) and a hysteretic comparator gates the switch.
     // OUTER voltage loop: a DESIGNED PI (see design_vienna) drives the DYNAMIC conductance g from the
     // full-bus error so the bus REGULATES to target. A FIXED g cannot — with real-part losses the bus sags
     // below the boost-feasible region (half-bus < phase peak) and collapses to passive rectification
     // (~600 V, huge circulating current). g = vInt − kp·busScaled, vInt = clamp(gInit − ki·∫(busScaled −
     // vref)dt); bus low → g rises → more current → bus boosts back up. One loop, shared by the three phases.
-    auto comparator = [&](double hyst) { json j; json& e = j["analog"]["comparator"]["behavioral"];
-        e["outputHigh"] = 5.0; e["outputLow"] = 0.0; e["threshold"] = 0.0; e["hysteresis"] = hyst; return j; };
+    auto comparator = [&](double hyst, double high = 5.0) { json j; json& e = j["analog"]["comparator"]["behavioral"];
+        e["outputHigh"] = high; e["outputLow"] = 0.0; e["threshold"] = 0.0; e["hysteresis"] = hyst; return j; };
     auto multiplier = [&]() { json j; j["analog"]["multiplier"]["behavioral"]["gain"] = 1.0; return j; };
     auto summer = [&](double gA, double gB) { json j; json& e = j["analog"]["summer"]["behavioral"];
         e["gainA"] = gA; e["gainB"] = gB; return j; };
@@ -315,21 +321,41 @@ json build_vienna_tas(const ViennaDesign& d) {
     cconns.push_back(conn("busN_net",  {pin("Svs","inB"), pin("Simb","inB"), prt("busN")}));
     cconns.push_back(conn("busScaled", {pin("Svs","out"), pin("Ivolt","in"), pin("Sg","inB")}));
     cconns.push_back(conn("vInt",      {pin("Ivolt","out"), pin("Sg","inA")}));
-    cconns.push_back(conn("imb",       {pin("Simb","out"), pin("Ibal","in")}));
+    ccomps.push_back(comp("Sbal", summer(1.0, -d.balanceProportionalGain)));   // bal = integral part − kp·imb
+    cconns.push_back(conn("imb",       {pin("Simb","out"), pin("Ibal","in"), pin("Sbal","inB")}));
+    cconns.push_back(conn("balInt",    {pin("Ibal","out"), pin("Sbal","inA")}));
     json gEps   = json::array({pin("Sg","out")});               // the dynamic conductance g, fanned to phases
-    json balEps = json::array({pin("Ibal","out")});
+    json balEps = json::array({pin("Sbal","out")});
     for (int i = 0; i < 3; ++i) {
         const std::string p = ph[i];
         const std::string GVM="Gvm"+p, SUB="Sub"+p, SUM="Sum"+p, ADD="Add"+p, MUL="Mul"+p, CMP="Cmp"+p,
-                          NL="nl"+p, GVP="gvp"+p, NMP="nmp"+p, ERR="err"+p, ERP="errp"+p, M="m"+p, G="g"+p;
+                          NL="nl"+p, GVP="gvp"+p, NMP="nmp"+p, ERR="err"+p, ERP="errp"+p, M="m"+p, G="g"+p,
+                          POS="Pos"+p, NEG="Neg"+p, SGN="Sgn"+p,
+                          PER="PolErr"+p, PIN="PolInt"+p;
         ccomps.push_back(comp(GVM, multiplier()));                 // gvp = V(phase)·g   (dynamic iref·Rsense)
         ccomps.push_back(comp(SUB, summer(1.0, -1.0)));            // nmp = V(nL) − V(phase) = −iL·Rsense
         ccomps.push_back(comp(SUM, summer(1.0, 1.0)));             // err = nmp + gvp = g·V(phase) − iL·Rsense
         ccomps.push_back(comp(ADD, summer(1.0, 1.0)));             // err' = err + bal  (balancing)
-        ccomps.push_back(comp(MUL, multiplier()));                 // m = V(phase)·err'
+        ccomps.push_back(comp(POS, comparator(0.0, 1.0)));         // 1 while V(phase) > 0
+        ccomps.push_back(comp(NEG, comparator(0.0, 1.0)));         // 1 while V(phase) < 0
+        ccomps.push_back(comp(SGN, summer(1.0, -1.0)));            // the polarity, +1 or -1
+        // The polarity passes through the same first-order low-pass as the sensed current: an instantaneous flip of
+        // m would switch a whole chain of ideal devices inside one time point, which ngspice cannot solve at any step
+        // ("timestep too small" at a line zero crossing).
+        { const double tau = req::current_sense_filter_time_constant(d.switchingFrequency);
+          json lpf; json& b = lpf["analog"]["integrator"]["behavioral"];
+          b["gain"] = 1.0 / tau; b["initial"] = 0.0; b["reference"] = 0.0;
+          ccomps.push_back(comp(PER, summer(1.0, -1.0)));
+          ccomps.push_back(comp(PIN, lpf)); }
+        ccomps.push_back(comp(MUL, multiplier()));                 // m = filtered polarity·err'
         ccomps.push_back(comp(CMP, comparator(d.currentHysteresis)));
         cports.push_back(port(p)); cports.push_back(port(NL)); cports.push_back(port(G));
-        cconns.push_back(conn(p,   {pin(GVM,"inA"), pin(SUB,"inB"), pin(MUL,"inA"), prt(p)})); // V(phase)
+        cconns.push_back(conn(p,   {pin(GVM,"inA"), pin(SUB,"inB"), pin(POS,"inPlus"), pin(NEG,"inMinus"), prt(p)})); // V(phase)
+        cconns.push_back(conn("pos"+p, {pin(POS,"out"), pin(SGN,"inA")}));
+        cconns.push_back(conn("neg"+p, {pin(NEG,"out"), pin(SGN,"inB")}));
+        cconns.push_back(conn("sgn"+p, {pin(SGN,"out"), pin(PER,"inA")}));
+        cconns.push_back(conn("polErr"+p, {pin(PER,"out"), pin(PIN,"in")}));
+        cconns.push_back(conn("pol"+p, {pin(PIN,"out"), pin(PER,"inB"), pin(MUL,"inA")}));
         cconns.push_back(conn(NL,  {pin(SUB,"inA"), prt(NL)}));                                // V(nL)
         cconns.push_back(conn(GVP, {pin(GVM,"out"), pin(SUM,"inB")}));
         cconns.push_back(conn(NMP, {pin(SUB,"out"), pin(SUM,"inA")}));
@@ -337,7 +363,7 @@ json build_vienna_tas(const ViennaDesign& d) {
         cconns.push_back(conn(ERP, {pin(ADD,"out"), pin(MUL,"inB")}));
         cconns.push_back(conn(M,   {pin(MUL,"out"), pin(CMP,"inPlus")}));
         cconns.push_back(conn(G,   {pin(CMP,"out"), prt(G)}));
-        gndEps.push_back(pin(CMP,"inMinus"));
+        gndEps.push_back(pin(CMP,"inMinus")); gndEps.push_back(pin(POS,"inMinus")); gndEps.push_back(pin(NEG,"inPlus"));
         balEps.push_back(pin(ADD,"inB"));
         gEps.push_back(pin(GVM,"inB"));
     }

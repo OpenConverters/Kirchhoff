@@ -84,7 +84,17 @@ AcfDesign design_acf(const json& tasInputs) {
     const double dutyAtVinMax = (Vo + d.diodeDrop) * n / vinMax;
     d.outputInductance = Vo * (1.0 - dutyAtVinMax) / (Fs * ripple * Io);
 
-    d.clampCapacitance = 10e-6;   // active-clamp capacitor (matches MKF; value sets reset ring, not Vo)
+    // Clamp capacitor: over the off-time the magnetizing current swings from +Im/2 to -Im/2 through it, a charge
+    // Im*t_off/8, and each edge moves the clamp node by Vc, its own capacitance charged through the capacitor. With
+    // k = Vin*D (the same at every input), Im = k*T/Lm, t_off = (1 - k/Vin)*T and Vc = Vin/(1 - D), the ripple over Vc is
+    // (k*(Vin - k)^2/(8*Lm*Fs^2*Vin^3) + Cnode)/Cc, largest at Vin = 3k (D = 1/3) or the end of the input range nearest to
+    // it. 5 % of Vc by default.
+    {
+        const double k = (Vo + d.diodeDrop) * n, v = std::clamp(3.0 * k, vinMin, vinMax), vc = v / (1.0 - k / v);
+        const double charge = k * (1.0 - k / v) / (8.0 * d.magnetizingInductance * Fs * Fs) + cfg::node_snubber_cap(d.config) * vc;
+        d.clampCapacitance = cfg::pinned_part(d.config, "clampCapacitance", "design_acf").value_or(
+            cfg::capacitance_for_charge(d.config, "clampCapacitorRipple", 0.05, charge, vc, "design_acf"));
+    }
     d.loadResistance = Vo * Vo / d.outputPower;
 
     // Per-output legs (multi-output: N isolated secondaries, ABT #86). Each secondary shares the primary
@@ -254,8 +264,14 @@ json build_acf_tas(const AcfDesign& d) {
                                       {d.inputVoltageMax, solMax.dutyCycle, solMax.transitions},
                                       {Vin, solNom.dutyCycle, solNom.transitions}};
     double VdsStress = 0.0, IclampPk = 0.0, IclampRms = 0.0, VsnStress = 0.0, Vsn2Stress = 0.0;
+    // The clamp capacitor's peak-to-peak ripple: its voltage starts and ends the off-time 2/3 of it below Vc and
+    // peaks 1/3 above.
+    const auto clampRippleVoltage = [&](double vin, double duty, const AN::AcfTransitions& t) {
+        return vin * duty * T / Lm * t.clampInterval / (8.0 * d.clampCapacitance);
+    };
     for (const Corner& c : corners) {
-        const double vc = c.transitions.clampVoltage;          // clamp-capacitor voltage = Q1 / Sc blocking voltage
+        // clamp-capacitor voltage at the top of its ripple = Q1 / Sc blocking voltage
+        const double vc = c.transitions.clampVoltage + clampRippleVoltage(c.vin, c.duty, c.transitions) / 3.0;
         const double imHalf = 0.5 * c.vin * c.duty * T / Lm;   // magnetizing current extreme, Im/2
         VdsStress  = std::max(VdsStress, vc);
         IclampPk   = std::max(IclampPk, imHalf);
@@ -524,7 +540,7 @@ json build_acf_tas(const AcfDesign& d) {
     // inductor carries its rail's current and each rail sits at its voltage. From 0 V the run excited the
     // undamped Cc–Lm mode (~3.6 kHz here), still ringing 2-6 V on Vc at the end of the 4 ms run.
     { json ics = json::array();
-      const double vClamp = tr.clampVoltage;
+      const double vClamp = tr.clampVoltage - 2.0 / 3.0 * clampRippleVoltage(Vin, D, tr);   // Q1 turns on at its bottom
       json sw; sw["node"] = "acfCell.sw_node"; sw["voltage"] = Vin; ics.push_back(sw);
       json cl; cl["node"] = "acfCell.clamp_node"; cl["voltage"] = Vin + vClamp; ics.push_back(cl);
       for (size_t i = 0; i < nOut; ++i) {

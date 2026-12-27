@@ -381,6 +381,21 @@ json protection_to_leaf(const json& data, const PEAS::Fidelity& f, const std::st
 // the deck's tolerance and the width it implies cannot drift apart.
 constexpr double kDeckVoltageTolerance = 1e-6;
 
+// The relative tolerance (ngspice reltol) of a TAS deck. ngspice accepts a node voltage once it moves by less than
+// reltol times that voltage, while a diode's current changes e-fold per thermal voltage kT/q. On the three-phase
+// rectifier's two bus halves the default 1e-3 is 0.2 V at 200 V, eight thermal voltages: diode solutions carrying
+// thousands of amperes were accepted, and a bus capacitor lost half its voltage in one step every few ten line cycles.
+// There the tolerance is at most one thermal voltage at the half-bus level.
+constexpr const char* kDeckRelativeTolerance = "1e-3";
+constexpr double kThermalVoltage = 0.02585;   // kT/q at ngspice's nominal 27 degC
+std::string deck_relative_tolerance(const std::string& inputType, const json& dreq) {
+    if (inputType != "acThreePhase") return kDeckRelativeTolerance;
+    const double bus = PEAS::resolve_dimensional_values(dreq.at("outputs").at(0).at("voltage"));
+    std::ostringstream text;
+    text << std::min(std::stod(kDeckRelativeTolerance), kThermalVoltage / (0.5 * bus));
+    return text.str();
+}
+
 // PEAS behavioral 'controlled' source (an ideal dependent source: a builder's ideal isolated gate driver) -> a
 // one-atom CIAS leaf carrying the component's own behavioral block; the CIAS circuit converter realises it (a native
 // E/G for a linear expression, a B-source otherwise). PEAS-native, so there is no family library: the leaf is the
@@ -4850,7 +4865,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
 
     // Gear integration + tight tolerances tame the stiff ideal diodes; both ngspice and LTspice accept these
     // option names + the Gear method.
-    os << ".options reltol=1e-3 abstol=1e-9 vntol=" << kDeckVoltageTolerance << " method=gear";
+    os << ".options reltol=" << deck_relative_tolerance(inputType, dreq) << " abstol=1e-9 vntol=" << kDeckVoltageTolerance << " method=gear";
     // DeviceCurrents::SAVED: every device's terminal current as an @dev[key] vector (@s.<inst>.<sw>[i], @d...[id],
     // @c...[i], @r...[i], @l...[i], @m...[id]) — the data the per-component waveform extraction reads. Written as
     // explicit `.save` lines after this card (device_current_saves), not `.options savecurrents`, which also asks a

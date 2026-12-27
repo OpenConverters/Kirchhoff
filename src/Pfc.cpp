@@ -22,7 +22,6 @@ namespace {
 double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
 constexpr double kSenseResistance   = 0.1;     // input-current sense [Ω]
 constexpr double kRippleFraction    = 0.30;    // hysteretic current ripple as a fraction of peak iL
-constexpr double kOutputCapacitance = 220e-6;  // bus cap
 constexpr double kPi                = 3.14159265358979323846;
 constexpr double kInductanceTolerance = 0.2;  // tolerance every PFC inductor is ordered with
 // Zero-current detector threshold of the CrM latch, as a fraction of the local line-current reference (the
@@ -251,7 +250,12 @@ PfcDesign design_pfc(const json& tasInputs) {
     // exactly ripple·iLpeak (byte-identical to the original boost/CCM band).
     const double dILactual = vpeak * dutyPeak / (d.boostInductance * d.switchingFrequency);
     d.currentHysteresis = 0.5 * dILactual * d.senseResistance;   // half-band on the i·Rsense signal
-    d.outputCapacitance = cfg::get(d.config, "outputCapacitance", kOutputCapacitance);
+    // Bus capacitor: at unity power factor the line delivers P(1 - cos 2wt), so the bus moves P/(w*C*V) peak to peak
+    // at twice the line frequency.
+    d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "design_pfc").value_or(cfg::bus_capacitance(
+        d.config, d.outputPower / (2.0 * kPi * d.lineFrequency * cfg::bus_ripple_fraction(d.config, "design_pfc") *
+                                   d.outputVoltage * d.outputVoltage),
+        d.outputPower, d.outputVoltage, "design_pfc"));
     d.loadResistance = d.outputVoltage * d.outputVoltage / d.outputPower;
 
     // ── SEPIC / Ćuk second inductor L2 + energy-transfer cap Cs. L2 is taken equal to the input inductor L1

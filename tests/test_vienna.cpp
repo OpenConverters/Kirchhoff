@@ -17,6 +17,7 @@
 //
 // Run directly:  ./build/test_vienna
 #include "Vienna.hpp"
+#include "KirchhoffConfig.hpp"
 #include "TasAssembler.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
@@ -241,8 +242,11 @@ TEST_CASE("three-phase Vienna rectifier: active rail balancing under an asymmetr
         auto cp = dk.rfind("\n.control");
         if (cp != std::string::npos) dk = dk.substr(0, cp);
         dk += "\nRasym busP 0 600\n";
-        if (!balancingOn)
-            dk = std::regex_replace(dk, std::regex(R"(BIbal bal 0 V=[^\n]*)"), "BIbal bal 0 V=0");
+        if (!balancingOn) {
+            const std::string off = std::regex_replace(dk, std::regex(R"(BSbal bal 0 V=[^\n]*)"), "BSbal bal 0 V=0");
+            REQUIRE(off != dk);      // the balancing signal was found and is off
+            dk = off;
+        }
         dk += "\n.control\nrun\n"
               "meas tran bp AVG v(busP) from=9.5e-3 to=12e-3\n"
               "meas tran bn AVG v(busN) from=9.5e-3 to=12e-3\n"
@@ -258,6 +262,38 @@ TEST_CASE("three-phase Vienna rectifier: active rail balancing under an asymmetr
     INFO("rail imbalance |busP+busN|: balancing ON=" << imbOn << " V, OFF=" << imbOff << " V");
     CHECK(imbOn < 3.0);             // tightly balanced with the loop
     CHECK(imbOn < 0.5 * imbOff);    // and markedly tighter than with the loop disabled
+}
+
+// The solver used to accept diode voltages off by several thermal voltages (ngspice reltol times the 200 V bus half), and
+// every few ten line cycles one step took half the charge out of a bus capacitor. This design's first such step was at
+// 33.98 ms. Between two adjacent switching periods a bus half may move by no more than its whole designed ripple.
+TEST_CASE("three-phase Vienna rectifier: no bus capacitor loses its charge in one step", "[vienna][ac][3ph][bus-jump]") {
+    const double vrms = 120.0, fLine = 400.0, vBus = 400.0, fsw = 20e3;
+    json di; json& r = di["designRequirements"];
+    r["efficiency"] = 1.0; r["inputType"] = "acThreePhase";
+    r["inputVoltage"]["nominal"] = vrms; r["lineFrequency"]["nominal"] = fLine; r["switchingFrequency"]["nominal"] = fsw;
+    r["outputs"] = json::array({ json{{"name", "out"}, {"voltage", {{"nominal", vBus}}}, {"regulation", "voltage"}} });
+    di["operatingPoints"] = json::array({ json{{"inputVoltage", vrms}, {"outputs", json::array({ json{{"power", 600.0}} })}} });
+    const Kirchhoff::ViennaDesign d = Kirchhoff::design_vienna(di);
+    std::string dk = Kirchhoff::tas_to_ngspice(Kirchhoff::build_vienna_tas(d), PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
+    const double start = 30e-3, stop = 36e-3, step = 5e-7;
+    dk = std::regex_replace(dk, std::regex(R"(\.tran\s+\S+\s+\S+\s+\S+\s+\S+)"),
+                            ".tran " + fmt(step) + " " + fmt(stop) + " 0 " + fmt(step));
+    const Kirchhoff::NgspiceRunResult o = run_deck(dk, "bus_jump");
+    const double rippleBound = Kirchhoff::cfg::kBusRippleFraction * 0.5 * vBus;
+    double largest = 0.0; int compared = 0;
+    for (const char* rail : {"busP", "busN"}) {
+        std::optional<double> before;
+        for (double t = start; t + 1.0 / fsw <= stop + 1e-9; t += 1.0 / fsw) {
+            const auto v = o.average(rail, t, std::min(t + 1.0 / fsw, stop));
+            REQUIRE(v.has_value());
+            if (before) { largest = std::max(largest, std::abs(*v - *before)); ++compared; }
+            before = v;
+        }
+    }
+    INFO("largest change between adjacent switching periods: " << largest << " V, ripple bound " << rippleBound << " V");
+    CHECK(compared > 200);
+    CHECK(largest < rippleBound);
 }
 
 // ─── analytical_vienna: interleaving (numberOfChannels) + peakOfLinePlusSectors sampling (ABT #93) ──────

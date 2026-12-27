@@ -252,7 +252,11 @@ folded.
 | key | topologies | value |
 |---|---|---|
 | `config.outputCapacitance` | flyback, two_switch_flyback, active_clamp_flyback | F; a number for a single output, else an array with one value per output (wrong length throws) |
-| `config.outputCapacitance` | boost, weinberg | F, a number |
+| `config.outputCapacitance` | boost, weinberg, pfc | F, a number |
+| `config.busCapacitance` | vienna | F, a number (each rail) |
+| `config.inputCapacitance` | flyback | F, a number |
+| `config.clampCapacitance` | acf | F, a number |
+| `config.splitCapacitance` | half_bridge, pshb | F, a number (each of the two) |
 | `config.outputInductance` | forward, two_switch_forward, acf | H; a number for a single output, else an array with one value per output (wrong length throws) |
 | `config.outputInductance` | psfb, pshb, ahb | H (pre-existing pin) |
 | `config.inductanceL2` | sepic, zeta, cuk | H |
@@ -283,7 +287,11 @@ chosen converter does not read is not refused: the design is made without it and
 | `iDerateDiode` | `0.7` | diode current derating: a rectifier or clamp diode is rated at its design current / this (the resonant converters rate theirs at the peak current and do not read it) |
 | `rdsOnLossFraction` | `0.01` | switch Rds(on) loss budget as fraction of rated power |
 | `rippleRatio` / `inductorRippleRatio` | `0.3`–`0.4` (per topology) | inductor ΔI/I |
-| `outputRippleFraction` / `outputCapRipple` | `0.01` | output-cap ripple fraction |
+| `outputRippleFraction` / `outputCapRipple` | `0.01`; `0.05` pfc, vienna | output-cap ripple fraction, peak to peak (vienna: of each rail) |
+| `holdUpTime` + `minimumHoldUpVoltage` | — | pfc, vienna: time [s] the bus capacitor carries the load alone, and the voltage [V] the bus may fall to; raises the capacitor. One without the other **throws** |
+| `inputRippleFraction` | `0.05` | flyback input-capacitor ripple over Vin_min, peak to peak |
+| `clampCapacitorRipple` | `0.05` | acf clamp-capacitor ripple over its voltage, peak to peak |
+| `splitCapacitorRipple` | `0.02` | half_bridge, pshb: midpoint ripple over Vin_min/2, peak to peak |
 
 Notable per-topology knobs (see the tables for the full list): `rectifier` (buck/boost: `"diode"` |
 `"synchronous"`), `rectifierType` (ahb/psfb/pshb/llc/src: `"fullBridge"` | `"centerTapped"` |
@@ -485,8 +493,8 @@ regulates by frequency above it (§3.1); `driveAtSwitchingFrequency` forces its 
 
 | topology | efficiency default | pinning | key config (default) | quirks |
 |---|---|---|---|---|
-| **pfc** (1-φ; boost/interleaved/totemPole/sepic/cuk) | 1.0 | — | `currentRippleFraction`(0.30), `outputCapacitance`(220e-6), `senseResistance`(0.1), `mode`("ccm"), `topologyVariant`("boost"), `numberOfPhases`(2, interleaved) | `inputType:"acSinglePhase"`; **`inputVoltage` = single-phase line RMS**, `lineFrequency` req; reads only `power` from operatingPoints; closed-loop (no open stimulus). `topologyVariant`∈{boost,interleaved,totemPole,sepic,cuk}; **cuk** bus is negative (regulated to −Vout); sepic/cuk are CCM-only |
-| **vienna** (3-φ) | 1.0 | — | `busCapacitance`(470e-6), `balanceModulation`(4.0), `senseResistance`(0.1), `numberOfChannels`/`phaseCount`(1), `samplingStrategy`(`"fullLineCycle"`) | `inputType:"acThreePhase"`; **`inputVoltage` = per-phase line RMS**; `outputs[0].voltage` = full bus; switches block half bus, diodes full bus. `numberOfChannels`>1 interleaves each phase across N parallel channel inductors (analytical current split by 1/N; deck unchanged); `samplingStrategy` ∈ `fullLineCycle`\|`peakOfLineOnly`\|`peakOfLinePlusSectors` (last adds the six DPWM sector operating points) |
+| **pfc** (1-φ; boost/interleaved/totemPole/sepic/cuk) | 1.0 | — | `currentRippleFraction`(0.30), `outputCapacitance`(sized: bus ripple, hold-up), `senseResistance`(0.1), `mode`("ccm"), `topologyVariant`("boost"), `numberOfPhases`(2, interleaved) | `inputType:"acSinglePhase"`; **`inputVoltage` = single-phase line RMS**, `lineFrequency` req; reads only `power` from operatingPoints; closed-loop (no open stimulus). `topologyVariant`∈{boost,interleaved,totemPole,sepic,cuk}; **cuk** bus is negative (regulated to −Vout); sepic/cuk are CCM-only |
+| **vienna** (3-φ) | 1.0 | — | `busCapacitance`(sized: rail ripple, hold-up), `balanceModulation`(6·M/π), `senseResistance`(0.1), `numberOfChannels`/`phaseCount`(1), `samplingStrategy`(`"fullLineCycle"`) | `inputType:"acThreePhase"`; **`inputVoltage` = per-phase line RMS**; `outputs[0].voltage` = full bus; switches block half bus, diodes full bus. `numberOfChannels`>1 interleaves each phase across N parallel channel inductors (analytical current split by 1/N; deck unchanged); `samplingStrategy` ∈ `fullLineCycle`\|`peakOfLineOnly`\|`peakOfLinePlusSectors` (last adds the six DPWM sector operating points) |
 
 **PFC/Vienna spec differences from DC converters:** `inputVoltage`/`lineFrequency`/`switchingFrequency`
 are emitted as `{nominal}` only (no min/max triplet); `operatingPoints[0]` supplies `outputs[0].power` and

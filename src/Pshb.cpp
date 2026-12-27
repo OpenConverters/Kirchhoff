@@ -18,13 +18,6 @@ using nlohmann::json;
 namespace {
 double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
 constexpr double kCommandedDuty = 0.7;   // sizes n at MKF's operating point (phi=126)
-// The NPC leg + dead time + body-diode drops deliver slightly less than the commanded width, so the
-// outer (power-transfer) switches are widened by this trim to land Vout on MKF's (the phase-shift
-// control knob; sizing n is left at the commanded duty so it matches MKF's turns ratio).
-// Tuned on the ideal deck of the [equivalence][pshb] fixture (48 V -> 12 V / 24 W): 0.005 gives 12.476 V
-// against MKF's 12.479 V. (It was 0.01 while S3 overlapped S2 at the period boundary; the overlap cost
-// output, and with dead time at both inner edges 0.01 over-delivers by 1.6 % against MKF.)
-constexpr double kOuterTrim     = 0.005;
 constexpr double kRippleRatio   = 0.3;
 constexpr double kDeadFrac      = 0.01;
 } // namespace
@@ -89,14 +82,22 @@ PshbDesign design_pshb(const json& tasInputs) {
     }
     d.seriesInductance = Lr;
 
-    // Turns ratio with the duty Lr takes to reverse the current: Dcmd = Deff + 4*Lr*Io*Fs/(n*V) (Sabate 1990) and
-    // n = eta*V*Deff/(Vo + Vd), solved for n (the larger root, the one that tends to nSeed without Lr).
+    // Turns ratio with the duty Lr takes to reverse the current, 4*Lr*Io*Fs/(n*V) (Sabate 1990). The reversal starts
+    // when the inner switch turns off, a dead time before the opposite pair turns on: the current runs down through that
+    // pair's body diodes, so the dead time saves its own length, at most the half of the reversal down to zero. So
+    // Dcmd = Deff + lost - min(2*dt, lost/2) and n = eta*V*Deff/(Vo + Vd), solved for n (the larger root of each case,
+    // the one that tends to nSeed without Lr).
+    d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
+    const double saved = 2.0 * d.deadFraction;                       // of the half period
     const double lostDuty = 4.0 * Lr * Io * Fs / (nSeed * vSizing);
     if (lostDuty > 0.25 * Dcmd && !req::provided_turns_ratio(dr, 0))
         throw std::invalid_argument("design_pshb: a series inductance of " + std::to_string(Lr * 1e6) + " uH takes too much of "
                                     "the phase shift to reverse the current: the output cannot be reached at the lowest input "
                                     "voltage with any turns ratio");
-    double n = 0.5 * nSeed * (1.0 + std::sqrt(std::max(0.0, 1.0 - 4.0 * lostDuty / Dcmd)));
+    const double b = 1.0 + saved / Dcmd;
+    double n = 0.5 * nSeed * (b + std::sqrt(std::max(0.0, b * b - 4.0 * lostDuty / Dcmd)));   // the whole dead time counts
+    if (0.5 * lostDuty * nSeed / n < saved)                                                   // half the reversal does
+        n = 0.5 * nSeed * (1.0 + std::sqrt(std::max(0.0, 1.0 - 2.0 * lostDuty / Dcmd)));
     // CURRENT_DOUBLER delivers ~half the winding-reflected voltage, so halve n to hit the same Vo.
     if (d.rectifierType == RectifierType::CurrentDoubler)
         n *= cfg::get(d.config, "cdOutputFactor", 0.5);
@@ -111,7 +112,10 @@ PshbDesign design_pshb(const json& tasInputs) {
     const double nWinding = d.rectifierType == RectifierType::CurrentDoubler
         ? d.turnsRatio / cfg::get(d.config, "cdOutputFactor", 0.5) : d.turnsRatio;
     auto effectiveDutyAt = [&](double v) { return nWinding * (Vo + Vdtot) / (etaConv * v); };
-    auto commandedDutyAt = [&](double v) { return effectiveDutyAt(v) + 4.0 * Lr * Io * Fs / (nWinding * v); };
+    auto commandedDutyAt = [&](double v) {
+        const double lost = 4.0 * Lr * Io * Fs / (nWinding * v);
+        return effectiveDutyAt(v) + lost - std::min(saved, 0.5 * lost);
+    };
     if (commandedDutyAt(vSizing) > largestDuty * (1.0 + 1e-9))   // 1e-9: floating-point rounding only
         throw std::invalid_argument("design_pshb: with a turns ratio of " + std::to_string(d.turnsRatio) + " the output of " +
                                     std::to_string(Vo) + " V needs a phase shift of " + std::to_string(commandedDutyAt(vSizing)) +
@@ -141,10 +145,13 @@ PshbDesign design_pshb(const json& tasInputs) {
     double ImTarget = imFrac * Io / d.turnsRatio;
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         std::max((ImTarget > 0) ? Vhb * Deff / (4.0 * Fs * ImTarget) : 20.0 * Lr, 20.0 * Lr));
-    d.splitCapacitance = 470e-6;
+    // Split capacitors: in each power interval the reflected load current flows through the midpoint, which both
+    // capacitors share; freewheeling, it circulates through the clamp diodes. The interval is longest at Vin_min.
+    d.splitCapacitance = cfg::pinned_part(d.config, "splitCapacitance", "design_pshb").value_or(cfg::capacitance_for_charge(
+        d.config, "splitCapacitorRipple", cfg::kSplitCapacitorRipple,
+        0.5 * (Io / d.turnsRatio) * commandedDutyAt(vSizing) / (2.0 * Fs), vSizing, "design_pshb"));
     d.phaseDeg = 180.0 * d.commandedDuty;
     d.switchDuty = 0.5;
-    d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
     d.loadResistance = Vo * Vo / d.outputPower;
     // Output capacitor: the inductor ripple at Vin_max, two pulses per period (a current doubler's two inductors overlap
     // into the same two pulses, twice as large). Pinned (config.outputCapacitance): as given.
@@ -431,7 +438,7 @@ json build_pshb_tas(const PshbDesign& d) {
     // boundary, and with the PULSE's 1 ns edges S2 turned on while S3 was still on; with S1 on that is
     // a shoot-through Vin -> S1 -> S2 -> S3 -> clamp diode -> mid_cap every period, and the real deck
     // (C3M0021120K) aborted at that edge with "timestep too small".)
-    const double D = d.commandedDuty, dt = d.deadFraction, outer = D / 2.0 + cfg::get(d.config, "outerTrim", kOuterTrim);
+    const double D = d.commandedDuty, dt = d.deadFraction, outer = D / 2.0 + cfg::get(d.config, "outerTrim", 0.0);
     auto stim = [&](const char* sw, double duty, double phaseDeg){
         json st; st["stage"]="pshbCell"; st["component"]=sw; st["signal"]="gate";
         st["waveform"]["type"]="pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"]=d.switchingFrequency;

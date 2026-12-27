@@ -321,6 +321,16 @@ const kOutRipple = (def = 0.01) => num('outputRippleFraction', 'Output ripple Δ
   { sym: 'ΔVo', min: 0.001, max: 0.2, step: 0.005, tip: 'Output-voltage ripple ratio; sizes the output capacitor.' })
 const kOutCap = (def = 100e-6) => num('outputCapacitance', 'Output capacitance', def,
   { tier: 2, sym: 'Cout', unit: 'F', min: 0, tip: 'Explicit output capacitor (else sized from the ripple target).' })
+// Bus capacitor of a line-fed rectifier (PFC, Vienna): ripple target and optional hold-up.
+const kBus = () => [
+  num('outputRippleFraction', 'Bus ripple', 0.05, { tier: 2, min: 0.001, max: 0.5, step: 0.005, tip: 'Peak-to-peak bus-voltage ripple over the bus voltage (of each rail, for a split bus); sizes the bus capacitor.' }),
+  num('holdUpTime', 'Hold-up time', null, { tier: 2, unit: 's', min: 0, tip: 'How long the bus capacitor alone carries the load after the line drops out. State it together with the lowest bus voltage.' }),
+  num('minimumHoldUpVoltage', 'Lowest bus voltage at hold-up', null, { tier: 2, unit: 'V', min: 0, tip: 'The bus voltage at the end of the hold-up time. State it together with the hold-up time.' }),
+]
+const kSplitRipple = () => num('splitCapacitorRipple', 'Split-cap ripple', 0.02,
+  { tier: 2, min: 0.001, max: 0.2, step: 0.005, tip: 'Midpoint ripple over Vin,min/2: sizes the two bus-splitting capacitors.' })
+const kSplitCap = () => num('splitCapacitance', 'Split capacitance', null,
+  { tier: 2, unit: 'F', min: 0, tip: 'Explicit value of each bus-splitting capacitor (else sized from the midpoint ripple).' })
 const kVderate = () => num('vDerate', 'Voltage derating', 0.8,
   { sym: 'kV', min: 0.3, max: 1, step: 0.05, tip: 'Global device voltage-derating factor (IPC-9592 ≈ 0.8).' })
 
@@ -378,6 +388,8 @@ export const KNOBS = {
   flyback: [
     num('esrRippleFraction', 'ESR ripple budget', 0.005, { tier: 3, min: 0.0005, max: 0.05, step: 0.0005, tip: 'Filter-cap ESR budget as a fraction of the rail voltage (default 0.5%).' }),kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('resonantCapacitance', 'QR valley cap', 220e-12, { tier: 1, sym: 'Cres', unit: 'F', min: 0, tip: 'Quasi-resonant valley-switching capacitance (QRM mode only).' }),
+    num('inputRippleFraction', 'Input ripple', 0.05, { tier: 2, min: 0.001, max: 0.5, step: 0.005, tip: 'Peak-to-peak input-voltage ripple over the lowest input voltage; sizes the input capacitor.' }),
+    num('inputCapacitance', 'Input capacitance', null, { tier: 2, sym: 'Cin', unit: 'F', min: 0, tip: 'Explicit input capacitor (else sized from the input ripple).' }),
     kVderate()],
   two_switch_flyback: [kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('maxDutyCycle', 'Max duty cycle', 0.45, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.49, step: 0.01, tip: 'Must stay below 0.5: it sets Vor below Vin,min so the clamp diodes stay off through the reset.' }),
@@ -403,6 +415,8 @@ export const KNOBS = {
     num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kVderate()],
   acf: [kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('operatingDutyCycle', 'Duty cycle', 0.45, { tier: 1, sym: 'D', min: 0.05, max: 0.75, step: 0.01 }),
+    num('clampCapacitorRipple', 'Clamp-cap ripple', 0.05, { tier: 2, min: 0.001, max: 0.5, step: 0.005, tip: 'Peak-to-peak ripple of the clamp capacitor over its voltage; sizes it, and the switches are rated for the peak.' }),
+    num('clampCapacitance', 'Clamp capacitance', null, { tier: 2, sym: 'Cc', unit: 'F', min: 0, tip: 'Explicit clamp capacitor (else sized from its ripple).' }),
     num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kDead(0.01), kVderate()],
 
   // ── Isolated Bridge / Push-Pull ──────────────────────────────────────────────
@@ -416,7 +430,7 @@ export const KNOBS = {
     num('maxDutyCycle', 'Max duty cycle', 0.45, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.49, step: 0.01, tip: 'Per switch at Vin,min (< 0.5): sets the turns ratio.' }),
     num('inductorRippleRatio', 'Output-inductor ripple', 0.3, { sym: 'ΔIL', min: 0.01, max: 1.5, step: 0.05, tip: 'At Vin,max, where it is largest.' }),
     num('magnetizingCurrentFraction', 'Magnetizing-current fraction', 0.2, { tier: 2, min: 0.01, max: 0.9, step: 0.01, tip: 'n·ΔIm/2 over the inductor current: sizes Lm. Must stay below the freewheeling inductor current, or a rectifier diode drops out in the dead time.' }),
-    num('splitCapacitorRipple', 'Split-cap ripple', 0.02, { tier: 2, min: 0.001, max: 0.2, step: 0.005, tip: 'Midpoint ripple over Vin,min/2: sizes the two bus-splitting capacitors.' }),
+    kSplitRipple(), kSplitCap(),
     kOutCap(100e-6), kMaxIsw(), kVderate()],
   full_bridge: [kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('maxDutyCycle', 'Max duty cycle', 0.45, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.49, step: 0.01, tip: 'Per diagonal at Vin,min (< 0.5): sets the turns ratio.' }),
@@ -458,8 +472,8 @@ export const KNOBS = {
     num('magnetizingCurrentFraction', 'Magnetizing-current fraction', 0.3, { tier: 2, min: 0.01, max: 1, step: 0.01, tip: 'Sizes Lm.' }),
     kDead(0.01), kOutCap(100e-6),
     num('cdOutputFactor', 'Current-doubler factor', 0.5, { min: 0, max: 1, step: 0.05 }),
-    num('outerTrim', 'Outer trim', 0.01, { min: 0, max: 0.2, step: 0.005 }),
-    kVderate()],
+    num('outerTrim', 'Outer trim', 0, { min: 0, max: 0.2, step: 0.005, tip: 'Extra on-time of the outer switches, as a fraction of the period.' }),
+    kSplitRipple(), kSplitCap(), kVderate()],
   dab: [
     num('dabPhaseShiftDeg', 'Phase shift', 25, { tier: 1, sym: 'φ', unit: '°', min: -90, max: 90, step: 1, tip: 'Outer phase shift D3 (the SPS control variable).' }),
     enm('dabModulationType', 'Modulation', [{ id: 'SPS', name: 'SPS' }, { id: 'EPS', name: 'EPS' }, { id: 'DPS', name: 'DPS' }, { id: 'TPS', name: 'TPS' }], 'SPS', 1),
@@ -529,7 +543,8 @@ export const KNOBS = {
     enm('mode', 'Conduction mode', [{ id: 'ccm', name: 'CCM' }, { id: 'crm', name: 'CrM / BCM' }, { id: 'dcm', name: 'DCM' }, { id: 'transition', name: 'Transition' }], 'ccm', 1),
     enm('topologyVariant', 'Variant', [{ id: 'boost', name: 'Boost' }, { id: 'totemPole', name: 'Totem-pole' }, { id: 'interleaved', name: 'Interleaved' }, { id: 'sepic', name: 'SEPIC' }, { id: 'cuk', name: 'Ćuk' }], 'boost', 1),
     num('numberOfPhases', 'Interleaved phases', 2, { tier: 1, sym: 'N', min: 1, max: 6, step: 1, int: true }),
-    num('outputCapacitance', 'Bulk capacitance', 220e-6, { tier: 2, sym: 'Cbulk', unit: 'F', min: 0 }),
+    num('outputCapacitance', 'Bulk capacitance', null, { tier: 2, sym: 'Cbulk', unit: 'F', min: 0, tip: 'Explicit bus capacitor (else sized from the bus ripple and the hold-up time).' }),
+    ...kBus(),
     num('currentRippleFraction', 'Current ripple', 0.3, { sym: 'ΔIL', min: 0.01, max: 1, step: 0.02 }),
     num('senseResistance', 'Sense resistance', 0.1, { sym: 'Rs', unit: 'Ω', min: 0 }), kVderate()],
 
@@ -537,9 +552,10 @@ export const KNOBS = {
   vienna: [
     num('phaseCount', 'Interleaved channels', 1, { tier: 1, sym: 'N', min: 1, max: 6, step: 1, int: true }),
     enm('samplingStrategy', 'Sampling', [{ id: 'peakOfLineOnly', name: 'Peak of line' }, { id: 'fullLineCycle', name: 'Full line cycle' }], 'fullLineCycle', 1),
-    num('busCapacitance', 'Bus capacitance', 470e-6, { tier: 2, sym: 'Cbus', unit: 'F', min: 0 }),
+    num('busCapacitance', 'Bus capacitance', null, { tier: 2, sym: 'Cbus', unit: 'F', min: 0, tip: 'Explicit capacitor of each rail (else sized from the rail ripple and the hold-up time).' }),
+    ...kBus(),
     num('senseResistance', 'Sense resistance', 0.1, { sym: 'Rs', unit: 'Ω', min: 0 }),
-    num('balanceModulation', 'Balance modulation', 4.0, { min: 0 }),
+    num('balanceModulation', 'Balance modulation', null, { min: 0, tip: 'How strongly a common current moves the two rails apart (else 6/π × peak phase voltage over half the bus). Sets the balancing gains.' }),
     num('outputDividerGain', 'Output divider gain', 0.005, { min: 0 }), kVderate()],
 }
 

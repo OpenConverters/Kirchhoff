@@ -7,6 +7,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "Acf.hpp"
 #include "Ahb.hpp"
 #include "Buck.hpp"
 #include "Cllc.hpp"
@@ -15,14 +16,22 @@
 #include "Dmc.hpp"
 #include "Flyback.hpp"
 #include "Forward.hpp"
+#include "HardSwitchedBridge.hpp"
+#include "KirchhoffConfig.hpp"
 #include "Llc.hpp"
+#include "Pfc.hpp"
 #include "Psfb.hpp"
 #include "PushPull.hpp"
 #include "Pshb.hpp"
 #include "TwoSwitchFlyback.hpp"
+#include "Vienna.hpp"
 
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <cmath>
+#include <functional>
 #include <string>
+#include <utility>
 
 using nlohmann::json;
 using Catch::Matchers::ContainsSubstring;
@@ -219,4 +228,132 @@ TEST_CASE("schema: iDerateDiode rates every diode, and a diode states the design
         INFO(name);
         CHECK(rating(0.7) == Catch::Approx(rating(1.0) / 0.7));
     }
+}
+
+// ABT #3973: the bus, input, clamp and split capacitors used to be fixed values (220 uF, 470 uF, 10 uF). Each is now
+// sized from a ripple target; the ripple is recomputed here from the circuit's currents, not from the sizing formula.
+namespace {
+// Peak-to-peak voltage of a capacitor carrying current(t) over one period.
+template <typename Current> double ripple(const Current& current, double period, double capacitance) {
+    constexpr int kSteps = 20000;
+    double charge = 0.0, low = 0.0, high = 0.0;
+    for (int i = 0; i < kSteps; ++i) {
+        charge += current((i + 0.5) * period / kSteps) * period / kSteps;
+        low = std::min(low, charge); high = std::max(high, charge);
+    }
+    return (high - low) / capacitance;
+}
+json line_fed(const char* type, double vrms, double bus, double power) {
+    json s = spec(vrms, bus, power, 20e3);
+    s["designRequirements"]["inputType"] = type;
+    s["designRequirements"]["lineFrequency"]["nominal"] = 50.0;
+    s["designRequirements"]["inputVoltage"] = {{"nominal", vrms}};
+    return s;
+}
+constexpr double kLine = 2.0 * 3.14159265358979323846 * 50.0;
+}  // namespace
+
+TEST_CASE("schema: the PFC and Vienna bus capacitors hold the bus ripple, and a stated hold-up", "[schema][capacitors]") {
+    const auto pfcRipple = [](const json& s) {
+        const auto d = Kirchhoff::design_pfc(s);
+        return ripple([&](double t) { return -d.outputPower / d.outputVoltage * std::cos(2.0 * kLine * t); }, 0.02, d.outputCapacitance) / d.outputVoltage;
+    };
+    const auto viennaRipple = [](const json& s) {
+        const auto d = Kirchhoff::design_vienna(s);
+        const double peakV = d.inputVoltageRms * std::sqrt(2.0), peakI = 2.0 * d.outputPower / (3.0 * peakV), rail = 0.5 * d.outputVoltage;
+        // Each phase feeds the + rail for |v|/rail of the time while its current is positive; the load takes P/Vbus.
+        const auto current = [&](double t) {
+            double sum = -d.outputPower / d.outputVoltage;
+            for (int k = 0; k < 3; ++k) { const double x = std::sin(kLine * t - k * kLine * 0.02 / 3.0); if (x > 0) sum += peakV * x / rail * peakI * x; }
+            return sum;
+        };
+        return ripple(current, 0.02, d.busCapacitance) / rail;
+    };
+    for (const double power : {300.0, 3000.0}) {
+        json p = line_fed("acSinglePhase", 230, 400, power), v = line_fed("acThreePhase", 230, 800, power);
+        INFO(power << " W");
+        CHECK(pfcRipple(p) == Catch::Approx(0.05).epsilon(1e-3));
+        CHECK(viennaRipple(v) == Catch::Approx(0.05).epsilon(1e-3));
+        p["config"]["outputRippleFraction"] = v["config"]["outputRippleFraction"] = 0.02;
+        CHECK(pfcRipple(p) == Catch::Approx(0.02).epsilon(1e-3));
+        CHECK(viennaRipple(v) == Catch::Approx(0.02).epsilon(1e-3));
+    }
+    // 20 ms at full load: the energy between the two bus voltages is the load's. A short hold-up leaves the ripple's value.
+    json p = line_fed("acSinglePhase", 230, 400, 300), v = line_fed("acThreePhase", 230, 800, 3000);
+    const double pfcForRipple = Kirchhoff::design_pfc(p).outputCapacitance;
+    p["config"] = {{"holdUpTime", 0.02}, {"minimumHoldUpVoltage", 300}};
+    v["config"] = {{"holdUpTime", 0.02}, {"minimumHoldUpVoltage", 600}};
+    CHECK(0.5 * Kirchhoff::design_pfc(p).outputCapacitance * (400. * 400. - 300. * 300.) == Catch::Approx(300 * 0.02));
+    CHECK(0.5 * 0.5 * Kirchhoff::design_vienna(v).busCapacitance * (800. * 800. - 600. * 600.) == Catch::Approx(3000 * 0.02));
+    p["config"]["holdUpTime"] = 1e-4;
+    CHECK(Kirchhoff::design_pfc(p).outputCapacitance == Catch::Approx(pfcForRipple));
+    p["config"] = {{"holdUpTime", 0.02}};
+    CHECK_THROWS_WITH(Kirchhoff::design_pfc(p), ContainsSubstring("minimumHoldUpVoltage"));
+    p["config"] = {{"holdUpTime", 0.02}, {"minimumHoldUpVoltage", 400}};
+    CHECK_THROWS_WITH(Kirchhoff::design_pfc(p), ContainsSubstring("not below"));
+}
+
+TEST_CASE("schema: the flyback input, forward clamp and half-bridge split capacitors hold their ripple", "[schema][capacitors]") {
+    for (const char* mode : {"ccm", "dcm"}) {
+        json s = spec(48, 12, 60, 100e3);
+        s["designRequirements"]["inputVoltage"] = {{"minimum", 36}, {"nominal", 48}, {"maximum", 72}};
+        s["config"]["mode"] = mode;
+        const auto d = Kirchhoff::design_flyback(s);
+        const double period = 1e-5, vin = 36.0, reflected = (12.0 + d.diodeDrop) * d.turnsRatio, mean = 60.0 / vin;
+        // The duty that carries the power at the lowest input: volt-seconds in CCM, energy per cycle in DCM.
+        const double duty = std::string(mode) == "ccm" ? reflected / (vin + reflected)
+                                                       : std::sqrt(2.0 * 60.0 * d.magnetizingInductance / period) / vin;
+        const double ramp = vin * duty * period / d.magnetizingInductance, start = mean / duty - 0.5 * ramp;
+        const double measured = ripple([&](double t) { return mean - (t < duty * period ? start + ramp * t / (duty * period) : 0.0); }, period, d.inputCapacitance);
+        INFO(mode);
+        CHECK(measured / vin == Catch::Approx(0.05).epsilon(0.03));
+    }
+
+    // Clamp: over the off-time the magnetizing current runs from +Im/2 to -Im/2 through it, and each edge charges the
+    // clamp node's capacitance through it. The worst input holds 5 %.
+    for (const std::pair<double, double> range : {std::pair{36.0, 72.0}, std::pair{60.0, 72.0}}) {
+        json s = spec(66, 12, 60, 100e3);
+        s["designRequirements"]["inputVoltage"] = {{"minimum", range.first}, {"nominal", 0.5 * (range.first + range.second)}, {"maximum", range.second}};
+        const auto d = Kirchhoff::design_acf(s);
+        double worst = 0.0;
+        for (double vin = range.first; vin <= range.second + 1e-9; vin += 0.25) {
+            const double duty = (12.0 + d.diodeDrop) * d.turnsRatio / vin, off = (1.0 - duty) * 1e-5, im = vin * duty * 1e-5 / d.magnetizingInductance;
+            worst = std::max(worst, ripple([&](double t) { return im * (0.5 - t / off); }, off, d.clampCapacitance) / (vin / (1.0 - duty)) +
+                                        Kirchhoff::cfg::node_snubber_cap(d.config) / d.clampCapacitance);   // the clamp node's own charge
+        }
+        INFO(range.first << " V");
+        CHECK(worst == Catch::Approx(0.05).epsilon(5e-3));
+        // The main switch is rated for the top of the ripple.
+        json wide = s; wide["config"]["clampCapacitorRipple"] = 0.2;
+        const auto rating = [](const json& x) {
+            return component(Kirchhoff::build_acf_tas(Kirchhoff::design_acf(x)), "Q1").at("data").at("inputs").at("designRequirements").at("ratedDrainSourceVoltage").get<double>();
+        };
+        CHECK(rating(wide) > rating(s));
+    }
+
+    // Split capacitors: the reflected load current for the commanded part of each half period, shared by the two.
+    json s = spec(400, 12, 240, 100e3);
+    const auto d = Kirchhoff::design_pshb(s);
+    const double interval = d.commandedDuty * 0.5e-5, half = 0.5 * 380.0;
+    const double midpoint = ripple([&](double) { return 0.5 * 20.0 / d.turnsRatio; }, interval, d.splitCapacitance) / half;
+    CHECK(midpoint <= 0.02 * 1.001);        // the nominal input's interval is a little shorter than the lowest input's
+    CHECK(midpoint > 0.017);
+    s["config"]["splitCapacitorRipple"] = 0.01;
+    CHECK(Kirchhoff::design_pshb(s).splitCapacitance == Catch::Approx(2.0 * d.splitCapacitance));
+}
+
+TEST_CASE("schema: a stated bus, input, clamp or split capacitor is used as given", "[schema][capacitors]") {
+    const auto check = [](json s, const char* key, const std::function<double(const json&)>& capacitance) {
+        INFO(key);
+        s["config"][key] = 33e-6;
+        CHECK(capacitance(s) == 33e-6);
+        s["config"][key] = 0.0;
+        CHECK_THROWS(capacitance(s));
+    };
+    check(line_fed("acSinglePhase", 230, 400, 300), "outputCapacitance", [](const json& s) { return Kirchhoff::design_pfc(s).outputCapacitance; });
+    check(line_fed("acThreePhase", 230, 800, 3000), "busCapacitance", [](const json& s) { return Kirchhoff::design_vienna(s).busCapacitance; });
+    check(spec(48, 12, 60, 100e3), "inputCapacitance", [](const json& s) { return Kirchhoff::design_flyback(s).inputCapacitance; });
+    check(spec(48, 12, 60, 100e3), "clampCapacitance", [](const json& s) { return Kirchhoff::design_acf(s).clampCapacitance; });
+    check(spec(400, 12, 240, 100e3), "splitCapacitance", [](const json& s) { return Kirchhoff::design_pshb(s).splitCapacitance; });
+    check(spec(400, 12, 240, 100e3), "splitCapacitance", [](const json& s) { return Kirchhoff::design_half_bridge(s).splitCapacitance; });
 }

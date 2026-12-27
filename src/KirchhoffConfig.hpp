@@ -436,6 +436,36 @@ inline std::optional<double> pinned_part(const json& in, const char* key, const 
     if (!v) return std::nullopt;
     return checked_pin_value(*v, context, key);
 }
+// The bus capacitor of a rectifier fed from the line (PFC, Vienna; ABT #3973): `forRipple` keeps the bus within its
+// ripple (outputRippleFraction, 0.05 of the bus by default there, TI UCC28180 9.2.2.10). A stated hold-up raises it: the
+// capacitor alone carries `power` for config.holdUpTime (s) while the bus falls to config.minimumHoldUpVoltage (V),
+// C = 2*P*t/(V^2 - Vmin^2). The two are stated together or not at all.
+inline constexpr double kBusRippleFraction = 0.05;
+inline double bus_ripple_fraction(const json& in, const std::string& context) {
+    const double fraction = output_ripple_fraction(in, kBusRippleFraction);
+    if (!(fraction > 0)) throw std::invalid_argument(context + ": config.outputRippleFraction must be > 0");
+    return fraction;
+}
+inline double bus_capacitance(const json& in, double forRipple, double power, double busVoltage, const std::string& context) {
+    const auto time = pinned_part(in, "holdUpTime", context), lowest = pinned_part(in, "minimumHoldUpVoltage", context);
+    if (time.has_value() != lowest.has_value())
+        throw std::invalid_argument(context + ": config.holdUpTime and config.minimumHoldUpVoltage are stated together: how "
+                                    "long the bus must last, and the voltage it may fall to");
+    if (!time) return forRipple;
+    if (!(*lowest < busVoltage))
+        throw std::invalid_argument(context + ": config.minimumHoldUpVoltage " + std::to_string(*lowest) +
+                                    " V is not below the " + std::to_string(busVoltage) + " V bus");
+    return std::max(forRipple, 2.0 * power * *time / (busVoltage * busVoltage - *lowest * *lowest));
+}
+// Half-bridge split capacitors: peak-to-peak ripple of the midpoint over half the lowest input (splitCapacitorRipple).
+inline constexpr double kSplitCapacitorRipple = 0.02;
+// Capacitor that takes a charge (A*s) within a ripple, a fraction of its voltage (config `rippleKey`).
+inline double capacitance_for_charge(const json& in, const char* rippleKey, double dflt, double charge, double voltage,
+                                     const std::string& context) {
+    const double fraction = get(in, rippleKey, dflt);
+    if (!(fraction > 0)) throw std::invalid_argument(context + ": config." + rippleKey + " must be > 0");
+    return charge / (fraction * voltage);
+}
 // A per-output part (one output filter per rail): a single number pins a single-output design; an array pins
 // every rail, one value per output, in output order. A number for a multi-output design, or an array of the
 // wrong length, cannot be honoured and throws.

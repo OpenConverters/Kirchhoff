@@ -18,7 +18,6 @@ double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
 constexpr double kMaxDuty = 0.45;           // per switch at Vin_min; 10 % of each half period stays dead
 constexpr double kRippleRatio = 0.3;        // output-inductor pk-pk ripple over its mean, at Vin_max
 constexpr double kMagnetizingFraction = 0.2;   // n·ΔIm/2 over the per-inductor current
-constexpr double kSplitCapRipple = 0.02;    // half bridge: midpoint pk-pk ripple over Vin_min/2
 
 // Duty a turns ratio needs: Vb·D = (Vo + Vd_path)·n / g, g = 2 for the full-wave rectifiers (FB, CT — one power
 // pulse per half period into one inductor) and 1 for the current doubler (each inductor gets one pulse per period).
@@ -123,10 +122,10 @@ HardSwitchedBridgeDesign design_bridge(const json& tasInputs, bool fullBridge) {
     if (!fullBridge) {
         // Split capacitors: in each power interval the primary current (≈ the reflected inductor current) flows
         // through the midpoint, which both capacitors share; the midpoint moves q/(2·Cs) per interval.
-        const double sr = cfg::get(d.config, "splitCapacitorRipple", kSplitCapRipple);
+        const double sr = cfg::get(d.config, "splitCapacitorRipple", cfg::kSplitCapacitorRipple);
         if (!(sr > 0)) throw std::invalid_argument(std::string(who) + "splitCapacitorRipple must be > 0");
         const double q = (iShare / n) * dAtVinMin * T;
-        d.splitCapacitance = q / (2.0 * sr * 0.5 * d.inputVoltageMin);
+        d.splitCapacitance = cfg::pinned_part(d.config, "splitCapacitance", who).value_or(q / (2.0 * sr * 0.5 * d.inputVoltageMin));
         d.balancingResistance = cfg::bias_res(d.config, 0.5 * d.inputVoltageMax, d.outputPower);
     }
     d.loadResistance = Vo * Vo / d.outputPower;

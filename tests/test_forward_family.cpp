@@ -90,6 +90,17 @@ double acf_model_vc(const json& r, double vin) {
     return vin - lo;
 }
 
+// The clamp capacitor's peak-to-peak ripple (ABT #3973, sized for 5 % of Vc): the magnetizing current runs from +Im/2 to
+// -Im/2 through it over the clamp interval (Sc's on-time), a charge of Im*interval/8. Its voltage starts and ends the
+// interval 2/3 of the ripple below the mean and peaks 1/3 above. acf_model_vc is the mean over the clamp interval.
+double acf_clamp_ripple(const json& r, double vin) {
+    const json& tas = r.at("tas");
+    const auto dr = [&](const char* c) { return component(tas, c).at("data").at("inputs").at("designRequirements"); };
+    const double T = 1.0 / kFsw, D = r.at("diagnostics").at("dutyCycle").get<double>();
+    const double im = vin * D * T / dr("T1").at("magnetizingInductance").at("minimum").get<double>();
+    return im * stimulus_duty(tas, "Sc") * T / (8.0 * dr("Cc").at("capacitance").at("nominal").get<double>());
+}
+
 // Run the TAS's own ideal deck for `stop` seconds (its own initial conditions, its own step).
 Kirchhoff::NgspiceRunResult run_deck(const json& tas, double stop) {
     json t = tas;
@@ -405,7 +416,7 @@ TEST_CASE("Active-clamp forward: the deck starts at the operating point, no clam
     bool swSeen = false, clSeen = false;
     for (const auto& ic : tas.at("simulation").at("initialConditions")) {
         if (ic.value("node", "") == "acfCell.sw_node") { swSeen = true; CHECK_THAT(ic.at("voltage").get<double>(), WithinRel(kVinMin, 1e-12)); }
-        if (ic.value("node", "") == "acfCell.clamp_node") { clSeen = true; CHECK_THAT(ic.at("voltage").get<double>(), WithinRel(kVinMin + vc, 1e-12)); }
+        if (ic.value("node", "") == "acfCell.clamp_node") { clSeen = true; CHECK_THAT(ic.at("voltage").get<double>(), WithinRel(kVinMin + vc - 2.0 / 3.0 * acf_clamp_ripple(r, kVinMin), 1e-12)); }
     }
     CHECK(swSeen);
     CHECK(clSeen);
@@ -456,7 +467,9 @@ TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress t
     // transitions' own volt-seconds count (acf_switching_transitions).
     const json r36 = process("acf", web_spec(kVinMin)), r72 = process("acf", web_spec(kVinMax));
     const double vcMinModel = acf_model_vc(r36, kVinMin), vcMaxModel = acf_model_vc(r72, kVinMax);
-    const double vds = std::max(vcMinModel, vcMaxModel);
+    // Rated at the top of the clamp ripple, 1/3 of it above the mean (Alf, 2026-12-27: the 5 % ripple of ABT #3973).
+    const double vcMinPeak = vcMinModel + acf_clamp_ripple(r36, kVinMin) / 3.0, vcMaxPeak = vcMaxModel + acf_clamp_ripple(r72, kVinMax) / 3.0;
+    const double vds = std::max(vcMinPeak, vcMaxPeak);
     const double Lm = component(tas, "T1").at("data").at("inputs").at("designRequirements")
                           .at("magnetizingInductance").at("minimum").get<double>();
     const double T = 1.0 / kFsw, imHalf = 0.5 * k * T / Lm;
@@ -481,7 +494,7 @@ TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress t
     CHECK_THAT(req("Csn").at("ratedVoltage").get<double>(),
                WithinRel(std::max({kVinMin, vcMinModel - kVinMin, kVinMax, vcMaxModel - kVinMax}) / derCap, 1e-9));
     CHECK_THAT(req("Csn2").at("ratedVoltage").get<double>(),
-               WithinRel(std::max(kVinMin + vcMinModel, kVinMax + vcMaxModel) / derCap, 1e-9));
+               WithinRel(std::max(kVinMin + vcMinPeak, kVinMax + vcMaxPeak) / derCap, 1e-9));
 
     // The deck at the worst corner (72 V) sees those stresses.
     const double stop = 4e-3, from = stop - 20 * T;
@@ -659,7 +672,8 @@ TEST_CASE("Active-clamp forward: a stated dead time keeps its edges; the clamp v
         const double phSc = stimulus_conduction(tas, "Sc").startFraction;   // Sc's turn-on edge
         CHECK_THAT(phSc - dQ1, WithinRel(designDead, 1e-9));
         CHECK_THAT(1.0 - (phSc + dSc), WithinRel(designDead, 1e-9));
-        const double vcModel = acf_model_vc(r, vin);
+        // The deck's mean over the whole period: outside the clamp interval Cc rests at the bottom of its ripple.
+        const double vcModel = acf_model_vc(r, vin) - 2.0 / 3.0 * acf_clamp_ripple(r, vin) * (1.0 - dSc);
         const auto rr = run_deck(tas, stop);
         const double from = stop - 0.1e-3;
         const double vcDeck = average(rr, "xacfcell.clamp_node", from, stop) - average(rr, "xacfcell.sw_node", from, stop);

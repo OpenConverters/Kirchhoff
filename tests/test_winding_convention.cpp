@@ -34,6 +34,7 @@
 #include "NgspiceRunner.hpp"
 #include "KirchhoffApi.hpp"
 #include "WaveformCompare.hpp"
+#include "conduction.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -791,6 +792,14 @@ TEST_CASE("convention: active-clamp forward at D > 0.5 matches the ngspice deck"
     for (const auto& ic : tas.at("simulation").at("initialConditions"))
         if (ic.value("node", "") == "acfCell.clamp_node") vclampModel = ic.at("voltage").get<double>() - 2.0 * vin;
     REQUIRE(vclampModel > 0.0);
+    // The clamp node starts at the bottom of the clamp capacitor's ripple, 2/3 of it below the mean Vr (ABT #3973): over
+    // Sc's on-time the magnetizing current runs from +Im/2 to -Im/2 through Cc, a charge of Im*interval/8.
+    for (const auto& stage : tas.at("topology").at("stages"))
+        if (stage.contains("circuit") && stage.at("circuit").contains("components"))
+            for (const auto& c : stage.at("circuit").at("components"))
+                if (c.at("name") == "Cc")
+                    vclampModel += 2.0 / 3.0 * mPkPk * stimulus_conduction(tas, "Sc").onFraction / fs /
+                                   (8.0 * c.at("data").at("inputs").at("designRequirements").at("capacitance").at("nominal").get<double>());
     INFO("Vr ideal switch " << vclamp << " V, model " << vclampModel << " V");
     struct Levels { double vHigh, vLow, duty, magPkPk; };
     auto levels = [&](const MAS::OperatingPoint& x) {

@@ -37,6 +37,7 @@ struct ViennaDesign {
     double referenceGain;       // kref: i_ref voltage = kref·V(phase); emulates R = Rsense/kref
     double currentHysteresis;   // hysteresis on the gating signal V(phase)·(iref − iL·Rsense)
     double balanceGain;         // rail-balancing integral gain (kbal), derived from the balance plant
+    double balanceProportionalGain;  // its proportional part [V per V of busP + busN]
     double balanceClamp;        // ±limit on the common balancing term (anti-windup rail)
     // ── Outer VOLTAGE loop (DESIGNED PI, mirrors Pfc): drives the dynamic emulated conductance g from the
     // bus error so the bus REGULATES to target against real-part losses (a fixed kref cannot — it sags
