@@ -755,7 +755,7 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
     // Switch-node capacitance (Coss + winding capacitance, lumped): the part the dead-time transition slews.
     json csw; csw["capacitor"] = json::object();
     csw["inputs"]["designRequirements"] = req::capacitor(
-        d.switchNodeCapacitance, ratedVds, d.switchNodeCapacitance * vds * fsw,
+        d.switchNodeCapacitance, vds / cfg::v_derate_capacitor(f.config), d.switchNodeCapacitance * vds * fsw,
         0.01 * std::sqrt(d.primaryInductance / d.switchNodeCapacitance), "resonant");
 
     json brick;
@@ -797,7 +797,7 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
         const double vBlock = f.outputVoltage + f.inputVoltageMax / f.turnsRatio;
         json csn; csn["capacitor"] = json::object();
         csn["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::rectifier_snubber_cap(f.config);
-        csn["inputs"]["designRequirements"]["ratedVoltage"] = 2.0 * vBlock;
+        csn["inputs"]["designRequirements"]["ratedVoltage"] = vBlock / cfg::v_derate_capacitor(f.config);
         cfg::mark_numerical_aid(csn);
         json rsn; rsn["resistor"] = json::object();
         auto& rdr = rsn["inputs"]["designRequirements"];

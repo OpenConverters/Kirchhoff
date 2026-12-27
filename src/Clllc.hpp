@@ -28,6 +28,7 @@ namespace Kirchhoff {
 
 struct ClllcDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
+    double primaryCapacitorPeakVoltage, secondaryCapacitorPeakVoltage;   // the tank capacitors', at the worst input voltage
     double outputVoltage, outputPower, switchingFrequency, efficiency;
     double turnsRatio;                 // n = HV / LV bus
     double primaryResonantInductance;  // Lr1

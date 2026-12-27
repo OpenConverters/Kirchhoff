@@ -83,6 +83,7 @@ struct LccDesign {
     double rectifierLeakage;              // the same between Cp and the rectifier, 0 with Cp on the secondary
     bool fullBridge = false;
     double splitCapacitance, balancingResistance;   // half bridge
+    double splitCapacitorPeakVoltage = 0.0;   // each one's, ripple included, at the highest input
     double deadTimeFraction;
     double loadResistance, outputCapacitance;
     nlohmann::json config;

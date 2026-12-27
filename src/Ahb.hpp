@@ -29,6 +29,7 @@ struct AhbDesign {
     double turnsRatio;            // n = Np:Ns (full secondary)
     double magnetizingInductance; // Lm
     double dcBlockingCapacitance; // Cb
+    double dcBlockingCapacitorPeakVoltage = 0.0;   // at the worst input voltage, ripple included
     double outputInductance;      // Lo
     double loadResistance;
     double outputCapacitance;

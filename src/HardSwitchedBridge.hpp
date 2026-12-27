@@ -30,6 +30,7 @@ struct HardSwitchedBridgeDesign {
     double magnetizingInductance;  // Lm, a minimum: an energy-transfer transformer
     double outputInductance;       // Lo (each of the two for the current doubler)
     double splitCapacitance;       // half bridge: each of the two bus-splitting capacitors
+    double splitCapacitorPeakVoltage = 0.0;   // each one's, ripple included, at the highest input
     double balancingResistance;    // half bridge: the resistor across each split capacitor
     double loadResistance;
     double outputCapacitance;

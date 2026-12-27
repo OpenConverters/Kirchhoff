@@ -213,7 +213,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
         /*lmIsMinimum=*/true);
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
@@ -235,7 +235,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     if (nOut > 1) {
         json snb; snb["capacitor"] = json::object();
         snb["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
-        snb["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 4;
+        snb["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltageMax / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(snb);   // dV/dt convergence aid — explicitly tagged for the real-fidelity strip (ABT #96)
         comps.push_back(comp("Csn", snb));
         priGndEps.push_back(pin("Csn", "1"));
@@ -300,7 +300,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
         } else {
             json capi; capi["capacitor"] = json::object();
             capi["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
-            capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+            capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage / cfg::v_derate_capacitor(d.config);
             req::state_capacitor_current(capi["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
                                          cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
             comps.push_back(comp(coutN.c_str(), capi));

@@ -411,11 +411,11 @@ SrcDesign design_src(const json& tasInputs) {
     const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", d.outputs.size(), "SRC");
     // What a rectified output's capacitor carries, per ampere of load: the tank's current less the magnetizing one,
     // rectified, about its mean. The pulses narrow as the frequency rises, so it is largest at the highest input.
+    // From the same tanks, the resonant capacitor's peak voltage at the worst input.
     CapacitorCurrent perAmpere;
-    if (d.rectifierType != RectifierType::CurrentDoubler) {
-        auto rectified = [&](double frequencyRatio, const analytical::SrcTankNetwork& network) {
+    {
+        auto rectified = [&](const analytical::SrcExactTank& tank) {
             constexpr int kSamples = 100;   // of the half period
-            const auto tank = analytical::src_exact_tank(frequencyRatio, loadConductance(), network);
             double mean = 0.0, square = 0.0, peak = 0.0;
             for (int s = 0; s < kSamples; ++s) {
                 const auto state = tank.state(tank.halfPeriod * (s + 0.5) / kSamples);
@@ -426,7 +426,11 @@ SrcDesign design_src(const json& tasInputs) {
             }
             return CapacitorCurrent{std::sqrt(std::max(0.0, square / (mean * mean) - 1.0)), peak / mean};
         };
-        perAmpere = rectified(d.switchingFrequency / tankF0, tankNetwork);
+        auto account = [&](const analytical::SrcExactTank& tank, double bridge) {
+            d.resonantCapacitorPeakVoltage = std::max(d.resonantCapacitorPeakVoltage, tank.capacitorPeak * bridge);
+            if (d.rectifierType != RectifierType::CurrentDoubler) perAmpere = worst_of(perAmpere, rectified(tank));
+        };
+        account(analytical::src_exact_tank(d.switchingFrequency / tankF0, loadConductance(), tankNetwork), Vbridge);
         if (!driveAtFsw)
             for (double vin : {d.inputVoltageMin, d.inputVoltageMax}) {
                 const double bridge = Vbridge * vin / d.inputVoltage;
@@ -434,8 +438,8 @@ SrcDesign design_src(const json& tasInputs) {
                                                                   d.resonantCapacitance, etaConv * bridge, leg_turns_ratios(d));
                 const double gain = d.tankGain * d.inputVoltage / vin;
                 if (gain > analytical::src_exact_tank(1.0, loadConductance(), network).gain) continue;   // refused there
-                perAmpere = worst_of(perAmpere, rectified(
-                    analytical::src_exact_frequency_ratio(gain, loadConductance(), network), network));
+                account(analytical::src_exact_tank(analytical::src_exact_frequency_ratio(gain, loadConductance(), network),
+                                                   loadConductance(), network), bridge);
             }
     }
     for (size_t i = 0; i < d.outputs.size(); ++i) {
@@ -538,7 +542,7 @@ json build_src_tas(const SrcDesign& d) {
 
     json cr; cr["capacitor"] = json::object();
     cr["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.resonantCapacitance;
-    cr["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2;
+    cr["inputs"]["designRequirements"]["ratedVoltage"] = d.resonantCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config);
     cr["inputs"]["designRequirements"]["minimumRippleCurrent"] = ItankRms;
     // RESONANT cap: it sets the series-tank frequency, so it must be sourced CLOSE to nominal. The default
     // fill treats capacitance as a ripple MINIMUM and oversizes up to 2x (and may pick a lossy electrolytic),
@@ -591,7 +595,8 @@ json build_src_tas(const SrcDesign& d) {
 
     auto busCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = bus_split_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2; 
+        c["inputs"]["designRequirements"]["ratedVoltage"] = (0.5 * d.inputVoltageMax +
+            0.5 * d.resonantCapacitance * d.resonantCapacitorPeakVoltage / bus_split_cap(d.config)) / cfg::v_derate_capacitor(d.config);   // half the bus, moved by half the tank capacitor's charge
         // each takes half of the tank current, one way and the other
         req::state_capacitor_current(c["inputs"]["designRequirements"], {0.5 * ItankRms, ItankPk}, 0.5 * d.inputVoltage,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
@@ -599,7 +604,7 @@ json build_src_tas(const SrcDesign& d) {
 
     json cout; cout["capacitor"] = json::object();
     cout["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
@@ -619,7 +624,7 @@ json build_src_tas(const SrcDesign& d) {
     // physically, leaving the DATASHEET/MKF_MODEL deck untouched (abt #54).
     auto swSnub = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = 100e-12;
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltageMax / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c); return c; };   // sw-node dV/dt aid — tagged for the real strip (ABT #96)
     // Full-bridge rectifier: each secondary winding terminal's capacitance to the secondary return (the return
     // diode's junction, cfg::kSrcRectifierNodeCap). Without it the secondary's common mode has no capacitance while
@@ -627,7 +632,7 @@ json build_src_tas(const SrcDesign& d) {
     // the real strip like Csw (a real diode carries its own junction capacitance).
     auto recNodeCap = [&](double railVoltage) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::src_rectifier_node_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = railVoltage * 2;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = railVoltage / cfg::v_derate_capacitor(d.config);   // a winding end swings between the rails
         cfg::mark_numerical_aid(c); return c; };
     // Centre-tapped rectifier: each secondary winding end's (sec_top, sec_bot) capacitance to the secondary return,
     // cfg::kSrcSecondaryNodeCap. Without it a rectifier diode's turn-on falling on a gate-edge breakpoint aborted the
@@ -635,7 +640,7 @@ json build_src_tas(const SrcDesign& d) {
     // Lossless; tagged for the real strip like Cja/Cjb, and named Csw* like every SRC dV/dt aid.
     auto secNodeCap = [&](double railVoltage) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::src_secondary_node_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = railVoltage * 2;   // a winding end swings to 2 Vout
+        c["inputs"]["designRequirements"]["ratedVoltage"] = 2.0 * railVoltage / cfg::v_derate_capacitor(d.config);   // a winding end swings to 2 Vout
         cfg::mark_numerical_aid(c); return c; };
     // CURRENT_DOUBLER output inductor (single-winding magnetic; carries Iout/2 DC with 2·fr ripple).
     auto outInductor = [&]() { json m; m["magnetic"] = json::object();
@@ -801,7 +806,7 @@ json build_src_tas(const SrcDesign& d) {
         const json reqDi = req::diode(ratedVrDi, (M_PI / 2.0) * iout_i, leg.diodeDrop);
         json couti; couti["capacitor"] = json::object();
         couti["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
-        couti["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+        couti["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage / cfg::v_derate_capacitor(d.config);
         req::state_capacitor_current(couti["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
         const std::string wA = "secondary" + std::to_string(base) + "_start";

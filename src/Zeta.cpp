@@ -182,7 +182,9 @@ json build_zeta_tas(const ZetaDesign& d) {
     };
     json cc; cc["capacitor"] = json::object();
     cc["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.couplingCapacitance;
-    cc["inputs"]["designRequirements"]["ratedVoltage"] = vSwingRating / cfg::v_derate_capacitor(d.config);
+    // Cc holds the output voltage, moved by half its ripple (largest at the lowest input).
+    const double ccRipple = iout * duty(d.inputVoltageMin, d.outputVoltage, d.diodeDrop, d.efficiency) / (d.couplingCapacitance * fsw);
+    cc["inputs"]["designRequirements"]["ratedVoltage"] = (d.outputVoltage + 0.5 * ccRipple) / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cc["inputs"]["designRequirements"], d.couplingCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json capd; capd["capacitor"] = json::object();

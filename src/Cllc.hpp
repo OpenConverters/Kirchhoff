@@ -28,6 +28,7 @@ namespace Kirchhoff {
 
 struct CllcDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
+    double primaryCapacitorPeakVoltage, secondaryCapacitorPeakVoltage;   // the tank capacitors', at the worst input voltage
     double outputVoltage, outputPower, switchingFrequency, efficiency;
     double turnsRatio;                 // n = Vin_nom / Vout
     double primaryResonantInductance;  // Lr1
@@ -129,12 +130,20 @@ TwoSidedRegulationCheck two_sided_regulation_check(
     TwoSidedBranches* branches = nullptr);
 
 /**
- * @brief What the output capacitor of a two-sided converter carries per ampere of load, at the worst of the operating point
- *        and the two ends of the input range. An input the tank cannot deliver the output from sets none.
+ * @brief What the capacitors of a two-sided converter carry: the output one's current per ampere of load, and the tank
+ *        ones' peak voltages (the Vin side's and the Vout side's).
  */
-RectifiedRipple two_sided_output_ripple(
+struct TwoSidedCapacitorStress { RectifiedRipple outputRipple; double primaryPeakVoltage, secondaryPeakVoltage; };
+TwoSidedCapacitorStress two_sided_capacitor_stress(const analytical::SrcExactTank& tank, double resonantFrequency, bool reverse,
+                                                   double turnsRatio, double drivingVoltage);
+
+/**
+ * @brief The same at the worst of the operating point and the two ends of the input range. An input the tank cannot
+ *        deliver the output from sets none.
+ */
+TwoSidedCapacitorStress two_sided_worst_capacitor_stress(
     const std::string& who, const nlohmann::json& config, const TwoSidedOperatingPoint& operating, bool reverse, double turnsRatio,
-    double efficiency, double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
+    double efficiency, double inputVoltage, double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
     double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
     double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance,
     TwoSidedBranches* branches = nullptr);

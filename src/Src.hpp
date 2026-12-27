@@ -38,6 +38,7 @@ struct SrcOutputLeg {
 
 struct SrcDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
+    double resonantCapacitorPeakVoltage = 0.0;   // the tank capacitor's, at the worst input voltage
     double outputVoltage, outputPower, switchingFrequency, efficiency;
     double turnsRatio;                // n = (k_bridge·Vin_nom) / Vout (per CT half-winding)
     double resonantInductance;        // Lr

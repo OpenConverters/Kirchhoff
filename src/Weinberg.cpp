@@ -253,7 +253,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
 
     json cout; cout["capacitor"] = json::object();
     cout["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
@@ -263,9 +263,9 @@ json build_weinberg_tas(const WeinbergDesign& d) {
     // transition — NOT the continuous V_drain²/R that a drain-to-ground R∥C bleeds (which at the high
     // boost-reset voltage starved the output ~7%, dropping efficiency to ~57%). Intended divergence from
     // MKF's lossy R∥C: Kirchhoff delivers spec open-loop.
-    auto snubC = [&]() { json c; c["capacitor"] = json::object();
+    auto snubC = [&](double peakVoltage) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::rectifier_snubber_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltage * 6 + d.outputVoltage);
+        c["inputs"]["designRequirements"]["ratedVoltage"] = peakVoltage / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c); return c; };   // rectifier dV/dt aid — tagged for the real strip (ABT #96)
     // The RC-snubber resistor paired with each snubC. Wraps the generic res() (shared with the FUNCTIONAL
     // Rdcr* loop-breakers, which must survive the real deck) and adds the numerical-aid tag so ONLY the
@@ -286,8 +286,8 @@ json build_weinberg_tas(const WeinbergDesign& d) {
         // physical DCR. 1 mΩ is the minimum that converges.
         comp("Rdcra", res(cfg::loop_breaker_res(d.config, d.loadResistance))),
         comp("Rdcrb", res(cfg::loop_breaker_res(d.config, d.loadResistance))),
-        comp("RsnDp", snubR()), comp("CsnDp", snubC()),
-        comp("RsnDn", snubR()), comp("CsnDn", snubC())};
+        comp("RsnDp", snubR()), comp("CsnDp", snubC(vSecPkPk)),
+        comp("RsnDn", snubR()), comp("CsnDn", snubC(vSecPkPk))};
     std::vector<json> conns{
         // Input: both L1 windings fed from vin (current-fed front end).
         conn("vin_net", {pin("L1", "primary_start"), pin("L1", "secondary1_start"), prt("vin")}),
@@ -346,8 +346,8 @@ json build_weinberg_tas(const WeinbergDesign& d) {
         comps.insert(comps.end(), {
             comp("S1", mosfet(reqSW)), comp("S2", mosfet(reqSW)),
             comp("S3", mosfet(reqSW)), comp("S4", mosfet(reqSW)),
-            comp("RsnS1", snubR()), comp("CsnS1", snubC()),
-            comp("RsnS2", snubR()), comp("CsnS2", snubC()),
+            comp("RsnS1", snubR()), comp("CsnS1", snubC(vPriPkPk)),
+            comp("RsnS2", snubR()), comp("CsnS2", snubC(vPriPkPk)),
             comp("Rctr", rctr)});
         conns.push_back(conn("railP",  {pin("Rdcra", "2"), pin("Rdcrb", "2"),
                                         pin("S1", "drain"), pin("S3", "drain")}));
@@ -370,8 +370,8 @@ json build_weinberg_tas(const WeinbergDesign& d) {
         // half; the dot ends (drainQ1/drainQ2) are switched to gnd by S1/S2 (180° apart, overlapping for D>0.5).
         comps.insert(comps.end(), {
             comp("S1", mosfet(reqSW)), comp("S2", mosfet(reqSW)),
-            comp("RsnS1", snubR()), comp("CsnS1", snubC()),
-            comp("RsnS2", snubR()), comp("CsnS2", snubC())});
+            comp("RsnS1", snubR()), comp("CsnS1", snubC(vPriPkPk)),
+            comp("RsnS2", snubR()), comp("CsnS2", snubC(vPriPkPk))});
         conns.push_back(conn("priCT_a", {pin("Rdcra", "2"), pin("T1", "primary_end")}));
         conns.push_back(conn("priCT_b", {pin("Rdcrb", "2"), pin("T1", "secondary1_start")}));
         conns.push_back(conn("drainQ1", {pin("T1", "primary_start"), pin("S1", "drain"), pin("CsnS1", "1")}));

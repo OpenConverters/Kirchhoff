@@ -294,7 +294,7 @@ json build_psfb_tas(const PsfbDesign& d) {
 
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
@@ -305,9 +305,9 @@ json build_psfb_tas(const PsfbDesign& d) {
     // anti-parallel body diodes clamp the midpoints to [0, Vin]; the small node-to-gnd snubber caps tame
     // the dV/dt at every switching/commutation instant. Physically real (device Coss + winding capac.);
     // 2.2 nF leaves Vout within ~1%. (Same technique as push-pull / MKF's reference snubbers.)
-    auto snub = [&]() { json c; c["capacitor"] = json::object();
+    auto snub = [&](double peakVoltage) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);  // bridge midpoint node cap
-        c["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltage + d.outputVoltage) * 3;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = peakVoltage / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
 
@@ -320,7 +320,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     // At the input range's highest bus voltage: the smallest cap, so the budget holds at every input voltage
     // (ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
     const double rcSnubC = cfg::snubber_cap(d.config, d.outputPower, d.inputVoltageMax, fsw);
-    const auto rcSnub = req::snubber(rcSnubC, cfg::snubber_res(d.config), Vin, fsw);
+    const auto rcSnub = req::snubber(rcSnubC, cfg::snubber_res(d.config), d.inputVoltageMax, fsw, cfg::v_derate_capacitor(d.config));
     const json& rcCap = rcSnub.first;
     const json& rcRes = rcSnub.second;
 
@@ -385,8 +385,8 @@ json build_psfb_tas(const PsfbDesign& d) {
     case RectifierType::FullBridge: {
         // One secondary -> 4-diode bridge -> output inductor. (Original validated topology.)
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq), comp("Dr3", diodeReq),
-            comp("Dr4", diodeReq), comp("Lout", lout), comp("CsnA", snub()), comp("CsnC", snub()),
-            comp("CsnSA", snub()), comp("CsnSB", snub()), comp("Rbsa", secBleedR()), comp("Rbsb", secBleedR())});
+            comp("Dr4", diodeReq), comp("Lout", lout), comp("CsnA", snub(d.inputVoltageMax)), comp("CsnC", snub(d.inputVoltageMax)),
+            comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress)), comp("Rbsa", secBleedR()), comp("Rbsb", secBleedR())});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("Dr1", "anode"),
                                        pin("Dr3", "cathode"), pin("CsnSA", "1"), pin("Rbsa", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary1_end"), pin("Dr2", "anode"),
@@ -405,8 +405,8 @@ json build_psfb_tas(const PsfbDesign& d) {
         // Two REAL secondary half-windings -> 2 diodes -> output inductor; secondary CT = gnd. (A proper
         // center tap — not MKF's fake one — so it delivers full Vout.)
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq),
-            comp("Lout", lout), comp("CsnA", snub()), comp("CsnC", snub()),
-            comp("CsnSA", snub()), comp("CsnSB", snub())});
+            comp("Lout", lout), comp("CsnA", snub(d.inputVoltageMax)), comp("CsnC", snub(d.inputVoltageMax)),
+            comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("Dr1", "anode"), pin("CsnSA", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary2_end"),   pin("Dr2", "anode"), pin("CsnSB", "1")}));
         conns.push_back(conn("out_rect", {pin("Dr1", "cathode"), pin("Dr2", "cathode"),
@@ -424,7 +424,7 @@ json build_psfb_tas(const PsfbDesign& d) {
         // between Lo2 and vout breaks the winding+Lo1+Lo2 all-inductor loop. (wpo=1, like the LLC CD.)
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq),
             comp("Lout", lout), comp("Lo2", outInductor2()), comp("Rlb", loopBreakR()),
-            comp("CsnA", snub()), comp("CsnC", snub()), comp("CsnSA", snub()), comp("CsnSB", snub())});
+            comp("CsnA", snub(d.inputVoltageMax)), comp("CsnC", snub(d.inputVoltageMax)), comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
         conns.push_back(conn("node_a", {pin("T1", "secondary1_start"), pin("Dr1", "cathode"),
                                         pin("Lout", "primary_start"), pin("CsnSA", "1")}));
         conns.push_back(conn("node_b", {pin("T1", "secondary1_end"), pin("Dr2", "cathode"),

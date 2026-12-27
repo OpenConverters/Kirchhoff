@@ -30,6 +30,7 @@ struct PshbDesign {
     double magnetizingInductance;  // Lm
     double outputInductance;       // Lo
     double splitCapacitance;       // split-cap each (sets mid_cap = Vin/2)
+    double splitCapacitorPeakVoltage = 0.0;   // each one's, ripple included, at the highest input
     double loadResistance;
     double outputCapacitance;
     CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage

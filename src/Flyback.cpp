@@ -521,7 +521,7 @@ json build_flyback_tas(const FlybackDesign& d) {
                                                                    : d.outputVoltage);
     cfg::check_maximum_drain_source_voltage(d.config, VdsStress, "build_flyback_tas");
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
-    const double maxRdsOn  = 0.01 * totalOutputPower / (IrmsPri * IrmsPri);   // <=1% of total Pout conduction
+    const double maxRdsOn  = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IrmsPri * IrmsPri);   // <=1% of total Pout conduction
     const double IcinRms   = std::sqrt(std::max(0.0, IrmsPri * IrmsPri - IinMin * IinMin));
 
     // --- component PEAS docs: discriminator + detailed inputs.designRequirements ---
@@ -545,7 +545,7 @@ json build_flyback_tas(const FlybackDesign& d) {
     // eps·P/(Vds²·fsw)) + cfg::snubber_res, rated to the drain stress. REAL refdes (Cclmp/Rclmp, role
     // "snubber") -> not matched by the numerical-aid strip (Csn*/Rsn*/Csw*).
     const double clampSnubC = cfg::snubber_cap(d.config, totalOutputPower, VdsStress, fsw);
-    const auto clampSnub = req::snubber(clampSnubC, cfg::snubber_res(d.config), VdsStress, fsw);
+    const auto clampSnub = req::snubber(clampSnubC, cfg::snubber_res(d.config), VdsStress, fsw, cfg::v_derate_capacitor(d.config));
     const json& clampCap = clampSnub.first;
     const json& clampRes = clampSnub.second;
 

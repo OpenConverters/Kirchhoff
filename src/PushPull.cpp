@@ -272,7 +272,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
         /*lmIsMinimum=*/true);
     json capd; capd["capacitor"] = json::object();      // main-rail output cap (output-filter stage)
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     // Snubber caps at the switching nodes. A push-pull's center-tapped transformer leaves the primary
@@ -285,12 +285,12 @@ json build_push_pull_tas(const PushPullDesign& d) {
     // reactive charge that lifts Vout a few % (worst at the lowest current). The energy-budget cap is
     // still large enough to give the dead-time magnetizing current a finite-dV/dt path (decks converge),
     // while keeping the open-loop Vout on the analytical target. Overridable via config "snubberCap".
-    auto snub = [&]() { json c; c["capacitor"] = json::object();
+    auto snub = [&](double peakVoltage) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] =
             // Energy budget at the input range's highest blocking voltage (the smallest cap, so the budget holds at
             // every input voltage, ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
             cfg::snubber_cap(d.config, totalOutputPower, 2.0 * d.inputVoltageMax, d.switchingFrequency);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltage + d.outputVoltage) * 3;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = peakVoltage / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
 
@@ -309,7 +309,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
         dr["powerRating"] = 1.0; dr["role"] = "damping"; return c; };
     auto dampC = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "leakDampC", 1.0e-9);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = 2.0 * d.inputVoltage * 3; return c; };
+        c["inputs"]["designRequirements"]["ratedVoltage"] = VdsStress / cfg::v_derate_capacitor(d.config); return c; };
 
     // Per-output filter inductor Lout_i (SEPARATE magnetic): DC-biased triangle, avg=Iout_i; sees
     // +(Vin/N_i - Vout_i) when either of the rail's diodes conducts (combined duty 2·Dn), -Vout_i otherwise.
@@ -358,8 +358,8 @@ json build_push_pull_tas(const PushPullDesign& d) {
         conns.push_back(conn(("sec_bot" + sfx).c_str(),  {pin("T1", (half2 + "_end").c_str()),   pin(dbot.c_str(), "anode"), pin(csnB.c_str(), "1")}));
         conns.push_back(conn(("sec_rect" + sfx).c_str(), {pin(dtop.c_str(), "cathode"), pin(dbot.c_str(), "cathode"), pin(loutN.c_str(), "primary_start")}));
 
-        comps.push_back(comp(csnT.c_str(), snub()));
-        comps.push_back(comp(csnB.c_str(), snub()));
+        comps.push_back(comp(csnT.c_str(), snub(VdsStress / leg.turnsRatio)));
+        comps.push_back(comp(csnB.c_str(), snub(VdsStress / leg.turnsRatio)));
 
         // Rail polarity (ABT #904). A NEGATIVE rail is the SAME centre-tapped rectifier with its two
         // output terminals relabelled: the centre tap becomes the rail and the inductor's output end
@@ -386,7 +386,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
         } else {
             json capi; capi["capacitor"] = json::object();
             capi["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
-            capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+            capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage / cfg::v_derate_capacitor(d.config);
             req::state_capacitor_current(capi["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
                                          cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
             const std::string coutN = "Cout" + sfx, voutP = "vout" + sfx;
@@ -400,7 +400,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
         for (const auto& ep : secGndEps) sgndEps.push_back(ep);
     }
     // primary snubbers + drain-to-drain leakage damper (appended after the per-rail block)
-    comps.push_back(comp("Csn1", snub()));  comps.push_back(comp("Csn2", snub()));
+    comps.push_back(comp("Csn1", snub(VdsStress)));  comps.push_back(comp("Csn2", snub(VdsStress)));
     comps.push_back(comp("Rdmp", dampR())); comps.push_back(comp("Cdmp", dampC()));
     gndEps.push_back(pin("Csn1", "2"));  gndEps.push_back(pin("Csn2", "2"));  gndEps.push_back(prt("gnd"));
     conns.push_back(conn("gnd_net", gndEps));

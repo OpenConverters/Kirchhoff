@@ -39,6 +39,7 @@
 #include "Llc.hpp"
 #include "Src.hpp"
 #include "Cllc.hpp"
+#include "Clllc.hpp"
 #include "TasAssembler.hpp"
 #include "CatalogueResolver.hpp"
 #include "NgspiceRunner.hpp"
@@ -50,11 +51,13 @@
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include <chrono>
 #include "KelvinRequest.hpp"
 #include "KirchhoffApi.hpp"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -726,6 +729,134 @@ TEST_CASE("CLLC meets requirements", "[requirements][cllc]")                    
 TEST_CASE("magnetic seed complete: all topologies", "[magseed]") {
     for (const auto& t : topologies()) {
         DYNAMIC_SECTION(t.name) { check_magnetic_completeness(t.name); }
+    }
+}
+
+// The fixture's inputs, with the second output the flybuck family needs.
+json fixture_inputs(const std::string& name) {
+    const json fx = load_fixture(name);
+    json di = kirchhoff_inputs(fx.at("inputs"));
+    if (kDualOutput.count(name)) {
+        const json& des = fx.at("design");
+        json os; os["name"] = "vsec"; os["voltage"]["nominal"] = des.at("secondaryVoltage").get<double>();
+        di["designRequirements"]["outputs"].push_back(os);
+        json osp; osp["power"] = des.at("secondaryPower").get<double>();
+        di["operatingPoints"][0]["outputs"].push_back(osp);
+    }
+    return di;
+}
+
+// (stage, component) -> the rated voltage a capacitor asks for.
+std::map<std::pair<std::string, std::string>, double> capacitor_ratings(const json& tas) {
+    std::map<std::pair<std::string, std::string>, double> out;
+    for (const auto& st : tas.at("topology").at("stages")) {
+        if (!st.contains("circuit") || !st.at("circuit").is_object()) continue;
+        for (const auto& c : st.at("circuit").at("components")) {
+            const json& data = c.at("data");
+            if (!data.contains("capacitor") || !data.contains("inputs")) continue;
+            const json& dr = data.at("inputs").at("designRequirements");
+            if (dr.contains("ratedVoltage"))
+                out[{st.at("name").get<std::string>(), c.at("name").get<std::string>()}] = dr.at("ratedVoltage").get<double>();
+        }
+    }
+    return out;
+}
+
+// ABT #3974: a capacitor is rated at its peak voltage over vDerateCapacitor, not at a fixed 2x or 3x of a rail.
+TEST_CASE("Every capacitor's rating follows vDerateCapacitor (ABT #3974)", "[requirements][capacitor-rating]") {
+    std::vector<Topology> all = topologies();
+    all.push_back({"clllc", [](const json& di){ return build_topology(Kirchhoff::design_clllc, Kirchhoff::build_clllc_tas, di); }});
+    for (const auto& t : all) {
+        json di = fixture_inputs(t.name == "clllc" ? "cllc" : t.name);
+        di["config"]["vDerateCapacitor"] = 0.8;
+        const auto at80 = capacitor_ratings(t.build(di).tas);
+        di["config"]["vDerateCapacitor"] = 0.4;
+        const auto at40 = capacitor_ratings(t.build(di).tas);
+        REQUIRE(at80.size() == at40.size());
+        CHECK(!at80.empty());
+        for (const auto& [which, rated] : at80) {
+            INFO(t.name << " " << which.second);
+            CHECK_THAT(at40.at(which), Catch::Matchers::WithinRel(2.0 * rated, 1e-9));
+        }
+    }
+}
+
+// The peak |voltage| of capacitor `ref` of stage `stage` over the last `window` seconds of the run.
+double simulated_peak(const std::string& deck, const Kirchhoff::NgspiceRunResult& r, const std::string& ref, double window) {
+    auto words = [](const std::string& line) {
+        std::istringstream in(line); std::vector<std::string> w; std::string x;
+        while (in >> x) { for (char& c : x) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); w.push_back(x); }
+        return w; };
+    std::string lowered = ref;
+    for (char& c : lowered) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::istringstream in(deck);
+    std::string line, cell, a, b, owner;
+    std::map<std::string, std::vector<std::string>> ports;
+    std::vector<std::string> instance;
+    std::vector<std::vector<std::string>> instances;
+    while (std::getline(in, line)) {
+        const auto w = words(line);
+        if (w.empty()) continue;
+        if (w[0] == ".subckt") { cell = w[1]; ports[cell] = {w.begin() + 2, w.end()}; }
+        else if (w[0] == ".ends") cell.clear();
+        else if (!cell.empty() && w[0] == "c" + lowered) { owner = cell; a = w[1]; b = w[2]; }
+        else if (cell.empty() && w[0][0] == 'x') instances.push_back(w);
+    }
+    for (const auto& w : instances) if (w.back() == owner) instance = w;
+    REQUIRE(!instance.empty());
+    auto samples = [&](const std::string& node) -> const std::vector<double>* {
+        const auto& p = ports.at(owner);
+        const auto at = std::find(p.begin(), p.end(), node);
+        const std::string net = at == p.end() ? instance[0] + "." + node : instance[1 + (at - p.begin())];
+        if (net == "0") return nullptr;
+        for (const auto& [name, v] : r.vectors) {
+            const auto n = words(name).at(0);
+            if (n == net || n == "v(" + net + ")") return &v;
+        }
+        FAIL("no samples of net " << net);
+        return nullptr; };
+    const auto *va = samples(a), *vb = samples(b);
+    double peak = 0.0;
+    for (size_t i = 0; i < r.time.size(); ++i)
+        if (r.time[i] >= r.time.back() - window)
+            peak = std::max(peak, std::fabs((va ? (*va)[i] : 0.0) - (vb ? (*vb)[i] : 0.0)));
+    return peak;
+}
+
+// ABT #3974: the resonant, blocking and split capacitors, whose peak is a DC part plus a swing: the rating holds the
+// voltage the circuit really puts on them, and is not a multiple of it.
+TEST_CASE("The tank, blocking and split capacitors are rated at the peak the circuit reaches (ABT #3974)",
+          "[requirements][capacitor-rating][capacitor-peak]") {
+    const std::vector<std::pair<std::string, std::vector<std::string>>> kCases = {
+        {"ahb", {"Cb"}}, {"llc", {"Cr"}}, {"src", {"Cr"}}, {"cllc", {"Cr1", "Cr2"}}, {"pshb", {"CsHi", "CsLo"}},
+        {"half_bridge", {"CsHi", "CsLo"}}, {"lcc", {"Cs", "Cp"}},
+    };
+    for (const auto& [name, refs] : kCases) {
+        // one input voltage, so that the design's worst case is the one simulated
+        json di = fixture_inputs(name);
+        const double vin = di.at("designRequirements").at("inputVoltage").at("nominal").get<double>();
+        di["designRequirements"]["inputVoltage"] = {{"nominal", vin}};
+        Built b;
+        for (const auto& t : topologies()) if (t.name == name) b = t.build(di);
+        PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+        const SettledDeck sd = settled_deck(Kirchhoff::tas_to_ngspice(b.tas, ideal), di, b.loadR, b.settleCap);
+        const auto r = Kirchhoff::run_ngspice_in_process(sd.deck, 900.0);
+        INFO(name << ": " << Kirchhoff::to_string(r.status) << " " << r.error);
+        REQUIRE(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+        const auto ratings = capacitor_ratings(b.tas);
+        // The half bridge's midpoint still carries the start-up here, a slow swing of the one capacitor against the other:
+        // the two peaks' mean is without it.
+        double pairPeak = 0.0;
+        if (refs.front() == "CsHi")
+            for (const auto& ref : refs) pairPeak += 0.5 * simulated_peak(sd.deck, r, ref, 5.0 * sd.period);
+        for (const auto& ref : refs) {
+            double peakRated = 0.0;
+            for (const auto& [which, rated] : ratings) if (which.second == ref) peakRated = 0.8 * rated;
+            const double peak = pairPeak > 0.0 ? pairPeak : simulated_peak(sd.deck, r, ref, 5.0 * sd.period);
+            UNSCOPED_INFO(name << " " << ref << ": rated for " << peakRated << " V, the circuit reaches " << peak << " V");
+            CHECK(peak < 1.02 * peakRated);
+            CHECK(peakRated < 1.10 * peak);
+        }
     }
 }
 

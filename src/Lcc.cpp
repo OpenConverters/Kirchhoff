@@ -489,6 +489,7 @@ LccDesign design_lcc(const json& tasInputs) {
         // normalised charge (unit bus, unit load) → real: current scales Vb/Reff, time 1/f is already real
         const double qReal = qMax * (k * d.inputVoltageMin) / Reff;
         d.splitCapacitance = qReal / (2.0 * 0.02 * 0.5 * d.inputVoltageMin);
+        d.splitCapacitorPeakVoltage = 0.5 * d.inputVoltageMax + 0.5 * qReal / (2.0 * d.splitCapacitance);
         d.balancingResistance = cfg::bias_res(d.config, 0.5 * d.inputVoltageMax, d.outputPower);
     }
     const double ripple = cfg::get(d.config, "outputVoltageRipple", kOutputRipple);
@@ -602,10 +603,10 @@ json build_lcc_tas(const LccDesign& d) {
         json rb; rb["resistor"] = json::object();
         rb["inputs"]["designRequirements"] = req::resistor(d.balancingResistance,
             2.0 * std::pow(0.5 * d.inputVoltageMax, 2) / d.balancingResistance, "bleed");
-        const json csplit = cap(d.splitCapacitance, d.inputVoltageMax / cfg::v_derate_capacitor(d.config), "");
+        const json csplit = cap(d.splitCapacitance, d.splitCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config), "");
         comps = {comp("CsHi", csplit), comp("CsLo", csplit), comp("RbHi", rb), comp("RbLo", rb),
                  comp("Q1", mosfetReq), comp("Q2", mosfetReq), comp("Dq1", bodyDiode()), comp("Dq2", bodyDiode()),
-                 comp("Csw1", aid(100e-12, 2.0 * d.inputVoltageMax))};
+                 comp("Csw1", aid(100e-12, d.inputVoltageMax / cfg::v_derate_capacitor(d.config)))};
         conns = {
             conn("vin_net", {pin("CsHi","1"), pin("RbHi","1"), pin("Q1","drain"), pin("Dq1","cathode"), prt("vin")}),
             conn("sw", {pin("Q1","source"), pin("Q2","drain"), pin("Dq1","anode"), pin("Dq2","cathode"),
@@ -617,7 +618,7 @@ json build_lcc_tas(const LccDesign& d) {
     } else {
         comps = {comp("Q1", mosfetReq), comp("Q2", mosfetReq), comp("Q3", mosfetReq), comp("Q4", mosfetReq),
                  comp("Dq1", bodyDiode()), comp("Dq2", bodyDiode()), comp("Dq3", bodyDiode()), comp("Dq4", bodyDiode()),
-                 comp("Csw1", aid(100e-12, 2.0 * d.inputVoltageMax)), comp("Csw2", aid(100e-12, 2.0 * d.inputVoltageMax))};
+                 comp("Csw1", aid(100e-12, d.inputVoltageMax / cfg::v_derate_capacitor(d.config))), comp("Csw2", aid(100e-12, d.inputVoltageMax / cfg::v_derate_capacitor(d.config)))};
         conns = {
             conn("vin_net", {pin("Q1","drain"), pin("Dq1","cathode"), pin("Q3","drain"), pin("Dq3","cathode"), prt("vin")}),
             conn("leg_a", {pin("Q1","source"), pin("Q2","drain"), pin("Dq1","anode"), pin("Dq2","cathode"),
@@ -630,8 +631,8 @@ json build_lcc_tas(const LccDesign& d) {
     // Tank: Lr → Cs → the primary; Cp across the primary or the secondary.
     comps.insert(comps.end(), {comp("Lr", lr), comp("Cs", cs), comp("T1", t1), comp("Cp", cp),
                                comp("Dr1", diodeReq), comp("Dr2", diodeReq), comp("Dr3", diodeReq), comp("Dr4", diodeReq),
-                               comp("CsnSA", aid(kNodeCapFraction * cpSecondary, 3.0 * Vo)),
-                               comp("CsnSB", aid(kNodeCapFraction * cpSecondary, 3.0 * Vo)),
+                               comp("CsnSA", aid(kNodeCapFraction * cpSecondary, vSecPk / cfg::v_derate_capacitor(d.config))),
+                               comp("CsnSB", aid(kNodeCapFraction * cpSecondary, vSecPk / cfg::v_derate_capacitor(d.config))),
                                comp("Rcm", [&] { json r; r["resistor"] = json::object();
                                    r["inputs"]["designRequirements"] = req::resistor(cfg::get(d.config, "commonModeBleed", 1e8),
                                        Vo * Vo / cfg::get(d.config, "commonModeBleed", 1e8), "bleed");
@@ -671,7 +672,7 @@ json build_lcc_tas(const LccDesign& d) {
     cell["connections"] = conns;
     json filt; filt["name"] = "output-filter";
     filt["ports"] = json::array({port("in"), port("rtn")});
-    filt["components"] = json::array({comp("Cout", cap(d.outputCapacitance, 2.0 * Vo, ""))});
+    filt["components"] = json::array({comp("Cout", cap(d.outputCapacitance, Vo / cfg::v_derate_capacitor(d.config), ""))});
     filt["connections"] = json::array({conn("out", {pin("Cout","1"), prt("in")}), conn("ret", {pin("Cout","2"), prt("rtn")})});
 
     json tas;

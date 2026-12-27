@@ -41,6 +41,7 @@ struct LlcOutputLeg {
 
 struct LlcDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
+    double resonantCapacitorPeakVoltage;   // the tank capacitor's, at the worst input voltage
     double outputVoltage, outputPower, switchingFrequency, efficiency;
     double turnsRatio;                // n = (k_bridge·Vin_nom) / Vout (per CT half-winding; doubled for VD)
     double resonantInductance;        // Lr

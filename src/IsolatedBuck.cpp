@@ -401,7 +401,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
         const auto capacitorCurrents = capacitor_currents(d);
         json cpri; cpri["capacitor"] = json::object();
         cpri["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-        cpri["inputs"]["designRequirements"]["ratedVoltage"] = d.primaryVoltage * 2;
+        cpri["inputs"]["designRequirements"]["ratedVoltage"] = d.primaryVoltage / cfg::v_derate_capacitor(d.config);
         req::state_capacitor_current(cpri["inputs"]["designRequirements"], capacitorCurrents[0], d.primaryVoltage,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
@@ -439,7 +439,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
             comps.push_back(comp(dName.c_str(), diode(req::diode(VrSec, iSec / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, leg.power / leg.voltage)))));
             json csec; csec["capacitor"] = json::object();
             csec["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.capacitance;
-            csec["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+            csec["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage / cfg::v_derate_capacitor(d.config);
             req::state_capacitor_current(csec["inputs"]["designRequirements"], capacitorCurrents[k + 1], leg.voltage,
                                          cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
             comps.push_back(comp(cName.c_str(), csec));
@@ -573,13 +573,13 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     const auto capacitorCurrents = capacitor_currents(d);
     json cpri; cpri["capacitor"] = json::object();
     cpri["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    cpri["inputs"]["designRequirements"]["ratedVoltage"] = d.primaryVoltage * 2;
+    cpri["inputs"]["designRequirements"]["ratedVoltage"] = d.primaryVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cpri["inputs"]["designRequirements"], capacitorCurrents[0], d.primaryVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     json csec; csec["capacitor"] = json::object();
     csec["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.secondaryCapacitance;
-    csec["inputs"]["designRequirements"]["ratedVoltage"] = d.secondaryVoltage * 2;
+    csec["inputs"]["designRequirements"]["ratedVoltage"] = d.secondaryVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(csec["inputs"]["designRequirements"], capacitorCurrents[1], d.secondaryVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 

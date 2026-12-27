@@ -193,7 +193,9 @@ json build_sepic_tas(const SepicDesign& d) {
     };
     json cs; cs["capacitor"] = json::object();
     cs["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.couplingCapacitance;
-    cs["inputs"]["designRequirements"]["ratedVoltage"] = vSwingRating / cfg::v_derate_capacitor(d.config);
+    // Cs holds the input voltage, moved by half its ripple.
+    const double csRipple = iout * duty(d.inputVoltageMax, d.outputVoltage, d.diodeDrop, d.efficiency) / (d.couplingCapacitance * fsw);
+    cs["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltageMax + 0.5 * csRipple) / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cs["inputs"]["designRequirements"], d.couplingCapacitorCurrent, d.inputVoltageMin,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json capd; capd["capacitor"] = json::object();

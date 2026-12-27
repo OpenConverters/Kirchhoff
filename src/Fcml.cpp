@@ -355,7 +355,7 @@ json build_fcml_tas(const FcmlCell& c) {
     auto aid = [&](const std::string& name, const std::string& a, const std::string& b) {
         json csw; csw["capacitor"] = json::object();
         csw["inputs"]["designRequirements"]["capacitance"]["nominal"] = cAid;
-        csw["inputs"]["designRequirements"]["ratedVoltage"] = 3.0 * vStep;
+        csw["inputs"]["designRequirements"]["ratedVoltage"] = vStep / cfg::v_derate_capacitor(c.config);
         cfg::mark_numerical_aid(csw);
         comps.push_back(comp(name, csw));
         nets[a].push_back(pin(name, "1")); nets[b].push_back(pin(name, "2")); };

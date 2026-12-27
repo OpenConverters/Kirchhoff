@@ -126,6 +126,8 @@ HardSwitchedBridgeDesign design_bridge(const json& tasInputs, bool fullBridge) {
         if (!(sr > 0)) throw std::invalid_argument(std::string(who) + "splitCapacitorRipple must be > 0");
         const double q = (iShare / n) * dAtVinMin * T;
         d.splitCapacitance = cfg::pinned_part(d.config, "splitCapacitance", who).value_or(q / (2.0 * sr * 0.5 * d.inputVoltageMin));
+        d.splitCapacitorPeakVoltage = 0.5 * d.inputVoltageMax +
+            0.5 * (iShare / n) * dAtVinMax * T / (2.0 * d.splitCapacitance);
         d.balancingResistance = cfg::bias_res(d.config, 0.5 * d.inputVoltageMax, d.outputPower);
     }
     d.loadResistance = Vo * Vo / d.outputPower;
@@ -226,17 +228,17 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
     // enough for the fixed 2.2 nF, but this keeps the turn-off ramp a negligible slice of the dead time).
     // Energy budget at the input range's highest bus voltage (the smallest cap, so the budget holds at every input
     // voltage, ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
-    auto nodeSnub = [&]() { json c = cap(cfg::snubber_cap(d.config, d.outputPower, d.inputVoltageMax, fsw), 3.0 * d.inputVoltage);
+    auto nodeSnub = [&]() { json c = cap(cfg::snubber_cap(d.config, d.outputPower, d.inputVoltageMax, fsw), d.inputVoltageMax / cfg::v_derate_capacitor(d.config));
         cfg::mark_numerical_aid(c); return c; };
     // Rectifier node caps: the rectifier's small solver constant, not the 2.2 nF bridge-node one. At every turn-on a
     // centre-tap node swings 2·Vs; through the transformer 2.2 nF there drew an 8–10 A primary spike (4–5× the load
     // current) that no real winding capacitance of this order produces.
-    auto secSnub = [&]() { json c = cap(cfg::rectifier_snubber_cap(d.config), 3.0 * (vSecMax + Vo));
+    auto secSnub = [&]() { json c = cap(cfg::rectifier_snubber_cap(d.config), vrStress / cfg::v_derate_capacitor(d.config));
         cfg::mark_numerical_aid(c); return c; };
     // REAL series-RC damper across the primary: the tightly coupled transformer's leakage rings against the node
     // caps at every hard turn-off and nothing else damps it (ideal windings) — same rule as PSHB's Crc_pri.
     const double vPri = k * d.inputVoltageMax;
-    const auto rc = req::snubber(cfg::snubber_cap(d.config, d.outputPower, vPri, fsw), cfg::snubber_res(d.config), vPri, fsw);
+    const auto rc = req::snubber(cfg::snubber_cap(d.config, d.outputPower, vPri, fsw), cfg::snubber_res(d.config), vPri, fsw, cfg::v_derate_capacitor(d.config));
 
     std::vector<json> comps, conns;
     std::vector<json> gndEps, sgndEps;
@@ -246,7 +248,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
         json rb; rb["resistor"] = json::object();
         rb["inputs"]["designRequirements"] = req::resistor(d.balancingResistance,
             2.0 * std::pow(0.5 * d.inputVoltageMax, 2) / d.balancingResistance, "bleed");
-        json csplit = cap(d.splitCapacitance, d.inputVoltageMax / cfg::v_derate_capacitor(d.config));
+        json csplit = cap(d.splitCapacitance, d.splitCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config));
         // each takes half of the primary current, one way and the other
         req::state_capacitor_current(csplit["inputs"]["designRequirements"], {0.5 * IpriRms, IpriPk}, 0.5 * d.inputVoltageMin,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
@@ -338,7 +340,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
 
     json filt; filt["name"] = "output-filter";
     filt["ports"] = json::array({port("in"), port("rtn")});
-    json capd = cap(d.outputCapacitance, 2.0 * Vo);
+    json capd = cap(d.outputCapacitance, Vo / cfg::v_derate_capacitor(d.config));
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, Vo,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     filt["components"] = json::array({comp("Cout", capd)});

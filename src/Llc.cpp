@@ -383,15 +383,19 @@ LlcDesign design_llc(const json& tasInputs) {
     // What a rectified output's capacitor carries, per ampere of load: the tank's current less the magnetizing one, less
     // its mean, at the worst input voltage of the range. And the time for which one ampere would move the charge it takes
     // in while that is positive: the magnetizing current makes the pulses sharper than the half sines of the tank.
+    // From the same tanks, the resonant capacitor's peak voltage at the worst input.
     CapacitorCurrent perAmpere{};
     double chargeTime = 0.0;
-    if (d.rectifierType != RectifierType::CurrentDoubler) {
+    {
+        d.resonantCapacitorPeakVoltage = operatingTank->capacitorPeak * Vbridge;
         RectifiedRipple ripple = rectified_ripple(*operatingTank, tank.resonantFrequency);
         if (!driveAtFsw)
             for (double vin : {vinMin, vinMax}) {
                 if (vin == Vin) continue;
                 const auto at = operating(ratio, vin).branch.at_gain(required_gain(d, etaConv * Vbridge * vin / Vin));
-                if (at) ripple = worst_of(ripple, rectified_ripple(*at, tank.resonantFrequency));   // none: refused when run there
+                if (!at) continue;   // refused when run there
+                ripple = worst_of(ripple, rectified_ripple(*at, tank.resonantFrequency));
+                d.resonantCapacitorPeakVoltage = std::max(d.resonantCapacitorPeakVoltage, at->capacitorPeak * Vbridge * vin / Vin);
             }
         perAmpere = ripple.perAmpere;
         chargeTime = ripple.chargeTime;
@@ -477,7 +481,7 @@ json build_llc_tas(const LlcDesign& d) {
 
     json cr; cr["capacitor"] = json::object();
     cr["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.resonantCapacitance;
-    cr["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2;
+    cr["inputs"]["designRequirements"]["ratedVoltage"] = d.resonantCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config);
     cr["inputs"]["designRequirements"]["minimumRippleCurrent"] = ItankRms;
     // RESONANT cap: its value sets the tank frequency, so it must be sourced CLOSE to nominal — the
     // default fill treats capacitance as a ripple MINIMUM and oversizes up to 2x, which detuned the LLC
@@ -540,7 +544,8 @@ json build_llc_tas(const LlcDesign& d) {
     // Bus split caps (establish the Vbus/2 midpoint the tank returns to).
     auto busCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "busSplitCap", kBusSplitCap);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2; 
+        c["inputs"]["designRequirements"]["ratedVoltage"] = (0.5 * d.inputVoltageMax +
+            0.5 * d.resonantCapacitance * d.resonantCapacitorPeakVoltage / cfg::get(d.config, "busSplitCap", kBusSplitCap)) / cfg::v_derate_capacitor(d.config);   // half the bus, moved by half the tank capacitor's charge
         // each takes half of the tank current, one way and the other
         req::state_capacitor_current(c["inputs"]["designRequirements"], {0.5 * ItankRms, ItankPk}, 0.5 * d.inputVoltage,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
@@ -548,7 +553,7 @@ json build_llc_tas(const LlcDesign& d) {
 
     json cout; cout["capacitor"] = json::object();
     cout["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    cout["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputs[0].outputCapacitorCurrent, d.outputs[0].voltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
@@ -557,9 +562,9 @@ json build_llc_tas(const LlcDesign& d) {
     // the secondary with a resistor on every half cycle (6.2 W of 135 W entering T1 on the nrmse_gate design) and
     // distorted the tank current away from the circuit it models (ABT #2721; the SRC deck had the same defect,
     // ABT #2179). Without any R the deck does not converge, so the series R stays as the damper.
-    auto snubC = [&]() { json c; c["capacitor"] = json::object();
+    auto snubC = [&](double vSwing) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::rectifier_snubber_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 3;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = vSwing / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c); return c; };   // rectifier dV/dt aid — tagged for the real strip (ABT #96)
     // vSwing: the snubbed diode's voltage step (its reverse voltage): 2·Vrail centre-tapped, Vrail full bridge.
     auto snubR = [&](double vSwing) { json c; c["resistor"] = json::object();
@@ -591,7 +596,7 @@ json build_llc_tas(const LlcDesign& d) {
     // limiting physically, leaving the DATASHEET/MKF_MODEL deck untouched (abt #54).
     auto swSnub = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = 100e-12;
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltageMax / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c); return c; };   // sw-node dV/dt aid — tagged for the real strip (ABT #96)
     // CURRENT_DOUBLER output inductor: a single-winding magnetic carrying Iout/2 DC with 2·fr ripple
     // (the two inductors' ripples cancel at the output). Lo = d.outputInductance (sized in design_llc).
@@ -605,7 +610,7 @@ json build_llc_tas(const LlcDesign& d) {
     // 2·Cout so the series pair ≈ the nominal output filter; rated > Vout/2 with margin.
     auto vdCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = 2.0 * d.outputCapacitance;
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage; 
+        c["inputs"]["designRequirements"]["ratedVoltage"] = 0.5 * d.outputVoltage / cfg::v_derate_capacitor(d.config);
         // Each is charged by one half-sine pulse per period, which carries the load current's charge.
         const double pulses = std::max(d.operatingFrequency, d.resonantFrequency) / d.operatingFrequency;
         const double pulsePeak = M_PI * pulses * Iout;
@@ -719,8 +724,8 @@ json build_llc_tas(const LlcDesign& d) {
         // (winding -> Rsn -> rc_sn_mid -> Csn -> vout). Card order: [D1,D2,Cout], Csw1, [Rsn1,Csn1,Rsn2,Csn2].
         comps.insert(comps.end(), {comp("D1", diodeReq(reqD)), comp("D2", diodeReq(reqD)), comp("Cout", cout),
             comp("Csw1", swSnub()),   // half-bridge sw_node dV/dt snubber (stripped when Coss is real)
-            comp("Rsn1", snubR(2.0 * d.outputVoltage)), comp("Csn1", snubC()),
-            comp("Rsn2", snubR(2.0 * d.outputVoltage)), comp("Csn2", snubC())});
+            comp("Rsn1", snubR(2.0 * d.outputVoltage)), comp("Csn1", snubC(2.0 * d.outputVoltage)),
+            comp("Rsn2", snubR(2.0 * d.outputVoltage)), comp("Csn2", snubC(2.0 * d.outputVoltage))});
         conns.push_back(conn("sec_top", {pin("T1", "secondary1_start"), pin("D1", rA), pin("Rsn1", "1")}));
         conns.push_back(conn("sec_bot", {pin("T1", "secondary2_end"), pin("D2", rA), pin("Rsn2", "1")}));
         conns.push_back(conn("rc_sn1_mid", {pin("Rsn1", "2"), pin("Csn1", "1")}));
@@ -734,9 +739,9 @@ json build_llc_tas(const LlcDesign& d) {
         comps.insert(comps.end(), {comp("DH1", diodeReq(reqD)), comp("DH2", diodeReq(reqD)),
             comp("DL1", diodeReq(reqD)), comp("DL2", diodeReq(reqD)), comp("Cout", cout),
             comp("Csw1", swSnub()),
-            comp("Rsn1", snubR(d.outputVoltage)), comp("Csn1", snubC()), comp("Rsn2", snubR(d.outputVoltage)),
-            comp("Csn2", snubC()), comp("Rsn3", snubR(d.outputVoltage)), comp("Csn3", snubC()),
-            comp("Rsn4", snubR(d.outputVoltage)), comp("Csn4", snubC())});
+            comp("Rsn1", snubR(d.outputVoltage)), comp("Csn1", snubC(d.outputVoltage)), comp("Rsn2", snubR(d.outputVoltage)),
+            comp("Csn2", snubC(d.outputVoltage)), comp("Rsn3", snubR(d.outputVoltage)), comp("Csn3", snubC(d.outputVoltage)),
+            comp("Rsn4", snubR(d.outputVoltage)), comp("Csn4", snubC(d.outputVoltage))});
         // The LOW-side pair is the mirror of the high-side pair, so it uses the
         // aliases the other way round: a bridge's return diode conducts GROUND ->
         // winding, which puts its winding-facing end at rK and its ground-facing
@@ -815,7 +820,7 @@ json build_llc_tas(const LlcDesign& d) {
         const json reqDi = req::diode(ratedVrDi, (M_PI / 2.0) * iout_i, leg.diodeDrop);
         json couti; couti["capacitor"] = json::object();
         couti["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
-        couti["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+        couti["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage / cfg::v_derate_capacitor(d.config);
         req::state_capacitor_current(couti["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
         const std::string wA = "secondary" + std::to_string(base) + "_start";
@@ -829,8 +834,8 @@ json build_llc_tas(const LlcDesign& d) {
             const std::string D1 = "D1_" + sfx, D2 = "D2_" + sfx, Co = "Cout_" + sfx,
                 Rs1 = "Rsn1_" + sfx, Cs1 = "Csn1_" + sfx, Rs2 = "Rsn2_" + sfx, Cs2 = "Csn2_" + sfx;
             comps.insert(comps.end(), {comp(D1.c_str(), diodeReq(reqDi)), comp(D2.c_str(), diodeReq(reqDi)),
-                comp(Co.c_str(), couti), comp(Rs1.c_str(), snubR(2.0 * leg.voltage)), comp(Cs1.c_str(), snubC()),
-                comp(Rs2.c_str(), snubR(2.0 * leg.voltage)), comp(Cs2.c_str(), snubC())});
+                comp(Co.c_str(), couti), comp(Rs1.c_str(), snubR(2.0 * leg.voltage)), comp(Cs1.c_str(), snubC(2.0 * leg.voltage)),
+                comp(Rs2.c_str(), snubR(2.0 * leg.voltage)), comp(Cs2.c_str(), snubC(2.0 * leg.voltage))});
             conns.push_back(conn(("sec_top" + sfx).c_str(), {pin("T1", wA.c_str()), pin(D1.c_str(), "anode"),
                                                              pin(Rs1.c_str(), "1")}));
             conns.push_back(conn(("sec_bot" + sfx).c_str(), {pin("T1", wBe.c_str()), pin(D2.c_str(), "anode"),
@@ -848,10 +853,10 @@ json build_llc_tas(const LlcDesign& d) {
                 Cs4 = "Csn4_" + sfx;
             comps.insert(comps.end(), {comp(DH1.c_str(), diodeReq(reqDi)), comp(DH2.c_str(), diodeReq(reqDi)),
                 comp(DL1.c_str(), diodeReq(reqDi)), comp(DL2.c_str(), diodeReq(reqDi)), comp(Co.c_str(), couti),
-                comp(Rs1.c_str(), snubR(leg.voltage)), comp(Cs1.c_str(), snubC()),
-                comp(Rs2.c_str(), snubR(leg.voltage)), comp(Cs2.c_str(), snubC()),
-                comp(Rs3.c_str(), snubR(leg.voltage)), comp(Cs3.c_str(), snubC()),
-                comp(Rs4.c_str(), snubR(leg.voltage)), comp(Cs4.c_str(), snubC())});
+                comp(Rs1.c_str(), snubR(leg.voltage)), comp(Cs1.c_str(), snubC(leg.voltage)),
+                comp(Rs2.c_str(), snubR(leg.voltage)), comp(Cs2.c_str(), snubC(leg.voltage)),
+                comp(Rs3.c_str(), snubR(leg.voltage)), comp(Cs3.c_str(), snubC(leg.voltage)),
+                comp(Rs4.c_str(), snubR(leg.voltage)), comp(Cs4.c_str(), snubC(leg.voltage))});
             // A series RC across every bridge diode, as on the main output.
             conns.push_back(conn(("sec_a" + sfx).c_str(), {pin("T1", wA.c_str()), pin(DH1.c_str(), "anode"),
                                                            pin(DL1.c_str(), "cathode"), pin(Rs1.c_str(), "1"),

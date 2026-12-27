@@ -380,9 +380,9 @@ json build_dab_tas(const DabDesign& d) {
         dr["resistance"]["nominal"] = snubRval;
         dr["powerRating"] = d.inputVoltage * d.inputVoltage / snubRval;  // bias bleed: P = V^2/R
         dr["role"] = "bleed"; return c; };
-    auto snubC = [&]() { json c; c["capacitor"] = json::object();
+    auto snubC = [&](double busVoltage) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = snubCval;
-        c["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltage + d.outputVoltage) * 3;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = busVoltage / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
 
@@ -391,7 +391,7 @@ json build_dab_tas(const DabDesign& d) {
     // Csn* per-switch dV/dt caps and the FUNCTIONAL Rbias midpoint-bias resistors. Sized from the same energy
     // budget as the Csn caps (cfg::snubber_cap at V_block=Vin) + cfg::snubber_res, so it stores « throughput
     // and does not detune the phase-shift power transfer. REAL refdes (Crc_pri/Rrc_pri) -> not stripped.
-    const auto rcSnub = req::snubber(snubCval, cfg::snubber_res(d.config), d.inputVoltage, d.switchingFrequency);
+    const auto rcSnub = req::snubber(snubCval, cfg::snubber_res(d.config), d.inputVoltageMax, d.switchingFrequency, cfg::v_derate_capacitor(d.config));
     const json& rcCap = rcSnub.first;
     const json& rcRes = rcSnub.second;
 
@@ -453,15 +453,15 @@ json build_dab_tas(const DabDesign& d) {
 
         json capi; capi["capacitor"] = json::object();
         capi["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
-        capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
+        capi["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage / cfg::v_derate_capacitor(d.config);
         req::state_capacitor_current(capi["inputs"]["designRequirements"], leg.outputCapacitorCurrent, leg.voltage,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
         secCapComps.push_back(compS(coutN, capi));
 
-        secSnubComps.push_back(compS(rEh, biasR())); secSnubComps.push_back(compS(cEh, snubC()));
-        secSnubComps.push_back(compS(rEl, biasR())); secSnubComps.push_back(compS(cEl, snubC()));
-        secSnubComps.push_back(compS(rGh, biasR())); secSnubComps.push_back(compS(cGh, snubC()));
-        secSnubComps.push_back(compS(rGl, biasR())); secSnubComps.push_back(compS(cGl, snubC()));
+        secSnubComps.push_back(compS(rEh, biasR())); secSnubComps.push_back(compS(cEh, snubC(leg.voltage)));
+        secSnubComps.push_back(compS(rEl, biasR())); secSnubComps.push_back(compS(cEl, snubC(leg.voltage)));
+        secSnubComps.push_back(compS(rGh, biasR())); secSnubComps.push_back(compS(cGh, snubC(leg.voltage)));
+        secSnubComps.push_back(compS(rGl, biasR())); secSnubComps.push_back(compS(cGl, snubC(leg.voltage)));
 
         // ── Secondary active bridge for this rail. QE/QG high-side (vout->sec), QF/QH low-side (sec->gnd);
         // body diodes freewheel during the leg dead time. The D3 phase shift vs the primary sets the power.
@@ -506,8 +506,8 @@ json build_dab_tas(const DabDesign& d) {
     comps.push_back(comp("T1", xfmr));
     for (auto& c : secCapComps) comps.push_back(std::move(c));
     // primary per-switch RC snubbers (A/C legs)
-    for (auto& c : { comp("RbiasA_hi", biasR()), comp("CsnA_hi", snubC()), comp("RbiasA_lo", biasR()), comp("CsnA_lo", snubC()),
-                     comp("RbiasC_hi", biasR()), comp("CsnC_hi", snubC()), comp("RbiasC_lo", biasR()), comp("CsnC_lo", snubC()) })
+    for (auto& c : { comp("RbiasA_hi", biasR()), comp("CsnA_hi", snubC(d.inputVoltageMax)), comp("RbiasA_lo", biasR()), comp("CsnA_lo", snubC(d.inputVoltageMax)),
+                     comp("RbiasC_hi", biasR()), comp("CsnC_hi", snubC(d.inputVoltageMax)), comp("RbiasC_lo", biasR()), comp("CsnC_lo", snubC(d.inputVoltageMax)) })
         comps.push_back(c);
     for (auto& c : secSnubComps) comps.push_back(std::move(c));
     comps.push_back(comp("Crc_pri", rcCap)); comps.push_back(comp("Rrc_pri", rcRes));

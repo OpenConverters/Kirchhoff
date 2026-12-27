@@ -391,7 +391,10 @@ CllcDesign design_cllc(const json& tasInputs) {
     d.loadResistance = Rload;
     // Output capacitor for the lowest frequency the converter runs at. Pinned (config.outputCapacitance): as given.
     const auto pinnedCout = cfg::pinned_part(d.config, "outputCapacitance", "CLLC");
-    auto size_output_capacitor = [&](const RectifiedRipple& ripple) {
+    auto size_capacitors = [&](const TwoSidedCapacitorStress& stress) {
+        const RectifiedRipple& ripple = stress.outputRipple;
+        d.primaryCapacitorPeakVoltage = stress.primaryPeakVoltage;
+        d.secondaryCapacitorPeakVoltage = stress.secondaryPeakVoltage;
         d.outputCapacitorCurrent = {ripple.perAmpere.rms * Vo / Rload, ripple.perAmpere.peakToPeak * Vo / Rload};
         d.outputCapacitance = pinnedCout.value_or(cfg::capacitance_for_unfed_time(d.config, Vo / Rload, ripple.chargeTime, Vo)); };
     // Power-flow direction (ABT #85). "reverse" makes the Vout side the source and delivers to the Vin side;
@@ -436,7 +439,7 @@ CllcDesign design_cllc(const json& tasInputs) {
         const double M = point.gain;
         const double delivered = M * req::conversion_efficiency(dr) * Vin / N;
         d.operatingFrequency = fsw;
-        size_output_capacitor(rectified_ripple(point, tank.resonantFrequency));
+        size_capacitors(two_sided_capacitor_stress(point, tank.resonantFrequency, false, N, Vin));
         d.requiredGain = M;
         d.outputVoltage = delivered;
         d.outputPower = delivered * delivered / Rload;
@@ -460,8 +463,8 @@ CllcDesign design_cllc(const json& tasInputs) {
         d.secondaryResonantInductance, d.secondaryResonantCapacitance, &branches);
     d.operatingFrequency = op.operatingFrequency;
     d.requiredGain = op.requiredGain;
-    size_output_capacitor(two_sided_output_ripple(
-        "design_cllc", d.config, op, d.reverse, d.turnsRatio, req::conversion_efficiency(dr), vinMin, vinMax, Vo, d.outputPower,
+    size_capacitors(two_sided_worst_capacitor_stress(
+        "design_cllc", d.config, op, d.reverse, d.turnsRatio, req::conversion_efficiency(dr), Vin, vinMin, vinMax, Vo, d.outputPower,
         d.resonantFrequency, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
         d.secondaryResonantInductance, d.secondaryResonantCapacitance, &branches));
     return d;
@@ -489,24 +492,36 @@ TwoSidedRegulationCheck two_sided_regulation_check(
     return TwoSidedRegulationCheck{t.requiredGain, reached};
 }
 
-RectifiedRipple two_sided_output_ripple(
+TwoSidedCapacitorStress two_sided_capacitor_stress(const analytical::SrcExactTank& tank, double resonantFrequency, bool reverse,
+                                                   double turnsRatio, double drivingVoltage) {
+    const RectifiedRipple ripple = rectified_ripple(tank, resonantFrequency);
+    const double receiving = ripple.secondCapacitorPeak * drivingVoltage * (reverse ? turnsRatio : 1.0 / turnsRatio);   // on its own winding
+    const double driving = tank.capacitorPeak * drivingVoltage;
+    return {ripple, reverse ? receiving : driving, reverse ? driving : receiving};
+}
+
+TwoSidedCapacitorStress two_sided_worst_capacitor_stress(
     const std::string& who, const json& config, const TwoSidedOperatingPoint& operating, bool reverse, double turnsRatio,
-    double efficiency, double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
+    double efficiency, double inputVoltage, double minimumInputVoltage, double maximumInputVoltage, double outputVoltage, double outputPower,
     double resonantFrequency, double magnetizingInductance, double primaryResonantInductance,
     double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance,
     TwoSidedBranches* branches) {
-    auto of = [&](const TwoSidedOperatingPoint& op) {
-        return rectified_ripple(op.tank, op.operatingFrequency / op.tank.frequencyRatio);
+    auto of = [&](const TwoSidedOperatingPoint& op, double vin) {
+        return two_sided_capacitor_stress(op.tank, op.operatingFrequency / op.tank.frequencyRatio, reverse, turnsRatio,
+                                          reverse ? outputVoltage : vin);
     };
-    RectifiedRipple worst = of(operating);
+    TwoSidedCapacitorStress worst = of(operating, inputVoltage);
     for (double vin : {minimumInputVoltage, maximumInputVoltage})
         if (two_sided_regulation_check(who, config, reverse, turnsRatio, efficiency, vin, outputVoltage, outputPower,
                                        magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
-                                       secondaryResonantInductance, secondaryResonantCapacitance, branches).regulates())
-            worst = worst_of(worst, of(two_sided_resonant_operating_point(
+                                       secondaryResonantInductance, secondaryResonantCapacitance, branches).regulates()) {
+            const auto at = of(two_sided_resonant_operating_point(
                 who, "turns ratio", config, reverse, turnsRatio, efficiency, vin, outputVoltage, outputPower,
                 resonantFrequency, magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
-                secondaryResonantInductance, secondaryResonantCapacitance, branches)));
+                secondaryResonantInductance, secondaryResonantCapacitance, branches), vin);
+            worst = {worst_of(worst.outputRipple, at.outputRipple), std::max(worst.primaryPeakVoltage, at.primaryPeakVoltage),
+                     std::max(worst.secondaryPeakVoltage, at.secondaryPeakVoltage)};
+        }
     return worst;
 }
 
@@ -726,7 +741,7 @@ json build_cllc_tas(const CllcDesign& d) {
     const double maxRdsOnSec  = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IsecRms * IsecRms);
     const json reqSec = req::mosfet("mainSwitch", ratedVdsSec, IsecPk, maxRdsOnSec);
 
-    json cr1 = capBrick(d.primaryResonantCapacitance, d.inputVoltage * 2);
+    json cr1 = capBrick(d.primaryResonantCapacitance, d.primaryCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config));
     cr1["inputs"]["designRequirements"]["minimumRippleCurrent"] = ItankRms;
     // RESONANT caps set the tank frequency, so they must be sourced CLOSE to nominal — the default fill
     // treats capacitance as a ripple MINIMUM and oversizes up to 2x (and may pick a lossy electrolytic),
@@ -746,10 +761,10 @@ json build_cllc_tas(const CllcDesign& d) {
         std::nullopt, 25.0, {
             req::winding_excitation("sinusoidal", fr, IsecPk, IsecRms, 0.0, IsecPkPk, std::nullopt,
                                     vLr2Pk, vLr2Rms, 0.0, vLr2PkPk)});
-    json cr2 = capBrick(d.secondaryResonantCapacitance, d.outputVoltage * 2);
+    json cr2 = capBrick(d.secondaryResonantCapacitance, d.secondaryCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config));
     cr2["inputs"]["designRequirements"]["minimumRippleCurrent"] = IsecRms;
     cr2["inputs"]["designRequirements"]["role"] = "resonant";   // secondary tank cap — source near nominal (abt #54)
-    json cout = capBrick(d.outputCapacitance, d.outputVoltage * 2);
+    json cout = capBrick(d.outputCapacitance, d.outputVoltage / cfg::v_derate_capacitor(d.config));
     req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
@@ -780,7 +795,7 @@ json build_cllc_tas(const CllcDesign& d) {
     // "Timestep too small". Lossless; a numerical aid, stripped at real fidelity.
     auto legCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::clllc_rectifier_leg_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;   // a leg swings 0..Vout
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);   // a leg swings 0..Vout
         cfg::mark_numerical_aid(c); return c; };
 
     json cell; cell["name"] = "cllc-cell";

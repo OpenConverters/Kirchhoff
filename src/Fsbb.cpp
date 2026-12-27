@@ -254,13 +254,13 @@ json build_fsbb_tas(const FsbbDesign& d) {
 
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    capd["inputs"]["designRequirements"]["ratedVoltage"] = (d.reverse ? d.inputVoltageMax : d.outputVoltage) / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, (d.reverse ? d.inputVoltage : d.outputVoltage),
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     auto snub = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltage + d.outputVoltage) * 3;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = Vblock / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
 
@@ -272,9 +272,12 @@ json build_fsbb_tas(const FsbbDesign& d) {
     // -> rendered + sourced, and NOT matched by the numerical-aid strip (Csn*/Rsn*/Csw*).
     const double rcSnubC = cfg::snubber_cap(d.config, d.outputPower, Vblock, fsw);
     const double rcSnubR = cfg::snubber_res(d.config);
-    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, Vblock, fsw);
+    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, d.inputVoltageMax, fsw, cfg::v_derate_capacitor(d.config));   // sw1 swings 0..Vin
+    const auto rcSnubOut = req::snubber(rcSnubC, rcSnubR, Vo, fsw, cfg::v_derate_capacitor(d.config));   // sw2 swings 0..Vout
     const json& rcCap = rcSnub.first;
     const json& rcRes = rcSnub.second;
+    const json& rcCapOut = rcSnubOut.first;
+    const json& rcResOut = rcSnubOut.second;
 
     // H-bridge buck-boost cell. Buck leg Q1(vin->sw1)/Q2(sw1->gnd); inductor sw1->sw2; boost leg
     // Q3(vout->sw2)/Q4(sw2->gnd). Body diodes anti-parallel to each switch (Q3 oriented drain=vout so
@@ -292,7 +295,7 @@ json build_fsbb_tas(const FsbbDesign& d) {
         comp("L", lind), comp("Csw1", snub()), comp("Csw2", snub()),
         // REAL series-RC EMI snubbers (sourced, rendered) across each switching node.
         comp("Crc_sw1", rcCap), comp("Rrc_sw1", rcRes),
-        comp("Crc_sw2", rcCap), comp("Rrc_sw2", rcRes)});
+        comp("Crc_sw2", rcCapOut), comp("Rrc_sw2", rcResOut)});
     cell["connections"] = json::array({
         conn("vin_net",  {pin("Q1", "drain"), pin("D1", "cathode"), prt("vin")}),
         conn("sw1_net",  {pin("Q1", "source"), pin("Q2", "drain"),
@@ -496,14 +499,17 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     // dampers sized from the per-leg energy budget (each hard-switched leg rings independently).
     auto snub = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltage + d.outputVoltage) * 3;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = Vblock / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);
         return c; };
     const double rcSnubC = cfg::snubber_cap(d.config, powPhase, Vblock, fsw);
     const double rcSnubR = cfg::snubber_res(d.config);
-    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, Vblock, fsw);
+    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, d.inputVoltageMax, fsw, cfg::v_derate_capacitor(d.config));   // sw1 swings 0..Vin
+    const auto rcSnubOut = req::snubber(rcSnubC, rcSnubR, Vo, fsw, cfg::v_derate_capacitor(d.config));   // sw2 swings 0..Vout
     const json& rcCap = rcSnub.first;
     const json& rcRes = rcSnub.second;
+    const json& rcCapOut = rcSnubOut.first;
+    const json& rcResOut = rcSnubOut.second;
     auto indBrick = [&]() { json j; j["magnetic"] = json::object();
         j["inputs"] = req::magnetic_inputs(d.inductance, 0.2, /*single winding*/ {}, {"primary"},
             std::nullopt, 25.0, {indExc}); return j; };
@@ -534,8 +540,8 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
         comps.push_back(comp(sfx("Csw2", k), snub()));
         comps.push_back(comp(sfx("Crc_sw1", k), rcCap));
         comps.push_back(comp(sfx("Rrc_sw1", k), rcRes));
-        comps.push_back(comp(sfx("Crc_sw2", k), rcCap));
-        comps.push_back(comp(sfx("Rrc_sw2", k), rcRes));
+        comps.push_back(comp(sfx("Crc_sw2", k), rcCapOut));
+        comps.push_back(comp(sfx("Rrc_sw2", k), rcResOut));
 
         // shared-bus endpoints (aggregated across every leg)
         vinEps.push_back(pin(sfx("Q1", k), "drain"));  vinEps.push_back(pin(sfx("D1", k), "cathode"));
@@ -571,7 +577,7 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     // one shared output filter cap on the delivered rail
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    capd["inputs"]["designRequirements"]["ratedVoltage"] = (d.reverse ? d.inputVoltageMax : d.outputVoltage) / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, (d.reverse ? d.inputVoltage : d.outputVoltage),
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json filt; filt["name"] = "output-filter";

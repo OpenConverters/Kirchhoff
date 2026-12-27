@@ -204,10 +204,13 @@ ClllcDesign design_clllc(const json& tasInputs) {
     d.operatingFrequency = op.operatingFrequency;
     d.requiredGain = op.requiredGain;
     // Output capacitor for the worst input voltage. Pinned (config.outputCapacitance): as given.
-    const RectifiedRipple ripple = two_sided_output_ripple(
-        "design_clllc", d.config, op, d.reverse, d.turnsRatio, eta, vinMin, vinMax, Vo, d.outputPower, d.resonantFrequency,
+    const TwoSidedCapacitorStress stress = two_sided_worst_capacitor_stress(
+        "design_clllc", d.config, op, d.reverse, d.turnsRatio, eta, Vin, vinMin, vinMax, Vo, d.outputPower, d.resonantFrequency,
         d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance,
         d.secondaryResonantCapacitance, &branches);
+    const RectifiedRipple& ripple = stress.outputRipple;
+    d.primaryCapacitorPeakVoltage = stress.primaryPeakVoltage;
+    d.secondaryCapacitorPeakVoltage = stress.secondaryPeakVoltage;
     d.outputCapacitorCurrent = {ripple.perAmpere.rms * Vo / Rload, ripple.perAmpere.peakToPeak * Vo / Rload};
     d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "CLLLC").value_or(
         cfg::capacitance_for_unfed_time(d.config, Vo / Rload, ripple.chargeTime, Vo));
@@ -248,7 +251,7 @@ json build_clllc_tas(const ClllcDesign& d) {
     auto resCap = [&](double c, double vr, double currentRms) { json j = capBrick(c, vr);
         j["inputs"]["designRequirements"]["minimumRippleCurrent"] = currentRms;
         j["inputs"]["designRequirements"]["role"] = "resonant"; return j; };
-    json cout = capBrick(d.outputCapacitance, d.outputVoltage * 2);
+    json cout = capBrick(d.outputCapacitance, d.outputVoltage / cfg::v_derate_capacitor(d.config));
     req::state_capacitor_current(cout["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     auto resBrick = [&](double r) { json j; j["resistor"] = json::object();
@@ -329,7 +332,7 @@ json build_clllc_tas(const ClllcDesign& d) {
     // fidelity the assembler strips it -- the devices' own capacitance does the job there.
     auto secSnubC = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::rectifier_snubber_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 3;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);   // across the bridge's two legs: +/-Vout
         cfg::mark_numerical_aid(c); return c; };
     auto secSnubR = [&]() { json c; c["resistor"] = json::object();
         auto& dr = c["inputs"]["designRequirements"];
@@ -346,7 +349,7 @@ json build_clllc_tas(const ClllcDesign& d) {
     // Coss and body-diode junctions do the job there).
     auto legCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::clllc_rectifier_leg_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;   // a leg swings 0..Vout
+        c["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);   // a leg swings 0..Vout
         cfg::mark_numerical_aid(c); return c; };
 
     json pcell; pcell["name"] = "clllc-power";
@@ -358,10 +361,10 @@ json build_clllc_tas(const ClllcDesign& d) {
         comp("Q1", mosfetReq(reqPri)), comp("Q2", mosfetReq(reqPri)),
         comp("Q3", mosfetReq(reqPri)), comp("Q4", mosfetReq(reqPri)),
         comp("DS1", diode()), comp("DS2", diode()), comp("DS3", diode()), comp("DS4", diode()),
-        comp("Cr1", resCap(d.primaryResonantCapacitance, d.inputVoltage * 2, ItankRms)),
+        comp("Cr1", resCap(d.primaryResonantCapacitance, d.primaryCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config), ItankRms)),
         comp("Lr1", lr1), comp("T1", t1),
         comp("Lr2", lr2),
-        comp("Cr2", resCap(d.secondaryResonantCapacitance, d.outputVoltage * 2, IsecRms)),
+        comp("Cr2", resCap(d.secondaryResonantCapacitance, d.secondaryCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config), IsecRms)),
         comp("Rsense", resBrick(cfg::get(d.config, "senseResistance", kSenseResistance))),
         // secondary SR full bridge + body diodes (DSE..DSH = QE..QH body diodes) — rated to their host
         // SECONDARY FETs (block Vout, carry IsecPk), NOT the primary rating a bare diode() would default to

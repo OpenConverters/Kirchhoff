@@ -374,20 +374,20 @@ inline json resistor(double resistance, double powerRating, const std::string& r
 // seed) ready to hand to comp("Crc…", …) / comp("Rrc…", …). The CALLER sizes the capacitance (via
 // cfg::snubber_cap — the eps·P/(V²·f) energy budget) and the damping resistance (via cfg::snubber_res) so
 // the ONE sizing rule stays in KirchhoffConfig; this helper only turns those into sourceable ratings:
-//   * cap: rated to blockingVoltage / V_DERATE (IPC-9592 80 %); ripple = the charge·f_sw it cycles; its
+//   * cap: rated to blockingVoltage / voltageDerate (cfg::v_derate_capacitor); ripple = the charge·f_sw it cycles; its
 //     ESR must stay well below the discrete series R so the R (not the cap's parasitic) sets the damping.
 //   * resistor: dissipates the cap's per-cycle charge+discharge energy P_R = C·V_block²·f_sw, ×2 margin.
 // Throws (no silent default, per the no-fallbacks rule) if any input is non-positive — a missing stress
 // is a bug in the caller, not something to paper over with a "typical" value.
 inline std::pair<json, json> snubber(double capacitance, double resistance,
-                                     double blockingVoltage, double switchingFrequency,
+                                     double blockingVoltage, double switchingFrequency, double voltageDerate,
                                      const std::string& role = "snubber") {
     if (!(capacitance > 0.0) || !(resistance > 0.0) ||
-        !(blockingVoltage > 0.0) || !(switchingFrequency > 0.0))
+        !(blockingVoltage > 0.0) || !(switchingFrequency > 0.0) || !(voltageDerate > 0.0))
         throw std::invalid_argument(
-            "req::snubber: capacitance, resistance, blockingVoltage and switchingFrequency must all be "
+            "req::snubber: capacitance, resistance, blockingVoltage, switchingFrequency and voltageDerate must all be "
             "> 0 (no default snubber sizing)");
-    const double ratedVoltage = blockingVoltage / V_DERATE;                        // 80 % derating (IPC-9592)
+    const double ratedVoltage = blockingVoltage / voltageDerate;                   // cfg::v_derate_capacitor (0.8, IPC-9592)
     const double rippleRms     = capacitance * blockingVoltage * switchingFrequency; // ~charge·f_sw the cap cycles
     const double maxEsr        = 0.1 * resistance;   // the discrete series R must dominate the damping, not the ESR
     json cap; cap["capacitor"] = json::object();

@@ -186,6 +186,8 @@ AhbDesign design_ahb(const json& tasInputs) {
     for (double vin : {vinMin, d.inputVoltage, vinMax}) {
         const double duty = dutyAt(vin), ripple = (1.0 - duty) * vin * duty * Tsw / d.magnetizingInductance;
         const double on = (d.ahbFlyback ? 1.0 : 2.0 * (1.0 - duty)) * Io / n;
+        d.dcBlockingCapacitorPeakVoltage = std::max(d.dcBlockingCapacitorPeakVoltage,
+                                                    (1.0 - duty) * vin + 0.5 * on * duty * Tsw / d.dcBlockingCapacitance);
         d.dcBlockingCapacitorCurrent = worst_of(d.dcBlockingCapacitorCurrent,
                                                 between_inductors(duty, on, ripple, on * duty / (1.0 - duty), ripple));
         if (d.ahbFlyback) {
@@ -289,7 +291,7 @@ json build_ahb_tas(const AhbDesign& d) {
     // DC-blocking capacitor Cb.
     json cb; cb["capacitor"] = json::object();
     cb["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.dcBlockingCapacitance;
-    cb["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltage * 2;
+    cb["inputs"]["designRequirements"]["ratedVoltage"] = d.dcBlockingCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cb["inputs"]["designRequirements"], d.dcBlockingCapacitorCurrent, (1.0 - d.dutyCycle) * d.inputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
@@ -375,16 +377,16 @@ json build_ahb_tas(const AhbDesign& d) {
 
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage * 2;
+    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     // Snubber caps at the switch midpoint (floats during dead time) and the secondary rectifier nodes
     // (float when all four rectifier diodes are off). Body diodes clamp the midpoint; the small
     // node-to-gnd caps tame dV/dt — physically real device/winding capacitance. (PSFB template.)
-    auto snub = [&]() { json c; c["capacitor"] = json::object();
+    auto snub = [&](double peakVoltage) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltage + d.outputVoltage) * 3;
+        c["inputs"]["designRequirements"]["ratedVoltage"] = peakVoltage / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
     // Series-RC damper across the transformer primary. The AHB transformer is tightly coupled (K=0.9999),
@@ -400,7 +402,9 @@ json build_ahb_tas(const AhbDesign& d) {
         dr["powerRating"] = 1.0; dr["role"] = "damping"; return c; };
     auto dampC = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "leakDampC", 1.0e-9);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltage + d.outputVoltage) * 3; return c; };
+        c["inputs"]["designRequirements"]["ratedVoltage"] =
+            std::max(d.dcBlockingCapacitorPeakVoltage, d.inputVoltageMax - (1.0 - d.dutyCycle) * d.inputVoltage) / cfg::v_derate_capacitor(d.config);
+        return c; };   // across the primary: the blocking capacitor's voltage one way, the rest of the input the other
 
     // CURRENT_DOUBLER second output inductor + loop-breaker.
     auto outInductor2 = [&]() { json m; m["magnetic"] = json::object();
@@ -422,7 +426,7 @@ json build_ahb_tas(const AhbDesign& d) {
     // other way round, every simulated winding came out sign-inverted and the centre-tapped halves swapped.
     std::vector<json> comps{
         comp("Q1", mosfetReq), comp("Q2", mosfetReq), comp("D1", diode()), comp("D2", diode()),
-        comp("Cb", cb), comp("T1", xfmr), comp("Csw", snub()), comp("Rdmp", dampR()), comp("Cdmp", dampC())};
+        comp("Cb", cb), comp("T1", xfmr), comp("Csw", snub(d.inputVoltageMax)), comp("Rdmp", dampR()), comp("Cdmp", dampC())};
     std::vector<json> conns{
         conn("vin_net",  {pin("Q1", "drain"), pin("D1", "cathode"), pin("Cb", "1"), prt("vin")}),
         conn("sw_net",   {pin("Q1", "source"), pin("Q2", "drain"),
@@ -440,7 +444,7 @@ json build_ahb_tas(const AhbDesign& d) {
         // Active-clamp FLYBACK secondary: a SINGLE rectifier diode Dr1 feeding Cout directly — NO output
         // inductor. During Q1-off the transformer delivers its stored energy through Dr1 to the output. A
         // small dV/dt snubber tames the diode-node ring. (ABT #87.)
-        comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("CsnSA", snub())});
+        comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("CsnSA", snub(vrStress))});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_end"), pin("Dr1", "anode"), pin("CsnSA", "1")}));
         conns.push_back(conn("vout_net", {pin("Dr1", "cathode"), prt("vout")}));
         sgndEps.insert(sgndEps.end(), {pin("T1", "secondary1_start"), pin("CsnSA", "2"), prt("sgnd")});
@@ -451,7 +455,7 @@ json build_ahb_tas(const AhbDesign& d) {
     switch (d.rectifierType) {
     case RectifierType::FullBridge: {
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq), comp("Dr3", diodeReq),
-            comp("Dr4", diodeReq), comp("Lout", lout), comp("CsnSA", snub()), comp("CsnSB", snub())});
+            comp("Dr4", diodeReq), comp("Lout", lout), comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("Dr1", "anode"),
                                        pin("Dr3", "cathode"), pin("CsnSA", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary1_end"), pin("Dr2", "anode"),
@@ -467,7 +471,7 @@ json build_ahb_tas(const AhbDesign& d) {
         break; }
     case RectifierType::CenterTapped: {
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq), comp("Lout", lout),
-            comp("CsnSA", snub()), comp("CsnSB", snub())});
+            comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("Dr1", "anode"), pin("CsnSA", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary2_end"),   pin("Dr2", "anode"), pin("CsnSB", "1")}));
         conns.push_back(conn("out_rect", {pin("Dr1", "cathode"), pin("Dr2", "cathode"),
@@ -482,7 +486,7 @@ json build_ahb_tas(const AhbDesign& d) {
     case RectifierType::CurrentDoubler: {
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq),
             comp("Lout", lout), comp("Lo2", outInductor2()), comp("Rlb", loopBreakR()),
-            comp("CsnSA", snub()), comp("CsnSB", snub())});
+            comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
         conns.push_back(conn("node_a", {pin("T1", "secondary1_start"), pin("Dr1", "cathode"),
                                         pin("Lout", "primary_start"), pin("CsnSA", "1")}));
         conns.push_back(conn("node_b", {pin("T1", "secondary1_end"), pin("Dr2", "cathode"),

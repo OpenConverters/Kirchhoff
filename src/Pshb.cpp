@@ -150,6 +150,8 @@ PshbDesign design_pshb(const json& tasInputs) {
     d.splitCapacitance = cfg::pinned_part(d.config, "splitCapacitance", "design_pshb").value_or(cfg::capacitance_for_charge(
         d.config, "splitCapacitorRipple", cfg::kSplitCapacitorRipple,
         0.5 * (Io / d.turnsRatio) * commandedDutyAt(vSizing) / (2.0 * Fs), vSizing, "design_pshb"));
+    d.splitCapacitorPeakVoltage = 0.5 * d.inputVoltageMax +
+        0.5 * 0.5 * (Io / d.turnsRatio) * commandedDutyAt(d.inputVoltageMax) / (2.0 * Fs) / d.splitCapacitance;
     d.phaseDeg = 180.0 * d.commandedDuty;
     d.switchDuty = 0.5;
     d.loadResistance = Vo * Vo / d.outputPower;
@@ -287,15 +289,17 @@ json build_pshb_tas(const PshbDesign& d) {
     auto cap = [](double c, double v){ json j; j["capacitor"]=json::object();
         j["inputs"]["designRequirements"]["capacitance"]["nominal"]=c;
         j["inputs"]["designRequirements"]["ratedVoltage"]=v; return j; };
-    json csplit = cap(d.splitCapacitance, d.inputVoltage * 2);
+    json csplit = cap(d.splitCapacitance, d.splitCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config));
     // each takes half of the primary current, one way and the other
     req::state_capacitor_current(csplit["inputs"]["designRequirements"], {0.5 * IpriRms, IpriPk}, Vhb,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
-    json capd   = cap(d.outputCapacitance, d.outputVoltage * 2);
+    json capd   = cap(d.outputCapacitance, d.outputVoltage / cfg::v_derate_capacitor(d.config));
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
-    json snub   = cap(cfg::node_snubber_cap(d.config), (d.inputVoltage + d.outputVoltage) * 3);
-    cfg::mark_numerical_aid(snub);   // dV/dt convergence aid (Csn*) — tagged for the real-fidelity strip (ABT #96)
+    auto nodeAid = [&](double peakVoltage) {
+        json j = cap(cfg::node_snubber_cap(d.config), peakVoltage / cfg::v_derate_capacitor(d.config));
+        cfg::mark_numerical_aid(j); return j; };
+    const json snub = nodeAid(d.inputVoltageMax), secSnub = nodeAid(vrStress);   // dV/dt convergence aid (Csn*) — tagged for the real-fidelity strip (ABT #96)
     // REAL series-RC EMI/ring snubber across the transformer primary (sourced + rendered, distinct from the
     // numerical Csn* node caps). The primary swings ±Vhb and rings at each NPC commutation; a damper across
     // the winding tames it. Sized from the ENERGY BUDGET (cfg::snubber_cap = eps·P/(Vhb²·fsw)) +
@@ -303,7 +307,11 @@ json build_pshb_tas(const PshbDesign& d) {
     // At the input range's highest half-bus voltage: the smallest cap, so the budget holds at every input voltage
     // (ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
     const double rcSnubC = cfg::snubber_cap(d.config, d.outputPower, 0.5 * d.inputVoltageMax, fsw);
-    const auto rcSnub = req::snubber(rcSnubC, cfg::snubber_res(d.config), Vhb, fsw);
+    // When the primary's voltage returns after the freewheel, Lr rings with this series R-C: the overshoot of its step.
+    const double damping = 0.5 * cfg::snubber_res(d.config) * std::sqrt(rcSnubC / d.seriesInductance);
+    const double overshoot = damping < 1.0 ? std::exp(-M_PI * damping / std::sqrt(1.0 - damping * damping)) : 0.0;
+    const double snubPeak = d.splitCapacitorPeakVoltage * (1.0 + overshoot);
+    const auto rcSnub = req::snubber(rcSnubC, cfg::snubber_res(d.config), snubPeak, fsw, cfg::v_derate_capacitor(d.config));
     const json& rcCap = rcSnub.first;
     const json& rcRes = rcSnub.second;
     // CURRENT_DOUBLER: the load current splits between the two output inductors, so EACH carries a
@@ -354,7 +362,7 @@ json build_pshb_tas(const PshbDesign& d) {
     switch (d.rectifierType) {
     case RectifierType::FullBridge: {
         comps.insert(comps.end(), {comp("Dr1",diodeReq), comp("Dr2",diodeReq), comp("Dr3",diodeReq),
-            comp("Dr4",diodeReq), comp("Lout",lout), comp("CsnSA",snub), comp("CsnSB",snub)});
+            comp("Dr4",diodeReq), comp("Lout",lout), comp("CsnSA",secSnub), comp("CsnSB",secSnub)});
         conns.push_back(conn("sec_a", {pin("T1","secondary1_start"), pin("Dr1","anode"), pin("Dr3","cathode"), pin("CsnSA","1")}));
         conns.push_back(conn("sec_b", {pin("T1","secondary1_end"),   pin("Dr2","anode"), pin("Dr4","cathode"), pin("CsnSB","1")}));
         conns.push_back(conn("out_rect", {pin("Dr1","cathode"), pin("Dr2","cathode"), pin("Lout","primary_start")}));
@@ -367,7 +375,7 @@ json build_pshb_tas(const PshbDesign& d) {
         break; }
     case RectifierType::CenterTapped: {
         comps.insert(comps.end(), {comp("Dr1",diodeReq), comp("Dr2",diodeReq), comp("Lout",lout),
-            comp("CsnSA",snub), comp("CsnSB",snub)});
+            comp("CsnSA",secSnub), comp("CsnSB",secSnub)});
         conns.push_back(conn("sec_a", {pin("T1","secondary1_start"), pin("Dr1","anode"), pin("CsnSA","1")}));
         conns.push_back(conn("sec_b", {pin("T1","secondary2_end"),   pin("Dr2","anode"), pin("CsnSB","1")}));
         conns.push_back(conn("out_rect", {pin("Dr1","cathode"), pin("Dr2","cathode"), pin("Lout","primary_start")}));
@@ -381,7 +389,7 @@ json build_pshb_tas(const PshbDesign& d) {
     case RectifierType::CurrentDoubler: {
         comps.insert(comps.end(), {comp("Dr1",diodeReq), comp("Dr2",diodeReq),
             comp("Lout",outInductorCd()), comp("Lo2",outInductorCd()), comp("Rlb",loopBreakR()),
-            comp("CsnSA",snub), comp("CsnSB",snub)});
+            comp("CsnSA",secSnub), comp("CsnSB",secSnub)});
         conns.push_back(conn("node_a", {pin("T1","secondary1_start"), pin("Dr1","cathode"),
                                         pin("Lout","primary_start"), pin("CsnSA","1")}));
         conns.push_back(conn("node_b", {pin("T1","secondary1_end"), pin("Dr2","cathode"),
