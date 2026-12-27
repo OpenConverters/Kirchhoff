@@ -189,7 +189,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
     const double vrStress = (d.rectifierType == RectifierType::CenterTapped) ? 2.0 * vSecMax : vSecMax;
     const double ratedVr = vrStress / cfg::v_derate_diode(d.config);
     json diodeReq; diodeReq["semiconductor"]["diode"] = json::object();
-    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / 0.7, (ratedVr < 100.0) ? 0.6 : 1.2, 0.05 * T);
+    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / cfg::i_derate_diode(d.config), d.diodeDrop);
 
     // --- transformer: one secondary winding (FB/CD) or two half-windings (CT), each at the duty-derived ratio,
     // which is a ceiling (a larger n would need more duty than Vin_min allows).

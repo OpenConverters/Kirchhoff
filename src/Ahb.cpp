@@ -283,9 +283,8 @@ json build_ahb_tas(const AhbDesign& d) {
     const double vrStress = (d.rectifierType == RectifierType::CenterTapped ||
                              d.rectifierType == RectifierType::VoltageDoubler) ? 2.0 * vSecPk : vSecPk;
     const double ratedVr  = vrStress / cfg::v_derate_diode(d.config);
-    const double maxVf    = (ratedVr < 100.0) ? 0.6 : 1.2;
     json diodeReq; diodeReq["semiconductor"]["diode"] = json::object();
-    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / 0.7, maxVf, 0.05 * Tsw);
+    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, Io));
 
     // DC-blocking capacitor Cb.
     json cb; cb["capacitor"] = json::object();

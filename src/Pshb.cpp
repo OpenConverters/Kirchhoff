@@ -210,18 +210,16 @@ json build_pshb_tas(const PshbDesign& d) {
     // clamp the inner nodes to the cap midpoint and freewheel the primary current; each blocks the half bus
     // (rated at the MAX-Vin corner).
     const double ratedVrClamp = VhbMax / cfg::v_derate_diode(d.config);
-    const double maxVfClamp    = (ratedVrClamp < 100.0) ? 0.6 : 1.2;
     json clampDiodeReq; clampDiodeReq["semiconductor"]["diode"] = json::object();
-    clampDiodeReq["inputs"]["designRequirements"] = req::diode(ratedVrClamp, IpriPk, maxVfClamp, 0.05 * Tsw);
+    clampDiodeReq["inputs"]["designRequirements"] = req::diode(ratedVrClamp, IpriPk / cfg::i_derate_diode(d.config), SAS::ideal_diode_drop(IpriPk));
     // Secondary rectifier diodes: FULL_BRIDGE / CURRENT_DOUBLER off diodes block ONE winding voltage
     // (peak Vs); CENTER_TAPPED blocks 2·Vs (both half-windings in series) and VOLTAGE_DOUBLER blocks 2·Vs.
     // Each carries the output current while conducting. REAL rectifiers -> req::diode.
     const double vrStress = (d.rectifierType == RectifierType::CenterTapped ||
                              d.rectifierType == RectifierType::VoltageDoubler) ? 2.0 * vSecPk : vSecPk;
     const double ratedVr  = vrStress / cfg::v_derate_diode(d.config);
-    const double maxVf    = (ratedVr < 100.0) ? 0.6 : 1.2;
     json diodeReq; diodeReq["semiconductor"]["diode"] = json::object();
-    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / 0.7, maxVf, 0.05 * Tsw);
+    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, Io));
 
     // Series resonant/leakage inductor Lr (single-winding magnetic): full primary current, AC (no DC).
     json lr; lr["magnetic"]=json::object();

@@ -591,8 +591,7 @@ json build_lcc_tas(const LccDesign& d) {
     const double vSecPk = Vo + 2.0 * d.diodeDrop;
     const double ratedVr = vSecPk / cfg::v_derate_diode(d.config);
     json diodeReq; diodeReq["semiconductor"]["diode"] = json::object();
-    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, n * peak(worst.rectifierCurrent),
-                                                          (ratedVr < 100.0) ? 0.6 : 1.2, 0.05 * T);
+    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, n * peak(worst.rectifierCurrent), d.diodeDrop);
     // Numerical aids (ABT #96): a small cap on the bridge node(s) and on each rectifier node.
     const double cpSecondary = d.parallelOnSecondary ? d.parallelCapacitance : d.parallelCapacitance * n * n;
     auto aid = [&](double c, double v) { json j = cap(c, v, ""); cfg::mark_numerical_aid(j); return j; };

@@ -280,6 +280,7 @@ chosen converter does not read is not refused: the design is made without it and
 | `tranStopTime` | `0.004` (DC), `0.06` pfc, `0.04` vienna, `0.006` flyback | transient window [s] |
 | `tranMaxTimeStep` | `5e-8` (DC), `2e-7` pfc, `5e-7` vienna | transient max step [s] |
 | `vDerate` | `0.8` | device voltage derating (rating = stress / derate); per-class `vDerateMosfet`/`vDerateDiode`/`vDerateCapacitor` fall back to this |
+| `iDerateDiode` | `0.7` | diode current derating: a rectifier or clamp diode is rated at its design current / this (the resonant converters rate theirs at the peak current and do not read it) |
 | `rdsOnLossFraction` | `0.01` | switch Rds(on) loss budget as fraction of rated power |
 | `rippleRatio` / `inductorRippleRatio` | `0.3`–`0.4` (per topology) | inductor ΔI/I |
 | `outputRippleFraction` / `outputCapRipple` | `0.01` | output-cap ripple fraction |

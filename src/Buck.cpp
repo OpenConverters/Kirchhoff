@@ -230,7 +230,6 @@ json build_buck_tas(const BuckDesign& d) {
     const double IcoutRms  = dIL / (2.0 * std::sqrt(3.0));              // triangular ripple into Cout
     const double ratedVds  = d.inputVoltageMax / cfg::v_derate_mosfet(d.config);   // switch + diode both block Vin
     const double maxRdsOn  = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms);
-    const double maxVf     = (ratedVds < 100.0) ? 0.6 : 1.2;
 
     // --- component PEAS docs (seed + detailed requirements) ---
     json ind; ind["magnetic"] = json::object();
@@ -239,14 +238,14 @@ json build_buck_tas(const BuckDesign& d) {
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
     mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
     json diode; diode["semiconductor"]["diode"] = json::object();
-    diode["inputs"]["designRequirements"] = req::diode(ratedVds, IdiodeAvg / 0.7, maxVf, 0.05 * T);
+    diode["inputs"]["designRequirements"] = req::diode(ratedVds, IdiodeAvg / cfg::i_derate_diode(d.config), d.diodeDrop);
     // Synchronous freewheel rectifier (abt #67): a low-side MOSFET Q2 (drain=sw_node, source=gnd) carries
     // the freewheel current through its channel (I^2*Rds, much less than a diode's I*Vf) plus its own body
     // diode D2 across the dead time. Sized like the main switch (blocks Vin, carries the inductor current).
     json syncFet; syncFet["semiconductor"]["mosfet"] = json::object();
     syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, IpkL, maxRdsOn);
     json bodyD; bodyD["semiconductor"]["diode"] = json::object();
-    bodyD["inputs"]["designRequirements"] = req::body_diode(ratedVds, IdiodeAvg / 0.7);
+    bodyD["inputs"]["designRequirements"] = req::body_diode(ratedVds, IdiodeAvg / cfg::i_derate_diode(d.config));
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"] = req::capacitor(
         d.outputCapacitance, d.outputVoltage / cfg::v_derate_capacitor(d.config), IcoutRms,

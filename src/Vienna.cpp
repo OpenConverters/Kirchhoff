@@ -201,11 +201,10 @@ json build_vienna_tas(const ViennaDesign& d) {
     const double ratedVdsV = Vhalf / cfg::v_derate_mosfet(d.config);          // switch blocks the half-bus
     const double ratedVrV  = d.outputVoltage / cfg::v_derate_diode(d.config); // each diode blocks the FULL bus
     const double maxRdsOnV = cfg::rds_on_loss_fraction(d.config) * (d.outputPower / 3.0) / (IrmsLV * IrmsLV);
-    const double maxVfV    = (ratedVrV < 100.0) ? 0.6 : 1.2;
-    const double IfV       = IrmsLV / 0.7;   // rectifier carries the phase (inductor) current, NOT the
+    const double IfV       = IrmsLV / cfg::i_derate_diode(d.config);   // rectifier carries the phase (inductor) current, NOT the
                                              // inductor DC offset (≈0 for a line inductor → absurd µA rating)
     const json reqSWV = req::mosfet("mainSwitch", ratedVdsV, IpkLV, maxRdsOnV);
-    const json reqDV  = req::diode(ratedVrV, IfV, maxVfV);   // phase rectifier (no trr spec)
+    const json reqDV  = req::diode(ratedVrV, IfV, req::rectifier_drop(d.config, IrmsLV));   // phase rectifier
 
     json pcell; pcell["name"] = "vienna-power";
     json ports = json::array({port("a"), port("b"), port("c"), port("gnd"), port("busP"), port("busN")});

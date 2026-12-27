@@ -198,8 +198,8 @@ json build_zeta_tas(const ZetaDesign& d) {
                                                      iout + IL1avg,
                                                      cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms));
     json md = diode();
-    md["inputs"]["designRequirements"] = req::diode(vSwingRating / cfg::v_derate_diode(d.config), iout / 0.7,
-                                                    (vSwingRating < 100.0) ? 0.6 : 1.2, 0.05 / fsw);
+    md["inputs"]["designRequirements"] = req::diode(vSwingRating / cfg::v_derate_diode(d.config), iout / cfg::i_derate_diode(d.config),
+                                                    req::rectifier_drop(d.config, iout));
     // Synchronous rectifier: a low-side MOSFET Q2 (channel node_X->gnd, mirroring the catch diode) + its
     // body diode D2, driven complementary to Q1 (MKF Zeta synchronous variant).
     json syncFet = mosfet();
@@ -207,7 +207,7 @@ json build_zeta_tas(const ZetaDesign& d) {
         vSwingRating / cfg::v_derate_mosfet(d.config), iout + IL1avg,
         cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms));
     json bodyD = diode();
-    bodyD["inputs"]["designRequirements"] = req::body_diode(vSwingRating / cfg::v_derate_diode(d.config), iout / 0.7);
+    bodyD["inputs"]["designRequirements"] = req::body_diode(vSwingRating / cfg::v_derate_diode(d.config), iout / cfg::i_derate_diode(d.config));
 
     // Zeta cell — high-side switch, non-inverting. D1 catch: anode at gnd, cathode at node_X.
     json cell; cell["name"] = "zeta-cell";

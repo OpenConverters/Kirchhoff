@@ -836,6 +836,8 @@ TEST_CASE("Kelvin part-search request carries no design-only key and no built-in
         for (const auto& key : keys) {
             if (key == "insulation") continue;
             INFO(key << " in the TAS seeds");
+            // no design states a recovery-time limit (ABT #3972); older TAS documents may still carry one
+            if (key == "maximumReverseRecoveryTime") { CHECK(inTas[key] == 0); continue; }
             CHECK(inTas[key] > 0);
         }
 }

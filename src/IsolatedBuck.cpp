@@ -436,8 +436,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
 
             // Secondary flyback rectifier: blocks Vsec + reflected (Vin−Vpri)/N_k; carries Isec_k.
             const double VrSec  = (leg.voltage + (d.inputVoltageMax - d.primaryVoltage) / leg.turnsRatio) / cfg::v_derate_diode(d.config);
-            const double maxVf  = (VrSec < 100.0) ? 0.6 : 1.2;
-            comps.push_back(comp(dName.c_str(), diode(req::diode(VrSec, iSec / 0.7, maxVf, 0.05 * T))));
+            comps.push_back(comp(dName.c_str(), diode(req::diode(VrSec, iSec / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, leg.power / leg.voltage)))));
             json csec; csec["capacitor"] = json::object();
             csec["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.capacitance;
             csec["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
@@ -561,7 +560,6 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     const double maxRdsOn = cfg::rds_on_loss_fraction(d.config) * d.primaryPower / (IrmsPri * IrmsPri);
     // Dsec (isolated secondary flyback rectifier): blocks Vsec + reflected (Vin−Vpri)/N; carries Isec.
     const double VrSec    = (d.secondaryVoltage + (d.inputVoltageMax - d.primaryVoltage) / N) / cfg::v_derate_diode(d.config);
-    const double maxVfSec = (VrSec < 100.0) ? 0.6 : 1.2;
 
     // Coupled inductor (2-winding magnetic): primary winding = the buck inductor (Lmag), secondary
     // winding gives the isolated flyback rail. turnsRatios = [N]. (Non-galvanic isolationVoltage not
@@ -603,7 +601,8 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
         // FET in the BOM), ratings mirror the switch they shadow (block Vin, carry the inductor peak).
         comp("DS1", diode(req::body_diode(ratedVds, IpkPri))),  comp("DS2", diode(req::body_diode(ratedVds, IpkPri))),
         comp("T1", xfmr), comp("Cpri", cpri),
-        comp("Dsec", diode(req::diode(VrSec, std::max(IsecLoad, worstIsec) / 0.7, maxVfSec, 0.05 * T))), comp("Csec", csec), comp("Rsec", rsec)});
+        comp("Dsec", diode(req::diode(VrSec, std::max(IsecLoad, worstIsec) / cfg::i_derate_diode(d.config),
+                                                    req::rectifier_drop(d.config, IsecLoad)))), comp("Csec", csec), comp("Rsec", rsec)});
     cell["connections"] = json::array({
         // High-side buck switch QS1 (vin->sw) + synchronous low-side QS2 (sw->gnd) driven complementary
         // with a small dead time. Anti-parallel body diodes DS1 (sw->vin) / DS2 (gnd->sw) freewheel the

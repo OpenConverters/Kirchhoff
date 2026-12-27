@@ -288,8 +288,8 @@ json build_cuk_tas(const CukDesign& d) {
                                                      ioReflected + IL1avg,
                                                      cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms));
     json md = diode();
-    md["inputs"]["designRequirements"] = req::diode(vRectifierRating / cfg::v_derate_diode(d.config), iout / 0.7,
-                                                    (vRectifierRating < 100.0) ? 0.6 : 1.2, 0.05 / fsw);
+    md["inputs"]["designRequirements"] = req::diode(vRectifierRating / cfg::v_derate_diode(d.config), iout / cfg::i_derate_diode(d.config),
+                                                    req::rectifier_drop(d.config, iout));
 
     // RC snubber across the freewheel diode / sync-FET node — a REAL, sourced + rendered component. The Cuk
     // is HARD-switched, so this series R–C is a genuine board damper (it also lets the resonant coupling loop
@@ -315,7 +315,7 @@ json build_cuk_tas(const CukDesign& d) {
         vRectifierRating / cfg::v_derate_mosfet(d.config), iout + IL1avg * N,
         cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms * N * N));
     json bodyD = diode();
-    bodyD["inputs"]["designRequirements"] = req::body_diode(vRectifierRating / cfg::v_derate_diode(d.config), iout / 0.7);
+    bodyD["inputs"]["designRequirements"] = req::body_diode(vRectifierRating / cfg::v_derate_diode(d.config), iout / cfg::i_derate_diode(d.config));
 
     // Isolated Ćuk (V3, ABT #90): a 2-winding transformer bridges the two coupling caps. C1 (primary) sits
     // between nodeA and the transformer primary; C1b (secondary) between the transformer secondary and nodeB;

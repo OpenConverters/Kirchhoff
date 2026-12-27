@@ -140,11 +140,11 @@ json build_inverting_buck_boost_tas(const InvertingBuckBoostDesign& d) {
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
     mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
     json diode; diode["semiconductor"]["diode"] = json::object();
-    diode["inputs"]["designRequirements"] = req::diode(ratedVr, iout / 0.7, (ratedVr < 100.0) ? 0.6 : 1.2, 0.05 / fsw);
+    diode["inputs"]["designRequirements"] = req::diode(ratedVr, iout / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, iout));
     json syncFet; syncFet["semiconductor"]["mosfet"] = json::object();
     syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, IpkL, maxRdsOn);
     json bodyD; bodyD["semiconductor"]["diode"] = json::object();
-    bodyD["inputs"]["designRequirements"] = req::body_diode(ratedVr, iout / 0.7);
+    bodyD["inputs"]["designRequirements"] = req::body_diode(ratedVr, iout / cfg::i_derate_diode(d.config));
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"] = req::capacitor(
         d.outputCapacitance, d.outputVoltageMag / cfg::v_derate_capacitor(d.config), IcoutRms,

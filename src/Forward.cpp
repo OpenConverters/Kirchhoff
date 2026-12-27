@@ -225,15 +225,13 @@ json build_forward_tas(const ForwardDesign& d) {
     // for the 1:1 winding — evaluated at the max-input corner. (It was rated for Vin_max alone: half the stress.)
     const double demagTurnsRatio = turnsRatios.at(0);
     const double ratedVrDemag = d.inputVoltageMax * (1.0 + 1.0 / demagTurnsRatio) / cfg::v_derate_diode(d.config);
-    const double maxVfDemag = (ratedVrDemag < 100.0) ? 0.6 : 1.2;
-    const double maxTrr     = 0.05 * T;
 
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
     mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn);
     auto dpdoc = []() { json j; j["semiconductor"]["diode"] = json::object(); return j; };
-    // Demag/reset diode carries the magnetizing reset current (peak ImagPk, Iout/0.7-style margin).
+    // Demag/reset diode carries the magnetizing reset current (peak ImagPk, rated with the diode current derating).
     json ddemag = dpdoc();
-    ddemag["inputs"]["designRequirements"] = req::diode(ratedVrDemag, ImagPk / 0.7, maxVfDemag, maxTrr);
+    ddemag["inputs"]["designRequirements"] = req::diode(ratedVrDemag, ImagPk / cfg::i_derate_diode(d.config), SAS::ideal_diode_drop(ImagPk));
 
     // --- forward power cell: switch + transformer + demag diode + per-output {forward/freewheel diodes +
     // output inductor (+ output cap for the extra rails)}. Dot orientations match MKF (primary & each
@@ -282,9 +280,8 @@ json build_forward_tas(const ForwardDesign& d) {
 
         // Forward/freewheel rectifiers block the secondary peak Vin_max/n_i, carry ~Iout_i.
         const double ratedVrSec = (d.inputVoltageMax / leg.turnsRatio) / cfg::v_derate_diode(d.config);
-        const double maxVfSec   = (ratedVrSec < 100.0) ? 0.6 : 1.2;
-        json dfwd = dpdoc(); dfwd["inputs"]["designRequirements"] = req::diode(ratedVrSec, iout_i / 0.7, maxVfSec, maxTrr);
-        json dfw  = dpdoc(); dfw["inputs"]["designRequirements"]  = req::diode(ratedVrSec, iout_i / 0.7, maxVfSec, maxTrr);
+        json dfwd = dpdoc(); dfwd["inputs"]["designRequirements"] = req::diode(ratedVrSec, iout_i / cfg::i_derate_diode(d.config), leg.diodeDrop);
+        json dfw  = dpdoc(); dfw["inputs"]["designRequirements"]  = req::diode(ratedVrSec, iout_i / cfg::i_derate_diode(d.config), leg.diodeDrop);
 
         comps.push_back(comp(dfwdN.c_str(), dfwd));
         comps.push_back(comp(dfwN.c_str(), dfw));

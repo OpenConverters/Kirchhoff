@@ -83,6 +83,7 @@ inline constexpr Setting kSettings[] = {
     {"fsbbSplitRatio", SettingKind::NUMBER},
     {"fsbbTransitionBand", SettingKind::NUMBER},
     {"gainHeadroom", SettingKind::NUMBER},
+    {"iDerateDiode", SettingKind::NUMBER},
     {"inductanceL2", SettingKind::CHECKED_BY_READER},
     {"inductanceRatio", SettingKind::NUMBER},
     {"inductorRippleRatio", SettingKind::NUMBER},

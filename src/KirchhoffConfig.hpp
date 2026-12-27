@@ -288,6 +288,15 @@ inline double v_derate_mosfet(const json& in)    { return get(in, "vDerateMosfet
 inline double v_derate_diode(const json& in)     { return get(in, "vDerateDiode",     v_derate(in)); }
 inline double v_derate_capacitor(const json& in) { return get(in, "vDerateCapacitor", v_derate(in)); }
 
+// Diode current derating: a rectifier or clamp diode is rated at its design current / this fraction (config
+// "iDerateDiode"). The resonant converters rate theirs at the peak current instead, and do not read it.
+inline double i_derate_diode(const json& in) {
+    const double f = get(in, "iDerateDiode", 0.7);
+    if (!(f > 0.0 && f <= 1.0))
+        throw std::invalid_argument("config.iDerateDiode must be in (0, 1], got " + std::to_string(f));
+    return f;
+}
+
 // ── Per-topology design knobs (externally configurable so HS can drive the design) ────────────────────
 // Each takes the topology's principled default and lets config override it. HS sets these in
 // tasInputs["config"] to steer Kirchhoff's sizing (e.g. to match its own realism-gate policy).

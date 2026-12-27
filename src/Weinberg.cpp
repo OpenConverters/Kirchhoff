@@ -166,16 +166,14 @@ json build_weinberg_tas(const WeinbergDesign& d) {
     const double ratedVdsW = vPriPkPk / cfg::v_derate_mosfet(d.config);   // classic 2*n*Vout ; bridge n*Vout
     const double ratedVrW  = vSecPkPk / cfg::v_derate_diode(d.config);   // Dpos/Dneg block ~2*Vout
     const double maxRdsOnW = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IrmsPri * IrmsPri);
-    const double maxVfW    = (ratedVrW < 100.0) ? 0.6 : 1.2;
-    const double maxTrrW   = 0.05 / fsw;
     const json reqSW   = req::mosfet("mainSwitch", ratedVdsW, IpkPri, maxRdsOnW);
-    const json reqRect = req::diode(ratedVrW, Iout / 0.7, maxVfW, maxTrrW);  // CT full-wave: each carries Iout-avg
+    const json reqRect = req::diode(ratedVrW, Iout / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, Iout));  // CT full-wave: each carries Iout-avg
     // Synchronous-rectifier MOSFET (ABT #88): replaces a CT-FW freewheel diode with a channel (I^2*Rds vs
     // I*Vf) + its anti-parallel body diode across the dead time. Blocks the same 2*Vout secondary swing and
     // carries the same Iout-avg as the diode it shadows.
     const double srRdsOn  = cfg::rds_on_loss_fraction(d.config) * d.outputPower / std::max(Iout * Iout, 1e-9);
-    const json reqSR      = req::mosfet("synchronousRectifier", ratedVrW, Iout / 0.7, srRdsOn);
-    const json reqSRbody  = req::body_diode(ratedVrW, Iout / 0.7);
+    const json reqSR      = req::mosfet("synchronousRectifier", ratedVrW, Iout / cfg::i_derate_diode(d.config), srRdsOn);
+    const json reqSRbody  = req::body_diode(ratedVrW, Iout / cfg::i_derate_diode(d.config));
 
     // Input coupled inductor L1 (1:1, two windings), K=0.999. winding0=L1a (vin->l1a_mid),
     // secondary1=L1b (vin->l1b_mid). Both dots at vin (primary_start/secondary1_start).

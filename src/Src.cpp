@@ -534,8 +534,7 @@ json build_src_tas(const SrcDesign& d) {
     // conducts a rectified half-sine of the reflected tank current (peak IsecPk, avg current Iout).
     // NOT a body diode — an independent output rectifier.
     const double ratedVrD = 2.0 * d.outputVoltage / cfg::v_derate_diode(d.config);
-    const double maxVfD    = (ratedVrD < 100.0) ? 0.6 : 1.2;
-    const json reqD = req::diode(ratedVrD, IsecPk, maxVfD, 0.05 * Tfr);
+    const json reqD = req::diode(ratedVrD, IsecPk, req::rectifier_drop(d.config, d.outputPower / d.outputVoltage));
 
     json cr; cr["capacitor"] = json::object();
     cr["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.resonantCapacitance;
@@ -799,8 +798,7 @@ json build_src_tas(const SrcDesign& d) {
         const std::string voutP = "vout" + sfx;
         // Per-rail rectifier diode rating: reverse-blocks ~2·Vout_i (CT) and carries the reflected half-sine.
         const double ratedVrDi = 2.0 * leg.voltage / cfg::v_derate_diode(d.config);
-        const double maxVfDi   = (ratedVrDi < 100.0) ? 0.6 : 1.2;
-        const json reqDi = req::diode(ratedVrDi, (M_PI / 2.0) * iout_i, maxVfDi, 0.05 * Tfr);
+        const json reqDi = req::diode(ratedVrDi, (M_PI / 2.0) * iout_i, leg.diodeDrop);
         json couti; couti["capacitor"] = json::object();
         couti["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.outputCapacitance;
         couti["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;

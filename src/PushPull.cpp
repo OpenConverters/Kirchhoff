@@ -239,7 +239,6 @@ json build_push_pull_tas(const PushPullDesign& d) {
         ? cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IrmsPri * IrmsPri)
         : cfg::rds_on_loss_fraction(d.config) * totalOutputPower;
     const double Tsw      = 1.0 / fsw;
-    const double maxTrr   = 0.05 * Tsw;
     auto mosfetReq = [&]() { json j = mosfet();
         j["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn); return j; };
     // Center-tapped full-wave output rectifiers Dtop_i/Dbot_i are REAL rectifiers (not FET body diodes):
@@ -247,8 +246,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
     // windings in series, each at Vin/N_i) and carries the inductor current during its half-cycle (~Iout_i).
     auto rectDiode = [&](double N_i, double iout_i) { json j = diode();
         const double ratedVr_i = (2.0 * d.inputVoltageMax / N_i) / cfg::v_derate_diode(d.config);
-        const double maxVf_i   = (ratedVr_i < 100.0) ? 0.6 : 1.2;
-        j["inputs"]["designRequirements"] = req::diode(ratedVr_i, iout_i / 0.7, maxVf_i, maxTrr); return j; };
+        j["inputs"]["designRequirements"] = req::diode(ratedVr_i, iout_i / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, iout_i)); return j; };
 
     // (2 + 2·N)-winding transformer: turnsRatios = [1 (2nd primary half), (N_i, N_i) per output].
     // Dot/terminal order mirrors MKF: Lpri_top pri_top->center_tap; Lpri_bot center_tap->pri_bot;

@@ -197,12 +197,10 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     const double maxRdsOn = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IrmsPri * IrmsPri);
     // Clamp/reset diodes D1,D2 are REAL rectifiers: they reverse-block Vin_max and carry the reset current ImagPk.
     const double ratedVrClamp = d.inputVoltageMax / cfg::v_derate_diode(d.config);
-    const double maxVfClamp    = (ratedVrClamp < 100.0) ? 0.6 : 1.2;
-    const double maxTrr        = 0.05 * T;
     const auto mreq = req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn);
     auto mosfetReq = [&]() { json j = mosfet(); j["inputs"]["designRequirements"] = mreq; return j; };
     auto clampDiode = [&]() { json j = dpdoc();
-        j["inputs"]["designRequirements"] = req::diode(ratedVrClamp, ImagPk / 0.7, maxVfClamp, maxTrr); return j; };
+        j["inputs"]["designRequirements"] = req::diode(ratedVrClamp, ImagPk / cfg::i_derate_diode(d.config), SAS::ideal_diode_drop(ImagPk)); return j; };
 
     // Transformer (primary + N secondaries, no demag): turnsRatios = [n0,n1,…] -> (1+N) excitations (from the solver).
     json xfmr; xfmr["magnetic"] = json::object();
@@ -268,9 +266,8 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
                                     vLoutPk, vLoutRms, 0.0, vLoutPkPk)});
         // Output forward/freewheel rectifiers reverse-block Vin_max/n_i, carry ~Iout_i.
         const double ratedVrSec = (d.inputVoltageMax / leg.turnsRatio) / cfg::v_derate_diode(d.config);
-        const double maxVfSec   = (ratedVrSec < 100.0) ? 0.6 : 1.2;
-        json dfwd = dpdoc(); dfwd["inputs"]["designRequirements"] = req::diode(ratedVrSec, iout_i / 0.7, maxVfSec, maxTrr);
-        json dfw  = dpdoc(); dfw["inputs"]["designRequirements"]  = req::diode(ratedVrSec, iout_i / 0.7, maxVfSec, maxTrr);
+        json dfwd = dpdoc(); dfwd["inputs"]["designRequirements"] = req::diode(ratedVrSec, iout_i / cfg::i_derate_diode(d.config), leg.diodeDrop);
+        json dfw  = dpdoc(); dfw["inputs"]["designRequirements"]  = req::diode(ratedVrSec, iout_i / cfg::i_derate_diode(d.config), leg.diodeDrop);
 
         comps.push_back(comp(dfwdN.c_str(), dfwd));
         comps.push_back(comp(dfwN.c_str(), dfw));

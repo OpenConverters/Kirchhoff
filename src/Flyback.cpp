@@ -503,7 +503,6 @@ json build_flyback_tas(const FlybackDesign& d) {
 
     // Primary-switch stresses (the one switch carries every rail's reflected power). VOLTAGES at Vin_max;
     // the reflected voltage n_i·(Vout_i+Vd_i) is the shared Vor, so the main-rail term sizes the drain.
-    const double maxTrr    = 0.05 * T;
     // Pinned duty (ABT #2134): the reflected voltage of whichever main rail is higher, requested or delivered.
     const double VdsStress = d.inputVoltageMax + n * (d.dutyPinned ? std::max(d.outputVoltage, d.requestedVoltages[0])
                                                                    : d.outputVoltage);
@@ -618,11 +617,10 @@ json build_flyback_tas(const FlybackDesign& d) {
         const double Iout_i  = leg.power / leg.voltage;
         const double VrStress = leg.voltage + d.inputVoltageMax / leg.turnsRatio;
         const double ratedVr  = VrStress / cfg::v_derate_diode(d.config);
-        const double maxVf    = (ratedVr < 100.0) ? 0.6 : 1.2;               // Schottky-class if low V_R
         const double IcoutRms = std::sqrt(std::max(0.0, IrmsSec * IrmsSec - Iout_i * Iout_i));
 
         json diode; diode["semiconductor"]["diode"] = json::object();
-        diode["inputs"]["designRequirements"] = req::diode(ratedVr, Iout_i / 0.7, maxVf, maxTrr);
+        diode["inputs"]["designRequirements"] = req::diode(ratedVr, Iout_i / cfg::i_derate_diode(d.config), leg.diodeDrop);
         json capCout; capCout["capacitor"] = json::object();
         capCout["inputs"]["designRequirements"] = req::capacitor(
             leg.outputCapacitance, leg.voltage / cfg::v_derate_capacitor(d.config), IcoutRms,

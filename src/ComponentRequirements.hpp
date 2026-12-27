@@ -200,14 +200,15 @@ inline json body_diode(double ratedVr, double ratedIf) {
 }
 
 // --- semiconductor: rectifier diode (role omitted — the SAS role enum has no generic output rectifier) ---
-inline json diode(double ratedVr, double ratedIf, double maxVf,
-                  std::optional<double> maxTrr = std::nullopt) {
+// `forwardDrop` is the drop the converter was designed with (rectifier_drop at its design current), or the ideal deck
+// diode's at its current for a clamp, reset or line-bridge diode: the drop realize_tas (DatasheetModels.cpp) writes in
+// its stand-in part, not a limit on the part to buy. No recovery-time limit: no design states one (ABT #3972).
+inline json diode(double ratedVr, double ratedIf, double forwardDrop) {
     json r;
     r["deviceType"] = "diode";
     r["ratedReverseVoltage"] = ratedVr;
     r["ratedForwardCurrent"] = ratedIf;
-    r["maximumForwardVoltage"] = maxVf;
-    if (maxTrr) r["maximumReverseRecoveryTime"] = *maxTrr;
+    r["maximumForwardVoltage"] = forwardDrop;
     return r;
 }
 

@@ -80,8 +80,7 @@ json build_two_switch_flyback_tas(const TwoSwitchFlybackDesign& d) {
     const double ratedVr = d.inputVoltageMax / cfg::v_derate_diode(d.config);
     // Rated for the full primary peak: at turn-off the primary current commutates into Dc1/Dc2 at its peak
     // value and decays as the leakage energy returns to Vin.
-    clamp["inputs"]["designRequirements"] = req::diode(ratedVr, ipk, (ratedVr < 100.0) ? 0.6 : 1.2,
-                                                       0.05 / d.switchingFrequency);
+    clamp["inputs"]["designRequirements"] = req::diode(ratedVr, ipk / cfg::i_derate_diode(d.config), SAS::ideal_diode_drop(ipk));
 
     brick["name"] = "two-switch-primary";
     brick["ports"] = json::array({port("dc+"), port("hi"), port("sw"), port("gate"), port("gate2"), port("dc-")});

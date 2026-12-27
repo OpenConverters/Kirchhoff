@@ -18,6 +18,8 @@
 #include "Llc.hpp"
 #include "Psfb.hpp"
 #include "PushPull.hpp"
+#include "Pshb.hpp"
+#include "TwoSwitchFlyback.hpp"
 
 #include <nlohmann/json.hpp>
 #include <string>
@@ -176,4 +178,45 @@ TEST_CASE("schema: EMI chokes read the MAS impedance point, attenuation targets 
     CHECK(Kirchhoff::design_dmc(dmc).computedInductance > lMin);
     dmc.erase("filterCapacitance");
     CHECK_THROWS_WITH(Kirchhoff::design_dmc(dmc), ContainsSubstring("filterCapacitance"));
+}
+
+// ABT #3972: diodes are rated at their design current / config.iDerateDiode (0.7 unless stated), clamps included, and
+// state the drop the converter was designed with instead of 0.6 V / 1.2 V by reverse voltage. No recovery-time limit.
+TEST_CASE("schema: iDerateDiode rates every diode, and a diode states the design's own drop", "[schema]") {
+    const auto requirements = [](const json& tas, const std::string& name) {
+        const json c = component(tas, name);
+        INFO(name);
+        REQUIRE_FALSE(c.is_null());
+        return c.at("data").at("inputs").at("designRequirements");
+    };
+    const auto forward = [](const json& r) { return r.at("ratedForwardCurrent").get<double>(); };
+    const auto drop = [](const json& r) { return r.at("maximumForwardVoltage").get<double>(); };
+
+    json s = spec(48, 12, 60, 100e3);
+    const auto d = Kirchhoff::design_flyback(s);
+    const json standard = requirements(Kirchhoff::build_flyback_tas(d), "D1");
+    CHECK(forward(standard) == Catch::Approx(5.0 / 0.7));                 // 60 W / 12 V
+    CHECK(drop(standard) == Catch::Approx(d.diodeDrop));
+    CHECK_FALSE(standard.contains("maximumReverseRecoveryTime"));
+    s["config"] = {{"iDerateDiode", 0.5}, {"diodeVoltageDrop", 0.9}};
+    const json stated = requirements(Kirchhoff::build_flyback_tas(Kirchhoff::design_flyback(s)), "D1");
+    CHECK(forward(stated) == Catch::Approx(10.0));
+    CHECK(drop(stated) == Catch::Approx(0.9));
+    for (const double wrong : {0.0, -0.5, 1.1}) {
+        s["config"] = {{"iDerateDiode", wrong}};
+        CHECK_THROWS_WITH(Kirchhoff::build_flyback_tas(Kirchhoff::design_flyback(s)), ContainsSubstring("iDerateDiode"));
+    }
+
+    // The clamp diodes of the two-switch flyback and the phase-shifted half bridge: no margin before.
+    for (const char* name : {"Dc1", "DC1"}) {
+        const bool halfBridge = std::string(name) == "DC1";
+        json c = halfBridge ? spec(400, 48, 480, 100e3) : spec(48, 12, 60, 100e3);
+        const auto rating = [&](double derate) {
+            c["config"]["iDerateDiode"] = derate;
+            return forward(requirements(halfBridge ? Kirchhoff::build_pshb_tas(Kirchhoff::design_pshb(c))
+                                                   : Kirchhoff::build_two_switch_flyback_tas(Kirchhoff::design_two_switch_flyback(c)), name));
+        };
+        INFO(name);
+        CHECK(rating(0.7) == Catch::Approx(rating(1.0) / 0.7));
+    }
 }

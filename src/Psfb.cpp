@@ -231,9 +231,8 @@ json build_psfb_tas(const PsfbDesign& d) {
     const double vrStress = (d.rectifierType == RectifierType::CenterTapped ||
                              d.rectifierType == RectifierType::VoltageDoubler) ? 2.0 * vSecPk : vSecPk;
     const double ratedVr  = vrStress / cfg::v_derate_diode(d.config);
-    const double maxVf    = (ratedVr < 100.0) ? 0.6 : 1.2;
     json diodeReq; diodeReq["semiconductor"]["diode"] = json::object();
-    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / 0.7, maxVf, 0.05 * Tsw);
+    diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, Io));
 
     // Series resonant/leakage inductor Lr (single-winding magnetic). Carries the full primary current;
     // the tank is AC (no DC bias). Voltage is the leg-to-leg commutation drop ~Vin during commutation.

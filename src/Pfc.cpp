@@ -51,8 +51,8 @@ constexpr double kBridgeDiodeJunctionCapacitanceVr = 10.0;      // [V] reverse b
 
 // Design requirements of a bridge rectifier diode D1..D4: the rectifier requirements plus the junction
 // capacitance above.
-json bridge_diode_requirements(double ratedVr, double ratedIf, double maxVf) {
-    json r = req::diode(ratedVr, ratedIf, maxVf);   // line-freq rectifier (no trr spec)
+json bridge_diode_requirements(double ratedVr, double ratedIf, double drop) {
+    json r = req::diode(ratedVr, ratedIf, drop);
     r["junctionCapacitance"]   = kBridgeDiodeJunctionCapacitance;
     r["junctionCapacitanceVr"] = kBridgeDiodeJunctionCapacitanceVr;
     return r;
@@ -380,15 +380,13 @@ json build_pfc_tas(const PfcDesign& d) {
     const double ratedVrBoost = d.outputVoltage / cfg::v_derate_diode(d.config);// D5 blocks Vout
     const double ratedVrBridge = d.outputVoltage / cfg::v_derate_diode(d.config);// bridge diode blocks Vbus
     const double maxRdsOnP = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IrmsL * IrmsL);
-    const double maxVfBoost  = (ratedVrBoost  < 100.0) ? 0.6 : 1.2;
-    const double maxVfBridge = (ratedVrBridge < 100.0) ? 0.6 : 1.2;
     // Bridge diodes carry the full rectified line current (avg of |i_line|); the boost diode carries
     // the output-side average current. Size both to the line current envelope (peak->continuous rating).
-    const double IfBridge = IavgL / 0.7;   // line-current average with margin
-    const double IfBoost  = IavgL / 0.7;   // boost-diode average current (= mean inductor current)
+    const double IfBridge = IavgL / cfg::i_derate_diode(d.config);   // line-current average
+    const double IfBoost  = IavgL / cfg::i_derate_diode(d.config);   // boost-diode average current (= mean inductor current)
     const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP);
-    const json reqD5 = req::diode(ratedVrBoost, IfBoost, maxVfBoost, 0.05 / d.switchingFrequency);
-    const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, maxVfBridge);
+    const json reqD5 = req::diode(ratedVrBoost, IfBoost, req::rectifier_drop(d.config, IavgL));
+    const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, SAS::ideal_diode_drop(IavgL));
 
     json pcell; pcell["name"] = "pfc-power";
     pcell["ports"] = json::array({port("acLine"), port("acNeutral"), port("gnd"), port("vout"),
@@ -673,12 +671,11 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
     const double ratedVdsP  = d.outputVoltage / cfg::v_derate_mosfet(d.config);
     const double ratedVrD   = d.outputVoltage / cfg::v_derate_diode(d.config);
     const double maxRdsOnP  = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IrmsL * IrmsL);
-    const double maxVfD     = (ratedVrD < 100.0) ? 0.6 : 1.2;
-    const double IfFast     = IrmsL / 0.7;                       // fast free-wheel diode: inductor current
-    const double IfSlow     = (IavgL > 0.0 ? IavgL : IrmsL) / 0.7;  // slow-leg line-return current
+    const double IfFast     = IrmsL / cfg::i_derate_diode(d.config);                       // fast free-wheel diode: inductor current
+    const double IfSlow     = (IavgL > 0.0 ? IavgL : IrmsL) / cfg::i_derate_diode(d.config);  // slow-leg line-return current
     const json reqSW   = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP);
-    const json reqDfw  = req::diode(ratedVrD, IfFast, maxVfD, 0.05 / d.switchingFrequency);  // fast free-wheel
-    const json reqDslow = req::diode(ratedVrD, IfSlow, maxVfD);  // line-freq return (no trr spec)
+    const json reqDfw  = req::diode(ratedVrD, IfFast, req::rectifier_drop(d.config, IrmsL));  // fast free-wheel
+    const json reqDslow = req::diode(ratedVrD, IfSlow, SAS::ideal_diode_drop((IavgL > 0.0 ? IavgL : IrmsL)));  // line-freq return
 
     // ───────────── POWER stage: bridgeless totem-pole (fast leg + slow-diode return leg) ─────────────
     // Rsense is in series with L on the AC-LINE side: acLine -> Rsense -> nL -> L -> SW. V(acLine)-V(nL) =
@@ -887,13 +884,11 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
     const double ratedVrBoost  = d.outputVoltage / cfg::v_derate_diode(d.config);
     const double ratedVrBridge = d.outputVoltage / cfg::v_derate_diode(d.config);
     const double maxRdsOnP     = cfg::rds_on_loss_fraction(d.config) * poutPhase / (IrmsL * IrmsL);
-    const double maxVfBoost    = (ratedVrBoost  < 100.0) ? 0.6 : 1.2;
-    const double maxVfBridge   = (ratedVrBridge < 100.0) ? 0.6 : 1.2;
-    const double IfBridge = N * IavgL / 0.7;   // bridge carries the sum of the phase currents
-    const double IfBoost  = IavgL / 0.7;       // per-phase boost-diode average current
+    const double IfBridge = N * IavgL / cfg::i_derate_diode(d.config);   // bridge carries the sum of the phase currents
+    const double IfBoost  = IavgL / cfg::i_derate_diode(d.config);       // per-phase boost-diode average current
     const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP);
-    const json reqD5 = req::diode(ratedVrBoost, IfBoost, maxVfBoost, 0.05 / d.switchingFrequency);
-    const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, maxVfBridge);
+    const json reqD5 = req::diode(ratedVrBoost, IfBoost, req::rectifier_drop(d.config, IavgL));
+    const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, SAS::ideal_diode_drop(N * IavgL));
 
     // ───────────── POWER stage: one bridge + N boost legs sharing busP / vout / gnd ─────────────
     json pcell; pcell["name"] = "pfc-power-interleaved";
@@ -1110,13 +1105,11 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
     const double ratedVrD5     = vSwStress / cfg::v_derate_diode(d.config);
     const double ratedVrBridge = d.outputVoltage / cfg::v_derate_diode(d.config);
     const double maxRdsOnP     = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IrmsL * IrmsL);
-    const double maxVfD5       = (ratedVrD5 < 100.0) ? 0.6 : 1.2;
-    const double maxVfBridge   = (ratedVrBridge < 100.0) ? 0.6 : 1.2;
-    const double IfBridge = IavgL / 0.7;
-    const double IfD5     = (d.outputPower / d.outputVoltage) / 0.7;   // output-side average current
+    const double IfBridge = IavgL / cfg::i_derate_diode(d.config);
+    const double IfD5     = (d.outputPower / d.outputVoltage) / cfg::i_derate_diode(d.config);   // output-side average current
     const json reqSW = req::mosfet("mainSwitch", ratedVdsP, IpkL, maxRdsOnP);
-    const json reqD5 = req::diode(ratedVrD5, IfD5, maxVfD5, 0.05 / d.switchingFrequency);
-    const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, maxVfBridge);
+    const json reqD5 = req::diode(ratedVrD5, IfD5, req::rectifier_drop(d.config, d.outputPower / d.outputVoltage));
+    const json reqBridge = bridge_diode_requirements(ratedVrBridge, IfBridge, SAS::ideal_diode_drop(IavgL));
 
     // ───────────── POWER stage: diode bridge + SEPIC/Ćuk front end + L1-current sense ─────────────
     json pcell; pcell["name"] = inverting ? "pfc-power-cuk" : "pfc-power-sepic";

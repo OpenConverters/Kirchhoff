@@ -229,10 +229,8 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
     // Dpri (primary inverting-rail rectifier): its cathode sits at Vin and its anode at -Vpri during ON, so it
     // blocks Vin + Vpri; carries the primary load current.
     const double VrPri    = (d.inputVoltageMax + d.primaryVoltage) / cfg::v_derate_diode(d.config);
-    const double maxVfPri = (VrPri < 100.0) ? 0.6 : 1.2;
     // Dsec (isolated secondary flyback rectifier): blocks Vsec + reflected Vin/N; carries Isec.
     const double VrSec    = (d.secondaryVoltage + d.inputVoltageMax / N) / cfg::v_derate_diode(d.config);
-    const double maxVfSec = (VrSec < 100.0) ? 0.6 : 1.2;
 
     // Coupled inductor (2-winding flyback magnetic): primary winding = flyback primary (Lmag, tied to
     // gnd), secondary winding gives the isolated rail. turnsRatios = [N]. Flyback dot polarity: primary
@@ -275,8 +273,8 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
     cell["ports"] = json::array({port("vin"), port("gnd"), port("sgnd"), port("vout"), port("g1")});
     cell["components"] = json::array({
         comp("QS1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))), comp("T1", xfmr),
-        comp("Dpri", diode(req::diode(VrPri, IpriLoad / 0.7, maxVfPri, 0.05 * T))), comp("Cpri", cpri),
-        comp("Dsec", diode(req::diode(VrSec, IsecLoad / 0.7, maxVfSec, 0.05 * T))), comp("Csec", csec), comp("Rsec", rsec)});
+        comp("Dpri", diode(req::diode(VrPri, IpriLoad / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, IpriLoad)))), comp("Cpri", cpri),
+        comp("Dsec", diode(req::diode(VrSec, IsecLoad / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, IsecLoad)))), comp("Csec", csec), comp("Rsec", rsec)});
     cell["connections"] = json::array({
         conn("vin_net",  {pin("QS1", "drain"), prt("vin")}),
         // pri_in: switch source + coupled-inductor primary (to gnd) + primary diode cathode. During ON
@@ -401,7 +399,6 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn  = cfg::rds_on_loss_fraction(d.config) * d.primaryPower / (IrmsPri * IrmsPri);
     const double VrPri    = (d.inputVoltageMax + d.primaryVoltage) / cfg::v_derate_diode(d.config);
-    const double maxVfPri = (VrPri < 100.0) ? 0.6 : 1.2;
 
     // Coupled inductor: primary winding (Lmag, tied to gnd) + one secondary winding per isolated rail.
     // turnsRatios = [N_0, N_1, …]; isolationSides = [primary, secondary, tertiary, …] (each rail its own
@@ -429,7 +426,7 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
     // Base primary-side components (shared): switch + coupled inductor + primary rectifier + primary cap.
     std::vector<json> comps{
         comp("QS1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))), comp("T1", xfmr),
-        comp("Dpri", diode(req::diode(VrPri, IpriLoad / 0.7, maxVfPri, 0.05 * T))), comp("Cpri", cpri)};
+        comp("Dpri", diode(req::diode(VrPri, IpriLoad / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, IpriLoad)))), comp("Cpri", cpri)};
     std::vector<json> cports{port("vin"), port("gnd"), port("sgnd"), port("vout")};
     std::vector<json> conns{
         conn("vin_net",  {pin("QS1", "drain"), prt("vin")}),
@@ -451,14 +448,13 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
         const std::string voutP = "vout" + std::to_string(i + 2);   // vout2, vout3, …
         // Dsec_i blocks Vsec_i + reflected Vin/N_i during ON; carries Isec_i.
         const double VrSec    = (leg.voltage + d.inputVoltageMax / N_i) / cfg::v_derate_diode(d.config);
-        const double maxVfSec = (VrSec < 100.0) ? 0.6 : 1.2;
         json csecJ; csecJ["capacitor"] = json::object();
         csecJ["inputs"]["designRequirements"]["capacitance"]["nominal"] = leg.capacitance;
         csecJ["inputs"]["designRequirements"]["ratedVoltage"] = leg.voltage * 2;
         req::state_capacitor_current(csecJ["inputs"]["designRequirements"], capacitorCurrent(i + 1), leg.voltage,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
-        comps.push_back(comp(dsec, diode(req::diode(VrSec, IsecLoad / 0.7, maxVfSec, 0.05 * T))));
+        comps.push_back(comp(dsec, diode(req::diode(VrSec, IsecLoad / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, IsecLoad)))));
         comps.push_back(comp(csec, csecJ));
         cports.push_back(port(voutP));
         conns.push_back(conn("sec_in" + std::to_string(i + 1),   {pin("T1", wnd + "_end"), pin(dsec, "anode")}));

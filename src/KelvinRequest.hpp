@@ -23,11 +23,11 @@
 //   * mosfet      onResistance, gateThresholdVoltage — the R_DS(on) / V_GS(th) the ideal switch is
 //                 simulated with until a part is bound (SAS design values the lowering requires); they
 //                 describe Kirchhoff's simulation model, not a limit on the part.
-//   * diode       maximumForwardVoltage         — the builders write a built-in 0.6 V / 1.2 V (by reverse
-//                 voltage), not a limit the user or the design stated; realize_tas (DatasheetModels.cpp)
-//                 reads it as the requirements-derived diode's forward voltage.
-//   * diode       maximumReverseRecoveryTime    — a rule-of-thumb fraction (5 % of the switching period),
-//                 not a design-stated limit; it stays in the TAS for the simulation.
+//   * diode       maximumForwardVoltage         — the drop the converter was designed with, not a limit the
+//                 user or the design stated; realize_tas (DatasheetModels.cpp) reads it as the
+//                 requirements-derived diode's forward voltage.
+//   * diode       maximumReverseRecoveryTime    — TAS documents made before ABT #3972 carry a rule-of-thumb
+//                 fraction (5 % of the switching period), not a design-stated limit.
 //   * capacitor   maximumEsr                    — a rule-of-thumb fraction (0.5 % ripple budget for the
 //                 filters, 1 % of the tank impedance for resonant caps, 10 % of R for snubber caps, 5 % of
 //                 the step for FCML flying caps), not a design-stated limit; it stays in the TAS for the
@@ -71,7 +71,7 @@ inline SeedFamily seed_family_of_component(const json& data) {
 //                      (controller topology/frequency, magnetic isolation/insulation/leakage, the ideal
 //                      switch's R_DS(on)/V_GS(th)).
 //   RuleOfThumb      — a limit the builders derive from a built-in value or fraction, not one the design
-//                      states (the diode's built-in V_F, trr = 5 % of the period, the capacitor ESR budgets).
+//                      states (the diode's V_F and older documents' trr, the capacitor ESR budgets).
 // A TAS seed cannot say who wrote a key, so a limit hand-written into a TAS under one of these names is left
 // out too; select_components reports every left-out key per component (`notSent`) so that is never silent.
 enum class NotSentReason { KirchhoffContext, RuleOfThumb };

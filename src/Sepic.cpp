@@ -209,8 +209,8 @@ json build_sepic_tas(const SepicDesign& d) {
                                                      iout + IL1avg,
                                                      cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms));
     json md = diode();
-    md["inputs"]["designRequirements"] = req::diode(vSwingRating / cfg::v_derate_diode(d.config), iout / 0.7,
-                                                    (vSwingRating < 100.0) ? 0.6 : 1.2, 0.05 / fsw);
+    md["inputs"]["designRequirements"] = req::diode(vSwingRating / cfg::v_derate_diode(d.config), iout / cfg::i_derate_diode(d.config),
+                                                    req::rectifier_drop(d.config, iout));
     // Synchronous rectifier: a MOSFET Q2 (channel nodeB->vout) + its body diode D2, driven complementary
     // to Q1. Carries the rectifier current through I^2*Rds instead of a diode's I*Vf (MKF Sepic V4).
     json syncFet = mosfet();
@@ -218,7 +218,7 @@ json build_sepic_tas(const SepicDesign& d) {
         vSwingRating / cfg::v_derate_mosfet(d.config), iout + IL1avg,
         cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms));
     json bodyD = diode();
-    bodyD["inputs"]["designRequirements"] = req::body_diode(vSwingRating / cfg::v_derate_diode(d.config), iout / 0.7);
+    bodyD["inputs"]["designRequirements"] = req::body_diode(vSwingRating / cfg::v_derate_diode(d.config), iout / cfg::i_derate_diode(d.config));
 
     json cell; cell["name"] = "sepic-cell";
     if (d.synchronousRectifier) {
