@@ -464,7 +464,7 @@ TEST_CASE("a transient that stops short reports a typed status, never a measurem
     // A deck that completes still reads as COMPLETED, and the next run is not tainted by the abort.
     const Kirchhoff::NgspiceConsoleRun ok = Kirchhoff::run_ngspice_console_run(
         strip_control_and_end(rc_deck()) +
-            ".control\nrun\nmeas tran v_end AVG v(out) from=9.5m to=10m\n.endc\n.end\n", 60.0);
+            "\n.control\nrun\nmeas tran v_end AVG v(out) from=9.5m to=10m\n.endc\n.end\n", 60.0);
     CHECK(ok.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
     CHECK(ok.message.empty());
     CHECK(ok.console.find("v_end") != std::string::npos);
