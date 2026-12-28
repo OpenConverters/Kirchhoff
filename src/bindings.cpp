@@ -140,6 +140,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
         bind_reasons("ConfigurationStrapKind", static_cast<CTAS::ConfigurationStrap::Kind*>(nullptr));   // derivedControllerValues[].configurationStraps[].kind
         bind_reasons("SlopeRampKind", static_cast<CTAS::SlopeRamp::Kind*>(nullptr));   // derivedControllerValues[].slopeRamp.kind
         bind_reasons("UnsimulatedFunction", static_cast<CTAS::UnsimulatedFunction*>(nullptr));   // derivedControllerValues[].unsimulatedPins
+        bind_reasons("AasConversionReason", static_cast<AAS::AasConversionReason*>(nullptr));   // ANALOG_CONVERSION_REFUSAL
         bind_reasons("CasErrorReason", static_cast<CAS::CasErrorReason*>(nullptr));
         bind_reasons("EsrSource", static_cast<CAS::EsrSource*>(nullptr));   // assemble_ngspice()['capacitorEsr'][].source
         bind_reasons("SasErrorReason", static_cast<SAS::SasErrorReason*>(nullptr));

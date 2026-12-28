@@ -39,6 +39,7 @@
 #include "RasConverter.hpp"
 #include "MasConverter.hpp"
 #include "CiasCircuitConverter.hpp"
+#include "AasConverter.hpp"
 
 #include <optional>
 #include <type_traits>
@@ -88,6 +89,7 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(MissingBehavioralField) X(MissingSimulationSetting) X(InvalidSimulationSetting) \
     X(InvalidBehavioralValue) X(UnmodelledOperatingRegion) X(VendorModelValueNotStored) \
     X(NoFrequencySolution) X(AmbiguousFrequencySolution) X(UnprintedBehaviour) X(StrapNotListed) X(AmbiguousStrap)
+#define KH_AAS_REASONS(X) X(UnsupportedAnalogFunction) X(MissingBehavioralModel) X(NoAnalogFunction)
 #define KH_CAS_REASONS(X) X(MissingField) X(OriginNotSupported) X(EsrMissing) X(InvalidValue) \
     X(EsrFrequencyOutsideCurve) X(InvalidRequest) X(EsrBelowDissipationFactorShare) \
     X(EsrAboveDissipationFactorLimit)
@@ -144,7 +146,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
 #define KH_ERROR_CODES(X) X(UNCLASSIFIED) X(FORWARD_DUTY_ABOVE_RESET_LIMIT) X(NOT_STEADY_STATE) X(ASSEMBLER_REFUSAL) \
     X(CONTROLLER_CONVERSION_REFUSAL) X(CATALOGUE_URI_REFUSAL) X(SEMICONDUCTOR_CONVERSION_REFUSAL) \
     X(RESISTOR_CONVERSION_REFUSAL) X(MAGNETIC_CONVERSION_REFUSAL) X(CIRCUIT_CONVERSION_REFUSAL) X(CAPACITOR_CONVERSION_REFUSAL) \
-    X(STEADY_STATE_NOT_REACHED) X(DEAD_TIME_INFEASIBLE) X(UNKNOWN_SETTING) X(SETTING_WRONG_TYPE)
+    X(STEADY_STATE_NOT_REACHED) X(DEAD_TIME_INFEASIBLE) X(UNKNOWN_SETTING) X(SETTING_WRONG_TYPE) \
+    X(ANALOG_CONVERSION_REFUSAL)
 
 // reason_name(r): the enumerator's name; nullptr only for a value that is not an enumerator. Never throws.
 // reason_values(tag): every (name, value) pair, in declaration order (PyKirchhoff binds these as Python enums).
@@ -168,6 +171,7 @@ KH_DEFINE_REASON_TABLE(CTAS::CtasContext::ModePinLevel, KH_CTAS_MODE_PIN_LEVELS)
 KH_DEFINE_REASON_TABLE(CTAS::ConfigurationStrap::Kind, KH_CTAS_CONFIGURATION_STRAP_KINDS)
 KH_DEFINE_REASON_TABLE(CTAS::SlopeRamp::Kind, KH_CTAS_SLOPE_RAMP_KINDS)
 KH_DEFINE_REASON_TABLE(CTAS::UnsimulatedFunction, KH_CTAS_UNSIMULATED_FUNCTIONS)
+KH_DEFINE_REASON_TABLE(AAS::AasConversionReason, KH_AAS_REASONS)
 KH_DEFINE_REASON_TABLE(CAS::CasErrorReason, KH_CAS_REASONS)
 KH_DEFINE_REASON_TABLE(CAS::EsrSource, KH_CAS_ESR_SOURCES)
 KH_DEFINE_REASON_TABLE(SAS::SasErrorReason, KH_SAS_REASONS)
@@ -222,6 +226,7 @@ inline nlohmann::json error_data(const KirchhoffError& e) {
         case KirchhoffErrorCode::MAGNETIC_CONVERSION_REFUSAL:
         case KirchhoffErrorCode::CIRCUIT_CONVERSION_REFUSAL:
         case KirchhoffErrorCode::CAPACITOR_CONVERSION_REFUSAL:
+        case KirchhoffErrorCode::ANALOG_CONVERSION_REFUSAL:
             return nlohmann::json::object();
     }
     return nlohmann::json::object();   // not a KirchhoffErrorCode enumerator (the constructor cannot make one)
@@ -280,6 +285,8 @@ inline std::optional<nlohmann::json> coded_error_unlocated() {
         return error_object(KirchhoffErrorCode::MAGNETIC_CONVERSION_REFUSAL, e.what(), refusal_data(e, e.fields()));
     } catch (const CIAS::CiasConversionError& e) {
         return error_object(KirchhoffErrorCode::CIRCUIT_CONVERSION_REFUSAL, e.what(), refusal_data(e, {e.field()}));
+    } catch (const AAS::AasConversionError& e) {
+        return error_object(KirchhoffErrorCode::ANALOG_CONVERSION_REFUSAL, e.what(), refusal_data(e, e.kinds()));
     } catch (...) {
         return std::nullopt;
     }

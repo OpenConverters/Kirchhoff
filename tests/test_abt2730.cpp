@@ -36,6 +36,7 @@
 #include "CtasConverter.hpp"
 #include "SasConverter.hpp"
 #include "RasConverter.hpp"
+#include "AasConverter.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 
@@ -1114,6 +1115,36 @@ TEST_CASE("A PEAS family without a lowering is UnsupportedFamily, located on the
     INFO(env.dump());
     CHECK(env.at("code") == "ASSEMBLER_REFUSAL");
     CHECK(env.at("data").at("component") == "S2");
+}
+
+// Alf ruling 256 (2026-12-28): an analog part the AAS lowering refuses is the typed refusal AasConversionError, located
+// on the component and crossing the api as ANALOG_CONVERSION_REFUSAL with its reason enum, never an untyped
+// runtime_error the api reports as UNCLASSIFIED. TEST INPUT: a TI TLV9001 operational amplifier (AAS has no op-amp
+// lowering) added to the control stage between two ground pins.
+TEST_CASE("An analog part AAS cannot lower is AasConversionError, located on the component", "[abt2730][aas][family]") {
+    json t = crossstage_rt_deck();
+    for (auto& s : t["topology"]["stages"]) {
+        if (s["name"] != "ctl") continue;
+        auto& c = s["circuit"];
+        c["components"].push_back(comp("U3", json{{"analog", {{"operationalAmplifier",
+            {{"manufacturerInfo", {{"name", "Texas Instruments"}, {"reference", "TLV9001"}}}}}}}}));
+        for (auto& n : c["connections"])
+            if (n["name"] == "gnd") {
+                n["endpoints"].push_back({{"component", "U3"}, {"pin", "1"}});
+                n["endpoints"].push_back({{"component", "U3"}, {"pin", "2"}});
+            }
+    }
+    const auto e = expect_error<AAS::AasConversionError>([&] { assemble(t); });
+    CHECK(e.reason() == AAS::AasConversionReason::UnsupportedAnalogFunction);
+    CHECK(e.kinds() == std::vector<std::string>{"operationalAmplifier"});
+    CHECK(location_of<AAS::AasConversionError>([&] { assemble(t); }) == StageRef{"ctl", "U3"});
+    const json env = api_envelope(t, R"({"origin":"REQUIREMENTS"})");
+    INFO(env.dump());
+    CHECK(env.at("code") == "ANALOG_CONVERSION_REFUSAL");
+    CHECK(env.at("data").at("reason") == "UnsupportedAnalogFunction");
+    CHECK(env.at("data").at("fields") == json::array({"operationalAmplifier"}));
+    CHECK(env.at("data").at("component") == "U3");
+    CHECK(env.at("data").at("stage") == "ctl");
 }
 
 // Census 2026-12-22 (PMP20093: Bourns CRM2010-JW-7R5ELF states terminalFinish 'tin', a PEAS value newer than this

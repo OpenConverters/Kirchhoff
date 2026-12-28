@@ -454,6 +454,8 @@ decltype(auto) lowering_of(const std::string& stage, const std::string& componen
         throw Located<CTAS::CtasConversionError>(e, stage, component);
     } catch (const CIAS::CiasConversionError& e) {
         throw Located<CIAS::CiasConversionError>(e, stage, component);
+    } catch (const AAS::AasConversionError& e) {   // Alf ruling 256
+        throw Located<AAS::AasConversionError>(e, stage, component);
     } catch (const AssemblerError& e) {
         throw Located<AssemblerError>(e, stage, component);
     }

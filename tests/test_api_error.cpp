@@ -80,6 +80,8 @@ TEST_CASE("Every reason of every family crosses the api as its family code and e
         [](auto r) { throw MAS::MasConversionError(r, V{"a.b"}, "m"); });
     check_every_reason<CIAS::CiasConversionReason>(KirchhoffErrorCode::CIRCUIT_CONVERSION_REFUSAL,
         [](auto r) { throw CIAS::CiasConversionError(r, "a.b", "m"); });
+    check_every_reason<AAS::AasConversionReason>(KirchhoffErrorCode::ANALOG_CONVERSION_REFUSAL,
+        [](auto r) { throw AAS::AasConversionError(r, V{"operationalAmplifier"}, "m"); });
 }
 
 TEST_CASE("The reasons the PSMA lowerings added (CAS, SAS, RAS, CIAS typed refusals) are named",

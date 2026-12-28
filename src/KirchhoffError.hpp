@@ -55,6 +55,9 @@ enum class KirchhoffErrorCode : int {
     // is its name.
     UNKNOWN_SETTING = 13,
     SETTING_WRONG_TYPE = 14,
+    // AAS::AasConversionError (AasConversionReason; Alf ruling 256): an analog part the AAS lowering refuses, e.g. an
+    // operational amplifier (no lowering) or a datasheet-only comparator. data.fields: the analog function(s) it met.
+    ANALOG_CONVERSION_REFUSAL = 15,
 };
 
 // The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
@@ -84,6 +87,7 @@ inline const char* to_string(KirchhoffErrorCode code) noexcept {
         case KirchhoffErrorCode::DEAD_TIME_INFEASIBLE: return "DEAD_TIME_INFEASIBLE";
         case KirchhoffErrorCode::UNKNOWN_SETTING: return "UNKNOWN_SETTING";
         case KirchhoffErrorCode::SETTING_WRONG_TYPE: return "SETTING_WRONG_TYPE";
+        case KirchhoffErrorCode::ANALOG_CONVERSION_REFUSAL: return "ANALOG_CONVERSION_REFUSAL";
     }
     return nullptr;
 }
