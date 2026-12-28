@@ -15,6 +15,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "JsonUtil.hpp"        // strip_nulls — a captured operating point is a schema-valid MAS document
 #include "KirchhoffError.hpp"
 
 namespace Kirchhoff {
@@ -218,7 +219,9 @@ std::vector<nlohmann::json> excitations_processed(const MAS::OperatingPoint& op,
     // uninitialized (denormal-garbage) ambient temperature into the registry.
     MAS::OperatingPoint stamped = op;
     stamped.get_mutable_conditions().set_ambient_temperature(ambientTemperature);
-    nlohmann::json full = stamped;   // MAS-typed serialization: waveforms + harmonics + processed, schema-shaped
+    // MAS-typed serialization: waveforms + harmonics + processed. The generated to_json writes null for every
+    // unset optional, which the schema (and the generated from_json, from quicktype 27) refuses.
+    nlohmann::json full = strip_nulls(nlohmann::json(stamped));
     captured_registry().emplace_back(component, std::move(full));
     captured_duty_registry().emplace_back(component, model_duty_of(op));
     return excitations_processed(op);

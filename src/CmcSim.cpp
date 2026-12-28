@@ -1,5 +1,6 @@
 #include "Cmc.hpp"
 #include "ConverterAnalytical.hpp"  // cmc_common_mode_current_peak — the CM current, shared with the analytical OP
+#include "JsonUtil.hpp"               // strip_nulls — schema-valid serialization of typed MAS objects
 #include "NgspiceRunner.hpp"          // run_ngspice_in_process + ngspice_in_process_available
 #include "SimWindow.hpp"             // last_period (shared with the DMC sim)
 #include "processors/WaveformProcessor.h"  // the shared DSP (MKF), reused — not re-implemented
@@ -211,7 +212,7 @@ json simulate_cmc_ideal_waveforms(const CmcDesign& d, double inductance, double 
     op.set_name("Simulated");
 
     json inputs;
-    inputs["operatingPoints"] = json::array({json(op)});
+    inputs["operatingPoints"] = json::array({strip_nulls(json(op))});
     return json{
         {"success", true},
         {"inputs", std::move(inputs)},

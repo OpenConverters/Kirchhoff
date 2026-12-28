@@ -563,6 +563,24 @@ void check_bidirectional_t1(const std::string& name, const Design& d, bool rever
 }
 }  // namespace
 
+// A captured operating point is a MAS document: a field the solver did not fill is absent, never null (the schema
+// refuses null, and so does the generated MAS reader from quicktype 27 on).
+TEST_CASE("captured operating points hold no null field", "[convention][captures]") {
+    AN::clear_captured_operating_points();
+    (void)Kirchhoff::build_cllc_tas(Kirchhoff::design_cllc(cllc_inputs("forward")));
+    REQUIRE_FALSE(AN::captured_operating_points().empty());
+    for (const auto& [component, op] : AN::captured_operating_points()) {
+        INFO(component);
+        const nlohmann::json fields = op.flatten();   // named: items() keeps a reference to it
+        CHECK_FALSE(fields.empty());
+        size_t nulls = 0;
+        for (const auto& [path, value] : fields.items())
+            if (value.is_null()) ++nulls;
+        CHECK(nulls == 0);
+        CHECK_NOTHROW(op.get<MAS::OperatingPoint>());
+    }
+}
+
 TEST_CASE("convention: CLLC and CLLLC builders, forward and reverse power flow", "[convention]") {
     for (const std::string dir : {"forward", "reverse"}) {
         {
