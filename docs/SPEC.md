@@ -162,7 +162,7 @@ operating point, so a spec evaluated at Vin_min and at Vin_max gives the same pa
 | boost (single, FCML), weinberg | output capacitor | the duty at Vin_min; interleaved boost evaluates its ripple corners at {minimum, range nominal, maximum} |
 | forward, two_switch_forward, acf | output inductors `Lout_i` | **Lout_i = Vout_i·(1−D)/(fs·rippleRatio·Iout_i)**, the ripple ratio (`inductorRippleRatio`, 0.4) relative to the output current, D = the switch duty at the worst ripple corner Vin_max (forward/2sw: n·(Vout+Vd)/Vin_max; acf: (Vout+Vd)·n/Vin_max). Every rail uses the one switch duty. Forward/2sw cap the duty-derived n at the range NOMINAL, not at the operating point |
 | sepic, zeta, cuk | second inductor L2, coupling capacitor (cuk also the isolated C1b and the transformer Lm) | the larger of the formula at Vin_min and at Vin_max |
-| push_pull, half_bridge, full_bridge, dab, psfb, pshb (ahb `Crc_pri`) | energy-budget snubbers (and the DAB bias resistor) | Vin_max (largest blocking voltage) |
+| push_pull, half_bridge, full_bridge, dab, psfb, pshb | energy-budget snubbers (and the DAB bias resistor) | Vin_max (largest blocking voltage). psfb, pshb: `Crc_pri`/`Rrc_pri` on the transformer side of Lr, R = 2·√(Lr/C) (`snubberRes` pins it), none with `useLeakageInductance`; dab: no primary R-C; push_pull, ahb `Rdmp`/`Cdmp`: simulation aids, not parts |
 | src | turns ratio n (and the series tank sized from it) | Vin_min: the tank can only step down from its unity peak, so the output reaches its target at the lowest input only if n is sized there. Above Vin_min the SRC **regulates by frequency** (below) |
 | pfc, vienna | boost inductor(s), compensator, current band, reference sizing | the nominal line voltage (`designRequirements.inputVoltage` nominal); the stage RUNS at the operating point's line voltage (`operatingPoints[0].inputVoltage`, RMS). With an operating point that lacks `inputVoltage`, or a non-positive one, the design **throws**; a boost PFC whose operating line peak is not below Vout **throws** |
 
@@ -284,6 +284,9 @@ chosen converter does not read is not refused: the design is made without it and
 | `tranStopTime` | `0.004` (DC), `0.06` pfc, `0.04` vienna, `0.006` flyback | transient window [s] |
 | `tranMaxTimeStep` | `5e-8` (DC), `2e-7` pfc, `5e-7` vienna | transient max step [s] |
 | `vDerate` | `0.8` | device voltage derating (rating = stress / derate); per-class `vDerateMosfet`/`vDerateDiode`/`vDerateCapacitor` fall back to this |
+| `insulationType` | `"reinforced"` with an `isolationVoltage`, else none | the transformer barrier's insulation (flyback, active_clamp_flyback): `"basic"` (simple) or `"reinforced"`, also `"functional"`, `"supplementary"`, `"double"`. Stating it is enough; the five below then have typical values, each changeable |
+| `insulationOvervoltageCategory` / `insulationPollutionDegree` / `insulationCti` | `"II"` / `"PD2"` / `"groupII"` | `I`..`IV` / `PD1`..`PD4` / `groupI`, `groupII`, `groupIIIA`, `groupIIIB` |
+| `insulationAltitude` / `insulationStandards` | `2000` / `["IEC 62368-1"]` | highest altitude [m] / list of IEC 60664-1, IEC 61558-1, IEC 60335-1, IEC 62368-1 |
 | `iDerateDiode` | `0.7` | diode current derating: a rectifier or clamp diode is rated at its design current / this (the resonant converters rate theirs at the peak current and do not read it) |
 | `rdsOnLossFraction` | `0.01` | switch Rds(on) loss budget as fraction of rated power |
 | `rippleRatio` / `inductorRippleRatio` | `0.3`–`0.4` (per topology) | inductor ΔI/I |
@@ -416,7 +419,7 @@ out-of-range `phaseCount` throws. `phaseCount=1` (default) is byte-identical to 
 
 | topology | efficiency default | pinning | key config (default) | quirks |
 |---|---|---|---|---|
-| **flyback** | **0.88** | inductance, turnsRatios[0] | `tranStopTime`(**0.006**) | multi-output; `isolationVoltage` threaded to the magnetic (reinforced insulation) iff > 0; Lm gapped (nominal+0.1 tol); **per-rail polarity** — a negative `outputs[i].voltage.nominal` puts that rail below ground (rail / secondary-ground terminals relabelled), magnetics unchanged |
+| **flyback** | **0.88** | inductance, turnsRatios[0] | `tranStopTime`(**0.006**) | multi-output; `isolationVoltage` > 0 gives the magnetic an insulation requirement (`insulation*` settings); Lm gapped (nominal+0.1 tol); **per-rail polarity** — a negative `outputs[i].voltage.nominal` puts that rail below ground (rail / secondary-ground terminals relabelled), magnetics unchanged |
 | **isolated_buck** (Fly-Buck) | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs** (primary + isolated); **operatingPoints[0] mandatory**; no isolationVoltage threading |
 | **isolated_buck_boost** | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs**; **operatingPoints[0] mandatory**; inverting primary rail (send magnitude) |
 
@@ -554,7 +557,7 @@ operating point) for MKF's `MagneticAdviser`, plus a diagnostics sibling.
   // ── exactly one spec mode ──
   "minimumImpedance": [{"frequency": 150000, "impedance": 1000}],     // OR
   "targetInsertionLoss": [{"frequency": 150000, "insertionLoss": 20}],// OR (dB → Z=Zline·(10^(IL/20)-1))
-  "parasiticCap_pF": 100, "dvdt_V_ns": 5,                             // noise-estimation mode
+  "parasiticCap_pF": 100, "dvdt_V_ns": 5,                             // the noise source: req in every mode (it is the CM current)
   "safetyMargin_dB": 6, "regulatoryStandard": "CISPR 32 Class B",     // (noise mode; standard req'd valid)
   // ── OR advanced "I know the design" ──
   "desiredInductance": 0.002, "designFrequency": 150000
@@ -575,9 +578,11 @@ silent default). designRequirements: `application=interferenceSuppression`,
   "inputVoltage": 230,              // dimensional [V]        (req)
   "operatingCurrent": 8,            // [A]                    (req, > 0)
   "lineFrequency": 50,              // [Hz]                   (req, > 0)
-  "switchingFrequency": 100000,     // ripple freq [Hz]       (opt)
+  "switchingFrequency": 100000,     // ripple freq [Hz]       (req for the excitation and propose_dmc_design)
   "ambientTemperature": 40,         // [°C]                   (req)
-  "peakCurrent": 12,                // [A]                    (opt; else operatingCurrent×1.2 in the excitation)
+  "peakCurrent": 12,                // [A] winding peak       (opt; else √2·operatingCurrent + the ripple)
+  "currentRippleRatio": 0.2,        // ripple amplitude / operatingCurrent, without a peakCurrent (opt, default 0.2)
+  "neutralCurrent": 8,              // [A rms] threePhaseWithNeutral only (opt, default operatingCurrent)
   // ── exactly one inductance target ──
   "minimumImpedance": [{"frequency": 150000, "impedance": 800}],   // OR
   "minimumInductance": 0.0012,                                     // advanced / post-propose
@@ -608,11 +613,12 @@ required vs theoretical vs measured attenuation (honestly reports `simulated:fal
   "ambientTemperature": 25,            // [°C]               (req)
   "secondaryDcResistance": 0.5,        // [Ω]                (opt, default 0)
   "dutyCycle": 0.5,                    // (opt, default 0.5)
-  "diodeVoltageDrop": 0.0              // [V] (opt, default 0)
+  "diodeVoltageDrop": 0.0,             // [V] (opt, default 0)
+  "maximumMagnetizingError": 0.01      // magnetizing current / sensed peak (opt, default 1 %)
 }
 ```
 A real 2-winding transformer: designRequirements has `turnsRatios[0]={nominal: round(turnsRatio,2)}`, Lm
-`{minimum: 1e-6}` floor, isolationSides {primary, secondary}, `topology=currentTransformer`. Secondary
+`{minimum}` from the burden's volt-seconds and `maximumMagnetizingError`, isolationSides {primary, secondary}, `topology=currentTransformer`. Secondary
 current = primary × turnsRatio (ampere-turn balance), secondary voltage = I_sec·(R_burden + R_dc) + V_diode.
 
 ### 6.4 `design_magnetic_inputs(topology, spec)` — the topology-agnostic entry

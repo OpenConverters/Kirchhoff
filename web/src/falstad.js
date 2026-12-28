@@ -1136,9 +1136,6 @@ const LAYOUTS = {
             : `T 736 160 816 160 4 ${c.L(q)} ${sec} 0 0 0.999`
         },
       },
-      // Series-RC damper across the primary: Rdmp (net2 = Cb|2 → snubber-mid) then Cdmp (snubber-mid → sw).
-      Rdmp: { pins: { 1: [608, 160], 2: [608, 224] }, line: (q, c) => `r 608 160 608 224 0 ${c.R(q)}` },
-      Cdmp: { pins: { 1: [608, 224], 2: [608, 272] }, line: (q, c) => `c 608 224 608 272 0 ${c.C(q)} 0` },
       // Dr1/Dr2 RECTIFY (full-bridge & center-tapped: anode on a secondary leg, cathode → rectified rail)
       // or FREEWHEEL (current-doubler, c.has('Lo2'): cathode on the secondary/Lo node, anode → gnd).
       Dr1: { pins: (q, c) => c.has('Lo2') ? { anode: [816, 300], cathode: [816, 160] } : { anode: [880, 160], cathode: [880, 96] },
@@ -1158,14 +1155,12 @@ const LAYOUTS = {
       Cout: { pins: { 1: [1168, 96], 2: [1168, 400] }, line: (q, c) => `c 1168 96 1168 400 0 ${c.C(q)} ${c.vout}` },
     },
     wires: [
-      // ── common: Vin bus, sw node, primary net2, damper, gnd rail, Vout→Rload ──
+      // ── common: Vin bus, sw node, primary net2, gnd rail, Vout→Rload ──
       // The Q1/Q2 post stubs (448 at y=144/176/256/288, the 384 spurs) went with the FETs the ideal
-      // `drive` replaced. The damper's return drops down its OWN column (576) — routed down x=608 it
-      // was drawn straight through Rdmp's and Cdmp's bodies.
+      // `drive` replaced.
       [176, 112, 448, 112], [448, 112, 680, 112],
-      [448, 192, 576, 192], [576, 192, 608, 192], [608, 192, 736, 192],
-      [576, 192, 576, 272], [576, 272, 608, 272],
-      [608, 160, 680, 160], [680, 160, 736, 160],
+      [448, 192, 736, 192],
+      [680, 160, 736, 160],
       [176, 400, 448, 400],
       [1168, 96, 1232, 96],                                   // Vout (Cout|1) → Rload
       // rectified rail → Lout: both RECTIFYING variants (full-bridge & center-tapped), never the doubler.
@@ -1510,8 +1505,8 @@ const LAYOUTS = {
             : `T 680 336 760 336 0 ${c.L(q)} ${sec} 0 0 0.999`
         },
       },
-      Crc_pri: { pins: { 1: [504, 432], 2: [632, 432] }, line: (q, c) => `c 504 432 632 432 0 ${c.C(q)} 0` },
-      Rrc_pri: { pins: { 1: [632, 432], 2: [760, 432] }, line: (q, c) => `r 632 432 760 432 0 ${c.R(q)}` },
+      Crc_pri: { optional: true, pins: { 1: [632, 336], 2: [632, 368] }, line: (q, c) => `c 632 336 632 368 0 ${c.C(q)} 0` },
+      Rrc_pri: { optional: true, pins: { 1: [632, 368], 2: [632, 400] }, line: (q, c) => `r 632 368 632 400 0 ${c.R(q)}` },
       // Dr1/Dr2 RECTIFY (full-bridge & center-tapped) or FREEWHEEL (current-doubler, c.has('Lo2')).
       Dr1: { pins: (q, c) => c.has('Lo2') ? { anode: [800, 470], cathode: [800, 336] } : { anode: [824, 336], cathode: [824, 288] },
              line: (q, c) => c.has('Lo2') ? 'd 800 470 800 336 2 default' : 'd 824 336 824 288 2 default' },
@@ -1539,9 +1534,9 @@ const LAYOUTS = {
       // ideal drive they connected nothing, so CircuitJS1 flagged them as bad connections and the
       // 336→528 drops were drawn straight through the drive-source symbol.
       [176, 112, 448, 112], [448, 112, 560, 112],
-      [448, 208, 504, 208], [504, 208, 504, 336], [504, 336, 504, 432],
+      [448, 208, 504, 208], [504, 208, 504, 336],
       [560, 208, 600, 208], [600, 208, 600, 400],
-      [600, 400, 680, 400], [680, 400, 760, 400], [760, 400, 760, 432],
+      [600, 400, 632, 400], [632, 400, 680, 400],
       // the return drop meets T1's primary_end where THAT variant's transformer puts it (368 on the
       // 2-winding T, 384 on the center-tapped 406) — one wire, never two stacked on the same column.
       { pts: [680, 400, 680, 368], not: ['Dr3'], needs: ['Lo2'] }, { pts: [680, 400, 680, 368], needs: ['Dr3'] },
@@ -1700,7 +1695,7 @@ const LAYOUTS = {
   },
 
   // Isolated Dual Active Bridge (DAB): a full bridge on the PRIMARY (leg A = QA/QB, leg C = QC/QD) drives
-  // T1 through a series tank inductor Lr and a parallel RC damper (Crc_pri→Rrc_pri, net1↔net2); a full
+  // T1 through a series tank inductor Lr; a full
   // bridge on the SECONDARY (leg E = QE/QF, leg G = QG/QH) is the active/synchronous rectifier into Cout.
   // Primary & secondary share the SAME ground (net8), so one gnd rail spans the whole width. Each FET
   // carries a gate-bias divider Rbias*_hi/lo (bus→mid, mid→gnd — negligible current, geometry only). Body
@@ -1724,9 +1719,6 @@ const LAYOUTS = {
         pins: { primary_start: [784, 208], primary_end: [784, 240], secondary1_start: [848, 208], secondary1_end: [848, 240] },
         line: (q, c) => `T 784 208 848 208 0 ${c.Lm} ${1 / resolveDim(q.req.turnsRatios[0], `${q.ref} turnsRatios[0]`)} 0 0 0.999`,
       },
-      // Parallel RC damper across the primary AC port: Crc_pri (net1 → net3) then Rrc_pri (net3 → net2).
-      Crc_pri: { pins: { 1: [592, 224], 2: [512, 224] }, line: (q, c) => `c 592 224 512 224 0 ${c.C(q)} 0` },
-      Rrc_pri: { pins: { 1: [512, 224], 2: [384, 224] }, line: (q, c) => `r 512 224 384 224 0 ${c.R(q)}` },
       // ── secondary full bridge — SR FETs drawn as their rectifying diodes (leg E → net5, leg G → net6;
       //    leg mids → Vout, gnd → leg mids). Pin names stay drain/source (CIAS nets). ──
       QE: { pins: { drain: [944, 144], source: [944, 176] }, line: () => 'd 944 176 944 144 2 default' },
@@ -1749,10 +1741,9 @@ const LAYOUTS = {
       [176, 112, 384, 112], [384, 112, 448, 112], [448, 112, 592, 112], [592, 112, 656, 112],
       // leg C (net2): the ideal drive at (384,208) → RbiasC divider mid, and down the short spine to the
       // T1 primary_end return. (The QC/QD spine + source drops went with the FETs the drive replaced.)
-      // (the 224 vertex is Rrc_pri's tap — a T-junction needs an explicit post, not a mid-span crossing)
-      [384, 208, 448, 208], [384, 208, 384, 224], [384, 224, 384, 240],
-      // leg A (net1): the ideal drive at (592,208) → RbiasA mid → Lr primary_start, plus Crc_pri's tap.
-      [592, 208, 656, 208], [656, 208, 720, 208], [592, 208, 592, 224],
+      [384, 208, 448, 208], [384, 208, 384, 240],
+      // leg A (net1): the ideal drive at (592,208) → RbiasA mid → Lr primary_start.
+      [592, 208, 656, 208], [656, 208, 720, 208],
       // net2 return: leg C mid (384,240) → T1 primary_end (784,240) (crosses leg A / lanes at interior points only).
       [384, 240, 784, 240],
       // secondary Vout bus (net7): QE drain → RbiasE_hi → QG drain → RbiasG_hi → Cout → Rload.
@@ -1897,9 +1888,6 @@ const LAYOUTS = {
           return `406 512 160 640 160 0 ${c.Lm} 0.999 1,1:${sec},${sec} 4 0 0 0 0`
         },
       },
-      // Primary series-RC damper across the two outer primary ends: Rdmp (n1→n3) then Cdmp (n3→n2).
-      Rdmp: { pins: { 1: [464, 160], 2: [464, 196] }, line: (q, c) => `r 464 160 464 196 0 ${c.R(q)}` },
-      Cdmp: { pins: { 1: [464, 196], 2: [464, 240] }, line: (q, c) => `c 464 196 464 240 0 ${c.C(q)} 0` },
       // Center-tapped full-wave rectifier: anodes at the outer secondary ends (n4/n5), cathodes join
       // the rectified rail (n6) → Lout → Cout.
       Dtop: { pins: { anode: [704, 160], cathode: [816, 160] }, line: () => 'd 704 160 816 160 2 default' },
@@ -1908,11 +1896,11 @@ const LAYOUTS = {
       Cout: { pins: { 1: [944, 200], 2: [944, 400] }, line: (q, c) => `c 944 200 944 400 0 ${c.C(q)} ${c.vout}` },
     },
     wires: [
-      // primary: Vin+ into the center tap (n0); damper + FET drains on the two outer ends.
+      // primary: Vin+ into the center tap (n0); FET drains on the two outer ends.
       [176, 208, 512, 208],                                  // Vin+ -> primary center tap (secondary1_start, n0)
       [512, 192, 512, 208],                                  // join the two center-tap posts (primary_end + secondary1_start, n0)
-      [420, 160, 420, 284], [420, 160, 464, 160], [464, 160, 512, 160], // n1: Q1 drain / Rdmp|1 -> primary_start
-      [292, 240, 292, 316], [292, 240, 464, 240], [464, 240, 512, 240], // n2: Q2 drain / Cdmp|2 -> secondary1_end
+      [420, 160, 420, 284], [420, 160, 512, 160], // n1: Q1 drain -> primary_start
+      [292, 240, 292, 316], [292, 240, 512, 240], // n2: Q2 drain -> secondary1_end
       [420, 316, 420, 400],                                  // Q1 source -> gnd
       [292, 348, 292, 400],                                  // Q2 source -> gnd
       // secondary: center-tapped full-wave rectifier into Lout/Cout.

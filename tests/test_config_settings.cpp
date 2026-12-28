@@ -98,6 +98,46 @@ TEST_CASE("config: the settings a design does not read are reported, and the des
     CHECK(json::parse(full).at("unusedSettings") == json::array({"inductorRippleRatio"}));
 }
 
+// ABT #3978: one setting chooses the insulation level with its typical values; each value can be changed.
+TEST_CASE("config: insulationType gives the transformer its insulation, with changeable typical values", "[config][insulation]") {
+    for (const std::string topology : {"flyback", "active_clamp_flyback"}) {
+        INFO(topology);
+        auto insulation = [&](const json& config, bool isolationVoltage) {
+            json s = spec(48, 12, 30, config);
+            if (isolationVoltage) s["designRequirements"]["isolationVoltage"] = 1500;
+            const std::string out = Kirchhoff::api::design_tas(topology, s.dump());
+            INFO(out.substr(0, 300));
+            REQUIRE(out.rfind("Exception:", 0) != 0);
+            const json tas = json::parse(out);
+            for (const auto& stage : tas.at("topology").at("stages"))
+                for (const auto& c : stage.at("circuit").at("components"))
+                    if (c.at("name") == "T1") {
+                        json ins = c.at("data").at("inputs").at("designRequirements").value("insulation", json());
+                        if (ins.is_object()) ins.erase("mainSupplyVoltage");
+                        return ins;
+                    }
+            FAIL("no T1");
+            return json();
+        };
+        json typical = {{"insulationType", "reinforced"}, {"overvoltageCategory", "II"}, {"pollutionDegree", "PD2"},
+                        {"cti", "groupII"}, {"altitude", {{"maximum", 2000.0}}}, {"standards", {"IEC 62368-1"}}};
+        CHECK(insulation(json::object(), false).is_null());
+        CHECK(insulation(json::object(), true) == typical);
+        typical["insulationType"] = "basic";
+        CHECK(insulation({{"insulationType", "basic"}}, false) == typical);
+        CHECK(insulation({{"insulationType", "basic"}}, true) == typical);
+        const json custom = {{"insulationType", "double"}, {"insulationOvervoltageCategory", "III"},
+                             {"insulationPollutionDegree", "PD3"}, {"insulationCti", "groupIIIA"},
+                             {"insulationAltitude", 4000.0}, {"insulationStandards", {"IEC 61558-1", "IEC 60664-1"}}};
+        CHECK(insulation(custom, false) ==
+              json{{"insulationType", "double"}, {"overvoltageCategory", "III"}, {"pollutionDegree", "PD3"}, {"cti", "groupIIIA"},
+                   {"altitude", {{"maximum", 4000.0}}}, {"standards", {"IEC 61558-1", "IEC 60664-1"}}});
+        for (const json& wrong : {json{{"insulationType", "simple"}}, json{{"insulationType", "basic"}, {"insulationCti", "II"}},
+                                  json{{"insulationType", "basic"}, {"insulationStandards", {"UL 1577"}}}})
+            CHECK(Kirchhoff::api::design_tas(topology, spec(48, 12, 30, wrong).dump()).rfind("Exception:", 0) == 0);
+    }
+}
+
 // The table and the code agree: nothing reads config past cfg::find, and every listed name is read somewhere.
 TEST_CASE("config: every read goes through the settings table", "[config]") {
     const std::regex direct(R"(\b(config|fcfg)\s*(\.\s*(contains|at|value|find|count|get)\s*\(|\[\s*"\w+"\s*\]\s*[^\s=]))");

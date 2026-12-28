@@ -165,6 +165,7 @@ TEST_CASE("schema: EMI chokes read the MAS impedance point, attenuation targets 
     json cmc = {{"operatingVoltage", {{"nominal", 230}}}, {"operatingCurrent", 6.0}, {"lineFrequency", 50.0},
                 {"ambientTemperature", 25.0},
                 {"minimumImpedance", json::array({{{"frequency", 150e3}, {"impedance", {{"magnitude", 1000.0}, {"phase", 60.0}}}}})},
+                {"parasiticCap_pF", 100.0}, {"dvdt_V_ns", 10.0},   // the noise source, required since ABT #3976
                 {"maximumLeakageInductance", 5e-6}};
     const MAS::Inputs in = Kirchhoff::build_cmc_inputs(Kirchhoff::design_cmc(cmc));
     const auto mi = in.get_design_requirements().get_minimum_impedance();

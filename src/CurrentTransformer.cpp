@@ -2,10 +2,32 @@
 #include "ChokeDesign.hpp"            // make_inputs + round_to (shared assembly seam)
 #include "ConverterAnalytical.hpp"    // analytical_current_transformer — the excitation half
 
+#include <cmath>
 #include <stdexcept>
 
 namespace Kirchhoff {
 using nlohmann::json;
+
+namespace {
+
+// The part of the sensed current that may go into magnetizing the core when the spec states no
+// maximumMagnetizingError: 1 % (a class 1 current transformer; Alf, 2026-12-28, ABT #3977).
+constexpr double kMaximumMagnetizingError = 0.01;
+
+// The magnetizing current is the primary voltage's volt-seconds over Lm: n·((R_burden + R_dc)·n·i + V_diode) for the
+// time the current flows. A sinusoid swings the flux both ways, so its peak is half the half cycle's volt-seconds; a
+// unipolar pulse builds it from zero. Lm keeps that peak at `error` of the primary current's.
+double minimum_magnetizing_inductance(MAS::WaveformLabel label, double primaryPeak, double frequency, double turnsRatio,
+                                      double seriesResistance, double dutyCycle, double diodeVoltageDrop, double error) {
+    const bool sinusoidal = label == MAS::WaveformLabel::SINUSOIDAL;
+    const double conduction = sinusoidal ? 0.5 / frequency : dutyCycle / frequency;
+    const double meanOverPeak = sinusoidal ? 2.0 / M_PI : label == MAS::WaveformLabel::UNIPOLAR_TRIANGULAR ? 0.5 : 1.0;
+    const double voltSeconds = conduction * turnsRatio *
+        (turnsRatio * seriesResistance * primaryPeak * meanOverPeak + diodeVoltageDrop);
+    return (sinusoidal ? 0.5 : 1.0) * voltSeconds / (error * primaryPeak);
+}
+
+} // namespace
 
 // ═══ design_current_transformer — ported from MKF CurrentTransformer::process_design_requirements(:21) +
 // process(:104). The excitation half is analytical_current_transformer; the requirements are a real
@@ -33,6 +55,12 @@ MAS::Inputs design_current_transformer(const json& spec) {
                                                               : spec.value("dutyCycle", 0.5);
     const double diodeVoltageDrop = spec.value("diodeVoltageDrop", 0.0);
 
+    const double maximumMagnetizingError = spec.value("maximumMagnetizingError", kMaximumMagnetizingError);
+    if (!(maximumMagnetizingError > 0 && maximumMagnetizingError < 1))
+        throw std::invalid_argument("design_current_transformer: maximumMagnetizingError must be between 0 and 1");
+    if (!(burdenResistor + secondaryDcResistance > 0) || !(dutyCycle > 0 && dutyCycle <= 1))
+        throw std::invalid_argument("design_current_transformer: the burden must be > 0 ohm and the duty cycle in (0, 1]");
+
     if (turnsRatio <= 0)
         throw std::invalid_argument("design_current_transformer: turnsRatio must be > 0");
 
@@ -44,9 +72,6 @@ MAS::Inputs design_current_transformer(const json& spec) {
     // 0.0 turns-ratio requirement and distorted 1:150 (0.00667 → 0.01) by 50%.
     ratio.set_nominal(round_to(turnsRatio, 10));
     dr.get_mutable_turns_ratios().push_back(ratio);
-    MAS::DimensionWithTolerance lmSpec;
-    lmSpec.set_minimum(round_to(1e-6, 10));       // defaults.currentTransformerMinimumMagnetizingInductance
-    dr.set_magnetizing_inductance(lmSpec);
     dr.set_isolation_sides(std::vector<MAS::IsolationSide>{
         MAS::IsolationSide::PRIMARY, MAS::IsolationSide::SECONDARY});
     dr.set_topology(MAS::Topology::CURRENT_TRANSFORMER);
@@ -56,6 +81,12 @@ MAS::Inputs design_current_transformer(const json& spec) {
         label, primaryPeak, frequency, turnsRatio, burdenResistor,
         secondaryDcResistance, dutyCycle, diodeVoltageDrop);
     op.get_mutable_conditions().set_ambient_temperature(ambientTemperature);
+
+    MAS::DimensionWithTolerance lmSpec;   // after the model, which refuses a waveform or a value it does not take
+    lmSpec.set_minimum(minimum_magnetizing_inductance(label, primaryPeak, frequency, turnsRatio,
+                                                      burdenResistor + secondaryDcResistance, dutyCycle, diodeVoltageDrop,
+                                                      maximumMagnetizingError));
+    dr.set_magnetizing_inductance(lmSpec);
 
     return make_inputs(std::move(dr), std::move(op));
 }

@@ -5086,7 +5086,9 @@ MAS::OperatingPoint analytical_differential_mode_choke(double magnetizingInducta
                                                        double switchingFrequency,
                                                        DmcConfiguration configuration,
                                                        double peakCurrent,
-                                                       double ambientTemperature) {
+                                                       double ambientTemperature,
+                                                       double rippleRatio,
+                                                       double neutralCurrent) {
     using Lbl = MAS::WaveformLabel;
     if (!(magnetizingInductance > 0))
         throw std::invalid_argument("analytical_differential_mode_choke: magnetizingInductance must be > 0");
@@ -5100,24 +5102,29 @@ MAS::OperatingPoint analytical_differential_mode_choke(double magnetizingInducta
     const double operatingFrequency = lineFrequency;
     const double rippleFrequency    = switchingFrequency;
 
-    // MKF resolve_peak_current(0.20) (:128-143): an explicit peak wins; otherwise derive it from a positive
-    // operating current with a 20% ripple assumption; otherwise there is genuinely no current info → throw.
-    constexpr double kOperatingRippleFraction = 0.20;
-    double resolvedPeakCurrent;
+    // The ripple (amplitude) rides on the line current's own peak, sqrt(2)·operatingCurrent. A stated winding peak sets
+    // it: what the peak has above the line's. Otherwise it is rippleRatio of the line current (ABT #3976).
+    const double linePeak = operatingCurrent * std::sqrt(2.0);
+    double currentRipple;
     if (std::isfinite(peakCurrent)) {
-        resolvedPeakCurrent = peakCurrent;
+        currentRipple = peakCurrent - linePeak;
+        if (currentRipple < 0)
+            throw std::invalid_argument("analytical_differential_mode_choke: peakCurrent " + std::to_string(peakCurrent) +
+                                        " A is below the line current's own peak, sqrt(2) x " +
+                                        std::to_string(operatingCurrent) + " A");
     } else {
+        if (!(rippleRatio >= 0))
+            throw std::invalid_argument("analytical_differential_mode_choke: rippleRatio must be >= 0");
         if (!(operatingCurrent > 0))
             throw std::invalid_argument(
                 "analytical_differential_mode_choke: neither peakCurrent nor a positive operatingCurrent "
                 "was provided — cannot size the choke");
-        resolvedPeakCurrent = operatingCurrent * (1.0 + kOperatingRippleFraction);
+        currentRipple = operatingCurrent * rippleRatio;
     }
-
-    // MKF :162-165 — ripple current = peak − operating (fallback 20% if the difference is negative).
-    double currentRipple = resolvedPeakCurrent - operatingCurrent;
-    if (currentRipple < 0)
-        currentRipple = operatingCurrent * 0.2;
+    // The neutral: as stated, else as much as a phase (the third harmonics of rectifier loads add up in it).
+    if (std::isfinite(neutralCurrent) && neutralCurrent < 0)
+        throw std::invalid_argument("analytical_differential_mode_choke: neutralCurrent must be >= 0");
+    const double neutralPeak = std::isfinite(neutralCurrent) ? neutralCurrent * std::sqrt(2.0) : linePeak;
 
     const int numWindings = dmc_number_of_windings(configuration);
 
@@ -5135,8 +5142,7 @@ MAS::OperatingPoint analytical_differential_mode_choke(double magnetizingInducta
 
     // MKF :207-231 — each winding: a line-frequency sinusoid of amplitude √2·operatingCurrent (RMS→peak) + a
     // triangular switching-frequency ripple of amplitude currentRipple, over one line period (10000 points;
-    // MKF's grid, so the magnetizing current Σ I_k is summed where MKF sums it). The neutral winding carries
-    // 10% of the phase amplitude.
+    // MKF's grid, so the magnetizing current Σ I_k is summed where MKF sums it).
     const int numPoints = 10000;
     const double period = 1.0 / operatingFrequency;
     const double wLine = 2.0 * M_PI * operatingFrequency;
@@ -5148,8 +5154,7 @@ MAS::OperatingPoint analytical_differential_mode_choke(double magnetizingInducta
         const double phaseAngle = phaseAngles[windingIdx];
         const bool isNeutral =
             (configuration == DmcConfiguration::THREE_PHASE_WITH_NEUTRAL && windingIdx == 3);
-        double currentAmplitude = operatingCurrent * std::sqrt(2.0);
-        if (isNeutral) currentAmplitude *= 0.1;
+        const double currentAmplitude = isNeutral ? neutralPeak : linePeak;
         for (int i = 0; i < numPoints; i++) {
             const double t = timeData[i];
             const double ripplePhase = std::fmod(t * rippleFrequency, 1.0);
@@ -5246,14 +5251,6 @@ static std::vector<std::string> cmc_winding_names(int numWindings) {
     }
 }
 
-// MKF CommonModeChoke.cpp:89-93 — V_mains → CM excitation scaling, calibrated so 230 V is a no-op
-// (dV/dt ∝ V_bus ≈ √2·V_mains → I_cm scales linearly with the mains voltage; vanishes at 0 V).
-static constexpr double CMC_VREF_VMAINS = 230.0;
-static double cmc_excitation_scaling(double operatingVoltage) {
-    if (operatingVoltage <= 0.0) return 0.0;
-    return operatingVoltage / CMC_VREF_VMAINS;
-}
-
 double cmc_common_mode_current_peak(double parasiticCapacitancePf, double dvdtVPerNs,
                                     double operatingVoltage, double frequency) {
     if (!(parasiticCapacitancePf > 0) || !(dvdtVPerNs > 0) || !(operatingVoltage > 0) || !(frequency > 0))
@@ -5303,15 +5300,11 @@ MAS::OperatingPoint analytical_common_mode_choke(double magnetizingInductance,
     // sinusoid put 500 V across each winding of a 500 Ω choke and drove its core to ~0.7 T). That one CM
     // current returns through ALL the line conductors, so it divides equally among the n windings.
     //
-    // Without a noise source, each winding carries the *residual* CM current flowing through the choke in
-    // normal operation — what the core sees after the input Y-caps shunt most of the switch-node injection:
-    // 10 mA per winding, scaled by the mains voltage (dV/dt ∝ V_bus). (fd8d56f lowered it from 100 mA raw
-    // injection, which false-saturated high-permeability nanocrystalline CM cores.)
-    double iCmTotalPeak;
-    if (parasiticCapacitancePf > 0.0 && dvdtVPerNs > 0.0)
-        iCmTotalPeak = cmc_common_mode_current_peak(parasiticCapacitancePf, dvdtVPerNs, operatingVoltage, excFreq);
-    else
-        iCmTotalPeak = numberOfWindings * 0.01 * cmc_excitation_scaling(operatingVoltage);
+    // Without a noise source there is no current to give: refused (ABT #3976).
+    if (!(parasiticCapacitancePf > 0.0) || !(dvdtVPerNs > 0.0))
+        throw std::invalid_argument("analytical_common_mode_choke: the common-mode current needs the noise source: the "
+                                    "switch node's parasitic capacitance (parasiticCap_pF) and dV/dt (dvdt_V_ns), both > 0");
+    const double iCmTotalPeak = cmc_common_mode_current_peak(parasiticCapacitancePf, dvdtVPerNs, operatingVoltage, excFreq);
     const double iCmPeak = iCmTotalPeak / numberOfWindings;
 
     // MAS excitation convention (docs/inputs.md "Sign convention of the excitations"): every CMC winding is on

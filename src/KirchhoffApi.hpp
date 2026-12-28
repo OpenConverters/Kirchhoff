@@ -284,7 +284,7 @@ KH_API std::string propose_dmc_design(const std::string& specJson);
 
 // Current-transformer one-shot (the process_current_transformer replacement): spec (waveformLabel,
 // maximumPrimaryCurrentPeak, frequency, turnsRatio, burdenResistor, ambientTemperature, +optional
-// secondaryDcResistance/dutyCycle/diodeVoltageDrop) -> the MAS::Inputs (a 2-winding transformer with the
+// secondaryDcResistance/dutyCycle/diodeVoltageDrop/maximumMagnetizingError) -> the MAS::Inputs (a 2-winding transformer with the
 // burden-resistor sensing operating point). No diagnostics block (bare Inputs).
 KH_API std::string design_current_transformer(const std::string& specJson);
 

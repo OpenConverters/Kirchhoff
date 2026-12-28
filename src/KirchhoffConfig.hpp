@@ -70,6 +70,48 @@ inline bool get_bool(const json& config, const char* key, bool fallback) {
     return v->get<bool>();
 }
 
+// A TEXT setting that takes one of a fixed list of words. Any other word throws, naming the list.
+inline std::string get_choice(const json& config, const char* key, const char* fallback,
+                              const std::vector<std::string>& choices) {
+    const std::string s = get_str(config, key, fallback);
+    if (std::find(choices.begin(), choices.end(), s) != choices.end()) return s;
+    std::string list;
+    for (const auto& c : choices) list += (list.empty() ? "" : ", ") + c;
+    throw std::invalid_argument(std::string("Kirchhoff: config.") + key + " '" + s + "' is not one of: " + list);
+}
+
+// The insulation the transformer's barrier must meet (MAS designRequirements.insulation, less the voltage it
+// coordinates at). One setting, insulationType, chooses the level: "basic" (simple) or "reinforced", the usual two, or
+// another MAS class. The rest have the values typical of enclosed equipment supplied from an installation's outlets
+// (IEC 62368-1: overvoltage category II, pollution degree 2, material group II, up to 2000 m), each changeable
+// (Alf, 2026-12-28, ABT #3978). A spec that states an isolationVoltage and no type gets reinforced; one that states
+// neither has no insulation requirement: null.
+inline json insulation_requirements(const json& config, bool statesIsolationVoltage) {
+    if (!statesIsolationVoltage && !find(config, "insulationType")) return json();
+    json ins;
+    ins["insulationType"] = get_choice(config, "insulationType", "reinforced",
+                                       {"functional", "basic", "supplementary", "double", "reinforced"});
+    ins["overvoltageCategory"] = get_choice(config, "insulationOvervoltageCategory", "II", {"I", "II", "III", "IV"});
+    ins["pollutionDegree"] = get_choice(config, "insulationPollutionDegree", "PD2", {"PD1", "PD2", "PD3", "PD4"});
+    ins["cti"] = get_choice(config, "insulationCti", "groupII", {"groupI", "groupII", "groupIIIA", "groupIIIB"});
+    const double altitude = get(config, "insulationAltitude", 2000.0);
+    if (!(altitude >= 0.0) || !std::isfinite(altitude))
+        throw std::invalid_argument("Kirchhoff: config.insulationAltitude must be >= 0 m");
+    ins["altitude"]["maximum"] = altitude;
+    ins["standards"] = json::array({"IEC 62368-1"});
+    if (const json* stated = find(config, "insulationStandards")) {
+        const std::vector<std::string> known{"IEC 60664-1", "IEC 61558-1", "IEC 60335-1", "IEC 62368-1"};
+        const bool ok = stated->is_array() && !stated->empty() &&
+            std::all_of(stated->begin(), stated->end(), [&](const json& s) {
+                return s.is_string() && std::find(known.begin(), known.end(), s.get<std::string>()) != known.end(); });
+        if (!ok)
+            throw std::invalid_argument("Kirchhoff: config.insulationStandards must be a list of IEC 60664-1, IEC 61558-1, "
+                                        "IEC 60335-1 and IEC 62368-1, got " + stated->dump());
+        ins["standards"] = *stated;
+    }
+    return ins;
+}
+
 // config "rectifier": "diode" (the default) or "synchronous". Any other word throws; it used to mean a diode.
 inline bool synchronous_rectifier(const json& config) {
     const std::string s = get_str(config, "rectifier", "diode");
@@ -246,6 +288,18 @@ inline double clllc_rectifier_leg_cap(const json& in) { return get(in, "rectifie
 // Series-RC / R∥C snubber damping resistance — the documented numerical constant above, overridable.
 inline double snubber_res(const json& in) {
     return get(in, "snubberRes", kSnubberRes);
+}
+
+// The resistance of a series R-C across the winding a KNOWN series inductance feeds: 2·sqrt(L/C), critical damping of
+// that loop (ABT #3975). config.snubberRes still pins it.
+inline double critical_snubber_res(const json& in, double seriesInductance, double snubberCapacitance) {
+    return get(in, "snubberRes", 2.0 * std::sqrt(seriesInductance / snubberCapacitance));
+}
+
+// How far that capacitor passes the winding's voltage step, as a fraction of it: the overshoot of the series R-L-C.
+inline double snubber_overshoot(double resistance, double seriesInductance, double snubberCapacitance) {
+    const double damping = 0.5 * resistance * std::sqrt(snubberCapacitance / seriesInductance);
+    return damping < 1.0 ? std::exp(-M_PI * damping / std::sqrt(1.0 - damping * damping)) : 0.0;
 }
 
 // ngspice `rshunt` — a large resistance from every node to ground, giving each node a DC reference, which is

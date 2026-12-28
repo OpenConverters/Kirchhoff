@@ -301,15 +301,17 @@ json build_push_pull_tas(const PushPullDesign& d) {
     // the ring and the transient crawls / hangs ("Timestep too small") — worst under datasheet models and
     // many settle cycles (ABT #79). This RC damps that ring — R ~ tank Z0 = sqrt(Lleak/Coss) — while the
     // series C is high-impedance at fsw (~1.6 kohm at 100 kHz for 1 nF), so it barely loads the switching
-    // fundamental (loss ~ mW) and leaves the open-loop Vout on the analytical target. NOT a dV/dt node
-    // snubber -> the "dmp" name keeps it out of the fidelity snubber strip so it survives the real deck.
+    // fundamental (loss ~ mW) and leaves the open-loop Vout on the analytical target. This
+    // stage's "dmp" parts are a simulation aid (ABT #3975): the 10 ohm and 1 nF are not derived from the leakage, which
+    // the design does not know, so they are not bought and leave the deck with real parts, like Csn*/Csw*.
     auto dampR = [&]() { json c; c["resistor"] = json::object();
         auto& dr = c["inputs"]["designRequirements"]; dr["deviceType"] = "resistor";
         dr["resistance"]["nominal"] = cfg::get(d.config, "leakDampR", 10.0);
-        dr["powerRating"] = 1.0; dr["role"] = "damping"; return c; };
+        dr["powerRating"] = 1.0; dr["role"] = "damping"; cfg::mark_numerical_aid(c); return c; };
     auto dampC = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "leakDampC", 1.0e-9);
-        c["inputs"]["designRequirements"]["ratedVoltage"] = VdsStress / cfg::v_derate_capacitor(d.config); return c; };
+        c["inputs"]["designRequirements"]["ratedVoltage"] = VdsStress / cfg::v_derate_capacitor(d.config);
+        cfg::mark_numerical_aid(c); return c; };
 
     // Per-output filter inductor Lout_i (SEPARATE magnetic): DC-biased triangle, avg=Iout_i; sees
     // +(Vin/N_i - Vout_i) when either of the rail's diodes conducts (combined duty 2·Dn), -Vout_i otherwise.

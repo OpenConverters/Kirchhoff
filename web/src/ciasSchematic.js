@@ -1061,12 +1061,9 @@ const LAYOUTS = {
   push_pull: {
     size: [880, 430],
     place: {
-      // -32: centred, the value ran across the damper riser at x=250
-      T1:   { draw: (b) => xfmr('T1', b, 280, 170, { h: 130, ct: 'both', labelDy: -14, labelDx: -32 }) },
+      T1:   { draw: (b) => xfmr('T1', b, 280, 170, { h: 130, ct: 'both', labelDy: -14 }) },
       Q1:   { draw: (b) => mosfetV('Q1', b, 200, 130, 'right', true) },
       Q2:   { draw: (b) => mosfetV('Q2', b, 200, 266, 'right', true) },
-      Rdmp: { draw: (b) => resV('Rdmp', b, 105, 130, 'left') },
-      Cdmp: { draw: (b) => capV('Cdmp', b, 105, 200, 'left') },
       Dtop: { draw: (b) => diode('Dtop', b, 400, 90, 'right') },
       Dbot: { draw: (b) => diode('Dbot', b, 400, 250, 'right', 'below') },
       Lout: { draw: (b) => indH('Lout', b, 540, 90) },
@@ -1082,10 +1079,6 @@ const LAYOUTS = {
       { from: 'Q1.source', to: [140, 320], via: [[200, 185], [140, 185]] },
       { from: 'T1.p1', to: 'Q2.drain', via: [[200, 235]] },
       { from: 'Q2.source', to: [200, 320] },
-      // real RC damper across the primary (pri_top → Rdmp → Cdmp → pri_bot), looped left of VIN+
-      { from: 'Rdmp.p0', to: [250, 105], via: [[105, 55], [250, 55]] },
-      { from: 'Rdmp.p1', to: 'Cdmp.p0' },
-      { from: 'Cdmp.p1', to: [200, 235], via: [[105, 235]] },
       // secondary full-wave rectifier: both winding ends → Dtop / Dbot → the output rail
       { from: 'T1.s0', to: 'Dtop.anode', via: [[290, 90]] },
       { from: 'Dtop.cathode', to: [480, 90] },
@@ -1168,8 +1161,6 @@ const LAYOUTS = {
         Q2:   { draw: (b) => mosfetV('Q2', b, 180, 250, 'right', true) },
         Cb:   { draw: (b) => capV('Cb', b, 300, 122, 'left') },         // DC-blocking cap into the primary
         T1:   { draw: (b) => xfmr('T1', b, tx, ty, { h, ct: present.has('Dr3') || present.has('Lo2') ? undefined : 'right', labelDy: -24 }) },
-        Rdmp: { draw: (b) => resV('Rdmp', b, 430, 190, 'right') },      // RC damper across the primary
-        Cdmp: { draw: (b) => capV('Cdmp', b, 430, 258, 'right') },
         ...sec.place,
       },
       wires: [
@@ -1181,9 +1172,6 @@ const LAYOUTS = {
         { from: 'Cb.p0', to: [300, 80] },
         { from: 'Cb.p1', to: 'T1.p0', via: [[300, 155]] },              // cb_mid → primary top
         { from: 'T1.p1', to: [180, 200], via: [[tx - 10, 300], [220, 300], [220, 200]] },   // primary return → sw node
-        { from: 'Rdmp.p0', to: [430, 155] },
-        { from: 'Rdmp.p1', to: 'Cdmp.p0' },
-        { from: 'Cdmp.p1', to: [430, 300] },
         ...sec.wires,
       ],
       synth: (b) => [
@@ -1288,16 +1276,13 @@ const LAYOUTS = {
   lcc: (present, tas) => lccSchematic(present, lccParallelSide(tas), present.has('Q3')),
   // ── bridge: phase-shifted full bridge ─────────────────────────────────────
   psfb: (present) => {
-    // tx=360: T1 stands 30 px clear of the leg-C column so QD's ref fits beside its own body. At 330 the
-    // lane was narrower than the ref and it was parked 60 px below the part, nearer nothing in particular.
-    const tx = 360, ty = 195, h = 90
+    // tx=460: between the leg-C column (whose QD ref needs 30 px) and T1 stands the primary snubber, across the winding.
+    const tx = 460, ty = 195, h = 90
     const sec = secondaryFrag(present, tx, ty, h,
       { fb: ['Dr1', 'Dr3', 'Dr2', 'Dr4'], d1: 'Dr1', d2: 'Dr2', lout: 'Lout', lo2: 'Lo2' })
     return {
-      size: [1040, 430],
+      size: [1140, 430],
       place: {
-        // Leg A stands at 130, not 150: the snubber loop between the legs is bounded on the right by the
-        // gD gate flag, so at 150 it was 60 px wide and a 24 px capacitor plus a ~52 px label do not fit.
         QA: { draw: (b) => mosfetV('QA', b, 130, 128, 'right', true) },
         QB: { draw: (b) => mosfetV('QB', b, 130, 246, 'right', true) },
         QC: { draw: (b) => mosfetV('QC', b, 280, 128, 'right', true) },
@@ -1305,8 +1290,8 @@ const LAYOUTS = {
         Lr: { draw: (b) => indH('Lr', b, 228, 200) },
         // Centred and raised: at a +130 offset the value parked over the rectifier, nearer Dr1 than T1.
         T1: { draw: (b) => xfmr('T1', b, tx, ty, { h, ct: present.has('Dr3') || present.has('Lo2') ? undefined : 'right', labelDy: -70 }) },
-        Crc_pri: { draw: (b) => capV('Crc_pri', b, 168, 270, 'right') },
-        Rrc_pri: { draw: (b) => resH('Rrc_pri', b, 220, 300, 'below') },
+        Crc_pri: { draw: (b) => capV('Crc_pri', b, 370, 185, 'right') },
+        Rrc_pri: { draw: (b) => resV('Rrc_pri', b, 370, 250, 'right') },
         // Secondary bleeders, full-bridge only (Psfb.cpp adds them with Dr3/Dr4). Labelled left: on the
         // right the block had to clear Dr3's column and ended up across another part's wire.
         Rbsa: { draw: (b) => resV('Rbsa', b, tx + 50, 310, 'left') },
@@ -1328,11 +1313,13 @@ const LAYOUTS = {
         { from: [130, 200], to: 'Lr.p0' },
         { from: 'Lr.p1', to: 'T1.p0', via: [[270, 200], [270, 175], [300, 175], [300, 150]] },
         // primary return enters midC from the right at its own y-band, clear of QD's source-to-gnd drop
-        { from: 'T1.p1', to: [280, 210], via: [[tx - 10, 270], [tx - 40, 270], [tx - 40, 210]] },
-        // real RC snubber between the two leg midpoints, its return entering midC from the left
-        { from: 'Crc_pri.p0', to: [168, 200] },                               // taps the tank rail from below
-        { from: 'Crc_pri.p1', to: 'Rrc_pri.p0', via: [[168, 300]] },
-        { from: 'Rrc_pri.p1', to: [280, 210], via: [[240, 300], [240, 210]] },
+        { from: 'T1.p1', to: [280, 210], via: [[tx - 10, 300], [320, 300], [320, 210]] },
+        // RC snubber across the winding, on Lr's far side; absent when Lr is the transformer's own leakage
+        ...(present.has('Crc_pri') ? [
+          { from: 'Crc_pri.p0', to: [370, 150] },
+          { from: 'Crc_pri.p1', to: 'Rrc_pri.p0' },
+          { from: 'Rrc_pri.p1', to: [370, 300] },
+        ] : []),
         ...sec.wires,
         ...(present.has('Rbsa') ? [
           { from: 'Rbsa.p0', to: [tx + 50, ty] },
@@ -1454,9 +1441,6 @@ const LAYOUTS = {
         place: {
           Lr: { draw: (b) => indH('Lr', b, 528, 380, 'below') },
           T1: { draw: (b) => xfmr('T1', b, 570, mid, { h: 80, labelDy: -26 }) },
-          // 'below': above, the label sat on the primary return rail at y=300
-          Rrc_pri: { draw: (b) => resH('Rrc_pri', b, 400, 330, 'below') },
-          Crc_pri: { draw: (b) => capH('Crc_pri', b, 460, 330, 'below') },
           Cout: { draw: (b) => capV('Cout', b, 1010, mid) },
         },
         wires: [
@@ -1467,11 +1451,6 @@ const LAYOUTS = {
           { from: [230, mid], to: 'Lr.p0', via: [[270, mid], [270, 380]] },
           { from: 'Lr.p1', to: 'T1.p0', via: [[556, 360], [520, 360], [520, 155]] },
           { from: 'T1.p1', to: [350, 215], via: [[540, 235], [540, 215]] },   // clear of RbiasC_lo's body
-          // RC snubber across the primary, in the clear lane below. Drop from midC at x=370, NOT 350,
-          // which would overlap QD's source-to-gnd drop and short the primary to ground.
-          { from: [370, mid], to: 'Rrc_pri.p0', via: [[370, 330]] },
-          { from: 'Rrc_pri.p1', to: 'Crc_pri.p0' },
-          { from: 'Crc_pri.p1', to: 'Lr.p0', via: [[500, 330]] },    // ends on Lr's own pin (= midA)
           // T1 sec-top → midE ; T1 sec-bot → midG, each approached horizontally at mid level
           { from: 'T1.s0', to: [700, mid], via: [[600, 155], [600, mid]] },
           { from: 'T1.s1', to: [890, mid], via: [[620, 235], [620, 340], [820, 340], [820, mid]] },   // x=820, not 840: that riser ran through the gH gate flag

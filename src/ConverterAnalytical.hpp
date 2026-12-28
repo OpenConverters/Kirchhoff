@@ -1082,26 +1082,30 @@ MAS::OperatingPoint analytical_current_transformer(MAS::WaveformLabel primaryCur
 enum class DmcConfiguration { SINGLE_PHASE, SINGLE_PHASE_BALANCED, THREE_PHASE, THREE_PHASE_WITH_NEUTRAL };
 
 // Differential-mode filter choke. Pushes ONE excitation per winding/line (SINGLE_PHASE ⇒ 1, SINGLE_PHASE_
-// BALANCED ⇒ 2, THREE_PHASE ⇒ 3, THREE_PHASE_WITH_NEUTRAL ⇒ 4 — the neutral winding carries 10% amplitude).
+// BALANCED ⇒ 2, THREE_PHASE ⇒ 3, THREE_PHASE_WITH_NEUTRAL ⇒ 4 — the neutral winding carries `neutralCurrent`
+// (rms), as much as a phase when not stated).
 // Each winding current is the line-frequency sinusoid of amplitude √2·operatingCurrent (RMS→peak), phase-
 // shifted per phase (0 / ±120° for 3-phase), with a triangular switching-frequency ripple of amplitude
-// `currentRipple = peakCurrent − operatingCurrent` superimposed (CUSTOM waveform, one line period). The
+// `peakCurrent − √2·operatingCurrent`, or `rippleRatio`·operatingCurrent without a stated peak, superimposed (CUSTOM waveform, one line period). The
 // winding voltage is v = L·d(Σ i)/dt (MAS convention: all windings primary-side, i_m = Σ i_k, L =
 // `magnetizingInductance`), identical on every winding. The first winding's excitation
 // additionally carries the magnetizing current = point-by-point sum of all winding currents (in a DMC every
-// winding drives the flux the same way, so MMF ∝ Σ I_k). `peakCurrent` defaults to NaN → derived as
-// operatingCurrent·(1+0.20) exactly as MKF's resolve_peak_current(0.20). Ported from MKF converter_models/
-// DifferentialModeChoke.cpp:145 (process_operating_points) + resolve_peak_current (:128). MKF's ngspice/
+// winding drives the flux the same way, so MMF ∝ Σ I_k). A `peakCurrent` below the line's own peak
+// throws. Ported from MKF converter_models/
+// DifferentialModeChoke.cpp:145 (process_operating_points). MKF's ngspice/
 // attenuation/propose_design paths and the DesignRequirements are NOT part of the excitation and are omitted.
 // Throws on non-positive switchingFrequency / lineFrequency, and (per MKF) when neither peakCurrent nor a
 // positive operatingCurrent is available to size the choke.
+inline constexpr double kDmcRippleRatio = 0.20;   // ripple amplitude over the line current, when no peak is stated
 MAS::OperatingPoint analytical_differential_mode_choke(double magnetizingInductance,
                                                        double operatingCurrent,
                                                        double lineFrequency,
                                                        double switchingFrequency,
                                                        DmcConfiguration configuration = DmcConfiguration::SINGLE_PHASE,
                                                        double peakCurrent = std::numeric_limits<double>::quiet_NaN(),
-                                                       double ambientTemperature = 25.0);
+                                                       double ambientTemperature = 25.0,
+                                                       double rippleRatio = kDmcRippleRatio,
+                                                       double neutralCurrent = std::numeric_limits<double>::quiet_NaN());
 
 // The TOTAL common-mode current (peak, A) a switch node injects through its parasitic capacitance at
 // `frequency`: the frequency-domain CM current at the frequency the choke is excited at, NOT the
@@ -1122,12 +1126,10 @@ double cmc_common_mode_current_peak(double parasiticCapacitancePf, double dvdtVP
 // Line/Neutral, Phase A/B/C, +Neutral). The core sees only the COMMON-MODE excitation: every winding gets
 // the SAME sinusoidal CM ripple current at `excitationFrequency` (the dominant impedance-spec frequency)
 // riding on a DC bias equal to the line `operatingCurrent`, and a CM voltage V = L·ω·I_cm leading the
-// current by 90° (ideal inductor). When parasiticCapacitancePf and dvdtVPerNs are supplied, the TOTAL CM
-// current is cmc_common_mode_current_peak(...) and it divides equally among the windings; else each winding
-// carries the 10 mA post-Y-cap residual scaled by operatingVoltage/230 V. `magnetizingInductance` is the CM inductance (the one Magnetic-
+// current by 90° (ideal inductor). The TOTAL CM current is cmc_common_mode_current_peak(...) of the noise source
+// (parasiticCapacitancePf, dvdtVPerNs: without them it throws) and divides equally among the windings. `magnetizingInductance` is the CM inductance (the one Magnetic-
 // derived value, taken as a scalar). Ported from MKF converter_models/CommonModeChoke.cpp:327 (the scalar-
-// arg process_operating_points(turnsRatios, magnetizingInductance)) + windingNames (:35) + cmExcitationScaling
-// (:90). The `Magnetic` overload (:428), ngspice paths and DesignRequirements are omitted (not excitation).
+// arg process_operating_points(turnsRatios, magnetizingInductance)) + windingNames (:35). The `Magnetic` overload (:428), ngspice paths and DesignRequirements are omitted (not excitation).
 // Throws on numberOfWindings ∉ [2,4], and non-positive magnetizingInductance / operatingCurrent /
 // operatingVoltage / excitationFrequency (mirroring MKF run_checks — no fabricated defaults).
 MAS::OperatingPoint analytical_common_mode_choke(double magnetizingInductance,

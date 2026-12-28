@@ -1667,8 +1667,9 @@ def design_cmc(spec: dict) -> CallToolResult:
 
     Args:
         spec: operatingVoltage, operatingCurrent, lineFrequency, ambientTemperature,
-            and ONE of minimumImpedance[], targetInsertionLoss[],
-            parasiticCap_pF + dvdt_V_ns, or desiredInductance.
+            parasiticCap_pF + dvdt_V_ns (the noise source: it sets the common-mode
+            current, so every mode needs it), and optionally one of
+            minimumImpedance[], targetInsertionLoss[] or desiredInductance.
     """
     result = kh.design_cmc_inputs(spec)
     d = result.get("cmcDiagnostics") or {}
@@ -1709,7 +1710,9 @@ def design_dmc(spec: dict) -> CallToolResult:
     Args:
         spec: configuration, inputVoltage, operatingCurrent, lineFrequency,
             switchingFrequency?, ambientTemperature, and one of
-            minimumImpedance[] / minimumInductance.
+            minimumImpedance[] / minimumInductance. The ripple: peakCurrent (of the
+            winding) or currentRippleRatio (default 0.2), not both. neutralCurrent?
+            [A rms] with threePhaseWithNeutral (default: as much as a phase).
     """
     result = kh.design_dmc_inputs(spec)
     d = result.get("dmcDiagnostics") or {}
@@ -1794,7 +1797,7 @@ def fetch_document(ref: str, path: str = "") -> CallToolResult:
     structured_output=False,
 )
 def propose_dmc(spec: dict) -> CallToolResult:
-    """LC sizing for a DM filter stage."""
+    """LC sizing for a DM filter stage; needs switchingFrequency (its ripple is part of the peak current)."""
     result = kh.propose_dmc_design(spec)
     return _quantity_result(
         f"Proposed LC: L = {_eng(result.get('inductance'), 'H')}, "
@@ -1918,7 +1921,8 @@ def design_current_transformer(spec: dict) -> CallToolResult:
     Args:
         spec: waveformLabel, maximumPrimaryCurrentPeak, frequency, turnsRatio,
             burdenResistor, ambientTemperature (+ optional secondaryDcResistance,
-            dutyCycle, diodeVoltageDrop).
+            dutyCycle, diodeVoltageDrop, maximumMagnetizingError: the part of the
+            sensed current that may magnetize the core, default 0.01).
 
     waveformLabel takes the MAS camelCase spelling — 'sinusoidal',
     'unipolarRectangular' or 'unipolarTriangular'. (The engine's rejection

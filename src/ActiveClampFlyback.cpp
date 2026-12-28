@@ -700,8 +700,9 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
             std::vector<std::string> iso{"primary", req::isolation_side(1)};
             std::optional<double> isoV = f.isolationVoltage > 0 ? std::optional<double>(f.isolationVoltage) : std::nullopt;
             json& inputs = c.at("data")["inputs"];
-            inputs = req::magnetic_inputs(d.primaryInductance, 0.1, {f.turnsRatio}, iso, isoV, 25.0,
-                                          AN::excitations_processed(opNom, "T1"));
+            inputs = req::magnetic_inputs(d.primaryInductance, 0.1, {f.turnsRatio}, iso,
+                                          isoV, 25.0,
+                                          AN::excitations_processed(opNom, "T1"), {}, false, f.config);
             // Complementary: Lk is a designed element the magnetic must realise (nominal). NC-ACF: a parasitic to
             // stay under (maximum). The deck resolves either bound to Lk.
             req::set_leakage_requirement(inputs, {d.leakageInductance}, comp ? "nominal" : "maximum");

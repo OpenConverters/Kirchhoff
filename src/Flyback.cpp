@@ -531,7 +531,8 @@ json build_flyback_tas(const FlybackDesign& d) {
     std::optional<double> isoV = d.isolationVoltage > 0 ? std::optional<double>(d.isolationVoltage) : std::nullopt;
 
     json mag; mag["magnetic"] = json::object();
-    mag["inputs"] = req::magnetic_inputs(Lm, kMagnetizingInductanceTolerance, ratios, isoSides, isoV, 25.0, AN::excitations_processed(aopNom, "T1"));
+    mag["inputs"] = req::magnetic_inputs(Lm, kMagnetizingInductanceTolerance, ratios, isoSides,
+                                         isoV, 25.0, AN::excitations_processed(aopNom, "T1"), {}, false, d.config);
 
     json capCin; capCin["capacitor"] = json::object();
     capCin["inputs"]["designRequirements"] = req::capacitor(

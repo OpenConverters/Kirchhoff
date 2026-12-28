@@ -15,6 +15,7 @@
 // component object itself (semiconductor/capacitor/magnetic) stays empty until a part is sourced.
 
 #include "ConfigSettings.hpp"
+#include "KirchhoffConfig.hpp"    // cfg::insulation_requirements
 #include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
@@ -444,7 +445,8 @@ inline json magnetic_inputs(double Lm, double lmTolerance,
                             double ambientC,
                             const std::vector<json>& excitationsPerWinding,
                             const std::vector<bool>& turnsRatioIsCeiling = {},
-                            bool lmIsMinimum = false) {
+                            bool lmIsMinimum = false,
+                            const json& insulationConfig = json::object()) {   // the insulation* settings
     json dr;
     if (lmIsMinimum) {
         dr["magnetizingInductance"]["minimum"] = Lm;
@@ -461,8 +463,9 @@ inline json magnetic_inputs(double Lm, double lmTolerance,
             dr["turnsRatios"].push_back(json{{"nominal", turnsRatios[i]}});
     }
     dr["isolationSides"] = isolationSides;
-    if (isolationVoltage) {
-        // These are DC-DC converters: the barrier is FUNCTIONAL isolation. The MAS insulation-requirements
+    if (const json insulation = cfg::insulation_requirements(insulationConfig, isolationVoltage.has_value());
+        !insulation.is_null()) {
+        // The MAS insulation-requirements
         // model coordinates from the mains supply voltage (it DERIVES the withstand) — it has no field for
         // a dielectric-withstand target, and putting the withstand (e.g. 1500 V) into mainSupplyVoltage
         // makes an insulation coordinator read it as a 1500 V mains and reject it (IEC 62368-1 table 27).
@@ -474,17 +477,8 @@ inline json magnetic_inputs(double Lm, double lmTolerance,
                                           std::abs(exc.at("voltage").at("processed").value("peak", 0.0)));
         }
         if (workingVoltage > 0.0) {
-            auto& ins = dr["insulation"];
-            ins["mainSupplyVoltage"]["nominal"] = workingVoltage;
-            ins["insulationType"] = "reinforced";
-            ins["standards"] = json::array({"IEC 62368-1"});
-            // Insulation-coordination context the adviser needs to derive clearance/creepage (IEC 60664-1).
-            // Standard assumptions for enclosed converter equipment; without them the coordination is
-            // undefined (the adviser throws "Missing cti").
-            ins["overvoltageCategory"] = "II";
-            ins["pollutionDegree"] = "PD2";
-            ins["cti"] = "groupII";
-            ins["altitude"]["maximum"] = 2000;
+            dr["insulation"] = insulation;
+            dr["insulation"]["mainSupplyVoltage"]["nominal"] = workingVoltage;
         }
     }
     json op;
@@ -564,6 +558,25 @@ inline void fold_series_inductor(std::vector<json>& comps, std::vector<json>& co
             if (ep.value("component", std::string()) != name) merged.push_back(ep);
     conns[touching[0]]["endpoints"] = merged;
     conns.erase(conns.begin() + static_cast<std::ptrdiff_t>(touching[1]));
+}
+
+// The series R-C across the transformer primary, on the transformer's side of the series inductor: Crc_pri from
+// `windingNet` (the inductor's far end) and Rrc_pri to `returnNet`. Across the bridge itself it would damp nothing, the
+// switches hold that voltage; so a design whose series inductance is the transformer's own leakage has none (ABT #3975).
+inline void add_primary_snubber(std::vector<json>& comps, std::vector<json>& conns, const std::pair<json, json>& rc,
+                                const std::string& windingNet, const std::string& returnNet) {
+    comps.push_back({{"name", "Crc_pri"}, {"data", rc.first}});
+    comps.push_back({{"name", "Rrc_pri"}, {"data", rc.second}});
+    int found = 0;
+    for (auto& net : conns) {
+        const std::string name = net.at("name");
+        if (name == windingNet) { net["endpoints"].push_back({{"component", "Crc_pri"}, {"pin", "1"}}); ++found; }
+        if (name == returnNet) { net["endpoints"].push_back({{"component", "Rrc_pri"}, {"pin", "2"}}); ++found; }
+    }
+    if (found != 2) throw std::logic_error("add_primary_snubber: no single net '" + windingNet + "' and '" + returnNet + "'");
+    conns.push_back({{"name", "rc_pri_mid"},
+                     {"endpoints", json::array({{{"component", "Crc_pri"}, {"pin", "2"}},
+                                                {{"component", "Rrc_pri"}, {"pin", "1"}}})}});
 }
 
 // The same fold on a circuit block whose components/connections are JSON arrays.

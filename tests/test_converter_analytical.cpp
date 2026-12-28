@@ -1700,14 +1700,14 @@ TEST_CASE("analytical_common_mode_choke: 2 windings, DM line/return levels cance
     using Kirchhoff::analytical::analytical_common_mode_choke;
     // Lm = 1 mH, 5 A line current, 230 V mains (scaling no-op), 150 kHz dominant impedance frequency, 2 windings.
     const double Lm = 1e-3, iop = 5, vop = 230, fexc = 150000;
-    MAS::OperatingPoint op = analytical_common_mode_choke(Lm, iop, vop, fexc);
+    // The noise source is stated (100 pF, 10 V/ns); without one there is no common-mode current to give (ABT #3976).
+    CHECK_THROWS(analytical_common_mode_choke(Lm, iop, vop, fexc));
+    MAS::OperatingPoint op = analytical_common_mode_choke(Lm, iop, vop, fexc, 2, 100.0, 10.0);
 
     REQUIRE(op.get_excitations_per_winding().size() == 2);   // Line + Neutral
-    // Default (no parasitics): I_cm = 0.01 A × (230/230) — the post-Y-cap RESIDUAL CM current
-    // (fd8d56f lowered the fallback from 100 mA raw injection, which false-saturated
-    // high-permeability CM cores). Every winding = CM ripple (pp = 2·I_cm) on the line-current DC
-    // bias → average = line current, small ripple.
-    const double iCmPeak = 0.01;
+    // 2πf·C·(2/π)·√2·230 V = 19.5 mA over two windings (was an invented 10 mA each). Every winding = CM ripple
+    // (pp = 2·I_cm) on the line-current DC bias → average = line current, small ripple.
+    const double iCmPeak = 9.758e-3;
     CHECK(*processed_current(op, 0).get_average() == Catch::Approx(iop).margin(0.05));           // DC = line I
     CHECK(*processed_current(op, 0).get_peak_to_peak() == Catch::Approx(2.0 * iCmPeak).margin(0.005));
     // MAS convention (2026-09-24): the return winding carries the line current back, so in the common dot
@@ -1717,7 +1717,7 @@ TEST_CASE("analytical_common_mode_choke: 2 windings, DM line/return levels cance
     CHECK(*processed_current(op, 1).get_rms() == Catch::Approx(*processed_current(op, 0).get_rms()).margin(0.01));
     // CM voltage present, peak = L·ω·Σ I_cm = n·L·ω·I_cm (v = L·d(i_m)/dt, i_m = Σ i_k; was L·ω·I_cm).
     REQUIRE(op.get_excitations_per_winding()[0].get_voltage().has_value());
-    const double vCmPeak = 2.0 * Lm * 2.0 * M_PI * fexc * iCmPeak;                                // ≈ 18.85 V
+    const double vCmPeak = 2.0 * Lm * 2.0 * M_PI * fexc * iCmPeak;                                // ≈ 18.39 V
     CHECK(*processed_voltage(op, 0).get_peak() == Catch::Approx(vCmPeak).margin(0.2));
 }
 

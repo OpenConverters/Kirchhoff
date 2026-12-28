@@ -394,16 +394,18 @@ json build_ahb_tas(const AhbDesign& d) {
     // commutation; with ideal zero-DCR windings nothing damps it and the transient timestep collapses
     // (ngspice "Timestep too small"). This RC damps that ring — R ~ tank Z0 = sqrt(Lleak/Coss) — while the
     // series C is high-impedance at fsw so it barely loads the switching fundamental (loss ~ mW, unlike a
-    // series winding DCR whose copper loss would drop the efficiency). NOT a dV/dt node snubber -> the
-    // "dmp" name keeps it out of the fidelity snubber strip (Csn/Rsn/Csw), so it survives in the real deck.
+    // series winding DCR whose copper loss would drop the efficiency). This
+    // stage's "dmp" parts are a simulation aid (ABT #3975): the 10 ohm and 1 nF are not derived from the leakage, which
+    // the design does not know, so they are not bought and leave the deck with real parts, like Csn*/Csw*.
     auto dampR = [&]() { json c; c["resistor"] = json::object();
         auto& dr = c["inputs"]["designRequirements"]; dr["deviceType"] = "resistor";
         dr["resistance"]["nominal"] = cfg::get(d.config, "leakDampR", 10.0);
-        dr["powerRating"] = 1.0; dr["role"] = "damping"; return c; };
+        dr["powerRating"] = 1.0; dr["role"] = "damping"; cfg::mark_numerical_aid(c); return c; };
     auto dampC = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "leakDampC", 1.0e-9);
         c["inputs"]["designRequirements"]["ratedVoltage"] =
             std::max(d.dcBlockingCapacitorPeakVoltage, d.inputVoltageMax - (1.0 - d.dutyCycle) * d.inputVoltage) / cfg::v_derate_capacitor(d.config);
+        cfg::mark_numerical_aid(c);
         return c; };   // across the primary: the blocking capacitor's voltage one way, the rest of the input the other
 
     // CURRENT_DOUBLER second output inductor + loop-breaker.

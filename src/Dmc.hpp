@@ -17,6 +17,7 @@
 // the ngspice half, alongside the CMC sims.
 
 #include "MAS.hpp"
+#include "ConverterAnalytical.hpp"    // kDmcRippleRatio
 
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -44,7 +45,9 @@ struct DmcDesign {
     // plain int). Validated on parse; the winding count / analytical model are derived from it.
     std::string configuration = "singlePhase";
     int numberOfWindings = 1;          // derived from configuration (1/2/3/4)
-    std::optional<double> peakCurrent; // explicit winding peak; else derived from operatingCurrent
+    std::optional<double> peakCurrent; // explicit winding peak; else the line's peak plus the ripple
+    double currentRippleRatio = analytical::kDmcRippleRatio;   // ripple amplitude over operatingCurrent, without a peakCurrent
+    std::optional<double> neutralCurrent;   // [A rms] of the neutral winding; else as much as a phase
     std::vector<MAS::ImpedanceAtFrequency> impedancePoints;  // resolved Z(f) requirements (may be empty)
     // The attenuations the spec states (impedance points as 20·log10(Z/Rload), targetAttenuation entries); may be empty.
     std::vector<DmcAttenuationTarget> attenuationTargets;

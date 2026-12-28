@@ -14,6 +14,7 @@
 //
 // Run directly:  ./build/test_requirements   (or a single one: ./build/test_requirements "[boost]")
 #include "Boost.hpp"
+#include "KirchhoffConfig.hpp"
 #include "Buck.hpp"
 #include "Flyback.hpp"
 #include "Forward.hpp"
@@ -857,6 +858,53 @@ TEST_CASE("The tank, blocking and split capacitors are rated at the peak the cir
             CHECK(peak < 1.02 * peakRated);
             CHECK(peakRated < 1.10 * peak);
         }
+    }
+}
+
+// ABT #3975: the PSFB's and PSHB's primary snubber sits on the transformer's side of Lr and damps it critically; a stage
+// whose bridges hold the primary (DAB, or Lr realised as the transformer's leakage) has none; the push-pull's and AHB's
+// 10 ohm + 1 nF is a simulation aid, not a part.
+TEST_CASE("The primary snubber damps the series inductor, or is not there (ABT #3975)", "[requirements][primary-snubber]") {
+    struct Stage { json parts = json::object(); std::map<std::string, std::set<std::string>> nets; };
+    auto stage_of = [](const json& tas) {
+        Stage s;
+        for (const auto& st : tas.at("topology").at("stages")) {
+            if (!st.contains("circuit") || !st.at("circuit").is_object()) continue;
+            for (const auto& c : st.at("circuit").at("components")) s.parts[c.at("name").get<std::string>()] = c.at("data");
+            for (const auto& n : st.at("circuit").at("connections"))
+                for (const auto& e : n.at("endpoints"))
+                    if (e.contains("component")) s.nets[e.at("component").get<std::string>() + "." + e.at("pin").get<std::string>()].insert(n.at("name"));
+        }
+        return s;
+    };
+    auto build = [&](const std::string& name, const json& config) {
+        json di = fixture_inputs(name);
+        for (const auto& [k, v] : config.items()) di["config"][k] = v;
+        for (const auto& t : topologies()) if (t.name == name) return t.build(di);
+        FAIL("no builder for " << name);
+        return Built{};
+    };
+    for (const std::string name : {"psfb", "pshb"}) {
+        INFO(name);
+        const Stage s = stage_of(build(name, json::object()).tas);
+        REQUIRE(s.parts.contains("Crc_pri"));
+        CHECK(s.nets.at("Crc_pri.1") == s.nets.at("T1.primary_start"));
+        CHECK(s.nets.at("Crc_pri.1") == s.nets.at("Lr.primary_end"));
+        CHECK(s.nets.at("Rrc_pri.2") == s.nets.at("T1.primary_end"));
+        auto nominal = [&](const char* part, const char* key) {
+            return s.parts.at(part).at("inputs").at("designRequirements").at(key).at("nominal").template get<double>(); };
+        CHECK_THAT(nominal("Rrc_pri", "resistance"),
+                   Catch::Matchers::WithinRel(2.0 * std::sqrt(nominal("Lr", "magnetizingInductance") / nominal("Crc_pri", "capacitance")), 1e-6));
+        CHECK_FALSE(stage_of(build(name, {{"useLeakageInductance", true}}).tas).parts.contains("Crc_pri"));
+        const json pinned = stage_of(build(name, {{"snubberRes", 100.0}}).tas).parts;
+        CHECK(pinned.at("Rrc_pri").at("inputs").at("designRequirements").at("resistance").at("nominal") == 100.0);
+    }
+    CHECK_FALSE(stage_of(build("dab", json::object()).tas).parts.contains("Crc_pri"));
+    for (const std::string name : {"push_pull", "ahb"}) {
+        INFO(name);
+        const json parts = stage_of(build(name, json::object()).tas).parts;
+        CHECK(Kirchhoff::cfg::is_numerical_aid(parts.at("Rdmp")));
+        CHECK(Kirchhoff::cfg::is_numerical_aid(parts.at("Cdmp")));
     }
 }
 

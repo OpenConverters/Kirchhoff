@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <regex>
 #include <string>
 
@@ -272,7 +273,7 @@ TEST_CASE("design_current_transformer: MKF-parity requirements + sensing operati
     CHECK(dr.get_topology() == MAS::Topology::CURRENT_TRANSFORMER);
     REQUIRE(dr.get_turns_ratios().size() == 1);
     CHECK(dr.get_turns_ratios()[0].get_nominal() == Approx(0.01));   // full precision (float-noise trim only)
-    CHECK(dr.get_magnetizing_inductance().get_minimum().value() == Approx(1e-6));  // CT Lm floor
+    CHECK(dr.get_magnetizing_inductance().get_minimum().value() == Approx(0.159155e-6));  // 1 % magnetizing (ABT #3977); was a fixed 1 uH
     const auto sides = dr.get_isolation_sides();
     REQUIRE(sides.has_value());
     REQUIRE(sides->size() == 2);
@@ -288,6 +289,69 @@ TEST_CASE("design_current_transformer: MKF-parity requirements + sensing operati
     REQUIRE(secCur.has_value());
     REQUIRE(secCur->get_processed().has_value());
     CHECK(secCur->get_processed()->get_peak().value() == Approx(20.0 * 0.01).epsilon(0.02));
+}
+
+// ABT #3976: one peak current: the sizing's is the excitation's, a stated one is the winding's peak, not the line's rms
+// plus a ripple; the neutral carries as much as a phase unless stated.
+TEST_CASE("DMC: the proposal's peak current is the excitation's; the neutral is a phase's (ABT #3976)", "[dmc][dmc-currents]") {
+    auto peak = [](const MAS::Inputs& in, size_t winding) {
+        return in.get_operating_points()[0].get_excitations_per_winding().at(winding).get_current()->get_processed()->get_peak().value(); };
+    json spec = dmc_spec();
+    spec["operatingCurrent"] = 3.0;
+    for (std::optional<double> stated : {std::optional<double>{}, std::optional<double>{5.0}}) {
+        if (stated) spec["peakCurrent"] = *stated;
+        const double expected = stated.value_or(3.0 * std::sqrt(2.0) + 0.2 * 3.0);
+        const json proposal = Kirchhoff::propose_dmc_design(spec);
+        CHECK(proposal["peakCurrent"].get<double>() == Approx(expected).epsilon(0.005));
+        CHECK(peak(Kirchhoff::build_dmc_inputs(Kirchhoff::design_dmc(spec)), 0) == Approx(expected).epsilon(0.005));
+    }
+    spec["currentRippleRatio"] = 0.1;   // both state the ripple
+    CHECK_THROWS(Kirchhoff::design_dmc(spec));
+    spec.erase("peakCurrent");
+    CHECK(Kirchhoff::propose_dmc_design(spec)["peakCurrent"].get<double>() == Approx(3.0 * std::sqrt(2.0) + 0.3).epsilon(0.005));
+    spec.erase("currentRippleRatio");
+    spec["peakCurrent"] = 4.0;   // below the line's own 4.24 A
+    CHECK_THROWS(Kirchhoff::build_dmc_inputs(Kirchhoff::design_dmc(spec)));
+    spec.erase("peakCurrent");
+    spec["neutralCurrent"] = 1.0;   // no neutral winding
+    CHECK_THROWS(Kirchhoff::design_dmc(spec));
+    spec.erase("neutralCurrent");
+    spec["configuration"] = "threePhaseWithNeutral";
+    const auto balanced = Kirchhoff::build_dmc_inputs(Kirchhoff::design_dmc(spec));
+    CHECK(peak(balanced, 3) == Approx(peak(balanced, 0)).epsilon(1e-6));
+    spec["neutralCurrent"] = 1.0;
+    CHECK(peak(Kirchhoff::build_dmc_inputs(Kirchhoff::design_dmc(spec)), 3) == Approx(std::sqrt(2.0) + 0.6).epsilon(0.005));
+}
+
+// ABT #3977: Lm keeps the magnetizing current at the allowed part of the sensed one; it was a fixed 1 uH. Checked against
+// the magnetizing current the operating point's own primary voltage drives through it.
+TEST_CASE("design_current_transformer: Lm from the allowed magnetizing current (ABT #3977)", "[ct][ct-magnetizing]") {
+    for (const char* label : {"sinusoidal", "unipolarRectangular", "unipolarTriangular"})
+        for (double error : {0.01, 0.05}) {
+            json spec = ct_spec();
+            spec["waveformLabel"] = label;
+            spec["maximumPrimaryCurrentPeak"] = 10.0;
+            spec["frequency"] = 1000.0;
+            spec["maximumDutyCycle"] = 0.5;
+            if (error != 0.01) spec["maximumMagnetizingError"] = error;   // 1 % is the default
+            const MAS::Inputs in = Kirchhoff::design_current_transformer(spec);
+            const double lm = in.get_design_requirements().get_magnetizing_inductance().get_minimum().value();
+            const auto wave = in.get_operating_points()[0].get_excitations_per_winding()[0].get_voltage()->get_waveform().value();
+            const auto v = wave.get_data();
+            const auto t = wave.get_time().value();
+            double flux = 0.0, highest = 0.0, lowest = 0.0;
+            for (size_t i = 1; i < v.size(); ++i) {
+                flux += 0.5 * (v[i] + v[i - 1]) * (t[i] - t[i - 1]);
+                highest = std::max(highest, flux);
+                lowest = std::min(lowest, flux);
+            }
+            const double peakFlux = std::string(label) == "sinusoidal" ? 0.5 * (highest - lowest) : highest;
+            INFO(label << " " << error << ": Lm " << lm * 1e6 << " uH, magnetizing " << peakFlux / lm << " A of 10 A");
+            CHECK(peakFlux / lm == Approx(error * 10.0).epsilon(0.02));
+        }
+    json bad = ct_spec();
+    bad["maximumMagnetizingError"] = 0.0;
+    CHECK_THROWS(Kirchhoff::design_current_transformer(bad));
 }
 
 TEST_CASE("design_current_transformer keeps fine step-down ratios intact", "[ct][inputs]") {

@@ -314,15 +314,15 @@ json build_psfb_tas(const PsfbDesign& d) {
     // REAL series-RC EMI/ring snubber across the transformer primary (a genuine board part, sourced +
     // rendered — distinct from the numerical Csn* node caps). The primary square-wave node rings at each
     // leg commutation against the leakage/Lr and switch Coss; a damper across the winding tames that ring.
-    // Sized from the ENERGY BUDGET (cfg::snubber_cap = eps·P/(Vin²·fsw)) + cfg::snubber_res so it stores «
+    // Sized from the ENERGY BUDGET (cfg::snubber_cap = eps·P/(Vin²·fsw)) + critical damping of Lr (cfg::critical_snubber_res), so it stores «
     // throughput and does not detune the phase-shift power transfer. REAL refdes (Crc_pri/Rrc_pri, role
     // "snubber") -> NOT matched by the numerical-aid strip (Csn*/Rsn*/Csw*).
     // At the input range's highest bus voltage: the smallest cap, so the budget holds at every input voltage
     // (ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
     const double rcSnubC = cfg::snubber_cap(d.config, d.outputPower, d.inputVoltageMax, fsw);
-    const auto rcSnub = req::snubber(rcSnubC, cfg::snubber_res(d.config), d.inputVoltageMax, fsw, cfg::v_derate_capacitor(d.config));
-    const json& rcCap = rcSnub.first;
-    const json& rcRes = rcSnub.second;
+    const double rcSnubR = cfg::critical_snubber_res(d.config, d.seriesInductance, rcSnubC);
+    const double rcSnubPeak = d.inputVoltageMax * (1.0 + cfg::snubber_overshoot(rcSnubR, d.seriesInductance, rcSnubC));
+    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, rcSnubPeak, fsw, cfg::v_derate_capacitor(d.config));
 
     // CURRENT_DOUBLER second output inductor + loop-breaker (CD uses Lout as Lo1 plus a second Lo2).
     auto outInductor2 = [&]() { json m; m["magnetic"] = json::object();
@@ -357,20 +357,19 @@ json build_psfb_tas(const PsfbDesign& d) {
     std::vector<json> comps{
         comp("QA", mosfetReq), comp("QB", mosfetReq), comp("QC", mosfetReq), comp("QD", mosfetReq),
         comp("DA", diode()),  comp("DB", diode()),  comp("DC", diode()),  comp("DD", diode()),
-        comp("Lr", lr), comp("T1", xfmr),
-        comp("Crc_pri", rcCap), comp("Rrc_pri", rcRes)};   // REAL series-RC snubber across the primary
+        comp("Lr", lr), comp("T1", xfmr)};
     std::vector<json> conns{
         conn("vin_net",  {pin("QA", "drain"), pin("QC", "drain"),
                           pin("DA", "cathode"), pin("DC", "cathode"), prt("vin")}),
         conn("midA_net", {pin("QA", "source"), pin("QB", "drain"),
                           pin("DA", "anode"), pin("DB", "cathode"),
-                          pin("Lr", "primary_start"), pin("CsnA", "1"), pin("Crc_pri", "1")}),
+                          pin("Lr", "primary_start"), pin("CsnA", "1")}),
         conn("midC_net", {pin("QC", "source"), pin("QD", "drain"),
                           pin("DC", "anode"), pin("DD", "cathode"),
-                          pin("T1", "primary_end"), pin("CsnC", "1"), pin("Rrc_pri", "2")}),
-        conn("rc_pri_mid", {pin("Crc_pri", "2"), pin("Rrc_pri", "1")}),
+                          pin("T1", "primary_end"), pin("CsnC", "1")}),
         conn("pri_x",    {pin("Lr", "primary_end"), pin("T1", "primary_start")})};
     if (leakageIsSeriesInductor) req::fold_series_inductor(comps, conns, "Lr");
+    else req::add_primary_snubber(comps, conns, rcSnub, "pri_x", "midC_net");
     // gnd_net base: low-side switch sources + body-diode anodes + bridge-midpoint snubber returns. Each
     // rectifier variant appends its own secondary returns before the net is emitted.
     std::vector<json> gndEps{pin("QB", "source"), pin("QD", "source"),

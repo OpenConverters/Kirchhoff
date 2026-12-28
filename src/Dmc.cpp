@@ -106,6 +106,20 @@ double dmc_required_inductance(double targetAttenuationDb, double frequencyHz, d
 // (:37). The inductance requirement comes from minimumImpedance (L at the LOWEST spec frequency) or a
 // direct minimumInductance; diagnostics mirror the calculate_dmc_inputs dmcDiagnostics block. ═════════
 
+namespace {
+void read_winding_currents(const json& spec, DmcDesign& d) {
+    if (spec.contains("peakCurrent")) d.peakCurrent = spec.at("peakCurrent").get<double>();
+    if (spec.contains("currentRippleRatio")) d.currentRippleRatio = spec.at("currentRippleRatio").get<double>();
+    if (d.peakCurrent && spec.contains("currentRippleRatio"))
+        throw std::invalid_argument("DMC: state peakCurrent or currentRippleRatio, not both (each sets the ripple)");
+    if (spec.contains("neutralCurrent")) {
+        if (d.configuration != "threePhaseWithNeutral")
+            throw std::invalid_argument("DMC: neutralCurrent needs the threePhaseWithNeutral configuration, not " + d.configuration);
+        d.neutralCurrent = spec.at("neutralCurrent").get<double>();
+    }
+}
+}  // namespace
+
 DmcDesign design_dmc(const json& spec) {
     // MKF ctor's explicit required-field guards (clearer than a bare j.at()).
     for (const char* k : {"lineFrequency", "inputVoltage", "operatingCurrent", "ambientTemperature"})
@@ -121,7 +135,7 @@ DmcDesign design_dmc(const json& spec) {
         d.switchingFrequency = spec.at("switchingFrequency").get<double>();
     d.configuration = parse_configuration(spec);           // raw schema string, validated
     d.numberOfWindings = windings_for(d.configuration);
-    if (spec.contains("peakCurrent")) d.peakCurrent = spec.at("peakCurrent").get<double>();
+    read_winding_currents(spec, d);
 
     for (const char* gap : {"maximumDcResistance", "maximumCoreTemperatureRise"})
         if (spec.contains(gap))
@@ -206,6 +220,15 @@ DmcDesign design_dmc(const json& spec) {
 // topology=DIFFERENTIAL_MODE_CHOKE — MKF DMC DID set the topology, unlike CMC) + the analytical DMC
 // operating point. ════════════════════════════════════════════════════════════════════════════════════
 
+namespace {
+MAS::OperatingPoint dmc_excitation(const DmcDesign& d, double inductance) {
+    const double notStated = std::numeric_limits<double>::quiet_NaN();
+    return analytical::analytical_differential_mode_choke(
+        inductance, d.operatingCurrent, d.lineFrequency, d.switchingFrequency, analytical_config(d.configuration),
+        d.peakCurrent.value_or(notStated), d.ambientTemperature, d.currentRippleRatio, d.neutralCurrent.value_or(notStated));
+}
+}  // namespace
+
 MAS::Inputs build_dmc_inputs(const DmcDesign& d) {
     if (d.computedInductance <= 0)
         throw std::invalid_argument("build_dmc_inputs: resolved DM inductance must be > 0");
@@ -224,12 +247,7 @@ MAS::Inputs build_dmc_inputs(const DmcDesign& d) {
             "build_dmc_inputs: switchingFrequency is required (it sets the ripple spectrum the "
             "MagneticAdviser sizes core loss on)");
 
-    const double peak = d.peakCurrent.value_or(std::numeric_limits<double>::quiet_NaN());
-    MAS::OperatingPoint op = analytical::analytical_differential_mode_choke(
-        d.computedInductance, d.operatingCurrent, d.lineFrequency, d.switchingFrequency,
-        analytical_config(d.configuration), peak, d.ambientTemperature);
-
-    return make_inputs(std::move(dr), std::move(op));
+    return make_inputs(std::move(dr), dmc_excitation(d, d.computedInductance));
 }
 
 // ═══ propose_dmc_design — analytical LC sizing, ported from MKF propose_design (:675) MINUS the ngspice
@@ -250,7 +268,7 @@ json propose_dmc_design(const json& spec) {
         if (spec.contains("switchingFrequency")) r.switchingFrequency = spec.at("switchingFrequency").get<double>();
         r.configuration = parse_configuration(spec);       // raw schema string, validated
         r.numberOfWindings = windings_for(r.configuration);
-        if (spec.contains("peakCurrent")) r.peakCurrent = spec.at("peakCurrent").get<double>();
+        read_winding_currents(spec, r);
         if (spec.contains("minimumImpedance"))
             for (const auto& item : spec.at("minimumImpedance"))
                 r.impedancePoints.push_back(impedance_point(
@@ -309,9 +327,11 @@ json propose_dmc_design(const json& spec) {
     }
     const double cutoffFrequency = 1.0 / (2.0 * M_PI * std::sqrt(inductance * capacitance));
 
-    // Peak current for saturation sizing: explicit, else operatingCurrent × (1 + 0.40) margin (MKF
-    // resolve_peak_current(0.40), :732).
-    const double peakCurrent = d.peakCurrent.value_or(d.operatingCurrent * 1.40);
+    // The peak the sizing stores energy at is the excitation's own (ABT #3976): the line winding's.
+    if (!(d.switchingFrequency > 0))
+        throw std::invalid_argument("propose_dmc_design: switchingFrequency is required (the ripple is part of the peak current)");
+    const double peakCurrent = dmc_excitation(d, inductance).get_excitations_per_winding().at(0)
+                                   .get_current().value().get_processed().value().get_peak().value();
     const double energyStorage = 0.5 * inductance * peakCurrent * peakCurrent;
 
     return json{

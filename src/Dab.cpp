@@ -386,14 +386,8 @@ json build_dab_tas(const DabDesign& d) {
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
 
-    // REAL series-RC EMI/ring snubber across the primary bridge output (midA↔midC, i.e. across Lr + the
-    // transformer primary). A genuine board part (sourced + rendered), distinct from the numerical, stripped
-    // Csn* per-switch dV/dt caps and the FUNCTIONAL Rbias midpoint-bias resistors. Sized from the same energy
-    // budget as the Csn caps (cfg::snubber_cap at V_block=Vin) + cfg::snubber_res, so it stores « throughput
-    // and does not detune the phase-shift power transfer. REAL refdes (Crc_pri/Rrc_pri) -> not stripped.
-    const auto rcSnub = req::snubber(snubCval, cfg::snubber_res(d.config), d.inputVoltageMax, d.switchingFrequency, cfg::v_derate_capacitor(d.config));
-    const json& rcCap = rcSnub.first;
-    const json& rcRes = rcSnub.second;
+    // No series R-C across the primary bridge (ABT #3975): both bridges hold the transformer's voltages, so it damped
+    // nothing (400 V -> 48 V, 600 W: the same 408 V and 49 V peaks without it) and burnt 10.5 W.
 
     json cell; cell["name"] = "dab-cell";
     // string-keyed variants of the const-char* helpers, for the per-rail suffixed component/port names.
@@ -510,7 +504,6 @@ json build_dab_tas(const DabDesign& d) {
                      comp("RbiasC_hi", biasR()), comp("CsnC_hi", snubC(d.inputVoltageMax)), comp("RbiasC_lo", biasR()), comp("CsnC_lo", snubC(d.inputVoltageMax)) })
         comps.push_back(c);
     for (auto& c : secSnubComps) comps.push_back(std::move(c));
-    comps.push_back(comp("Crc_pri", rcCap)); comps.push_back(comp("Rrc_pri", rcRes));
 
     for (auto& p : gatePorts) ports.push_back(std::move(p));
     cell["ports"] = ports;
@@ -527,12 +520,11 @@ json build_dab_tas(const DabDesign& d) {
                           pin("DA", "anode"), pin("DB", "cathode"),
                           (d.useLeakageInductance ? pin("T1", "primary_start") : pin("Lr", "primary_start")),
                           pin("RbiasA_hi", "2"), pin("CsnA_hi", "2"),
-                          pin("RbiasA_lo", "1"), pin("CsnA_lo", "1"), pin("Crc_pri", "1")}));
+                          pin("RbiasA_lo", "1"), pin("CsnA_lo", "1")}));
     conns.push_back(conn("midC_net", {pin("QC", "source"), pin("QD", "drain"),
                           pin("DC", "anode"), pin("DD", "cathode"), pin("T1", "primary_end"),
                           pin("RbiasC_hi", "2"), pin("CsnC_hi", "2"),
-                          pin("RbiasC_lo", "1"), pin("CsnC_lo", "1"), pin("Rrc_pri", "2")}));
-    conns.push_back(conn("rc_pri_mid", {pin("Crc_pri", "2"), pin("Rrc_pri", "1")}));
+                          pin("RbiasC_lo", "1"), pin("CsnC_lo", "1")}));
     if (!d.useLeakageInductance)
         conns.push_back(conn("pri_x", {pin("Lr", "primary_end"), pin("T1", "primary_start")}));
     for (auto& c : secConns) conns.push_back(std::move(c));
