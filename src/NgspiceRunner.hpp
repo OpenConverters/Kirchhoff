@@ -104,8 +104,11 @@ KH_RUNNER_API bool ngspice_in_process_available();
 
 // Run an ngspice deck string in-process. Any trailing `.control … .endc` block is stripped (this runner
 // issues `run` itself and reads the vectors back through the shared-library data callback), so the deck
-// only needs the circuit + `.options`/`.ic`/`.tran` analysis + `.end`. `timeoutSeconds` bounds the wait
-// for the background simulation thread. Throws std::runtime_error if libngspice is unavailable.
+// only needs the circuit + `.options`/`.ic`/`.tran` analysis + `.end`. The analysis runs on ngspice's
+// background thread (`bg_run`), so `timeoutSeconds` STOPS it (Alf ruling 255): at the limit the run is
+// halted and returned as TIMED_OUT, without samples, within about a second of the limit. (The WASM build
+// has no threads: there `run` is synchronous and the limit is only checked once it returns.) Throws
+// std::runtime_error if libngspice is unavailable.
 KH_RUNNER_API NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutSeconds = 300.0);
 
 // Run a transient deck in-process in chunks of `chunkSeconds` of simulated time (ABT #2731): ngspice's own
@@ -131,7 +134,10 @@ struct NgspiceConsoleRun {
 // (libngspice executes run/meas/wrdata on load) and return how it ended plus the captured console text. A run
 // that stops short is reported through `status`, not thrown: a .meas over a window the run never reached still
 // prints a number (ngspice prints "vout = 0" after "Timestep too small"), so read the console only when status is
-// COMPLETED. A deck that does not load is reported as DECK_LOAD_FAILED. Throws if libngspice is unavailable.
+// COMPLETED. A deck that does not load is reported as DECK_LOAD_FAILED. The deck is loaded and its block run on
+// ngspice's background thread, so `timeoutSeconds` STOPS the run (Alf ruling 255): at the limit the analysis in
+// progress is halted, the rest of the block runs on what was simulated, and the run is TIMED_OUT within about a
+// second of the limit. Throws if libngspice is unavailable, and in the WASM build (no thread to bound the run with).
 KH_RUNNER_API NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeoutSeconds = 600.0);
 
 // The same run, returning only the console text — for callers that parse `.meas` results (e.g.

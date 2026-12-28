@@ -512,6 +512,83 @@ TEST_CASE("a deck that does not load is DECK_LOAD_FAILED, not a timeout", "[ngsp
     CHECK_FALSE(ok.time.empty());
 }
 
+// Alf ruling 255: a console run's time limit stops the run. The block's `run` used to execute in the foreground inside
+// ngSpice_Circ, where the watchdog's bg_halt (which stops only ngspice's background thread) could not reach it: the
+// run went on to its end and only then was labelled TIMED_OUT (PMP20093 9 V: 2,333 s against an 1,800 s limit).
+// TEST INPUT: an RC transient held to a 1 ns step for 20 ms of simulated time, 2e7 steps (about 50 s on this machine
+// at load 20), against a 2 s limit. The margin is bg_halt's own wait of up to ~1 s for the block to finish, plus slack
+// for a loaded machine.
+TEST_CASE("a console run is stopped at its time limit, and the next deck still runs", "[ngspice][runner][timeout]") {
+    if (!Kirchhoff::ngspice_in_process_available())
+        SKIP("Kirchhoff built without libngspice (ENABLE_NGSPICE off) — in-process runner not exercised");
+    using Kirchhoff::NgspiceRunStatus;
+    const double limit = 2.0;
+    const std::string slow = "Vsrc in 0 DC 10\nR1 in out 1k\nC1 out 0 1u\n.tran 1n 20m 0 1n\n"
+                             ".control\nrun\nmeas tran v_early AVG v(out) from=0 to=1u\necho KH_BLOCK_DONE\n.endc\n.end\n";
+    auto seconds_since = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    auto t0 = std::chrono::steady_clock::now();
+    const Kirchhoff::NgspiceConsoleRun run = Kirchhoff::run_ngspice_console_run(slow, limit);
+    const double took = seconds_since(t0);
+    INFO(run.console);
+    CHECK(run.status == NgspiceRunStatus::TIMED_OUT);
+    CHECK_FALSE(run.message.empty());
+    CHECK(took < limit + 4.0);
+    // The halt interrupts the analysis, not the block: what follows `run` still runs, on what was simulated.
+    CHECK(run.console.find("KH_BLOCK_DONE") != std::string::npos);
+
+    t0 = std::chrono::steady_clock::now();
+    try {
+        (void)Kirchhoff::run_ngspice_console(slow, limit);
+        FAIL("run_ngspice_console returned the console of a run that hit its time limit");
+    } catch (const Kirchhoff::NgspiceRunError& e) {
+        CHECK(e.status() == NgspiceRunStatus::TIMED_OUT);
+    }
+    CHECK(seconds_since(t0) < limit + 4.0);
+
+    // The next decks run in full: the halted run leaves nothing behind.
+    const Kirchhoff::NgspiceConsoleRun ok = Kirchhoff::run_ngspice_console_run(
+        strip_control_and_end(rc_deck()) +
+            "\n.control\nrun\nmeas tran v_end AVG v(out) from=9.5m to=10m\n.endc\n.end\n", 60.0);
+    CHECK(ok.status == NgspiceRunStatus::COMPLETED);
+    CHECK(console_value(ok.console, "v_end") == Catch::Approx(10.0).margin(1e-2));
+    const Kirchhoff::NgspiceRunResult vectors = Kirchhoff::run_ngspice_in_process(rc_deck(), 60.0);
+    CHECK(vectors.status == NgspiceRunStatus::COMPLETED);
+}
+
+// Alf ruling 255 (2026-12-28): run_ngspice_in_process's time limit stops the run too. Its `run` executed in the
+// calling thread, and the wait after it stopped as soon as samples existed: an overlong run went on to its end and was
+// reported COMPLETED, its limit ignored (63.6 s against 2 s). TEST INPUT: the same 1 ns-step RC transient as the
+// console case above (about 50 s), against a 2 s limit; the margin is bg_halt's own wait of up to ~1 s plus slack for
+// a loaded machine.
+TEST_CASE("an in-process run is stopped at its time limit, and the next deck still runs", "[ngspice][runner][timeout]") {
+    if (!Kirchhoff::ngspice_in_process_available())
+        SKIP("Kirchhoff built without libngspice (ENABLE_NGSPICE off) — in-process runner not exercised");
+    using Kirchhoff::NgspiceRunStatus;
+    const double limit = 2.0;
+    const std::string slow = "Vsrc in 0 DC 10\nR1 in out 1k\nC1 out 0 1u\n.tran 1n 20m 0 1n\n.end\n";
+    const auto t0 = std::chrono::steady_clock::now();
+    const Kirchhoff::NgspiceRunResult run = Kirchhoff::run_ngspice_in_process(slow, limit);
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    INFO("took " << took << " s");
+    CHECK(run.status == NgspiceRunStatus::TIMED_OUT);
+    CHECK_FALSE(run.success);
+    CHECK_FALSE(run.error.empty());
+    CHECK(took < limit + 4.0);
+
+    // The next decks run in full: the halted run leaves nothing behind.
+    const Kirchhoff::NgspiceRunResult ok = Kirchhoff::run_ngspice_in_process(rc_deck(), 60.0);
+    REQUIRE(ok.status == NgspiceRunStatus::COMPLETED);
+    REQUIRE_FALSE(ok.time.empty());
+    CHECK(ok.time.back() == Catch::Approx(10e-3).epsilon(1e-6));
+    const Kirchhoff::NgspiceConsoleRun console = Kirchhoff::run_ngspice_console_run(
+        strip_control_and_end(rc_deck()) +
+            "\n.control\nrun\nmeas tran v_end AVG v(out) from=9.5m to=10m\n.endc\n.end\n", 60.0);
+    CHECK(console.status == NgspiceRunStatus::COMPLETED);
+    CHECK(console_value(console.console, "v_end") == Catch::Approx(10.0).margin(1e-2));
+}
+
 // ABT #2731: a transient run in chunks (ngspice breakpoints, `resume`) is the same run as a straight one, keeps
 // streaming every saved vector after each pause (the device currents of .options savecurrents live in the same
 // debug list as the breakpoint: deleting it with `delete all` silently dropped them), and ends where the caller says.

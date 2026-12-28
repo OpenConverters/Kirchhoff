@@ -101,6 +101,7 @@ NgspiceRunError::NgspiceRunError(NgspiceRunStatus status, const std::string& mes
 #include <ngspice/sharedspice.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -122,6 +123,12 @@ struct Capture {
     std::deque<std::string> recentErr;                         // last few "stderr" lines (for error reports)
     std::atomic<bool> complete{false};
     std::atomic<bool> error{false};
+    std::atomic<bool> bgStarted{false};                        // ngspice's background thread began
+    std::atomic<bool> bgExited{false};                         // ... and reported its end (bgtr(true))
+    bool bgGone = false;                                       // ... and has ended: no callback of it can follow
+                                                               // (guarded by mtx, signalled through bgEnded)
+    std::condition_variable bgEnded;
+    std::atomic<bool> leftCommandLoop{false};                  // controlled_exit was called during this run
     std::string errorMessage;
     NgspiceRunStatus status = NgspiceRunStatus::COMPLETED;    // the FIRST failure seen (guarded by mtx)
 };
@@ -198,6 +205,7 @@ extern "C" int kh_send_stat(char* out, int /*id*/, void* /*ud*/) {
 extern "C" int kh_controlled_exit(int status, bool /*immediate*/, bool /*quit*/, int /*id*/, void* /*ud*/) {
     g_needsInit = true;
     if (Capture* c = g_runCapture.load()) {
+        c->leftCommandLoop = true;
         if (status != 0) {
             std::lock_guard<std::mutex> lk(c->mtx);
             const std::string why = recent_err_text(*c);
@@ -234,16 +242,44 @@ extern "C" int kh_send_data(pvecvaluesall vecs, int /*count*/, int /*id*/, void*
 
 extern "C" int kh_send_initdata(pvecinfoall /*info*/, int /*id*/, void* /*ud*/) { return 0; }
 
-extern "C" int kh_bg_running(bool running, int /*id*/, void* /*ud*/) {
-    Capture* c = g_runCapture.load();
-    if (c && !running) c->complete = true;
-    return 0;
-}
-
 // The most recent run's capture state, held so it outlives run_ngspice_in_process even if a timed-out
 // background thread is still (briefly) writing to it. libngspice serializes runs, so a single slot is
 // enough; the next run replaces it only after that run has waited for its own thread to stop.
 std::shared_ptr<Capture> g_activeCapture;
+
+// Marks the run's background thread as ended when that thread ends (a thread_local's destructor runs at thread exit,
+// a normal return and pthread_exit alike). bgtr(true) is not the end: when ngspice leaves its command loop on the
+// thread (shared_exit: a fatal error or `quit`), it calls bgtr(true) FIRST and the controlled-exit callback after it,
+// so a run that stopped waiting at bgtr(true) could read its status before the exit was recorded.
+struct BackgroundThreadEnd {
+    std::shared_ptr<Capture> cap;
+    ~BackgroundThreadEnd() {
+        if (!cap) return;
+        {
+            std::lock_guard<std::mutex> lk(cap->mtx);
+            cap->bgGone = true;
+        }
+        cap->bgEnded.notify_all();
+    }
+};
+
+// ngspice calls this from its background thread with fl_exited (sharedspice.c _thread_run: bgtr(fl_exited, ...)):
+// false when the thread starts and true when it has finished, although sharedspice.h documents the flag as "true if
+// thread is running". Only a `bg_` command starts that thread (Alf ruling 255: both runners' runs).
+extern "C" int kh_bg_running(bool exited, int /*id*/, void* /*ud*/) {
+    Capture* c = g_runCapture.load();
+    if (!c) return 0;
+    if (exited) {
+        c->bgExited = true;
+        c->complete = true;
+    } else {
+        // every `bg_` command starts a new thread, so this thread's guard is still unset
+        thread_local BackgroundThreadEnd end;
+        end.cap = g_activeCapture;
+        c->bgStarted = true;
+    }
+    return 0;
+}
 
 // ONE run at a time per process (ABT #3015). libngspice has one interpreter and one circuit list, and the state
 // above (g_runCapture, g_activeCapture, g_needsInit, the variable baseline) describes the single run in
@@ -453,6 +489,38 @@ std::string strip_control_block(const std::string& deck) {
     return out.str();
 }
 
+#ifndef __EMSCRIPTEN__
+// Wait for the run's background thread (started by a `bg_` command just issued) to end, and stop it at `deadline`
+// (Alf ruling 255). bg_halt interrupts the analysis in progress and waits up to ~1 s for the thread; whatever the
+// thread still has to do (the rest of a .control block) it is halted again until it has ended, so the circuit and the
+// capture are never released under a running simulation. Returns whether the limit was reached. Throws if the thread
+// had not even started by the limit. Afterwards ngspice's "background run" flag is cleared, privately: a thread that
+// ended on its own leaves it set, and the next command would print a stop notice into whatever capture is current.
+bool wait_for_background_run(Capture& cap, std::chrono::steady_clock::time_point deadline) {
+    bool timedOut = false;
+    {
+        std::unique_lock<std::mutex> lk(cap.mtx);
+        if (!cap.bgEnded.wait_until(lk, deadline, [&] { return cap.bgGone; })) {
+            if (!cap.bgStarted) {
+                lk.unlock();
+                g_runCapture = nullptr;
+                throw std::runtime_error("libngspice: the background thread of a run did not start within the time "
+                                         "limit");
+            }
+            timedOut = true;
+            while (!cap.bgGone) {
+                lk.unlock();   // ngspice's callbacks take this lock
+                if (ngSpice_running()) ngSpice_Command(const_cast<char*>("bg_halt"));
+                lk.lock();
+                cap.bgEnded.wait_for(lk, std::chrono::milliseconds(2), [&] { return cap.bgGone; });
+            }
+        }
+    }
+    (void)command_output("bg_halt");
+    return timedOut;
+}
+#endif
+
 } // namespace
 
 bool ngspice_in_process_available() { return true; }
@@ -486,6 +554,23 @@ NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutS
         return result;
     }
 
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(static_cast<long>(timeoutSeconds * 1000.0));
+#ifndef __EMSCRIPTEN__
+    // Alf ruling 255: the time limit must stop the run. A plain `run` executes in the calling thread and cannot be
+    // stopped from outside (bg_halt only stops ngspice's background thread), and the wait after it ended as soon as
+    // samples existed, before it looked at the clock: a 1 ns-step RC deck given 2 s ran 63.6 s and came back
+    // COMPLETED. `bg_run` runs the same analysis on ngspice's background thread, and bg_halt at the limit stops it.
+    ngSpice_Command(const_cast<char*>("bg_run"));
+    if (wait_for_background_run(*cap, deadline)) {
+        end_run();
+        result.status = NgspiceRunStatus::TIMED_OUT;
+        result.error = "timeout after " + std::to_string(timeoutSeconds) + "s";
+        return result;
+    }
+#else
+    // The WASM build has no threads: ngspice runs `run` in the foreground and returns when it is done, so nothing can
+    // stop it at the limit.
     try {
         ngSpice_Command(const_cast<char*>("run"));
     } catch (const std::bad_alloc&) {
@@ -505,11 +590,8 @@ NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutS
         }
         throw std::runtime_error(msg);
     }
-
-    // The native shared library runs the transient on a background thread; wait for a completion
-    // callback, with a fallback (data captured + thread idle) and a hard timeout.
-    const auto deadline = std::chrono::steady_clock::now() +
-                          std::chrono::milliseconds(static_cast<long>(timeoutSeconds * 1000.0));
+    // The run has returned; wait for a completion callback, with a fallback (data captured + ngspice idle) and the
+    // limit, as before (unchanged in this build).
     auto anySamples = [&] {                                    // read shared buffer under the lock
         std::lock_guard<std::mutex> lk(cap->mtx);
         return !cap->time.empty() || !cap->vectors.empty();    // .ac runs have no "time" vector
@@ -529,12 +611,12 @@ NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutS
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+#endif
 
     // Free the circuit and its plot so the next run starts clean.
     end_run();
 
-    // The thread has stopped (complete set by bg_running(false)/controlled_exit, or ngSpice_running()==false
-    // above); copy the captured data out under the lock.
+    // The run has ended (natively its thread has exited); copy the captured data out under the lock.
     {
         std::lock_guard<std::mutex> lk(cap->mtx);
         result.time = cap->time;
@@ -682,9 +764,17 @@ NgspiceRunResult run_ngspice_in_process_chunked(const std::string& deck, double 
 }
 
 NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeoutSeconds) {
-    // In-process replacement for `ngspice -b <deck>`: load the deck INCLUDING its
-    // `.control … .endc` block, which libngspice executes on load (run/meas/wrdata),
-    // and return the captured console text so the caller can parse `.meas` results.
+    // In-process replacement for `ngspice -b <deck>`: load the deck INCLUDING its `.control … .endc` block,
+    // which libngspice executes on load (run/meas/wrdata), and return the captured console text so the caller
+    // can parse `.meas` results.
+#ifdef __EMSCRIPTEN__
+    // The WASM build has no threads: ngspice would run the block in the foreground, where nothing can stop it at
+    // the time limit (the runner's former watchdog was a std::thread, which this build cannot start either).
+    (void)deck;
+    (void)timeoutSeconds;
+    throw std::runtime_error("run_ngspice_console_run: the WASM build has no background thread, so a console run's "
+                             "time limit cannot be enforced");
+#else
     RunLock runLock;
     auto cap = std::make_shared<Capture>();
     begin_run(cap);
@@ -696,34 +786,54 @@ NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeou
     std::string line;
     while (std::getline(in, line)) lines.push_back(line);
 
+    // Alf ruling 255: the time limit must stop the run. ngSpice_Circ loads the deck AND runs its .control block in
+    // the calling thread, and a foreground `run` cannot be stopped from outside: bg_halt only stops ngspice's
+    // background thread, so the former watchdog's bg_halt did nothing, the run went on to its end (2,333 s against
+    // an 1,800 s limit) and was only then labelled TIMED_OUT. So the deck is handed over WITHOUT its `.end` card
+    // (ngSpice_Circ only stores the lines) and the `.end` follows as `bg_circbyline .end`: ngspice then loads the
+    // deck and runs its .control block on its background thread, through the same create_circbyline ->
+    // inp_spsource path ngSpice_Circ takes, and bg_halt interrupts the analysis the block is in.
+    // The `.end` card is the first line ngSpice_Circ would end the deck at (".end" alone or followed by white
+    // space); like ngSpice_Circ, nothing after it is read.
+    auto is_end_card = [](const std::string& l) {
+        const size_t p = l.find_first_not_of(" \t\r\n\f\v");
+        if (p == std::string::npos || l.size() - p < 4 || to_lower(l.substr(p, 4)) != ".end") return false;
+        return l.size() - p == 4 || std::isspace(static_cast<unsigned char>(l[p + 4]));
+    };
+    size_t endCard = 0;
+    while (endCard < lines.size() && !is_end_card(lines[endCard])) ++endCard;
+
     std::vector<char*> cir;
     cir.reserve(lines.size() + 1);
-    for (auto& l : lines) cir.push_back(const_cast<char*>(l.c_str()));
+    for (size_t i = 0; i < lines.size() && i < endCard; ++i) cir.push_back(const_cast<char*>(lines[i].c_str()));
     cir.push_back(nullptr);
 
-    // ngSpice_Circ runs the .control block's foreground `run` synchronously, so by the
-    // time it returns the sim + meas + wrdata have completed. Guard with a watchdog
-    // thread that halts a runaway sim after the timeout (best-effort).
-    std::atomic<bool> done{false};
-    std::atomic<bool> timedOut{false};
-    std::thread watchdog([&] {
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(static_cast<long>(timeoutSeconds * 1000.0));
-        while (!done) {
-            if (std::chrono::steady_clock::now() > deadline) {
-                timedOut = true;
-                ngSpice_Command(const_cast<char*>("bg_halt"));
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    bool timedOut = false;
+    bool circuitMade = false;
+    if (endCard == lines.size()) {
+        // No `.end`: ngspice keeps no circuit (it prints ".end statement is missing"), nothing runs.
+        circuitMade = ngSpice_Circ(cir.data()) == 0;
+    } else {
+        // Without its `.end` the deck is only stored; the ".end statement is missing" notice ngspice prints for that
+        // is about this split, not the deck, so it goes to a private capture (as command_output does).
+        {
+            Capture stored;
+            Capture* previous = g_runCapture.exchange(&stored);
+            circuitMade = ngSpice_Circ(cir.data()) == 0;
+            g_runCapture = previous;
         }
-    });
-
-    const bool circuitMade = ngSpice_Circ(cir.data()) == 0;
-    done = true;
-    watchdog.join();
+        if (circuitMade) {
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::milliseconds(static_cast<long>(timeoutSeconds * 1000.0));
+            ngSpice_Command(const_cast<char*>("bg_circbyline .end"));
+            timedOut = wait_for_background_run(*cap, deadline);
+            // ngspice leaving its command loop inside the block (controlled_exit: a fatal error or `quit`) is what
+            // made ngSpice_Circ return non-zero when the block ran in the foreground; keep that classification.
+            circuitMade = !cap->leftCommandLoop;
+        }
+    }
     // ngspice may have left its command loop during the .control block (controlled_exit classified that exit): then
-    // there is no interpreter to ask. (A `quit` in the block makes ngSpice_Circ itself return non-zero.)
+    // there is no interpreter to ask.
     const bool loaded = circuitMade && (g_needsInit || circuit_loaded());
     const std::string loadMessage = loaded ? std::string() : deck_load_message(*cap);
 
@@ -743,6 +853,7 @@ NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeou
         run.message = cap->errorMessage;
     }
     return run;
+#endif
 }
 
 std::string run_ngspice_console(const std::string& deck, double timeoutSeconds) {
