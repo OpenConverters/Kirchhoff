@@ -56,6 +56,9 @@ enum class NgspiceRunStatus : int {
     NO_DATA = 7,             // the run reported no error but produced no samples (in-process runs only)
     STATE_RESET_FAILED = 8,  // the interpreter's variables could not be put back to their start-up state before the
                              // run (ABT #3532); nothing was simulated, because a deck would have inherited an earlier one's
+    DECK_LOAD_FAILED = 9,    // the deck did not load into a circuit (an unknown subcircuit or model, a missing include,
+                             // a card ngspice rejects): nothing was simulated (Alf ruling 246). It used to wait out the
+                             // whole time limit and report TIMED_OUT, or COMPLETED from a console run.
 };
 
 KH_RUNNER_API const char* to_string(NgspiceRunStatus status);
@@ -128,7 +131,7 @@ struct NgspiceConsoleRun {
 // (libngspice executes run/meas/wrdata on load) and return how it ended plus the captured console text. A run
 // that stops short is reported through `status`, not thrown: a .meas over a window the run never reached still
 // prints a number (ngspice prints "vout = 0" after "Timestep too small"), so read the console only when status is
-// COMPLETED. Throws if libngspice is unavailable or the deck does not load.
+// COMPLETED. A deck that does not load is reported as DECK_LOAD_FAILED. Throws if libngspice is unavailable.
 KH_RUNNER_API NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeoutSeconds = 600.0);
 
 // The same run, returning only the console text — for callers that parse `.meas` results (e.g.

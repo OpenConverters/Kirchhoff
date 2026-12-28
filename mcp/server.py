@@ -1525,7 +1525,7 @@ def pfc_mode(spec: dict, inductance: float) -> CallToolResult:
         "Run any ngspice deck through the IN-PROCESS libngspice, executing its "
         "`.control … .endc` block, and return the console output (with .meas results) and how "
         "the run ended (document.status: COMPLETED, TIMESTEP_TOO_SMALL, SINGULAR_MATRIX, ABORTED, "
-        "FATAL_ERROR, EXITED_WITH_ERROR, TIMED_OUT). The in-process replacement for `ngspice -b deck.cir`."
+        "FATAL_ERROR, EXITED_WITH_ERROR, TIMED_OUT, DECK_LOAD_FAILED). The in-process replacement for `ngspice -b deck.cir`."
     ),
     structured_output=False,
 )

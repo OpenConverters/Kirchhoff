@@ -470,6 +470,48 @@ TEST_CASE("a transient that stops short reports a typed status, never a measurem
     CHECK(ok.console.find("v_end") != std::string::npos);
 }
 
+// Alf ruling 246: a deck ngspice cannot load (an instance of a subcircuit or a model the deck never defines) is
+// DECK_LOAD_FAILED from every runner, at once. ngSpice_Circ accepted such a deck and kept no circuit; the in-process
+// run then waited out its whole time limit and reported TIMED_OUT ("timeout after 300 s" in the CTAS PSR decks), and
+// a console run, whose .control block never ran, reported COMPLETED.
+TEST_CASE("a deck that does not load is DECK_LOAD_FAILED, not a timeout", "[ngspice][runner][load]") {
+    if (!Kirchhoff::ngspice_in_process_available())
+        SKIP("Kirchhoff built without libngspice (ENABLE_NGSPICE off) — in-process runner not exercised");
+    using Kirchhoff::NgspiceRunStatus;
+    const double limit = 20.0;   // s: a run that waits for it is the bug
+    const std::string undefinedSubcircuit = "V1 a 0 1\nX1 a 0 NOSUCH\nR1 a 0 1k\n.tran 1u 100u\n.end\n";
+    const std::string undefinedModel = "V1 d 0 1\nM1 d d 0 0 NOMODEL\nR1 d 0 1k\n.tran 1u 100u\n.end\n";
+    for (const std::string& deck : {undefinedSubcircuit, undefinedModel}) {
+        INFO(deck);
+        const auto t0 = std::chrono::steady_clock::now();
+        const Kirchhoff::NgspiceRunResult r = Kirchhoff::run_ngspice_in_process(deck, limit);
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(r.status == NgspiceRunStatus::DECK_LOAD_FAILED);
+        CHECK_FALSE(r.success);
+        CHECK(r.time.empty());
+        CHECK_FALSE(r.error.empty());
+        CHECK(seconds < limit / 4);
+
+        const Kirchhoff::NgspiceRunResult c = Kirchhoff::run_ngspice_in_process_chunked(
+            deck, 10e-6, 0.0, [](Kirchhoff::NgspiceRunResult&) { return true; }, limit);
+        CHECK(c.status == NgspiceRunStatus::DECK_LOAD_FAILED);
+
+        const std::string consoleDeck = deck.substr(0, deck.rfind(".end")) + ".control\nrun\n.endc\n.end\n";
+        const Kirchhoff::NgspiceConsoleRun k = Kirchhoff::run_ngspice_console_run(consoleDeck, limit);
+        CHECK(k.status == NgspiceRunStatus::DECK_LOAD_FAILED);
+        try {
+            (void)Kirchhoff::run_ngspice_console(consoleDeck, limit);
+            FAIL("run_ngspice_console returned the console of a deck that did not load");
+        } catch (const Kirchhoff::NgspiceRunError& e) {
+            CHECK(e.status() == NgspiceRunStatus::DECK_LOAD_FAILED);
+        }
+    }
+    // The next deck loads and runs: a failed load leaves nothing behind.
+    const Kirchhoff::NgspiceRunResult ok = Kirchhoff::run_ngspice_in_process(rc_deck(), 60.0);
+    CHECK(ok.status == NgspiceRunStatus::COMPLETED);
+    CHECK_FALSE(ok.time.empty());
+}
+
 // ABT #2731: a transient run in chunks (ngspice breakpoints, `resume`) is the same run as a straight one, keeps
 // streaming every saved vector after each pause (the device currents of .options savecurrents live in the same
 // debug list as the breakpoint: deleting it with `delete all` silently dropped them), and ends where the caller says.

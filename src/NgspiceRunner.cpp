@@ -84,6 +84,7 @@ const char* to_string(NgspiceRunStatus status) {
         case NgspiceRunStatus::TIMED_OUT: return "TIMED_OUT";
         case NgspiceRunStatus::NO_DATA: return "NO_DATA";
         case NgspiceRunStatus::STATE_RESET_FAILED: return "STATE_RESET_FAILED";
+        case NgspiceRunStatus::DECK_LOAD_FAILED: return "DECK_LOAD_FAILED";
     }
     throw std::logic_error("to_string(NgspiceRunStatus): unknown status " + std::to_string(static_cast<int>(status)));
 }
@@ -415,6 +416,24 @@ void end_run() {
     g_runCapture = nullptr;
 }
 
+// Whether the deck just handed to ngSpice_Circ became a circuit (Alf ruling 246). ngSpice_Circ returns 0 for a
+// deck ngspice could not load (an unknown subcircuit or model: ngspice prints its error and keeps no circuit), and
+// the `run` after it then does nothing and fires no completion callback, so the wait ran to the time limit and the
+// run was reported as TIMED_OUT (a console run, whose .control block never ran, as COMPLETED). ngspice has no API
+// call for "is a circuit loaded"; its `setcirc` command lists the loaded circuits under "List of circuits loaded:"
+// and prints only an error when there is none. Like fatal_status this reads ngspice's own text inside the runner,
+// and nothing downstream sees it: callers get DECK_LOAD_FAILED.
+bool circuit_loaded() {
+    return command_output("setcirc").find("List of circuits loaded") != std::string::npos;
+}
+
+// The message of a DECK_LOAD_FAILED run: ngspice's own last error lines (which name the card it rejected).
+std::string deck_load_message(Capture& c) {
+    std::lock_guard<std::mutex> lk(c.mtx);
+    const std::string why = recent_err_text(c);
+    return "ngspice did not load the deck" + (why.empty() ? std::string(" (ngspice printed no error text)") : ": " + why);
+}
+
 // Drop a trailing `.control … .endc` block (case-insensitive) — we run via the API, not the deck's
 // interactive block — and keep everything else (circuit + .options/.ic/.tran + .end).
 std::string strip_control_block(const std::string& deck) {
@@ -460,9 +479,11 @@ NgspiceRunResult run_ngspice_in_process(const std::string& deck, double timeoutS
     for (auto& l : lines) cir.push_back(const_cast<char*>(l.c_str()));
     cir.push_back(nullptr);
 
-    if (ngSpice_Circ(cir.data()) != 0) {
+    if (ngSpice_Circ(cir.data()) != 0 || !circuit_loaded()) {
+        result.error = deck_load_message(*cap);   // before end_run, whose remcirc adds a "no circuit" warning
         end_run();
-        throw std::runtime_error("libngspice: ngSpice_Circ failed to load the deck");
+        result.status = NgspiceRunStatus::DECK_LOAD_FAILED;
+        return result;
     }
 
     try {
@@ -550,9 +571,11 @@ NgspiceRunResult run_ngspice_in_process_chunked(const std::string& deck, double 
     cir.reserve(lines.size() + 1);
     for (auto& l : lines) cir.push_back(const_cast<char*>(l.c_str()));
     cir.push_back(nullptr);
-    if (ngSpice_Circ(cir.data()) != 0) {
+    if (ngSpice_Circ(cir.data()) != 0 || !circuit_loaded()) {
+        result.error = deck_load_message(*cap);   // before end_run, whose remcirc adds a "no circuit" warning
         end_run();
-        throw std::runtime_error("libngspice: ngSpice_Circ failed to load the deck");
+        result.status = NgspiceRunStatus::DECK_LOAD_FAILED;
+        return result;
     }
 
     const auto deadline = std::chrono::steady_clock::now() +
@@ -696,21 +719,23 @@ NgspiceConsoleRun run_ngspice_console_run(const std::string& deck, double timeou
         }
     });
 
-    if (ngSpice_Circ(cir.data()) != 0) {
-        done = true;
-        watchdog.join();
-        end_run();
-        throw std::runtime_error("libngspice: ngSpice_Circ failed to load the deck");
-    }
+    const bool circuitMade = ngSpice_Circ(cir.data()) == 0;
     done = true;
     watchdog.join();
+    // ngspice may have left its command loop during the .control block (controlled_exit classified that exit): then
+    // there is no interpreter to ask. (A `quit` in the block makes ngSpice_Circ itself return non-zero.)
+    const bool loaded = circuitMade && (g_needsInit || circuit_loaded());
+    const std::string loadMessage = loaded ? std::string() : deck_load_message(*cap);
 
     end_run();
 
     NgspiceConsoleRun run;
     std::lock_guard<std::mutex> lk(cap->mtx);
     run.console = cap->console;
-    if (timedOut) {
+    if (!loaded) {
+        run.status = NgspiceRunStatus::DECK_LOAD_FAILED;
+        run.message = loadMessage;
+    } else if (timedOut) {
         run.status = NgspiceRunStatus::TIMED_OUT;
         run.message = "timeout after " + std::to_string(timeoutSeconds) + "s";
     } else if (cap->error) {
