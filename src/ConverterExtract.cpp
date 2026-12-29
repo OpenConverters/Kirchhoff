@@ -253,6 +253,52 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         return nullptr;
     };
 
+    // Node reconstruction for the winding VOLTAGES: the winding pins follow the TAS convention
+    // primary_/secondary<i>_{start,end}; each maps to an ngspice node via the shared node resolver. The
+    // winding voltage is the node difference V(start) − V(end) (passive sign, same orientation as the
+    // branch current). This replaces the analytical voltage that used to ride through — the whole point of
+    // ABT #3: the "Simulated" view must not mix simulated current with a synthesized voltage.
+    const ngnodes::InterStage inter = ngnodes::read_inter_stage(tas.at("topology"));
+    const ngnodes::BrickNets brickNets = ngnodes::read_brick_nets(*mags[idx].circuit);
+    const std::string& stage = mags[idx].stage;
+    auto voltage_of = [&](const NgspiceRunResult& rr, size_t w) {
+        // Winding voltage = difference of the two terminal node voltages.
+        const std::string posPin = (w == 0 ? "primary_start" : "secondary" + std::to_string(w) + "_start");
+        const std::string negPin = (w == 0 ? "primary_end"   : "secondary" + std::to_string(w) + "_end");
+        const std::string np = ngnodes::node_of_pin(stage, mags[idx].name, posPin, brickNets, inter);
+        const std::string nn = ngnodes::node_of_pin(stage, mags[idx].name, negPin, brickNets, inter);
+        bool okP = false, okN = false;
+        const std::vector<double> A = ngnodes::node_voltage(np, rr, okP);
+        const std::vector<double> B = ngnodes::node_voltage(nn, rr, okN);
+        if (!okP || !okN)
+            throw std::runtime_error("extract_operating_point(NGSPICE): could not resolve voltage nodes for "
+                                     "winding " + std::to_string(w) + " of magnetic '" + mags[idx].name
+                                     + "' (pins '" + posPin + "'->'" + np + "', '" + negPin + "'->'" + nn
+                                     + "'); cannot build a simulated winding voltage");
+        std::vector<double> vdiff(rr.time.size());
+        for (size_t i = 0; i < vdiff.size(); ++i)
+            vdiff[i] = (i < A.size() ? A[i] : 0.0) - (i < B.size() ? B[i] : 0.0);
+        return vdiff;
+    };
+    // The largest |mean| / peak of any winding's voltage over the run's last period: zero in steady state, where no
+    // winding's flux gains anything over a period.
+    auto volt_second_error = [&](const NgspiceRunResult& rr) {
+        double worst = 0.0;
+        for (size_t w = 0; w < excs0.size(); ++w) {
+            const std::vector<double> v = voltage_of(rr, w);
+            const double start = rr.time.back() - period;
+            double area = 0.0, peak = 0.0;
+            for (size_t i = rr.time.size() - 1; i > 0 && rr.time[i] > start; --i) {
+                const double h = rr.time[i] - rr.time[i - 1], inside = std::min(h, rr.time[i] - start);
+                const double before = h > 0 ? v[i] + (v[i - 1] - v[i]) * inside / h : v[i];
+                area += 0.5 * (v[i] + before) * inside;
+                peak = std::max(peak, std::abs(v[i]));
+            }
+            if (peak > 0) worst = std::max(worst, std::abs(area) / period / peak);
+        }
+        return worst;
+    };
+
     // STEADY STATE, VERIFIED (DC converters). The operating point is only meaningful once the converter has settled: a
     // run that stops inside its start-up transient (output capacitors still charging, an output LC still
     // ringing) returned currents several times the design value and winding voltages with a DC mean,
@@ -271,6 +317,7 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
                                               // an AC-input deck (122 saved vectors, 0.5 us step) doubled
                                               // blindly reached tens of GB and exhausted the host / WASM heap.
     constexpr double kSteadyTolerance = 0.05; // steady_state_mismatch: change between the windows, per winding current
+    constexpr double kVoltSecondTolerance = 0.005; // volt_second_error above which a repeating run still gets the solve
     constexpr double kShootTolerance = 1e-5;  // |Φ(x) − x| per declared state, relative to its group's scale
     constexpr double kShotRunPeriods = 8.0;   // a converged shot is re-run for this many periods and read at
                                               // the end (undeclared fast states settle in the first one)
@@ -513,8 +560,6 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
                                      + mags[idx].name + "' is zero at the end of the run");
         lastMismatch = ss.mismatch;
         lastMismatchWinding = ss.winding;
-        if (lastMismatch <= kSteadyTolerance) { steady = true; break; }
-        const double bytesThisRun = 8.0 * static_cast<double>(r.time.size()) * static_cast<double>(r.vectors.size() + 1);
         // Shooting needs the deck's STATE: a declared winding or inductor current alongside the rails (the
         // DAB, AHB and isolated-buck decks declare theirs for exactly this; so does the forward CLLLC since it
         // starts its whole tank in the SR-conducting state, 2026-12-05). A deck that declares only a rail
@@ -526,6 +571,12 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
             for (const auto& ic : tasRun.at("simulation").at("initialConditions"))
                 if (ic.contains("current")) { declaresIc = true; break; }
         }
+        // A ring slower than the windows can change the currents by less than the tolerance while a winding's flux still
+        // gains over a period (the SEPIC's L1, ABT #4312). Where the deck declares its state, the solve below settles
+        // it; where it does not, or once solved, the currents alone decide.
+        const bool stillGaining = declaresIc && !shot && volt_second_error(r) > kVoltSecondTolerance;
+        if (lastMismatch <= kSteadyTolerance && !stillGaining) { steady = true; break; }
+        const double bytesThisRun = 8.0 * static_cast<double>(r.time.size()) * static_cast<double>(r.vectors.size() + 1);
         if (declaresIc && !shot) {
             // Not settled: solve for the periodic steady state. Converged, it is re-run briefly from that
             // state; not converged, the shot state is only a better start and is verified over kVerifyPeriods.
@@ -631,15 +682,6 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         sd.set_processed(OpenMagnetics::WaveformProcessor::calculate_processed_data(wf, fsw));
         return sd;
     };
-
-    // Node reconstruction for the winding VOLTAGES: the winding pins follow the TAS convention
-    // primary_/secondary<i>_{start,end}; each maps to an ngspice node via the shared node resolver. The
-    // winding voltage is the node difference V(start) − V(end) (passive sign, same orientation as the
-    // branch current). This replaces the analytical voltage that used to ride through — the whole point of
-    // ABT #3: the "Simulated" view must not mix simulated current with a synthesized voltage.
-    const ngnodes::InterStage inter = ngnodes::read_inter_stage(tas.at("topology"));
-    const ngnodes::BrickNets brickNets = ngnodes::read_brick_nets(*mags[idx].circuit);
-    const std::string& stage = mags[idx].stage;
 
     // The CIAS->ngspice serializer names each winding's inductor deterministically (CiasCircuitConverter.cpp):
     // the primary is "L<comp>_pri", secondary i is "L<comp>_sec<i>". ngspice reports each inductor's branch
@@ -766,22 +808,7 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         const int currentSign = orientation(simCurrent, analyticalExcs[w].get_current(), w, "current");
         excs[w].set_current(to_signal(oriented(simCurrent, currentSign)));
 
-        // Winding voltage = difference of the two terminal node voltages.
-        const std::string posPin = (w == 0 ? "primary_start" : "secondary" + std::to_string(w) + "_start");
-        const std::string negPin = (w == 0 ? "primary_end"   : "secondary" + std::to_string(w) + "_end");
-        const std::string np = ngnodes::node_of_pin(stage, mags[idx].name, posPin, brickNets, inter);
-        const std::string nn = ngnodes::node_of_pin(stage, mags[idx].name, negPin, brickNets, inter);
-        bool okP = false, okN = false;
-        const std::vector<double> A = ngnodes::node_voltage(np, r, okP);
-        const std::vector<double> B = ngnodes::node_voltage(nn, r, okN);
-        if (!okP || !okN)
-            throw std::runtime_error("extract_operating_point(NGSPICE): could not resolve voltage nodes for "
-                                     "winding " + std::to_string(w) + " of magnetic '" + mags[idx].name
-                                     + "' (pins '" + posPin + "'->'" + np + "', '" + negPin + "'->'" + nn
-                                     + "'); cannot build a simulated winding voltage");
-        std::vector<double> vdiff(r.time.size());
-        for (size_t i = 0; i < vdiff.size(); ++i)
-            vdiff[i] = (i < A.size() ? A[i] : 0.0) - (i < B.size() ? B[i] : 0.0);
+        const std::vector<double> vdiff = voltage_of(r, w);
         const MAS::Waveform simVoltage = resample_last_period(vdiff);
         const int voltageSign = lineCycleExcitation
             ? currentSign
