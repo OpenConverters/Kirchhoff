@@ -245,7 +245,7 @@ TEST_CASE("PtP: DAB EPS/DPS deliver spec through inner phase shift", "[ptp][dab]
         SimResult s = run_spice(tas, 100000, (Vout * Vout / P) * 100e-6 /* DAB output cap ~100u */);
         REQUIRE(s.ok);
         INFO("ngspice Vout=" << s.vout);
-        CHECK(s.vout == Catch::Approx(Vout).epsilon(0.12));   // open-loop within 12% of the 24 V target
+        CHECK(s.vout == Catch::Approx(Vout).epsilon(0.04));   // open loop: 1.2-3.7 % low, by modulation
     }
 }
 
@@ -261,14 +261,14 @@ TEST_CASE("PtP: Sepic synchronous rectifier delivers spec", "[ptp][sepic][syncre
         SimResult sp = run_spice(Kirchhoff::build_sepic_tas(Kirchhoff::design_sepic(sepicSpec)), 500000, (5.0 * 5.0 / 5.0) * 1e-4);
         INFO("sepic Vout=" << sp.vout);
         REQUIRE(sp.ok);
-        CHECK(sp.vout == Catch::Approx(5.0).epsilon(0.12));
+        CHECK(sp.vout == Catch::Approx(5.0).epsilon(0.01));
 
         json zetaSpec = spec_for(12, 5, 5, 500000);
         zetaSpec["config"]["rectifier"] = rect;
         SimResult zt = run_spice(Kirchhoff::build_zeta_tas(Kirchhoff::design_zeta(zetaSpec)), 500000, (5.0 * 5.0 / 5.0) * 1e-4);
         INFO("zeta Vout=" << zt.vout);
         REQUIRE(zt.ok);
-        CHECK(zt.vout == Catch::Approx(5.0).epsilon(0.12));
+        CHECK(zt.vout == Catch::Approx(5.0).epsilon(0.01));
 
         // Cuk is inverting → |Vout| ~ target.
         json cukSpec = spec_for(12, 12, 24, 100000);
@@ -276,7 +276,7 @@ TEST_CASE("PtP: Sepic synchronous rectifier delivers spec", "[ptp][sepic][syncre
         SimResult ck = run_spice(Kirchhoff::build_cuk_tas(Kirchhoff::design_cuk(cukSpec)), 100000, (12.0 * 12.0 / 24.0) * 1e-4);
         INFO("cuk Vout=" << ck.vout);
         REQUIRE(ck.ok);
-        CHECK(std::abs(ck.vout) == Catch::Approx(12.0).epsilon(0.12));
+        CHECK(std::abs(ck.vout) == Catch::Approx(12.0).epsilon(0.01));
     }
 }
 
@@ -294,7 +294,7 @@ TEST_CASE("PtP: FSBB operating regions deliver spec (buck / boost / buck-boost)"
         SimResult s = run_spice(Kirchhoff::build_fsbb_tas(d), 100000, (c.vout * c.vout / (c.vout * 2.0)) * 1e-4);
         INFO("region=" << d.region << " Vout=" << s.vout);
         REQUIRE(s.ok);
-        CHECK(s.vout == Catch::Approx(c.vout).epsilon(0.12));
+        CHECK(s.vout == Catch::Approx(c.vout).epsilon(0.02));
     }
 }
 
@@ -355,8 +355,8 @@ TEST_CASE("PtP: FSBB split-PWM lowers inductor ripple vs simultaneous (ABT #94)"
     REQUIRE(m.ok);
     INFO("splitPwm  Vout=" << s.vout << " ΔiL=" << s.iLpp
          << " | simultaneous Vout=" << m.vout << " ΔiL=" << m.iLpp);
-    CHECK(s.vout == Catch::Approx(12.0).epsilon(0.12));     // splitPwm lands on target
-    CHECK(m.vout == Catch::Approx(12.0).epsilon(0.12));     // simultaneous lands on target
+    CHECK(s.vout == Catch::Approx(12.0).epsilon(0.02));     // splitPwm lands on target
+    CHECK(m.vout == Catch::Approx(12.0).epsilon(0.02));     // simultaneous lands on target
     CHECK(s.iLpp < m.iLpp * 0.9);                           // split PWM measurably cuts the ripple
 }
 
@@ -418,9 +418,9 @@ TEST_CASE("PtP: interleaved multi-phase FSBB lowers net output ripple (ABT #94)"
     REQUIRE(m1.ok); REQUIRE(m2.ok); REQUIRE(m3.ok);
     INFO("Vout/ripple  N1=" << m1.vavg << "/" << m1.vpp
          << "  N2=" << m2.vavg << "/" << m2.vpp << "  N3=" << m3.vavg << "/" << m3.vpp);
-    CHECK(m1.vavg == Catch::Approx(12.0).epsilon(0.12));   // all land on target
-    CHECK(m2.vavg == Catch::Approx(12.0).epsilon(0.12));
-    CHECK(m3.vavg == Catch::Approx(12.0).epsilon(0.12));
+    CHECK(m1.vavg == Catch::Approx(12.0).epsilon(0.02));   // all land on target
+    CHECK(m2.vavg == Catch::Approx(12.0).epsilon(0.02));
+    CHECK(m3.vavg == Catch::Approx(12.0).epsilon(0.02));
     CHECK(m2.vpp < m1.vpp * 0.5);                          // 2 phases: net output ripple at least halved
     CHECK(m3.vpp < m2.vpp);                                // 3 phases: lower still
 }
