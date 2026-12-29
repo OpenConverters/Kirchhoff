@@ -2640,8 +2640,14 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
     const double n = turnsRatios[0];
     if (!(n > 0)) throw std::invalid_argument(std::string(who) + ": turns ratio must be > 0");
 
-    // Sabate 1990 duty-cycle loss + effective duty (kernel calls — same as MKF).
-    double dcl_duty = PBS::compute_duty_cycle_loss(Vbus, Lr, Io, n, Fs);
+    // CURRENT_DOUBLER: the load current splits between the TWO output inductors; the winding carries one of them at a
+    // time (Lo1 in the positive power interval, Lo2 in the negative one), centred at Io/2. Every other rectifier feeds
+    // the whole Io through one inductor.
+    const bool currentDoubler = (rectifier == SrcRectifier::CURRENT_DOUBLER);
+    const double Io_in_inductor = currentDoubler ? Io / 2.0 : Io;
+
+    // Sabate 1990 duty-cycle loss + effective duty (kernel calls — same as MKF): Lr reverses the reflected winding current.
+    double dcl_duty = PBS::compute_duty_cycle_loss(Vbus, Lr, Io_in_inductor, n, Fs);
     double Deff = PBS::compute_effective_duty_cycle(D_cmd, dcl_duty);
     // Deff is the model duty diagnostics.dutyCycle reports (ABT #2134): the fraction of the period the primary
     // sees ±Vbus and power transfers (Vout = Vbus·Deff/n), the commanded phase fraction less the Sabate duty loss.
@@ -2659,11 +2665,10 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
     // (1−Deff)·Thalf per half cycle: ΔILo = Vo·(1−Deff)/(2·Fs·Lo). (The former Vo·(1−Deff)/(Fs·Lo) doubled
     // the ripple and made the ILo sawtooth discontinuous — the active-interval ramp only reached halfway to
     // ILo_max — so the winding current, and the power the secondary delivers, came out ~7 % low.)
-    double dILo = (Lo > 0) ? Vo * (1.0 - Deff) / (2.0 * Fs * Lo) : 0.0;
-    // CURRENT_DOUBLER: the load current splits between the TWO output inductors, so the
-    // (per-inductor / reflected-secondary) current is centered at Io/2, not Io (MKF
-    // Io_in_inductor = Io/2). Every other rectifier feeds the whole Io through one inductor.
-    double Io_in_inductor = (rectifier == SrcRectifier::CURRENT_DOUBLER) ? Io / 2.0 : Io;
+    // A CURRENT_DOUBLER inductor is fed ONCE per period: it rises for Deff·Thalf and falls for the rest of the PERIOD,
+    // ΔILo = Vo·(1 − Deff/2)/(Fs·Lo). (The full-wave formula understated it more than four times: simulated 49 A for 11 A.)
+    double dILo = !(Lo > 0) ? 0.0 : currentDoubler ? Vo * (1.0 - 0.5 * Deff) / (Fs * Lo)
+                                                   : Vo * (1.0 - Deff) / (2.0 * Fs * Lo);
     double ILo_min = Io_in_inductor - dILo / 2.0;
     double ILo_max = Io_in_inductor + dILo / 2.0;
 

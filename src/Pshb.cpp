@@ -127,7 +127,12 @@ PshbDesign design_pshb(const json& tasInputs) {
     const double lowestDeff = effectiveDutyAt(0.5 * vinMax);   // the output ripple is largest there
     // 2*Fs: the NPC bridge secondary delivers two power pulses per switching period, so the output filter
     // ripples at 2*Fs — sizing at Fs oversized Lo by 2x for the target ripple ratio.
-    d.outputInductance = Vo * (1.0 - lowestDeff) / (2.0 * Fs * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io);
+    // A CURRENT_DOUBLER has two inductors, each with Io/2 and fed ONCE per period: it falls for (1 - Deff/2)/Fs, and the
+    // ripple ratio is of its own current (as HardSwitchedBridge).
+    const bool currentDoubler = d.rectifierType == RectifierType::CurrentDoubler;
+    const double inductorCurrent = currentDoubler ? 0.5 * Io : Io;
+    const double inductorFallTime = currentDoubler ? (1.0 - 0.5 * lowestDeff) / Fs : (1.0 - lowestDeff) / (2.0 * Fs);
+    d.outputInductance = Vo * inductorFallTime / (cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * inductorCurrent);
     // MAS outputInductance (0 = let the design size it): an explicit output filter inductance is used as given.
     if (cfg::has(d.config, "outputInductance") && cfg::get(d.config, "outputInductance", 0.0) != 0.0) {
         d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
@@ -142,7 +147,7 @@ PshbDesign design_pshb(const json& tasInputs) {
     // current cost (the magnetizing current also helps the NPC legs ZVS). 0.3 keeps the leakage well below
     // the reflected load while bounding the magnetizing current.
     const double imFrac = cfg::get(d.config, "magnetizingCurrentFraction", 0.3);
-    double ImTarget = imFrac * Io / d.turnsRatio;
+    double ImTarget = imFrac * inductorCurrent / d.turnsRatio;   // the winding carries one inductor's current
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         std::max((ImTarget > 0) ? Vhb * Deff / (4.0 * Fs * ImTarget) : 20.0 * Lr, 20.0 * Lr));
     // Split capacitors: in each power interval the reflected load current flows through the midpoint, which both
@@ -191,10 +196,17 @@ json build_pshb_tas(const PshbDesign& d) {
 
     // --- stresses ---
     // Output inductor (CCM): avg=Io, ripple from the Lo sizing volt-seconds at the 2*fsw output rate.
-    const double dILo = Vo * (1.0 - Deff) / (d.outputInductance * 2.0 * fsw);   // pk-pk (= ripple sizing)
-    const double IloPk  = Io + dILo / 2.0;
-    const double IloRms = std::sqrt(Io * Io + dILo * dILo / 12.0);
-    const double vLoPk = std::max(std::abs(Vhb / N - Vo), Vo), vLoPkPk = Vhb / N, vLoRms = Vo;
+    // Each inductor of a CURRENT_DOUBLER: avg = Io/2, fed once per period.
+    const bool currentDoubler = d.rectifierType == RectifierType::CurrentDoubler;
+    const double IloAvg = currentDoubler ? 0.5 * Io : Io;
+    const double dILo = currentDoubler ? Vo * (1.0 - 0.5 * Deff) / (d.outputInductance * fsw)
+                                       : Vo * (1.0 - Deff) / (d.outputInductance * 2.0 * fsw);   // pk-pk (= ripple sizing)
+    const double IloPk  = IloAvg + dILo / 2.0;
+    const double IloRms = std::sqrt(IloAvg * IloAvg + dILo * dILo / 12.0);
+    const double vLoPk = std::max(std::abs(Vhb / N - Vo), Vo), vLoPkPk = Vhb / N;
+    // CURRENT_DOUBLER: Vs - Vo while the inductor is fed (Deff/2 of the period), -Vo for the rest.
+    const double vLoRms = currentDoubler
+        ? std::sqrt(0.5 * Deff * std::pow(Vhb / N - Vo, 2) + (1.0 - 0.5 * Deff) * Vo * Vo) : Vo;
 
     // Transformer: the primary swings +-Vhb (= +-Vin/2, the split-cap half bus). PRIMARY carries the
     // reflected output current (Io/N) plus magnetizing; SECONDARY carries Io. Magnetizing ramp from
@@ -202,7 +214,7 @@ json build_pshb_tas(const PshbDesign& d) {
     // excitations themselves now come from the analytical solver below (single FHA source for every
     // rectifier variant); these primary-current stresses still feed the switch/diode ratings + Lr.
     const double dILm = Vhb * Deff * Tsw / (2.0 * Lm);   // magnetizing pk-pk
-    const double IpriCtr = Io / N;
+    const double IpriCtr = IloAvg / N;   // the winding carries one inductor's current at a time
     const double IpriPk  = IpriCtr + dILm / 2.0;
     const double IpriRms = std::sqrt(Deff) * std::sqrt(IpriCtr * IpriCtr + dILm * dILm / 12.0);
     const double vSecPk = Vhb / N;                       // one-winding secondary peak (rectifier Vr stress)
@@ -284,7 +296,7 @@ json build_pshb_tas(const PshbDesign& d) {
     json lout; lout["magnetic"]=json::object();
     lout["inputs"] = req::magnetic_inputs(d.outputInductance, 0.2, {}, {"primary"},
         std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IloPk, IloRms, Io, dILo, std::nullopt,
+            req::winding_excitation("triangular", fsw, IloPk, IloRms, IloAvg, dILo, std::nullopt,
                                     vLoPk, vLoRms, 0.0, vLoPkPk)});
     auto cap = [](double c, double v){ json j; j["capacitor"]=json::object();
         j["inputs"]["designRequirements"]["capacitance"]["nominal"]=c;
@@ -312,13 +324,10 @@ json build_pshb_tas(const PshbDesign& d) {
     const double snubPeak = d.splitCapacitorPeakVoltage * (1.0 + cfg::snubber_overshoot(rcSnubR, d.seriesInductance, rcSnubC));
     const auto rcSnub = req::snubber(rcSnubC, rcSnubR, snubPeak, fsw, cfg::v_derate_capacitor(d.config));
     // CURRENT_DOUBLER: the load current splits between the two output inductors, so EACH carries a
-    // DC bias of Io/2 (same per-inductor ripple dILo). Used for both Lout and Lo2 in the CD branch.
-    const double IloCd    = Io / 2.0;
-    const double IloPkCd  = IloCd + dILo / 2.0;
-    const double IloRmsCd = std::sqrt(IloCd * IloCd + dILo * dILo / 12.0);
+    // DC bias of Io/2 (IloAvg). Used for both Lout and Lo2 in the CD branch.
     auto outInductorCd = [&]() { json m; m["magnetic"] = json::object();
         m["inputs"] = req::magnetic_inputs(d.outputInductance, 0.2, {}, {"primary"}, std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IloPkCd, IloRmsCd, IloCd, dILo, std::nullopt,
+            req::winding_excitation("triangular", fsw, IloPk, IloRms, IloAvg, dILo, std::nullopt,
                                     vLoPk, vLoRms, 0.0, vLoPkPk)});
         return m; };
     auto loopBreakR = [&]() { json c; c["resistor"] = json::object();

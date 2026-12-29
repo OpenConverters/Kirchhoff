@@ -139,7 +139,12 @@ PsfbDesign design_psfb(const json& tasInputs) {
     // Output inductor: Lo = Vo*(1 - Deff)/(2*Fs * ripple * Io). The full-bridge secondary delivers TWO
     // power pulses per switching period, so the output filter sees ripple at 2*Fs — sizing at Fs oversized
     // Lo by 2x for the target ripple ratio.
-    d.outputInductance = Vo * (1.0 - lowestDeff) / (2.0 * Fs * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io);
+    // A CURRENT_DOUBLER has two inductors, each with Io/2 and fed ONCE per period: it falls for (1 - Deff/2)/Fs, and the
+    // ripple ratio is of its own current (as HardSwitchedBridge).
+    const bool currentDoubler = d.rectifierType == RectifierType::CurrentDoubler;
+    const double inductorCurrent = currentDoubler ? 0.5 * Io : Io;
+    const double inductorFallTime = currentDoubler ? (1.0 - 0.5 * lowestDeff) / Fs : (1.0 - lowestDeff) / (2.0 * Fs);
+    d.outputInductance = Vo * inductorFallTime / (cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * inductorCurrent);
     // MAS outputInductance (0 = let the design size it): an explicit output filter inductance is used as given.
     if (cfg::has(d.config, "outputInductance") && cfg::get(d.config, "outputInductance", 0.0) != 0.0) {
         d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
@@ -147,7 +152,7 @@ PsfbDesign design_psfb(const json& tasInputs) {
     }
 
     // Magnetizing inductance: Im_peak target = 10% of reflected load current; Lm = Vin*Deff/(4*Fs*Im).
-    double ImTarget = 0.1 * Io / d.turnsRatio;
+    double ImTarget = 0.1 * inductorCurrent / d.turnsRatio;   // the winding carries one inductor's current
     double Lm = (ImTarget > 0) ? Vin * Deff / (4.0 * Fs * ImTarget) : 20.0 * Lr;
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         std::max(Lm, 20.0 * Lr));
@@ -195,24 +200,28 @@ json build_psfb_tas(const PsfbDesign& d) {
 
     // --- stresses ---
     // Output inductor (CCM): avg=Io, ripple from the Lo sizing volt-seconds at the 2*fsw output rate.
-    const double dILo = Vo * (1.0 - Deff) / (d.outputInductance * 2.0 * fsw);   // pk-pk (= ripple sizing)
-    const double IloPk  = Io + dILo / 2.0;
-    const double IloRms = std::sqrt(Io * Io + dILo * dILo / 12.0);
-    const double vLoPk = std::max(std::abs(Vin / N - Vo), Vo), vLoPkPk = Vin / N, vLoRms = Vo;
+    // Each inductor of a CURRENT_DOUBLER: avg = Io/2, fed once per period.
+    const bool currentDoubler = d.rectifierType == RectifierType::CurrentDoubler;
+    const double IloAvg = currentDoubler ? 0.5 * Io : Io;
+    const double dILo = currentDoubler ? Vo * (1.0 - 0.5 * Deff) / (d.outputInductance * fsw)
+                                       : Vo * (1.0 - Deff) / (d.outputInductance * 2.0 * fsw);   // pk-pk (= ripple sizing)
+    const double IloPk  = IloAvg + dILo / 2.0;
+    const double IloRms = std::sqrt(IloAvg * IloAvg + dILo * dILo / 12.0);
+    const double vLoPk = std::max(std::abs(Vin / N - Vo), Vo), vLoPkPk = Vin / N;
+    // CURRENT_DOUBLER: Vs - Vo while the inductor is fed (Deff/2 of the period), -Vo for the rest.
+    const double vLoRms = currentDoubler
+        ? std::sqrt(0.5 * Deff * std::pow(Vin / N - Vo, 2) + (1.0 - 0.5 * Deff) * Vo * Vo) : Vo;
 
     // Transformer: PRIMARY carries the reflected output current (Io/N) during the power-transfer phase
     // plus the magnetizing current; SECONDARY carries Io. Magnetizing ramp Im_pp from Vin*Deff over the
     // active half (the same volt-seconds that sized Lm). Primary sees +-Vin (full bridge); secondary
     // +-Vin/N. Two-level rectangular -> vRms = sqrt(Deff)*Von (effective on-fraction per polarity).
     const double dILm = Vin * Deff * Tsw / (2.0 * Lm);   // magnetizing pk-pk
-    const double IpriCtr = Io / N;
+    const double IpriCtr = IloAvg / N;   // the winding carries one inductor's current at a time
     const double IpriPk  = IpriCtr + dILm / 2.0;
     const double IpriRms = std::sqrt(Deff) * std::sqrt(IpriCtr * IpriCtr + dILm * dILm / 12.0);
-    const double IsecPk  = Io + dILo / 2.0;             // = output-inductor peak (secondary feeds Lout)
-    const double IsecRms = std::sqrt(Deff) * std::sqrt(Io * Io + dILo * dILo / 12.0);
     const double Vs = Vin / N;
-    const double vPriPk = Vin, vPriPkPk = 2.0 * Vin, vPriRms = std::sqrt(Deff) * Vin;
-    const double vSecPk = Vs,  vSecPkPk = 2.0 * Vs,  vSecRms = std::sqrt(Deff) * Vs;
+    const double vSecPk = Vs;
 
     // --- semiconductor ratings (sourceable requirements) ---
     // Primary full-bridge switches QA..QD: each blocks the full bus (Vin_max) when off; they carry the
@@ -251,28 +260,15 @@ json build_psfb_tas(const PsfbDesign& d) {
     // Transformer excitations from the SINGLE FHA source — the SPICE-validated analytical PSFB solver.
     // FULL_BRIDGE (default) emits Primary + ONE bipolar secondary (2 windings); CENTER_TAPPED emits
     // Primary + two half-windings (3 windings); both line up with the wpo-built winding structure.
-    // CURRENT_DOUBLER is NOT modelled by the solver (its two output-inductor secondaries have distinct
-    // physics), so it keeps the inline model. Lr + the switch/diode ratings stay inline (Lr is not a
-    // transformer winding).
+    // CURRENT_DOUBLER: Primary + ONE bipolar secondary, centred at Io/2 (the winding feeds one of the two output
+    // inductors at a time). Lr + the switch/diode ratings stay inline (Lr is not a transformer winding).
     namespace AN = Kirchhoff::analytical;
-    std::vector<json> xwindings;
-    if (d.rectifierType == RectifierType::FullBridge || d.rectifierType == RectifierType::CenterTapped) {
-        const AN::SrcRectifier rect = (d.rectifierType == RectifierType::CenterTapped)
-                                      ? AN::SrcRectifier::CENTER_TAPPED : AN::SrcRectifier::FULL_BRIDGE;
-        const MAS::OperatingPoint aopT1 = AN::analytical_psfb(Vin, {Vo}, {Io}, {N}, fsw, Lm,
-                                                              d.seriesInductance, d.outputInductance,
-                                                              d.phaseDeg, req::analytical_rectifier_drop(d.config), rect);
-        xwindings = AN::excitations_processed(aopT1, "T1");
-    } else {
-        xwindings.push_back(req::winding_excitation("bipolarRectangular",   // ±reflected load, freewheel zeros (ABT #1674: a PEAS label)
-                                 fsw, IpriPk, IpriRms, 0.0, dILm, Deff,
-                                vPriPk, vPriRms, 0.0, vPriPkPk));
-        for (int w = 0; w < wpo; ++w)
-            xwindings.push_back(req::winding_excitation("bipolarRectangular", fsw, IsecPk, IsecRms, 0.0, dILo, Deff,
-                                    vSecPk, vSecRms, 0.0, vSecPkPk));
-        // The inline excitation runs at the design's effective duty: that is the duty diagnostics reports.
-        AN::declare_model_duty("T1", AN::ModelDuty{Deff, std::nullopt});
-    }
+    const AN::SrcRectifier rect = currentDoubler ? AN::SrcRectifier::CURRENT_DOUBLER
+        : d.rectifierType == RectifierType::CenterTapped ? AN::SrcRectifier::CENTER_TAPPED : AN::SrcRectifier::FULL_BRIDGE;
+    const MAS::OperatingPoint aopT1 = AN::analytical_psfb(Vin, {Vo}, {Io}, {N}, fsw, Lm, d.seriesInductance,
+                                                          d.outputInductance, d.phaseDeg,
+                                                          req::analytical_rectifier_drop(d.config), rect);
+    const std::vector<json> xwindings = AN::excitations_processed(aopT1, "T1");
     json xfmr; xfmr["magnetic"] = json::object();
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, turnsRatios, isoSides, std::nullopt, 25.0, xwindings,
         /*turnsRatioIsCeiling=*/{}, /*lmIsMinimum (PSFB transformer: maximise Lm ungapped -> K~0.999,
@@ -287,7 +283,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     json lout; lout["magnetic"] = json::object();
     lout["inputs"] = req::magnetic_inputs(d.outputInductance, 0.2, {}, {"primary"},
         std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IloPk, IloRms, Io, dILo, std::nullopt,
+            req::winding_excitation("triangular", fsw, IloPk, IloRms, IloAvg, dILo, std::nullopt,
                                     vLoPk, vLoRms, 0.0, vLoPkPk)});
 
     json capd; capd["capacitor"] = json::object();
@@ -325,7 +321,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     // CURRENT_DOUBLER second output inductor + loop-breaker (CD uses Lout as Lo1 plus a second Lo2).
     auto outInductor2 = [&]() { json m; m["magnetic"] = json::object();
         m["inputs"] = req::magnetic_inputs(d.outputInductance, 0.2, {}, {"primary"}, std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IloPk, IloRms, Io, dILo, std::nullopt,
+            req::winding_excitation("triangular", fsw, IloPk, IloRms, IloAvg, dILo, std::nullopt,
                                     vLoPk, vLoRms, 0.0, vLoPkPk)});
         return m; };
     auto loopBreakR = [&]() { json c; c["resistor"] = json::object();
