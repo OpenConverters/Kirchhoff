@@ -113,7 +113,7 @@ endif()
 # run lock -- however many modules (PyKirchhoff, PyOpenMagnetics) reach the one libngspice.
 # kirchhoff_usage carries the usage requirements both archives (and their objects) share.
 add_library(kirchhoff_usage INTERFACE)
-add_library(kirchhoff_core_objs OBJECT src/Flyback.cpp src/Boost.cpp src/Buck.cpp src/Forward.cpp src/TwoSwitchForward.cpp src/Sepic.cpp src/Cuk.cpp src/Zeta.cpp src/InvertingBuckBoost.cpp src/Interleave.cpp src/TwoSwitchFlyback.cpp src/ActiveClampFlyback.cpp src/HardSwitchedBridge.cpp src/Lcc.cpp src/Fcml.cpp src/PushPull.cpp src/Psfb.cpp src/Ahb.cpp src/Acf.cpp src/Fsbb.cpp src/Pshb.cpp src/Dab.cpp src/IsolatedBuck.cpp src/IsolatedBuckBoost.cpp src/Weinberg.cpp src/Llc.cpp src/Src.cpp src/Cllc.cpp src/Clllc.cpp src/RangeTurnsRatio.cpp src/Pfc.cpp src/Vienna.cpp src/Cmc.cpp src/CmcSim.cpp src/Dmc.cpp src/DmcSim.cpp src/CurrentTransformer.cpp src/TasAssembler.cpp src/EmbeddedSchema.cpp src/EmbeddedSchemaRas.cpp src/EmbeddedSchemaCas.cpp src/EmbeddedSchemaSas.cpp src/RectifierDiode.cpp src/CatalogueResolver.cpp src/Analytical.cpp src/ConverterAnalytical.cpp src/ConverterExtract.cpp src/ComponentWaveforms.cpp src/DatasheetModels.cpp src/KelvinBridge.cpp src/WaveformCompare.cpp "${MKF_WAVEFORM_PROCESSOR}")
+add_library(kirchhoff_core_objs OBJECT src/Flyback.cpp src/Boost.cpp src/Buck.cpp src/Forward.cpp src/TwoSwitchForward.cpp src/Sepic.cpp src/Cuk.cpp src/Zeta.cpp src/InvertingBuckBoost.cpp src/Interleave.cpp src/TwoSwitchFlyback.cpp src/ActiveClampFlyback.cpp src/HardSwitchedBridge.cpp src/Lcc.cpp src/Fcml.cpp src/PushPull.cpp src/Psfb.cpp src/Ahb.cpp src/Acf.cpp src/Fsbb.cpp src/Pshb.cpp src/Dab.cpp src/IsolatedBuck.cpp src/IsolatedBuckBoost.cpp src/Weinberg.cpp src/Llc.cpp src/Src.cpp src/Cllc.cpp src/Clllc.cpp src/RangeTurnsRatio.cpp src/Pfc.cpp src/Vienna.cpp src/Cmc.cpp src/CmcSim.cpp src/Dmc.cpp src/DmcSim.cpp src/CurrentTransformer.cpp src/OfflineInput.cpp src/TasAssembler.cpp src/EmbeddedSchema.cpp src/EmbeddedSchemaRas.cpp src/EmbeddedSchemaCas.cpp src/EmbeddedSchemaSas.cpp src/RectifierDiode.cpp src/CatalogueResolver.cpp src/Analytical.cpp src/ConverterAnalytical.cpp src/ConverterExtract.cpp src/ComponentWaveforms.cpp src/DatasheetModels.cpp src/KelvinBridge.cpp src/WaveformCompare.cpp "${MKF_WAVEFORM_PROCESSOR}")
 target_link_libraries(kirchhoff_core_objs PUBLIC kirchhoff_usage)
 add_library(kirchhoff_ngspice_runner_objs OBJECT src/NgspiceRunner.cpp)
 target_link_libraries(kirchhoff_ngspice_runner_objs PUBLIC kirchhoff_usage)
@@ -503,6 +503,8 @@ target_compile_definitions(test_cias_pwlcap PRIVATE KH_TAS_CATALOGUE_DIR="${KH_T
 add_executable(test_analytical tests/test_analytical.cpp)
 target_link_libraries(test_analytical PRIVATE kirchhoff Catch2::Catch2WithMain)
 
+add_executable(test_offline_input tests/test_offline_input.cpp src/KirchhoffApi.cpp)
+target_link_libraries(test_offline_input PRIVATE kirchhoff Catch2::Catch2WithMain)
 add_executable(test_ptp tests/test_ptp.cpp)
 target_link_libraries(test_ptp PRIVATE kirchhoff Catch2::Catch2WithMain)
 
@@ -638,7 +640,7 @@ endif()
 if (NOT MSVC)
     foreach(_kh_warn_target
             test_advanced test_analytical test_control_stage test_converter_analytical test_diagnostics
-            test_extract test_ic_rule test_klu_refinement test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_ngspice_save_currents test_device_current_saves test_no_init_files test_cias_pwlcharge test_cias_natures test_cias_pwlcap test_nrmse_gate
+            test_extract test_ic_rule test_klu_refinement test_ltspice_backend test_mkf_equivalence test_ngspice_runner test_ngspice_save_currents test_device_current_saves test_no_init_files test_cias_pwlcharge test_cias_natures test_cias_pwlcap test_nrmse_gate test_offline_input
             test_pfc test_pfc_conduction test_ptp test_real_fidelity test_real_magnetic test_requirements
             test_resonant_validation test_settings test_vienna test_waveform_compare
             flyback_demo tas_flyback_demo boost_demo psfb_demo ahb_demo acf_demo fsbb_demo pshb_demo

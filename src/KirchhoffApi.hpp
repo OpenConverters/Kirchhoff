@@ -299,6 +299,10 @@ KH_API std::string propose_dmc_design(const std::string& specJson);
 // burden-resistor sensing operating point). No diagnostics block (bare Inputs).
 KH_API std::string design_current_transformer(const std::string& specJson);
 
+// The DC range an off-line converter is designed for, from its line voltage in volts AC and either the bulk capacitor or
+// the ripple allowed on it (OfflineInput.hpp): {busVoltage: {minimum, nominal?, maximum}, bulkCapacitance, busRippleRatio}.
+KH_API std::string design_offline_input(const std::string& specJson);
+
 // CMC ngspice simulations for the wizard's EMI / waveform views (require an ngspice-enabled build).
 // simulate_cmc_ideal_waveforms(spec, L, parasiticCap_pF, dvdt_V_ns): per-winding CM sine → {success,
 // inputs:{operatingPoints:[...]}, converterWaveforms:[], cmcDiagnostics}. simulate_cmc_lisn_waveforms(

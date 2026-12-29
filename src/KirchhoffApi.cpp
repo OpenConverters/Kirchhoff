@@ -13,6 +13,7 @@
 #include "Vienna.hpp"
 #include "Cmc.hpp"                // common-mode choke — a component designer (no TAS), not a topology row
 #include "Dmc.hpp"                // differential-mode choke — component designer + LC propose
+#include "OfflineInput.hpp" // AC line range -> DC bus range
 #include "CurrentTransformer.hpp" // current transformer — component designer (burden-resistor sensing)
 #include "KirchhoffConfig.hpp"      // cfg::forced_duty_cycle (ABT #2134)
 #include "JsonUtil.hpp"           // strip_nulls — schema-valid serialization of typed MAS objects
@@ -981,6 +982,10 @@ std::string design_current_transformer(const std::string& spec) {
     return guarded([&] {
         return Kirchhoff::strip_nulls(json(Kirchhoff::design_current_transformer(json::parse(spec)))).dump();
     });
+}
+
+std::string design_offline_input(const std::string& spec) {
+    return guarded([&] { return Kirchhoff::design_offline_input(json::parse(spec)).dump(); });
 }
 
 std::string simulate_cmc_ideal_waveforms(const std::string& spec, double inductance,

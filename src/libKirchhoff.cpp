@@ -126,6 +126,8 @@ EMSCRIPTEN_BINDINGS(kirchhoff) {
     em::function("determine_pfc_mode", &api::determine_pfc_mode);
     // the current-transformer one-shot (process_current_transformer replacement)
     em::function("design_current_transformer", &api::design_current_transformer);
+    // AC line range + bulk capacitor (or its ripple) -> the DC range an off-line converter is designed for
+    em::function("design_offline_input", &api::design_offline_input);
     // CMC EMI/waveform sims (simulate_cmc_ideal_waveforms + simulate_cmc_lisn_waveforms)
     em::function("simulate_cmc_ideal_waveforms", &api::simulate_cmc_ideal_waveforms);
     em::function("simulate_cmc_lisn_waveforms", &api::simulate_cmc_lisn_waveforms);

@@ -621,6 +621,22 @@ A real 2-winding transformer: designRequirements has `turnsRatios[0]={nominal: r
 `{minimum}` from the burden's volt-seconds and `maximumMagnetizingError`, isolationSides {primary, secondary}, `topology=currentTransformer`. Secondary
 current = primary × turnsRatio (ampere-turn balance), secondary voltage = I_sec·(R_burden + R_dc) + V_diode.
 
+### 6.3.1 Off-line input: `design_offline_input(spec)` → the DC range of the bus
+
+```json
+{
+  "lineVoltage": {"minimum": 85, "nominal": 230, "maximum": 265},   // [V rms]  (nominal optional)
+  "lineFrequency": 50,         // [Hz]   (req)
+  "outputPower": 60,           // [W]    (req)
+  "efficiency": 0.9,           // (0, 1] (req)
+  "busRippleRatio": 0.25       // peak to valley over the peak, at the lowest line voltage; or "bulkCapacitance" [F]
+}
+```
+Returns `{busVoltage: {minimum, nominal, maximum}, bulkCapacitance, busRippleRatio}` for a single-phase bridge rectifier
+with a bulk capacitor feeding a constant power: the minimum is the valley of the ripple at the lowest line voltage, the
+maximum the peak of the highest one. Exactly one of `busRippleRatio` and `bulkCapacitance` is stated. Give `busVoltage`
+to a DC-input topology as its `inputVoltage`. The rectifier's own drop is not subtracted.
+
 ### 6.4 `design_magnetic_inputs(topology, spec)` — the topology-agnostic entry
 
 Returns the **bare** main-magnetic `MAS::Inputs` (no diagnostics wrapper) for any topology. For the 24

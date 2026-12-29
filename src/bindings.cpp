@@ -11,6 +11,7 @@
 #include "KirchhoffApi.hpp" // string/JSON facade (run_ngspice_ac)
 #include "Cmc.hpp"           // common-mode choke — component designer (MAS::Inputs, no TAS)
 #include "Dmc.hpp"           // differential-mode choke — component designer + LC propose
+#include "OfflineInput.hpp"
 #include "CurrentTransformer.hpp"  // current transformer — component designer
 #include "ConverterExtract.hpp"  // main_magnetic_inputs — the adviser's MAS::Inputs from a TAS
 #include "JsonUtil.hpp"      // strip_nulls — schema-valid serialization of typed MAS objects
@@ -505,6 +506,10 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "inductance as minimumInductance.");
 
     // --- current transformer: burden-resistor sensing 2-winding transformer ---
+    m.def("design_offline_input", &Kirchhoff::design_offline_input, py::arg("spec"),
+          "The DC range an off-line converter is designed for: {lineVoltage: {minimum, nominal, maximum} [V rms],\n"
+          "lineFrequency, outputPower, efficiency} and one of bulkCapacitance / busRippleRatio ->\n"
+          "{busVoltage: {minimum, nominal, maximum}, bulkCapacitance, busRippleRatio}.");
     m.def("design_current_transformer_inputs",
           [](const json& spec) {
               return Kirchhoff::strip_nulls(json(Kirchhoff::design_current_transformer(spec)));
