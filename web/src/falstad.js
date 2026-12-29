@@ -546,8 +546,10 @@ const LAYOUTS = {
   flyback: {
     place: {
       Cin: { pins: { 1: [240, 128], 2: [240, 320] }, line: (q, c) => `c 240 128 240 320 0 ${c.C(q)} ${c.vin}` },
-      Cclmp: { pins: { 1: [272, 128], 2: [272, 176] }, line: (q, c) => `c 272 128 272 176 0 ${c.C(q)} ${-c.n * c.vout}` },
-      Rclmp: { pins: { 1: [272, 176], 2: [272, 224] }, line: (q, c) => `r 272 176 272 224 0 ${c.R(q)}` },
+      // Diode clamp: the leakage's energy goes through Dclmp into Cclmp, and Rclmp burns it.
+      Cclmp: { pins: { 2: [272, 128], 1: [272, 176] }, line: (q, c) => `c 272 128 272 176 0 ${c.C(q)} ${-c.n * c.vout}` },
+      Rclmp: { pins: { 2: [296, 128], 1: [296, 176] }, line: (q, c) => `r 296 128 296 176 0 ${c.R(q)}` },
+      Dclmp: { pins: { anode: [296, 224], cathode: [296, 176] }, line: () => 'd 296 224 296 176 2 default' },
       T1: {
         pins: { primary_start: [320, 128], primary_end: [320, 160], secondary1_end: [400, 128], secondary1_start: [400, 160] },
         line: (q, c) => `T 320 128 400 128 4 ${c.Lm} ${1 / c.n} 0 0 0.999`, // flags 4: secondary dot at bottom = secondary1_start, per the CIAS dot convention
@@ -559,8 +561,9 @@ const LAYOUTS = {
       Cres: { optional: true, pins: { 1: [352, 224], 2: [352, 320] }, line: (q, c) => `c 352 224 352 320 0 ${c.C(q)} 0`, wires: [[320, 224, 352, 224]] },
     },
     wires: [
-      [160, 128, 240, 128], [240, 128, 272, 128], [272, 128, 320, 128], // VIN rail
-      [272, 224, 320, 224], // clamp bottom -> drain
+      [160, 128, 240, 128], [240, 128, 272, 128], [272, 128, 296, 128], [296, 128, 320, 128], // VIN rail
+      [272, 176, 296, 176], // clamp node
+      [296, 224, 320, 224], // clamp diode -> drain
       [320, 160, 320, 224], // primary_end -> drain
       [320, 256, 320, 320], // source -> ground rail
       [400, 128, 448, 128], // secondary1_end -> diode anode
@@ -1215,7 +1218,8 @@ const LAYOUTS = {
 
   acf: {
     place: {
-      Sc:    { pins: { gate: [208, 192], drain: [272, 176], source: [272, 208] }, line: () => 'f 208 192 272 192 32 1.5 50' },
+      // flag 8 flips the symbol: source up on Vin, drain on the clamp node, so that its body diode charges Cc.
+      Sc:    { pins: { gate: [208, 192], source: [272, 176], drain: [272, 208] }, line: () => 'f 208 192 272 192 40 1.5 50' },
       Q1:    { pins: { gate: [288, 192], drain: [352, 176], source: [352, 208] }, line: () => 'f 288 192 352 192 32 1.5 50' },
       Cc:    { pins: { 1: [272, 288], 2: [352, 288] }, line: (q, c) => `c 272 288 352 288 0 ${c.C(q)} ${c.vin * c.duty / (1 - c.duty)}` },
       T1: {
@@ -1228,10 +1232,10 @@ const LAYOUTS = {
       Cout:  { pins: { 1: [768, 192], 2: [768, 352] }, line: (q, c) => `c 768 192 768 352 0 ${c.C(q)} ${c.vout}` },
     },
     wires: [
-      [176, 128, 272, 128], [272, 128, 352, 128],           // Vin rail
-      [272, 176, 272, 128],                                 // Sc drain -> Vin
+      [176, 128, 208, 128], [208, 128, 272, 128], [272, 128, 352, 128], // Vin rail
+      [272, 176, 272, 128],                                 // Sc source -> Vin
       [352, 176, 352, 128],                                 // Q1 drain -> Vin
-      [272, 208, 272, 288],                                 // Sc source -> Cc pin1 (clamp node)
+      [272, 208, 272, 288],                                 // Sc drain -> Cc pin1 (clamp node)
       [352, 208, 352, 288],                                 // Q1 source -> Cc pin2 (switch node)
       [352, 208, 448, 208],                                 // sw rail: Q1 source -> T1 primary_start
       [448, 240, 448, 352],                                 // T1 primary_end -> gnd
@@ -1250,10 +1254,8 @@ const LAYOUTS = {
       { line: `v 288 320 288 192 0 2 ${c.fVis} 5 5 0 ${c.duty}`, posts: [[288, 320], [288, 192]], attach: { '288,192': ['Q1', 'gate'], '288,320': ['Q1', 'source'] } },
       { line: 'w 288 320 352 320 0', posts: [[288, 320], [352, 320]], wire: true },
       { line: 'w 352 320 352 288 0', posts: [[352, 320], [352, 288]], wire: true },
-      // Sc clamp switch — HIGH-side, FLOATING drive referenced to its source (clamp node), COMPLEMENTARY (1−D).
-      { line: `v 208 320 208 192 0 2 ${c.fVis} 5 5 0 ${1 - c.duty}`, posts: [[208, 320], [208, 192]], attach: { '208,192': ['Sc', 'gate'], '208,320': ['Sc', 'source'] } },
-      { line: 'w 208 320 272 320 0', posts: [[208, 320], [272, 320]], wire: true },
-      { line: 'w 272 320 272 288 0', posts: [[272, 320], [272, 288]], wire: true },
+      // Sc clamp switch — drive referenced to its source (Vin), COMPLEMENTARY (1−D).
+      { line: `v 208 128 208 192 0 2 ${c.fVis} 5 5 0 ${1 - c.duty}`, posts: [[208, 128], [208, 192]], attach: { '208,192': ['Sc', 'gate'], '208,128': ['Sc', 'source'] } },
       // SRfwd forward SR — source is the swinging secondary node ⇒ FLOATING drive, IN PHASE with Q1 (duty D).
       { line: `v 512 320 512 208 0 2 ${c.fVis} 5 5 0 ${c.duty}`, posts: [[512, 320], [512, 208]], attach: { '512,208': ['SRfwd', 'gate'], '512,320': ['SRfwd', 'source'] } },
       { line: 'w 512 320 576 320 0', posts: [[512, 320], [576, 320]], wire: true },
@@ -1827,6 +1829,10 @@ const LAYOUTS = {
       // Reset diode: anode = demag far end (secondary1_end / net2), cathode = Vin bus (net0). Returns the
       // magnetizing energy to the input during the OFF interval.
       Ddemag: { pins: { anode: [544, 272], cathode: [544, 96] }, line: () => 'd 544 272 544 96 2 default' },
+      // Diode clamp on primary_start: holds it at -Vclamp while the reset winding's leakage takes the current over.
+      Dclmp: { pins: { anode: [520, 288], cathode: [520, 192] }, line: () => 'd 520 288 520 192 2 default' },
+      Cclmp: { pins: { 1: [520, 288], 2: [520, 400] }, line: (q, c) => `c 520 288 520 400 0 ${c.C(q)} ${-c.vin}` },
+      Rclmp: { pins: { 1: [568, 288], 2: [568, 400] }, line: (q, c) => `r 568 288 568 400 0 ${c.R(q)}` },
       // Forward rectifier: anode = secondary2_start (shared coord, net3), cathode = rectified rail (net4).
       Dfwd: { pins: { anode: [720, 192], cathode: [848, 192] }, line: () => 'd 720 192 848 192 2 default' },
       // Freewheel diode: anode = gnd (net6), cathode = rectified rail (net4).
@@ -1838,7 +1844,9 @@ const LAYOUTS = {
       // net0 (Vin+ bus): source top → Q1 drain, → Ddemag cathode.
       [176, 96, 496, 96], [496, 96, 496, 160], [496, 96, 544, 96],
       // net1: Q1 source → T1 primary_start.
-      [496, 192, 608, 192],
+      [496, 192, 520, 192], [520, 192, 608, 192],
+      // clamp node: Dclmp anode, Cclmp, Rclmp.
+      [520, 288, 568, 288],
       // net2: T1 secondary1_end (demag far end) → Ddemag anode.
       [544, 272, 608, 272],
       // net4: Dfwd cathode / Dfw cathode / Lout start all share (848,192) — Vout rail out at net5.
@@ -1848,7 +1856,7 @@ const LAYOUTS = {
       [608, 240, 608, 400],           // down to the gnd rail
       [720, 272, 720, 400],           // secondary2_end → gnd rail
       [848, 320, 848, 400],           // Dfw anode → gnd rail
-      [176, 400, 608, 400], [608, 400, 720, 400], [720, 400, 848, 400], [848, 400, 976, 400], [976, 400, 1040, 400],
+      [176, 400, 520, 400], [520, 400, 568, 400], [568, 400, 608, 400], [608, 400, 720, 400], [720, 400, 848, 400], [848, 400, 976, 400], [976, 400, 1040, 400],
     ],
     synth: (c) => [
       { line: `v 176 400 176 96 0 0 40 ${c.vin} 0 0 0.5`, posts: [[176, 400], [176, 96]], attach: { '176,96': ['Q1', 'drain'], '176,400': ['Cout', '2'] } },
@@ -1888,6 +1896,13 @@ const LAYOUTS = {
           return `406 512 160 640 160 0 ${c.Lm} 0.999 1,1:${sec},${sec} 4 0 0 0 0`
         },
       },
+      // One diode clamp per switch, from its drain to Vin+: they take the energy of the leakage between the halves.
+      Dclmp1: { pins: { anode: [376, 160], cathode: [376, 112] }, line: () => 'd 376 160 376 112 2 default' },
+      Cclmp1: { pins: { 1: [344, 112], 2: [344, 208] }, line: (q, c) => `c 344 112 344 208 0 ${c.C(q)} ${c.vin}` },
+      Rclmp1: { pins: { 1: [312, 112], 2: [312, 208] }, line: (q, c) => `r 312 112 312 208 0 ${c.R(q)}` },
+      Dclmp2: { pins: { anode: [260, 240], cathode: [260, 288] }, line: () => 'd 260 240 260 288 2 default' },
+      Cclmp2: { pins: { 1: [228, 288], 2: [228, 208] }, line: (q, c) => `c 228 288 228 208 0 ${c.C(q)} ${c.vin}` },
+      Rclmp2: { pins: { 1: [200, 288], 2: [200, 208] }, line: (q, c) => `r 200 288 200 208 0 ${c.R(q)}` },
       // Center-tapped full-wave rectifier: anodes at the outer secondary ends (n4/n5), cathodes join
       // the rectified rail (n6) → Lout → Cout.
       Dtop: { pins: { anode: [704, 160], cathode: [816, 160] }, line: () => 'd 704 160 816 160 2 default' },
@@ -1897,10 +1912,12 @@ const LAYOUTS = {
     },
     wires: [
       // primary: Vin+ into the center tap (n0); FET drains on the two outer ends.
-      [176, 208, 512, 208],                                  // Vin+ -> primary center tap (secondary1_start, n0)
+      [176, 208, 200, 208], [200, 208, 228, 208], [228, 208, 312, 208], [312, 208, 344, 208], [344, 208, 512, 208], // Vin+ -> primary center tap (secondary1_start, n0)
       [512, 192, 512, 208],                                  // join the two center-tap posts (primary_end + secondary1_start, n0)
-      [420, 160, 420, 284], [420, 160, 512, 160], // n1: Q1 drain -> primary_start
-      [292, 240, 292, 316], [292, 240, 512, 240], // n2: Q2 drain -> secondary1_end
+      [420, 160, 420, 284], [420, 160, 512, 160], [376, 160, 420, 160], // n1: Q1 drain -> primary_start
+      [292, 240, 292, 316], [292, 240, 512, 240], [260, 240, 292, 240], // n2: Q2 drain -> secondary1_end
+      [312, 112, 344, 112], [344, 112, 376, 112],            // clamp 1 node
+      [200, 288, 228, 288], [228, 288, 260, 288],            // clamp 2 node
       [420, 316, 420, 400],                                  // Q1 source -> gnd
       [292, 348, 292, 400],                                  // Q2 source -> gnd
       // secondary: center-tapped full-wave rectifier into Lout/Cout.

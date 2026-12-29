@@ -122,7 +122,7 @@ const sensed = (present, sense) => (present.has(`Fsub_${sense}`) ? `${sense}_f` 
 
 // Output tail: optional choke, Cout, the load, the VOUT port and the isolated return.
 // loadGap: Cout-to-load spacing — wider where Cout's value string is long (an HV design's "24.7 nF").
-const outTailFrag = (x0, yTop, retY, lout, loadGap = 58) => {
+const outTailFrag = (x0, yTop, retY, lout, loadGap = 74) => {
   const px = lout ? x0 + 80 : x0
   const cX = px + 44, lX = cX + loadGap, pX = lX + 54, cY = (yTop + retY) / 2
   return {
@@ -935,40 +935,49 @@ const LAYOUTS = {
   },
   // ── isolated: single-switch forward ───────────────────────────────────────
   forward: {
-    size: [820, 400],
+    size: [950, 400],
     place: {
       // Label right and lifted 12 px: the left lane (Vin riser .. Ddemag column) is too narrow for the
       // RDS(on) string, and at its default height the right-hand label clips T1's footprint.
       Q1:     { draw: (b) => mosfetV('Q1', b, 220, 90, 'right', false, false, 0, -12) },
       Ddemag: { draw: (b) => diode('Ddemag', b, 165, 140, 'up', 'left') },
-      T1:     { draw: (b) => xfmr3('T1', b, 330, 180, { labelDy: -40 }).el },
-      Dfwd:   { draw: (b) => diode('Dfwd', b, 420, 90, 'right') },
-      Dfw:    { draw: (b) => diode('Dfw', b, 470, 180, 'up', 'right') },
-      Lout:   { draw: (b) => indH('Lout', b, 530, 90) },
-      Cout:   { draw: (b) => capV('Cout', b, 580, 180) },
+      T1:     { draw: (b) => xfmr3('T1', b, 460, 180, { labelDy: -40 }).el },
+      // Diode clamp on the primary's start: holds it at −Vclamp until the reset winding has taken the current.
+      Dclmp:  { draw: (b) => diode('Dclmp', b, 330, 142, 'up', 'left') },
+      Cclmp:  { draw: (b) => capV('Cclmp', b, 310, 250, 'left') },
+      Rclmp:  { draw: (b) => resV('Rclmp', b, 350, 250, 'right') },
+      Dfwd:   { draw: (b) => diode('Dfwd', b, 550, 90, 'right') },
+      Dfw:    { draw: (b) => diode('Dfw', b, 600, 180, 'up', 'right') },
+      Lout:   { draw: (b) => indH('Lout', b, 660, 90) },
+      Cout:   { draw: (b) => capV('Cout', b, 710, 180) },
     },
     wires: [
       { from: '@src.p0', to: 'Q1.drain', via: [[60, 60], [220, 60]] },       // Vin+ rail (Ddemag taps it)
-      { from: '@src.p1', to: [320, 320], via: [[60, 320]] },                 // primary return rail
+      { from: '@src.p1', to: [450, 320], via: [[60, 320]] },                 // primary return rail
       { from: 'Q1.source', to: 'T1.p0', via: [[220, 110]] },
       // the reset winding returns the magnetising energy to Vin through Ddemag
+      { from: 'Dclmp.cathode', to: [330, 110] },
+      { from: 'Dclmp.anode', to: [330, 215] },
+      { from: 'Cclmp.p0', to: 'Rclmp.p0', via: [[310, 215], [350, 215]] },
+      { from: 'Cclmp.p1', to: [310, 320] },
+      { from: 'Rclmp.p1', to: [350, 320] },
       { from: 'Ddemag.cathode', to: [165, 60] },
       { from: 'Ddemag.anode', to: 'T1.r0', via: [[165, 190]] },
-      { from: 'T1.p1', to: [270, 320], via: [[270, 170]] },
-      { from: 'T1.r1', to: [320, 320] },
+      { from: 'T1.p1', to: [400, 320], via: [[400, 170]] },
+      { from: 'T1.r1', to: [450, 320] },
       // secondary: forward diode, freewheel, output LC on their own isolated return
-      { from: 'T1.s0', to: 'Dfwd.anode', via: [[340, 90]] },
-      { from: 'T1.s1', to: [640, 320], via: [[340, 320]] },
-      { from: 'Dfwd.cathode', to: [470, 90] },
-      { from: 'Dfw.cathode', to: [470, 90] },
-      { from: 'Dfw.anode', to: [470, 320] },
-      { from: 'Lout.p0', to: [470, 90] },
-      { from: 'Lout.p1', to: '@port.VOUT', via: [[690, 90]] },
-      { from: 'Cout.p0', to: [580, 90] },
-      { from: 'Cout.p1', to: [580, 320] },
+      { from: 'T1.s0', to: 'Dfwd.anode', via: [[470, 90]] },
+      { from: 'T1.s1', to: [790, 320], via: [[470, 320]] },
+      { from: 'Dfwd.cathode', to: [600, 90] },
+      { from: 'Dfw.cathode', to: [600, 90] },
+      { from: 'Dfw.anode', to: [600, 320] },
+      { from: 'Lout.p0', to: [600, 90] },
+      { from: 'Lout.p1', to: '@port.VOUT', via: [[840, 90]] },
+      { from: 'Cout.p0', to: [710, 90] },
+      { from: 'Cout.p1', to: [710, 320] },
     ],
     synth: (b) => [
-      srcDC(60, 180), gnd(120, 320), isoGnd(430, 320), loadR(640, 180, 90, 320), port(690, 90, 'VOUT'),
+      srcDC(60, 180), gnd(120, 320), isoGnd(560, 320), loadR(790, 180, 90, 320), port(840, 90, 'VOUT'),
       sig(194, 90, 'g1'), ctrlIC(b, 250, 360, ['g1']),   // 'left' (house style for a vertical FET): 'down' ran the stub along the device outline
     ],
   },
@@ -1018,7 +1027,7 @@ const LAYOUTS = {
     size: [920, 400],
     place: {
       Q1:    { draw: (b) => mosfetV('Q1', b, 320, 145, 'right', true) },
-      Sc:    { draw: (b) => mosfetV('Sc', b, 220, 110, 'right', true) },      // active-clamp switch
+      Sc:    { draw: (b) => mosfetV('Sc', b, 220, 110, 'right', true, true) },   // active-clamp switch, source up on Vin
       Cc:    { draw: (b) => capV('Cc', b, 220, 170, 'left') },
       // centred (middle-anchored, so a wide value grows both ways and clears Q1's riser); offset right
       // it sat nearer SRfwd than T1
@@ -1036,9 +1045,9 @@ const LAYOUTS = {
       { from: 'Q1.source', to: [320, 190] },                                  // sw node
       { from: [320, 190], to: 'T1.p0' },
       { from: 'T1.p1', to: [320, 300], via: [[320, 280]] },
-      // active-clamp leg: Sc (Vin → clamp node) in series with Cc (clamp node → switch node)
-      { from: 'Sc.drain', to: [220, 70] },
-      { from: 'Sc.source', to: 'Cc.p0' },
+      // active-clamp leg: Sc (source on Vin, drain on the clamp node, so that its body diode charges Cc) in series with Cc (clamp node → switch node)
+      { from: 'Sc.source', to: [220, 70] },
+      { from: 'Sc.drain', to: 'Cc.p0' },
       { from: 'Cc.p1', to: [320, 190] },
       // secondary: synchronous forward + freewheel FETs into Lout / Cout, on their own isolated return
       { from: 'T1.s0', to: 'SRfwd.source', via: [[440, 190], [440, 120]] },
@@ -1059,41 +1068,58 @@ const LAYOUTS = {
   },
   // ── isolated: push-pull (centre-tapped primary and secondary) ─────────────
   push_pull: {
-    size: [880, 430],
+    size: [1140, 480],
     place: {
-      T1:   { draw: (b) => xfmr('T1', b, 280, 170, { h: 130, ct: 'both', labelDy: -14 }) },
-      Q1:   { draw: (b) => mosfetV('Q1', b, 200, 130, 'right', true) },
-      Q2:   { draw: (b) => mosfetV('Q2', b, 200, 266, 'right', true) },
-      Dtop: { draw: (b) => diode('Dtop', b, 400, 90, 'right') },
-      Dbot: { draw: (b) => diode('Dbot', b, 400, 250, 'right', 'below') },
-      Lout: { draw: (b) => indH('Lout', b, 540, 90) },
-      Cout: { draw: (b) => capV('Cout', b, 620, 190) },
+      T1:   { draw: (b) => xfmr('T1', b, 540, 170, { h: 130, ct: 'both', labelDy: -14 }) },
+      Q1:   { draw: (b) => mosfetV('Q1', b, 460, 130, 'right', true) },
+      Q2:   { draw: (b) => mosfetV('Q2', b, 460, 266, 'right', true) },
+      // One diode clamp per switch, from its drain to Vin+.
+      Dclmp1: { draw: (b) => diode('Dclmp1', b, 300, 137, 'down', 'left') },
+      Cclmp1: { draw: (b) => capV('Cclmp1', b, 280, 192, 'left') },
+      Rclmp1: { draw: (b) => resV('Rclmp1', b, 320, 192, 'right') },
+      Cclmp2: { draw: (b) => capV('Cclmp2', b, 180, 250, 'left') },
+      Rclmp2: { draw: (b) => resV('Rclmp2', b, 220, 250, 'right') },
+      Dclmp2: { draw: (b) => diode('Dclmp2', b, 200, 310, 'up', 'left') },
+      Dtop: { draw: (b) => diode('Dtop', b, 660, 90, 'right') },
+      Dbot: { draw: (b) => diode('Dbot', b, 660, 250, 'right', 'below') },
+      Lout: { draw: (b) => indH('Lout', b, 800, 90) },
+      Cout: { draw: (b) => capV('Cout', b, 880, 190) },
     },
     wires: [
       // VIN+ → primary centre tap, clear of the winding-end rails AND of Q1's gate lead at x=174
-      { from: '@src.p0', to: 'T1.pct', via: [[60, 90], [160, 90], [160, 170]] },
-      { from: '@src.p1', to: [200, 320], via: [[60, 320]] },
+      { from: '@src.p0', to: 'T1.pct', via: [[60, 90], [420, 90], [420, 170]] },
+      { from: '@src.p1', to: [460, 370], via: [[60, 370]] },
       // centre-tapped primary: each half drives its own switch; Q1's source routes LEFT to gnd,
       // NOT through Q2
-      { from: 'T1.p0', to: 'Q1.drain', via: [[200, 105]] },
-      { from: 'Q1.source', to: [140, 320], via: [[200, 185], [140, 185]] },
-      { from: 'T1.p1', to: 'Q2.drain', via: [[200, 235]] },
-      { from: 'Q2.source', to: [200, 320] },
+      { from: 'T1.p0', to: 'Q1.drain', via: [[460, 105]] },
+      { from: 'Q1.source', to: [400, 370], via: [[460, 185], [400, 185]] },
+      { from: 'T1.p1', to: 'Q2.drain', via: [[460, 235]] },
+      { from: 'Q2.source', to: [460, 370] },
+      { from: 'Dclmp1.anode', to: [460, 105], via: [[300, 105]] },              // Q1's drain → its clamp
+      { from: 'Cclmp1.p0', to: 'Rclmp1.p0', via: [[280, 165], [320, 165]] },
+      { from: 'Dclmp1.cathode', to: [300, 165] },
+      { from: 'Cclmp1.p1', to: [280, 220] },
+      { from: 'Rclmp1.p1', to: [130, 90], via: [[320, 220], [130, 220]] },      // both clamps return to Vin+
+      { from: 'Cclmp2.p0', to: [180, 220] },
+      { from: 'Rclmp2.p0', to: [220, 220] },
+      { from: 'Cclmp2.p1', to: 'Rclmp2.p1', via: [[180, 280], [220, 280]] },
+      { from: 'Dclmp2.cathode', to: [200, 280] },
+      { from: 'Dclmp2.anode', to: [460, 235], via: [[200, 345], [360, 345], [360, 235]] },   // Q2's drain → its clamp
       // secondary full-wave rectifier: both winding ends → Dtop / Dbot → the output rail
-      { from: 'T1.s0', to: 'Dtop.anode', via: [[290, 90]] },
-      { from: 'Dtop.cathode', to: [480, 90] },
-      { from: 'T1.s1', to: 'Dbot.anode', via: [[290, 250]] },
-      { from: 'Dbot.cathode', to: [480, 90], via: [[480, 250]] },
+      { from: 'T1.s0', to: 'Dtop.anode', via: [[550, 90]] },
+      { from: 'Dtop.cathode', to: [740, 90] },
+      { from: 'T1.s1', to: 'Dbot.anode', via: [[550, 250]] },
+      { from: 'Dbot.cathode', to: [740, 90], via: [[740, 250]] },
       // secondary centre tap = the output return, isolated from the primary earth
-      { from: 'T1.sct', to: [700, 330], via: [[340, 170], [340, 330]] },
-      { from: 'Lout.p0', to: [480, 90] },
-      { from: 'Lout.p1', to: '@port.VOUT', via: [[760, 90]] },
-      { from: 'Cout.p0', to: [620, 90] },
-      { from: 'Cout.p1', to: [620, 330] },
+      { from: 'T1.sct', to: [960, 330], via: [[600, 170], [600, 330]] },
+      { from: 'Lout.p0', to: [740, 90] },
+      { from: 'Lout.p1', to: '@port.VOUT', via: [[1020, 90]] },
+      { from: 'Cout.p0', to: [880, 90] },
+      { from: 'Cout.p1', to: [880, 330] },
     ],
     synth: (b) => [
-      srcDC(60, 170), gnd(110, 320), isoGnd(450, 330), loadR(700, 190, 90, 330), port(760, 90, 'VOUT'),
-      sig(174, 130, 'g1'), sig(174, 266, 'g2'), ctrlIC(b, 400, 390, ['g1', 'g2']),
+      srcDC(60, 170), gnd(110, 370), isoGnd(710, 330), loadR(960, 190, 90, 330), port(1020, 90, 'VOUT'),
+      sig(434, 130, 'g1'), sig(434, 266, 'g2'), ctrlIC(b, 660, 435, ['g1', 'g2']),
     ],
   },
   // ── isolated: Weinberg (coupled input choke + centre-tapped secondary) ────
@@ -1347,15 +1373,15 @@ const LAYOUTS = {
         // Labelled left, clear of DC2's lane and of the source glyph: on the right the value ran into
         // the g3 flag, and nudging it back 10 px printed the name across the cap's own plates.
         CsLo: { draw: (b) => capV('CsLo', b, 150, 260, 'left', -22) },
-        S1:   { draw: (b) => mosfetV('S1', b, 250, 100, 'right', true) },
-        S2:   { draw: (b) => mosfetV('S2', b, 250, 180, 'right', true) },
-        S3:   { draw: (b) => mosfetV('S3', b, 250, 270, 'right', true) },
-        S4:   { draw: (b) => mosfetV('S4', b, 250, 350, 'right', true) },
-        DC1:  { draw: (b) => diode('DC1', b, 180, 140, 'right') },
+        S1:   { draw: (b) => mosfetV('S1', b, 266, 100, 'right', true) },
+        S2:   { draw: (b) => mosfetV('S2', b, 266, 180, 'right', true) },
+        S3:   { draw: (b) => mosfetV('S3', b, 266, 270, 'right', true) },
+        S4:   { draw: (b) => mosfetV('S4', b, 266, 350, 'right', true) },
+        DC1:  { draw: (b) => diode('DC1', b, 192, 140, 'right', 'above', false, 4) },
         // DC2 sits a column left with its label ABOVE: at x=200 with a label below, its VF value was
         // printed across the earth rail and into S4's body.
-        DC2:  { draw: (b) => diode('DC2', b, 180, 310, 'left', 'above') },
-        Lr:   { draw: (b) => indH('Lr', b, 340, 210) },
+        DC2:  { draw: (b) => diode('DC2', b, 192, 310, 'left', 'above', false, 4) },
+        Lr:   { draw: (b) => indH('Lr', b, 350, 210) },
         T1:   { draw: (b) => xfmr('T1', b, tx, ty, { h, ct: present.has('Dr3') || present.has('Lo2') ? undefined : 'right', labelDy: -24 }) },
         Crc_pri: { draw: (b) => capV('Crc_pri', b, 450, 235, 'right') },
         Rrc_pri: { draw: (b) => resV('Rrc_pri', b, 450, 280, 'right') },
@@ -1367,26 +1393,26 @@ const LAYOUTS = {
         { from: 'CsHi.p0', to: [150, 70] },
         { from: 'CsHi.p1', to: 'CsLo.p0' },                                 // split-bus neutral
         { from: 'CsLo.p1', to: [150, 340] },
-        { from: 'S1.drain', to: [150, 70], via: [[250, 70]] },
+        { from: 'S1.drain', to: [150, 70], via: [[266, 70]] },
         { from: 'S1.source', to: 'S2.drain' },
         // bridge_a taps the TOP of the S2/S3 window: the primary return crosses this column at y=235 on
         // its way to the neutral, and with the node in the middle the crossing sat 10 px under the
         // junction dot — the return read as tied to the switch node, the exact short the clamp diodes
         // exist to avoid.
-        { from: 'S2.source', to: [250, 210] },
-        { from: 'S3.drain', to: [250, 210] },
+        { from: 'S2.source', to: [266, 210] },
+        { from: 'S3.drain', to: [266, 210] },
         { from: 'S3.source', to: 'S4.drain' },
         // S4 straddles the y=340 return, so its source reaches the rail's end BELOW the device
-        { from: 'S4.source', to: [190, 340], via: [[250, 400], [190, 400]] },
+        { from: 'S4.source', to: [190, 340], via: [[266, 400], [190, 400]] },
         // clamp diodes tie the inner nodes to the neutral
         { from: 'DC1.anode', to: [150, 140] },
-        { from: 'DC1.cathode', to: [250, 140] },
+        { from: 'DC1.cathode', to: [266, 140] },
         { from: 'DC2.cathode', to: [150, 170], via: [[120, 310], [120, 170]] },   // up a CLEAR lane: at x=150 it ran through CsLo's body
-        { from: 'DC2.anode', to: [250, 310] },
+        { from: 'DC2.anode', to: [266, 310] },
         // stack output → series Lr → primary; primary return → the neutral
-        { from: [250, 210], to: 'Lr.p0' },
+        { from: [266, 210], to: 'Lr.p0' },
         { from: 'Lr.p1', to: 'T1.p0', via: [[440, 210], [440, 195]] },
-        { from: 'T1.p1', to: [150, 235], via: [[tx - 10, 300], [280, 300], [280, 235]] },
+        { from: 'T1.p1', to: [150, 235], via: [[tx - 10, 300], [296, 300], [296, 235]] },
         // real RC snubber across the primary, in its own column with the labels toward the clear gap
         { from: 'Crc_pri.p0', to: [450, 195] },
         { from: 'Crc_pri.p1', to: 'Rrc_pri.p0' },
@@ -1394,7 +1420,7 @@ const LAYOUTS = {
       ],
       synth: (b) => [
         srcDC(60, 180), gnd(110, 340), ...sec.synthEls(b),
-        sig(224, 100, 'g1'), sig(224, 180, 'g2'), sig(224, 270, 'g3'), sig(224, 350, 'g4'),
+        sig(240, 100, 'g1'), sig(240, 180, 'g2'), sig(240, 270, 'g3'), sig(240, 350, 'g4'),
         ctrlIC(b, 90, 400, ['g1', 'g2', 'g3', 'g4']),
       ],
     }
@@ -1573,21 +1599,27 @@ const LAYOUTS = {
         ],
       }
     }
-    // per-phase current-loop block chain (Gvm/Sub/Sum/Add/Mul/Cmp), nets by label per viennaControl
+    // per-phase current-loop block chain (Gvm/Sub/Sum/Add/Mul/Cmp), nets by label per viennaControl; the row below it
+    // makes the line's polarity (+1 / −1, low-passed) that Mul takes
     const phaseRow = (ph, y) => ({
       place: {
         [`Gvm${ph}`]: { draw: (b) => icBox(`Gvm${ph}`, b, 150, y, 60, 56, [ph, 'gcond'], [`gvp${ph}`], '×') },
         [`Sub${ph}`]: { draw: (b) => icBox(`Sub${ph}`, b, 305, y, 60, 56, [sensed(present, `nl${ph}`), ph], [`nmp${ph}`], '−') },
         [`Sum${ph}`]: { draw: (b) => icBox(`Sum${ph}`, b, 460, y, 60, 56, [`nmp${ph}`, `gvp${ph}`], [`err${ph}`], 'Σ') },
         [`Add${ph}`]: { draw: (b) => icBox(`Add${ph}`, b, 615, y, 60, 56, [`err${ph}`, 'bal'], [`errp${ph}`], '+') },
-        [`Mul${ph}`]: { draw: (b) => icBox(`Mul${ph}`, b, 770, y, 60, 56, [ph, `errp${ph}`], [`m${ph}`], '×') },
+        [`Mul${ph}`]: { draw: (b) => icBox(`Mul${ph}`, b, 770, y, 60, 56, [`pol${ph}`, `errp${ph}`], [`m${ph}`], '×') },
         [`Cmp${ph}`]: { draw: (b) => icBox(`Cmp${ph}`, b, 925, y, 60, 56, [`m${ph}`, 'gnd'], [`g${ph}`], 'PWM') },
+        [`Pos${ph}`]:    { draw: (b) => icBox(`Pos${ph}`, b, 150, y + 80, 60, 56, [ph, 'gnd'], [`pos${ph}`], '> 0') },
+        [`Neg${ph}`]:    { draw: (b) => icBox(`Neg${ph}`, b, 305, y + 80, 60, 56, ['gnd', ph], [`neg${ph}`], '< 0') },
+        [`Sgn${ph}`]:    { draw: (b) => icBox(`Sgn${ph}`, b, 460, y + 80, 60, 56, [`pos${ph}`, `neg${ph}`], [`sgn${ph}`], '−') },
+        [`PolErr${ph}`]: { draw: (b) => icBox(`PolErr${ph}`, b, 615, y + 80, 60, 56, [`sgn${ph}`, `pol${ph}`], [`pe${ph}`], '−') },
+        [`PolInt${ph}`]: { draw: (b) => icBox(`PolInt${ph}`, b, 770, y + 80, 60, 56, [`pe${ph}`], [`pol${ph}`], '∫/τ') },
       },
     })
     const frag = merge(
-      ...cols.map(leg), phaseRow('a', 650), phaseRow('b', 730), phaseRow('c', 810),
+      ...cols.map(leg), phaseRow('a', 650), phaseRow('b', 810), phaseRow('c', 970),
       // per-phase current-sense filters, one row each below the current loops they feed
-      ...(filt ? [senseFilterRow('a', 'nla', 920), senseFilterRow('b', 'nlb', 1000), senseFilterRow('c', 'nlc', 1080)] : []),
+      ...(filt ? [senseFilterRow('a', 'nla', 1160), senseFilterRow('b', 'nlb', 1240), senseFilterRow('c', 'nlc', 1320)] : []),
       {
         place: {
           Cp: { draw: (b) => capV('Cp', b, 720, 165, 'right') },
@@ -1596,8 +1628,9 @@ const LAYOUTS = {
           Svs:   { draw: (b) => icBox('Svs', b, 150, 560, 60, 56, ['busP', 'busN'], ['vbus'], 'G') },
           Ivolt: { draw: (b) => icBox('Ivolt', b, 305, 560, 60, 56, ['vbus'], ['vint'], '∫') },
           Sg:    { draw: (b) => icBox('Sg', b, 460, 560, 60, 56, ['vint', 'vbus'], ['gcond'], 'EA') },
-          Simb:  { draw: (b) => icBox('Simb', b, 615, 560, 60, 56, ['busP', 'busN'], ['imb'], '−') },
-          Ibal:  { draw: (b) => icBox('Ibal', b, 770, 560, 60, 56, ['imb'], ['bal'], 'G') },
+          Simb:  { draw: (b) => icBox('Simb', b, 615, 560, 60, 56, ['busP', 'busN'], ['imb'], '+') },
+          Ibal:  { draw: (b) => icBox('Ibal', b, 770, 560, 60, 56, ['imb'], ['balI'], '∫') },
+          Sbal:  { draw: (b) => icBox('Sbal', b, 925, 560, 60, 56, ['balI', 'imb'], ['bal'], 'PI') },
         },
         wires: [
           // busP / neutral / busN — each spans exactly its own junctions
@@ -1616,12 +1649,12 @@ const LAYOUTS = {
           txt(196, 264, 'N', 'sch-port', 'end'),
           sig(770, busP, 'busP', 'up'), sig(770, busN, 'busN', 'down'),
           txt(60, 505, 'CONTROL — bus-voltage + balance loops, per-phase current loops', 'sch-blk', 'start'),
-          ctrlIC(b, 900, 560, ['ga', 'gb', 'gc'], 'U1', 'CTRL'),
-          ...(filt ? [txt(60, 865, 'CURRENT SENSE — first-order low-pass of each iL·Rs (τ = 0.01/fsw)', 'sch-blk', 'start')] : []),
+          ctrlIC(b, 925, 200, ['ga', 'gb', 'gc'], 'U1', 'CTRL'),
+          ...(filt ? [txt(60, 1105, 'CURRENT SENSE — first-order low-pass of each iL·Rs (τ = 0.01/fsw)', 'sch-blk', 'start')] : []),
         ],
       },
     )
-    return { size: [1010, filt ? 1140 : 880], place: frag.place, wires: frag.wires, synth: (b) => frag.synthEls(b) }
+    return { size: [1010, filt ? 1380 : 1100], place: frag.place, wires: frag.wires, synth: (b) => frag.synthEls(b) }
   },
   // ── non-isolated: buck ────────────────────────────────────────────────────
   buck: {
@@ -1658,52 +1691,51 @@ const LAYOUTS = {
     ],
   },
   flyback: {
-    size: [760, 350],
+    size: [840, 350],
     // CIAS ref -> { draw(bom) }. The symbol registers its own terminals while drawing, so the wiring
     // below names them ('Q1.drain') instead of repeating their coordinates.
     place: {
       Cin:   { draw: (b) => capV('Cin', b, 150, 165, 'left') },
-      Cclmp: { draw: (b) => capV('Cclmp', b, 205, 90, 'left') },
-      // 145, not 130: at 130 the resistor's top lead tip landed exactly on the clamp cap's bottom lead
-      // tip, so the two click targets shared that edge and the later-painted one (Rclmp) took every
-      // click there — pointing at Cclmp's own plate opened Rclmp. Series parts get a wire between them.
-      // ...and -14 on the label: dropping the resistor 15 px carried its value string down onto Cin's
-      // footprint. Only the LIVE gate saw that (glyph advances quantise differently at the app's
-      // scale), which is the whole reason that gate renders in the running app.
-      Rclmp: { draw: (b) => resV('Rclmp', b, 205, 145, 'left', 0, -14) },
-      Cres:  { draw: (b) => capV('Cres', b, 205, 215, 'left') },     // QRM only — absent in CCM/DCM/BCM
-      T1:    { draw: (b) => xfmr('T1', b, 260, 140, { opp: true, labelDy: -30 }) },
+      // Diode clamp: Dclmp passes the leakage's energy up to Cclmp, and Rclmp burns it.
+      Cclmp: { draw: (b) => capV('Cclmp', b, 225, 98, 'left') },
+      Rclmp: { draw: (b) => resV('Rclmp', b, 262, 98, 'right') },
+      Dclmp: { draw: (b) => diode('Dclmp', b, 245, 160, 'up', 'left') },
+      Cres:  { draw: (b) => capV('Cres', b, 285, 215, 'left') },     // QRM only — absent in CCM/DCM/BCM
+      T1:    { draw: (b) => xfmr('T1', b, 340, 140, { opp: true, labelDy: -30 }) },
       // +14: the secondary return runs down x=270, straight through "Q1" and its RDS(on) value.
-      Q1:    { draw: (b) => mosfetV('Q1', b, 250, 228, 'right', false, false, 14) },
-      D1:    { draw: (b) => diode('D1', b, 360, 90, 'right') },
-      Cout:  { draw: (b) => capV('Cout', b, 470, 180) },
+      Q1:    { draw: (b) => mosfetV('Q1', b, 330, 228, 'right', false, false, 14) },
+      D1:    { draw: (b) => diode('D1', b, 440, 90, 'right') },
+      Cout:  { draw: (b) => capV('Cout', b, 550, 180) },
     },
     // Net-realizing wires. Ends name terminals; `via` carries the corners. `needs` gates each on the
     // presence of its owning CIAS components, so removing a component (e.g. Cres outside QRM) drops its
     // wiring automatically. Junction dots are derived from these routes, never listed.
     wires: [
-      { from: '@src.p0', to: 'T1.p0', via: [[70, 70], [250, 70]] },                    // Vin+ rail → T1 primary_start
-      { from: '@src.p1', to: 'Q1.source', via: [[70, 260], [250, 260]] },              // primary return rail (earth side)
+      { from: '@src.p0', to: 'T1.p0', via: [[70, 70], [330, 70]] },                    // Vin+ rail → T1 primary_start
+      { from: '@src.p1', to: 'Q1.source', via: [[70, 260], [330, 260]] },              // primary return rail (earth side)
       { from: 'Cin.p0', to: [150, 70], via: [], needs: ['Cin'] },                      // Cin top → Vin rail
       { from: 'Cin.p1', to: [150, 260], needs: ['Cin'] },                              // Cin bottom → return rail
       { from: 'T1.p1', to: 'Q1.drain', needs: ['T1', 'Q1'] },                          // primary_end → drain (sw)
-      { from: 'Cclmp.p1', to: 'Rclmp.p0', needs: ['Cclmp', 'Rclmp'] },                 // clamp cap → clamp resistor
-      { from: 'Rclmp.p1', to: [250, 195], via: [[205, 195]], needs: ['Rclmp'] },       // RC clamp → sw node
-      { from: 'Cres.p1', to: [205, 260], needs: ['Cres'] },                            // Cres bottom → return rail
-      { from: 'T1.s0', to: 'D1.anode', via: [[270, 90]], needs: ['T1', 'D1'] },        // secondary_end → D1 anode
-      { from: 'D1.cathode', to: '@port.VOUT', via: [[660, 90]], needs: ['D1'] },       // D1 cathode → Vout rail → port
-      { from: 'T1.s1', to: '@port.RTN', via: [[270, 268]], needs: ['T1'] },            // secondary_start → return rail → port
-      { from: 'Cout.p0', to: [470, 90], needs: ['Cout'] },                             // Cout top → Vout rail
-      { from: 'Cout.p1', to: [470, 268], needs: ['Cout'] },                            // Cout bottom → sec return rail
+      { from: 'Cclmp.p0', to: [225, 70], needs: ['Cclmp'] },                           // clamp → Vin rail
+      { from: 'Rclmp.p0', to: [262, 70], needs: ['Rclmp'] },
+      { from: 'Cclmp.p1', to: 'Rclmp.p1', via: [[225, 130], [262, 130]], needs: ['Cclmp', 'Rclmp'] },
+      { from: 'Dclmp.cathode', to: [245, 130], needs: ['Dclmp'] },
+      { from: 'Dclmp.anode', to: [330, 195], via: [[245, 195]], needs: ['Dclmp'] },    // sw node → clamp diode
+      { from: 'Cres.p1', to: [285, 260], needs: ['Cres'] },                            // Cres bottom → return rail
+      { from: 'T1.s0', to: 'D1.anode', via: [[350, 90]], needs: ['T1', 'D1'] },        // secondary_end → D1 anode
+      { from: 'D1.cathode', to: '@port.VOUT', via: [[740, 90]], needs: ['D1'] },       // D1 cathode → Vout rail → port
+      { from: 'T1.s1', to: '@port.RTN', via: [[350, 268]], needs: ['T1'] },            // secondary_start → return rail → port
+      { from: 'Cout.p0', to: [550, 90], needs: ['Cout'] },                             // Cout top → Vout rail
+      { from: 'Cout.p1', to: [550, 268], needs: ['Cout'] },                            // Cout bottom → sec return rail
     ],
     // Non-CIAS glyphs synthesized around the bricks — the dual of what the TAS assembler adds: the
     // input source, the output load (Rload = Vout^2/Pout), primary earth, the isolated secondary
     // return + Vout ports, and the gate-drive net-label + controller IC. Each registers its own
     // terminals, so the wires above reach them by name too.
     synth: (b) => [
-      srcDC(70, 160), loadR(560, 180, 90, 268), gnd(180, 260),
-      port(660, 90, 'VOUT'), port(660, 268, 'RTN'),
-      sig(224, 228, 'g1', 'down'), ctrlIC(b, 400, 315, ['g1']),
+      srcDC(70, 160), loadR(640, 180, 90, 268), gnd(180, 260),
+      port(740, 90, 'VOUT'), port(740, 268, 'RTN'),
+      sig(304, 228, 'g1', 'down'), ctrlIC(b, 480, 315, ['g1']),
     ],
   },
 }

@@ -57,8 +57,15 @@ export function referenceNets(tas) {
   return out
 }
 
+// The ideal isolated gate driver Kirchhoff puts between a control stage and a switch whose source floats
+// (src/IdealGateDrive.hpp): it repeats the gate signal on the switch's own reference. The drawing shows the signal's
+// name at the gate, and there is no part to buy.
+export function isIdealGateDriver(data) {
+  return data?.behavioral?.nature === 'controlled' && data.inputs?.designRequirements?.name === 'ideal isolated gate driver'
+}
+
 // Every power-path component of the TAS: [{ ref, stage, data, req }]. Skips what the BOM skips
-// (body diodes, ABT #96 numerical aids) plus controller parts — none of those carry power.
+// (body diodes, ABT #96 numerical aids, ideal gate drivers) plus controller parts — none of those carry power.
 export function ciasComponents(tas) {
   const out = []
   for (const stage of tas?.topology?.stages ?? []) {
@@ -67,7 +74,7 @@ export function ciasComponents(tas) {
       const req = data.inputs?.designRequirements ?? {}
       if (req.role === 'bodyDiode') continue
       if (req.name === '__kh_numerical_aid__') continue
-      if (data.controller !== undefined) continue
+      if (data.controller !== undefined || isIdealGateDriver(data)) continue
       out.push({ ref: comp.name, stage: stage.name, data, req })
     }
   }

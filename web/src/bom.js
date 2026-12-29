@@ -4,6 +4,7 @@
 // exactly what a parts-database lookup (TAS DB, future) will consume.
 
 import { si } from './units.js'
+import { isIdealGateDriver } from './cias.js'
 
 const KINDS = [
   ['semiconductor', (d) => (d.inputs?.designRequirements?.deviceType === 'diode' ? 'Diode' : 'MOSFET')],
@@ -27,6 +28,7 @@ export function extractBom(tas) {
       // so ngspice converges on ideal-switch decks; they are stripped at real fidelity and are NOT board
       // parts — never list them as components.
       if (req.name === '__kh_numerical_aid__') continue
+      if (isIdealGateDriver(d)) continue   // ideal, nothing to buy (cias.js)
       let kind = 'Component'
       for (const [key, name] of KINDS) {
         if (key in d) { kind = name(d); break }
