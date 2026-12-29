@@ -52,17 +52,22 @@ def write(samples, rows, manifest):
                     for w, m in dict.fromkeys((r["wizard"], r["magnetic"]) for r in made if r["rmsDifference"] is not None)
                     for g in [[r for r in made if (r["wizard"], r["magnetic"]) == (w, m)]]]),
             "## Frequency of the record against the requested one\n",
-            _table(["Wizard", "Difference (min / median / max)"],
-                   [[w, _span([abs(r["frequency"] / r["requestedFrequency"] - 1) for r in made if r["wizard"] == w], "%", 100)]
-                    for w in wizards if w not in ("cmc", "pfc")]),
-            "The PFC records span one line cycle; the choke has no switching frequency.\n",
+            _table(["Magnetic", "Record / requested (min / median / max)"],
+                   [[f"{w} {m}", _span([r["frequency"] / r["requestedFrequency"] for r in made if (r["wizard"], r["magnetic"]) == (w, m)], "")]
+                    for w, m in dict.fromkeys((r["wizard"], r["magnetic"]) for r in made) if w not in ("cmc", "pfc", "vienna")]),
+            "The PFC and Vienna records span one line cycle; the choke has no switching frequency. The output inductor of a full-wave "
+            "rectifier is fed twice per switching period, so its record is at twice the requested frequency.\n",
             "## Sampled ranges (min / median / max)\n"]
     converters = [s for s in samples if s["wizard"] != "cmc"]
     first = lambda s: s["spec"]["operatingPoints"][0]
     out.append(_table(["Wizard", "Input", "Power", "Switching frequency"],
-                      [[w, _span([first(s)["inputVoltage"] for s in g], "V"), _span([first(s)["outputs"][0]["power"] for s in g], "W"),
+                      [[w, _span([first(s)["inputVoltage"] for s in g], "V"), _span([sum(o["power"] for o in first(s)["outputs"]) for s in g], "W"),
                         _span([s["spec"]["designRequirements"]["switchingFrequency"]["nominal"] for s in g], "kHz", 1e-3)]
                        for w in wizards if w != "cmc" for g in [[s for s in converters if s["wizard"] == w]]]))
-    unsourced = [f"{w}.{k}" for w, r in manifest["ranges"].items() for k, v in r.items() if v["source"] .startswith("engineering choice")]
+    borrowed = [s for s in samples if s.get("frequencyBorrowedFrom")]
+    out += [f"## Published designs without a stated switching frequency ({len(borrowed)})\n",
+            _table(["Converter", "Design", "Frequency taken from"], [[s["id"], s["design"], s["frequencyBorrowedFrom"]] for s in borrowed])]
+    unsourced = [f"{w}.{k}" for w, r in manifest["ranges"].items() for k, v in r.items()
+                 if k != "designs" and v["source"].startswith("engineering choice")]
     out += ["## Ranges without a source (engineering choice)\n", "\n".join(f"- {u}" for u in unsourced) or "None.", ""]
     return "\n".join(out)

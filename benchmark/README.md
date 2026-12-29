@@ -5,9 +5,9 @@ converters. The benchmark compares MKF's models with FEM on designs made from th
 
 | File | What it holds |
 |---|---|
-| `ranges.json` | The sampled ranges, each with its source or `engineering choice` (approved by the maintainer 2026-12-29) |
+| `ranges.json` | Per converter, the sampled ranges with their sources (10 or more published designs) or the published designs themselves; `engineering choice` marks what has no source (approved by the maintainer 2026-12-29) |
 | `wizards.py` | The converters, their variants, seeds and the ONE waveform source of each |
-| `sampler.py` | Latin-hypercube specs; the same ranges and seed give the same specs, byte for byte |
+| `sampler.py` | Latin-hypercube specs, or one spec per published design; the same input and seed give the same specs, byte for byte |
 | `pipeline.py` | Spec -> `PyKirchhoff.design_magnetics` -> checked records |
 | `checks.py` | The checks and their fixed `Status` values |
 | `mkf_check.py` | Asks PyOpenMagnetics to process a record, in its own process and environment |

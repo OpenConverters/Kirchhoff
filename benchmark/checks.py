@@ -20,6 +20,8 @@ VOLT_SECOND_LIMIT = 0.01        # |mean winding voltage| over its peak
 MEAN_CURRENT_LIMIT = 0.10       # mean inductor current against the load's share
 POWER_BALANCE_LIMIT = 0.02      # power into the primary against the power out of the other windings
 RMS_DIFFERENCE_FLAG = 0.10      # information only: engines disagree on a winding's RMS current
+# Their outputs draw from the core's field, so MAS counts the current into the dot (MAS docs/inputs.md, "Flyback outputs").
+FIELD_FED_OUTPUTS = {"flyback", "active_clamp_flyback", "two_switch_flyback", "isolated_buck", "isolated_buck_boost"}
 
 
 def windings(inputs):
@@ -102,13 +104,13 @@ def mean_current_error(inputs, context):
 def power_balance_error(inputs, context):
     """|power out of the other windings / power into the primary - 1|, the worst operating point; None without a transfer.
 
-    MAS counts a primary current into its dot and every other current out of its dot, except a flyback's outputs, which
+    MAS counts a primary current into its dot and every other current out of its dot, except FIELD_FED_OUTPUTS, which
     count into it (MAS docs/inputs.md, sign convention); a wrong sign, scale or turns ratio shows here. A common-mode choke's windings carry the line current and transfer no power.
     """
     sides = inputs["designRequirements"].get("isolationSides", [])
     if context["wizard"] == "cmc" or len(set(sides)) < 2:
         return None
-    output_sign = -1 if context["wizard"] == "flyback" else 1
+    output_sign = -1 if context["wizard"] in FIELD_FED_OUTPUTS else 1
     errors = []
     for operating_point in inputs["operatingPoints"]:
         into, out = 0.0, 0.0

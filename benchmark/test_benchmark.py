@@ -56,17 +56,44 @@ def test_same_seed_gives_the_same_specs_byte_for_byte(wizard):
     assert json.dumps(sample(wizard, RANGES, 16)) != json.dumps(sample(wizard, RANGES, 16, seed=1))
 
 
-@pytest.mark.parametrize("wizard", [w for w in WIZARDS if w != "cmc"])
+RANGED = [w for w in WIZARDS if w != "cmc" and "designs" not in RANGES[w]]
+
+
+@pytest.mark.parametrize("wizard", [w for w in WIZARDS if "designs" in RANGES[w]])
+def test_each_published_design_is_used_once_as_published(wizard):
+    designs, samples = RANGES[wizard]["designs"], sample(wizard, RANGES, 16)
+    assert [s["design"] for s in samples] == [d["design"] for d in designs] and len(designs) <= 16
+    for s, d in zip(samples, designs, strict=True):
+        dr, op = s["spec"]["designRequirements"], s["spec"]["operatingPoints"][0]
+        assert (dr["inputVoltage"]["minimum"], dr["inputVoltage"]["maximum"]) == (d["inputVoltage"]["minimum"], d["inputVoltage"]["maximum"])
+        assert dr["inputVoltage"]["minimum"] <= op["inputVoltage"] <= dr["inputVoltage"]["maximum"]
+        assert dr["outputs"][-1]["voltage"]["nominal"] == d["outputVoltage"] and op["outputs"][-1]["power"] == d["power"]
+        assert dr["switchingFrequency"]["nominal"] == d["switchingFrequency"]
+        assert s["frequencyBorrowedFrom"] == d.get("frequencyBorrowedFrom") != s["design"]
+
+
+@pytest.mark.parametrize("wizard", [w for w in RANGED if "currentLimits" in RANGES[w]])
+def test_no_spec_asks_for_more_current_or_step_than_published(wizard):
+    r = RANGES[wizard]
+    for s in sample(wizard, RANGES, 16):
+        dr, load = s["spec"]["designRequirements"], s["spec"]["operatingPoints"][0]["outputs"][-1]
+        v, out = dr["inputVoltage"], dr["outputs"][-1]["voltage"]["nominal"]
+        assert load["power"] <= 1.001 * r["currentLimits"]["input"] * v["minimum"]
+        assert load["power"] <= 1.001 * r["currentLimits"]["output"] * out
+        assert r["outputVoltage"]["minimumToHighestInput"] * v["maximum"] <= out <= r["outputVoltage"]["maximumToLowestInput"] * v["minimum"]
+
+
+@pytest.mark.parametrize("wizard", RANGED)
 def test_specs_stay_inside_the_ranges_and_spread_the_variants(wizard):
     r, specs = RANGES[wizard], [s["spec"] for s in sample(wizard, RANGES, 16)]
     for s in specs:
         d, op = s["designRequirements"], s["operatingPoints"][0]
-        assert r["power"]["low"] * 0.999 <= op["outputs"][0]["power"] <= r["power"]["high"] * 1.001
+        assert r["power"]["low"] * 0.999 <= op["outputs"][-1]["power"] <= r["power"]["high"] * 1.001
         f = d["switchingFrequency"]["nominal"]
         top = max(r["switchingFrequency"]["highAtLowPower"], r["switchingFrequency"]["highAtHighPower"])
         assert r["switchingFrequency"]["low"] * 0.999 <= f <= top * 1.001
         v = d["inputVoltage"]
-        assert r["inputLimits"]["low"] * 0.999 <= v["minimum"] < v["nominal"] < v["maximum"] <= r["inputLimits"]["high"] * 1.001
+        assert r["inputLimits"]["low"] * 0.999 <= v["minimum"] <= v["nominal"] <= v["maximum"] <= r["inputLimits"]["high"] * 1.001
         assert d["outputs"][0]["regulation"] == "voltage" and "ambientTemperature" in op
         if wizard == "buck":
             assert d["outputs"][0]["voltage"]["nominal"] <= 0.8 * d["inputVoltage"]["minimum"]

@@ -381,5 +381,1746 @@
     }
    ]
   }
+ },
+ "boost": {
+  "inputVoltage": {
+   "low": 1.897,
+   "high": 31.25,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=60, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.09935,
+   "high": 0.7175,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=60"
+  },
+  "inputLimits": {
+   "low": 0.995,
+   "high": 50.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=60, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    3.8,
+    5.0,
+    5.5,
+    8.0,
+    8.4,
+    8.5,
+    9.0,
+    10.0,
+    10.5,
+    12.0,
+    13.0,
+    15.0,
+    18.0,
+    20.5,
+    24.0,
+    25.0,
+    26.9,
+    28.0,
+    30.0,
+    34.0,
+    35.0,
+    38.0,
+    40.0,
+    40.8,
+    42.0,
+    45.0,
+    48.0,
+    50.0,
+    54.0,
+    55.5,
+    80.0,
+    150.0
+   ],
+   "minimumToHighestInput": 1.06,
+   "maximumToLowestInput": 12.76,
+   "source": "published designs, P5 to P95, n=60, every output between them and the ratio to the design's own input; the lower ratio is a boost's own limit, 1 / 0.95 efficiency"
+  },
+  "power": {
+   "low": 1.132,
+   "high": 1031.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=60"
+  },
+  "currentLimits": {
+   "input": 128.9,
+   "output": 40.56,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=60"
+  },
+  "switchingFrequency": {
+   "low": 122500.0,
+   "highAtLowPower": 1620000.0,
+   "highAtHighPower": 810000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=39, split at 72 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "inverting_buck_boost": {
+  "inputVoltage": {
+   "low": 5.0,
+   "high": 48.7,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=27, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.09731,
+   "high": 0.8,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=27"
+  },
+  "inputLimits": {
+   "low": 3.0,
+   "high": 61.4,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=27, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    5.0,
+    8.0,
+    11,
+    12.0,
+    14.5,
+    15.0,
+    24.0,
+    40.0,
+    45.0,
+    48.0
+   ],
+   "minimumToHighestInput": 0.09916,
+   "maximumToLowestInput": 12.21,
+   "source": "published designs, P5 to P95, n=27, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 1.59,
+   "high": 1020.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=27"
+  },
+  "currentLimits": {
+   "input": 28.33,
+   "output": 22.0,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=27"
+  },
+  "switchingFrequency": {
+   "low": 145000.0,
+   "highAtLowPower": 500000.0,
+   "highAtHighPower": 400000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=19, split at 16 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "sepic": {
+  "inputVoltage": {
+   "low": 11.0,
+   "high": 53.38,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=34, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.1034,
+   "high": 0.8182,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=34"
+  },
+  "inputLimits": {
+   "low": 4.325,
+   "high": 87.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=34, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    6.5,
+    12.0,
+    13.2,
+    13.8,
+    21.0,
+    24.0,
+    41.0,
+    60.0,
+    110.0,
+    180.0,
+    200.0
+   ],
+   "minimumToHighestInput": 0.1395,
+   "maximumToLowestInput": 6.958,
+   "source": "published designs, P5 to P95, n=34, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 1.98,
+   "high": 322.5,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=34"
+  },
+  "currentLimits": {
+   "input": 8.375,
+   "output": 5.0,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=34"
+  },
+  "switchingFrequency": {
+   "low": 100000.0,
+   "highAtLowPower": 2000000.0,
+   "highAtHighPower": 1175000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=23, split at 18 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "fsbb": {
+  "inputVoltage": {
+   "low": 7.725,
+   "high": 44.83,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=46, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.2291,
+   "high": 0.8199,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=46"
+  },
+  "inputLimits": {
+   "low": 3.35,
+   "high": 60.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=46, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    5.0,
+    6.33,
+    6.5,
+    9.2,
+    10.0,
+    12.0,
+    12.6,
+    14.0,
+    15.0,
+    16.8,
+    20.0,
+    21.0,
+    24.0,
+    28.0,
+    30.0,
+    32.0,
+    35.0,
+    38.0,
+    42.0,
+    48.0
+   ],
+   "minimumToHighestInput": 0.1954,
+   "maximumToLowestInput": 7.729,
+   "source": "published designs, P5 to P95, n=46, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 9.6,
+   "high": 1110.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=46"
+  },
+  "currentLimits": {
+   "input": 74.6,
+   "output": 25.75,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=46"
+  },
+  "switchingFrequency": {
+   "low": 164000.0,
+   "highAtLowPower": 425000.0,
+   "highAtHighPower": 680000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=29, split at 94.5 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "active_clamp_flyback": {
+  "inputVoltage": {
+   "low": 164.0,
+   "high": 305.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=21 (mains designs: rectified peak), middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.1379,
+   "high": 0.5143,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=21 (mains designs: rectified peak)"
+  },
+  "inputLimits": {
+   "low": 36.0,
+   "high": 375.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=21 (mains designs: rectified peak), lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    12.0,
+    15.0,
+    20.0,
+    21,
+    24.0,
+    28
+   ],
+   "minimumToHighestInput": 0.02927,
+   "maximumToLowestInput": 0.3333,
+   "source": "published designs, P5 to P95, n=21 (mains designs: rectified peak), every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 44.4,
+   "high": 140.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=21 (mains designs: rectified peak)"
+  },
+  "currentLimits": {
+   "input": 1.414,
+   "output": 6.0,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=21"
+  },
+  "switchingFrequency": {
+   "low": 74250.0,
+   "highAtLowPower": 400000.0,
+   "highAtHighPower": 500000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=16, split at 71 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 3000,
+   "source": "transformer test voltage, all 3 designs that state one"
+  }
+ },
+ "isolated_buck": {
+  "inputVoltage": {
+   "low": 12.8,
+   "high": 55.8,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=15, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.1527,
+   "high": 0.458,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=15"
+  },
+  "inputLimits": {
+   "low": 7.1,
+   "high": 72.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=15, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    5,
+    12,
+    15,
+    16,
+    17,
+    23
+   ],
+   "minimumToHighestInput": 0.1181,
+   "maximumToLowestInput": 2.003,
+   "source": "published designs, P5 to P95, n=15, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 2.235,
+   "high": 12.54,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=15"
+  },
+  "currentLimits": {
+   "input": 0.627,
+   "output": 1.048,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=15"
+  },
+  "switchingFrequency": {
+   "low": 200000.0,
+   "highAtLowPower": 475000.0,
+   "highAtHighPower": 350000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=12, split at 3.58 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "primaryRail": {
+   "powerShare": 0.1,
+   "highestToLowestInput": 0.6,
+   "source": "engineering choice: the designs state only the isolated rail"
+  }
+ },
+ "forward": {
+  "inputVoltage": {
+   "low": 22.5,
+   "high": 72.75,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=11, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.2708,
+   "high": 0.6,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=11"
+  },
+  "inputLimits": {
+   "low": 9.0,
+   "high": 97.5,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=11, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    3.3,
+    5,
+    12,
+    12.5
+   ],
+   "minimumToHighestInput": 0.03819,
+   "maximumToLowestInput": 0.9444,
+   "source": "published designs, P5 to P95, n=11, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 18.5,
+   "high": 154.5,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=11"
+  },
+  "currentLimits": {
+   "input": 8.333,
+   "output": 35.0,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=11"
+  },
+  "switchingFrequency": {
+   "low": 200000.0,
+   "highAtLowPower": 400000.0,
+   "highAtHighPower": 300000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=9, split at 72 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 1500,
+   "source": "5 of the 6 designs that state one"
+  }
+ },
+ "two_switch_forward": {
+  "inputVoltage": {
+   "low": 50.7,
+   "high": 393.2,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.0,
+   "high": 0.3333,
+   "scale": "linear",
+   "source": "published designs, P5 to P95, n=10"
+  },
+  "inputLimits": {
+   "low": 36.0,
+   "high": 411.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    3.3,
+    5,
+    12,
+    23,
+    36,
+    61
+   ],
+   "minimumToHighestInput": 0.03134,
+   "maximumToLowestInput": 0.2055,
+   "source": "published designs, P5 to P95, n=10, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 49.73,
+   "high": 280.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10"
+  },
+  "currentLimits": {
+   "input": 2.933,
+   "output": 25.5,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=10"
+  },
+  "switchingFrequency": {
+   "low": 66000.0,
+   "highAtLowPower": 500000.0,
+   "highAtHighPower": 132000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=9, split at 150 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 1500,
+   "source": "all 4 designs that state one"
+  }
+ },
+ "acf": {
+  "inputVoltage": {
+   "low": 22.5,
+   "high": 55.5,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=48, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.13,
+   "high": 0.6282,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=48"
+  },
+  "inputLimits": {
+   "low": 9.0,
+   "high": 75.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=48, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    3.3,
+    5.0,
+    5.5,
+    6.0,
+    12.0,
+    15.0,
+    24.0,
+    40.0
+   ],
+   "minimumToHighestInput": 0.055,
+   "maximumToLowestInput": 1.442,
+   "source": "published designs, P5 to P95, n=48, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 25.62,
+   "high": 233.8,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=48"
+  },
+  "currentLimits": {
+   "input": 10.44,
+   "output": 23.6,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=48"
+  },
+  "switchingFrequency": {
+   "low": 130000.0,
+   "highAtLowPower": 310000.0,
+   "highAtHighPower": 298400.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=31, split at 72 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 1500,
+   "source": "3 of the 5 designs that state one"
+  }
+ },
+ "half_bridge": {
+  "inputVoltage": {
+   "low": 37.0,
+   "high": 203.7,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.1143,
+   "high": 0.3581,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10"
+  },
+  "inputLimits": {
+   "low": 28.95,
+   "high": 253.8,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    1.0,
+    3.3,
+    12.0
+   ],
+   "minimumToHighestInput": 0.02112,
+   "maximumToLowestInput": 0.3386,
+   "source": "published designs, P5 to P95, n=10, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 36.7,
+   "high": 1877.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10"
+  },
+  "currentLimits": {
+   "input": 11.14,
+   "output": 136.8,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=10"
+  },
+  "switchingFrequency": {
+   "low": 100000.0,
+   "highAtLowPower": 600000.0,
+   "highAtHighPower": 235000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=9, split at 99 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 1500,
+   "source": "both designs that state one"
+  }
+ },
+ "full_bridge": {
+  "inputVoltage": {
+   "low": 26.52,
+   "high": 55.5,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.1796,
+   "high": 0.3514,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10"
+  },
+  "inputLimits": {
+   "low": 20.35,
+   "high": 75.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10, lowest and highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    5.0,
+    12.0,
+    48.0
+   ],
+   "minimumToHighestInput": 0.0867,
+   "maximumToLowestInput": 2.221,
+   "source": "published designs, P5 to P95, n=10, every output between them and the ratio to the design's own input"
+  },
+  "power": {
+   "low": 97.35,
+   "high": 822.0,
+   "scale": "log",
+   "source": "published designs, P5 to P95, n=10"
+  },
+  "currentLimits": {
+   "input": 22.83,
+   "output": 30.0,
+   "source": "published designs, P95 of power over the lowest input and over the output, n=10"
+  },
+  "switchingFrequency": {
+   "low": 100800.0,
+   "highAtLowPower": 500000.0,
+   "highAtHighPower": 300000.0,
+   "source": "published designs, P5 to P95 (lowest to highest under 10), n=8, split at 190 W"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 1500,
+   "source": "the one design that states one"
+  }
+ },
+ "cuk": {
+  "designs": [
+   {
+    "design": "PMP8639",
+    "source": "TI reference design PMP8639",
+    "inputVoltage": {
+     "minimum": 32.0,
+     "maximum": 40.0
+    },
+    "outputVoltage": 36,
+    "power": 54,
+    "switchingFrequency": 200000.0,
+    "frequencyBorrowedFrom": "PMP30487"
+   },
+   {
+    "design": "PMP30602",
+    "source": "TI reference design PMP30602",
+    "inputVoltage": {
+     "minimum": 4.5,
+     "maximum": 5.5
+    },
+    "outputVoltage": 60,
+    "power": 1.2,
+    "switchingFrequency": 285000.0
+   },
+   {
+    "design": "PMP30373",
+    "source": "TI reference design PMP30373",
+    "inputVoltage": {
+     "minimum": 10.0,
+     "maximum": 60.0
+    },
+    "outputVoltage": 12,
+    "power": 2.4,
+    "switchingFrequency": 300000.0
+   },
+   {
+    "design": "PMP30487",
+    "source": "TI reference design PMP30487",
+    "inputVoltage": {
+     "minimum": 28.0,
+     "maximum": 42.0
+    },
+    "outputVoltage": 36,
+    "power": 72,
+    "switchingFrequency": 200000.0
+   },
+   {
+    "design": "LT3757 datasheet, High Efficiency Inverting Power Supply",
+    "source": "published LT3757 datasheet, High Efficiency Inverting Power Supply",
+    "inputVoltage": {
+     "minimum": 5.0,
+     "maximum": 15.0
+    },
+    "outputVoltage": 5,
+    "power": 25,
+    "switchingFrequency": 300000.0
+   },
+   {
+    "design": "DC1424A-B (LT3581 demo)",
+    "source": "published DC1424A-B (LT3581 demo)",
+    "inputVoltage": {
+     "minimum": 5.0,
+     "maximum": 12.0
+    },
+    "outputVoltage": 12,
+    "power": 9,
+    "switchingFrequency": 1200000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "zeta": {
+  "designs": [
+   {
+    "design": "PMP9581 (REVB coupled and REVC separate inductors, one design)",
+    "source": "TI reference design PMP9581 (REVB coupled and REVC separate inductors, one design)",
+    "inputVoltage": {
+     "minimum": 6.0,
+     "maximum": 16.0
+    },
+    "outputVoltage": 13.2,
+    "power": 39.6,
+    "switchingFrequency": 340000.0,
+    "frequencyBorrowedFrom": "TI SLYT372 design example"
+   },
+   {
+    "design": "PMP10070",
+    "source": "TI reference design PMP10070",
+    "inputVoltage": {
+     "minimum": 8.0,
+     "maximum": 16.0
+    },
+    "outputVoltage": 12,
+    "power": 18,
+    "switchingFrequency": 340000.0,
+    "frequencyBorrowedFrom": "TI SLYT372 design example"
+   },
+   {
+    "design": "TI SLYT372 design example",
+    "source": "published TI SLYT372 design example",
+    "inputVoltage": {
+     "minimum": 9.0,
+     "maximum": 15.0
+    },
+    "outputVoltage": 12,
+    "power": 12,
+    "switchingFrequency": 340000.0
+   },
+   {
+    "design": "TI SNVA608 LM5085 Zeta circuit",
+    "source": "published TI SNVA608 LM5085 Zeta circuit",
+    "inputVoltage": {
+     "minimum": 5.0,
+     "maximum": 36.0
+    },
+    "outputVoltage": 10,
+    "power": 6,
+    "switchingFrequency": 340000.0,
+    "frequencyBorrowedFrom": "TI SLYT372 design example"
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "two_switch_flyback": {
+  "designs": [
+   {
+    "design": "PMP10936",
+    "source": "TI reference design PMP10936",
+    "inputVoltage": {
+     "minimum": 120.2,
+     "maximum": 374.8
+    },
+    "inputNote": "rectified peak of the stated mains input",
+    "outputVoltage": 12,
+    "power": 30,
+    "switchingFrequency": 70000.0,
+    "frequencyBorrowedFrom": "PMP41031"
+   },
+   {
+    "design": "PMP10912",
+    "source": "TI reference design PMP10912",
+    "inputVoltage": {
+     "minimum": 144.2,
+     "maximum": 195.2
+    },
+    "inputNote": "rectified peak of the stated mains input",
+    "outputVoltage": 24,
+    "power": 144,
+    "switchingFrequency": 70000.0,
+    "frequencyBorrowedFrom": "PMP41031"
+   },
+   {
+    "design": "PMP10035",
+    "source": "TI reference design PMP10035",
+    "inputVoltage": {
+     "minimum": 120.2,
+     "maximum": 374.8
+    },
+    "inputNote": "rectified peak of the stated mains input",
+    "outputVoltage": 19.5,
+    "power": 74.88,
+    "switchingFrequency": 70000.0,
+    "frequencyBorrowedFrom": "PMP41031"
+   },
+   {
+    "design": "PMP41031",
+    "source": "TI reference design PMP41031",
+    "inputVoltage": {
+     "minimum": 350.0,
+     "maximum": 1500.0
+    },
+    "outputVoltage": 24,
+    "power": 150,
+    "switchingFrequency": 70000.0
+   },
+   {
+    "design": "NCL30030GEVB (onsemi EVBUM2247)",
+    "source": "published NCL30030GEVB (onsemi EVBUM2247)",
+    "inputVoltage": {
+     "minimum": 127.3,
+     "maximum": 431.3
+    },
+    "inputNote": "rectified peak of the stated mains input",
+    "outputVoltage": 210,
+    "power": 150,
+    "switchingFrequency": 70000.0,
+    "frequencyBorrowedFrom": "PMP41031"
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "isolated_buck_boost": {
+  "designs": [
+   {
+    "design": "PMP10545",
+    "source": "TI reference design PMP10545",
+    "inputVoltage": {
+     "minimum": 9.0,
+     "maximum": 30.0
+    },
+    "outputVoltage": 5.7,
+    "power": 7.98,
+    "switchingFrequency": 280000.0
+   },
+   {
+    "design": "PMP10571",
+    "source": "TI reference design PMP10571",
+    "inputVoltage": {
+     "minimum": 18.0,
+     "maximum": 30.0
+    },
+    "outputVoltage": 5,
+    "power": 15,
+    "switchingFrequency": 200000.0,
+    "isolationVoltage": 500
+   },
+   {
+    "design": "PMP30165",
+    "source": "TI reference design PMP30165",
+    "inputVoltage": {
+     "minimum": 10.0,
+     "maximum": 14.0
+    },
+    "outputVoltage": 30,
+    "power": 5,
+    "switchingFrequency": 440000.0,
+    "frequencyBorrowedFrom": "PMP30227"
+   },
+   {
+    "design": "PMP30227",
+    "source": "TI reference design PMP30227",
+    "inputVoltage": {
+     "minimum": 8.0,
+     "maximum": 16.0
+    },
+    "outputVoltage": 15,
+    "power": 3.75,
+    "switchingFrequency": 440000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "primaryRail": {
+   "powerShare": 0.1,
+   "highestToLowestInput": 0.6,
+   "source": "engineering choice: the designs state only the isolated rail"
+  }
+ },
+ "push_pull": {
+  "designs": [
+   {
+    "design": "PMP11186",
+    "source": "TI reference design PMP11186",
+    "inputVoltage": {
+     "minimum": 6.0,
+     "maximum": 16.0
+    },
+    "outputVoltage": 25.0,
+    "power": 125.0,
+    "switchingFrequency": 100000.0,
+    "frequencyBorrowedFrom": "slva578 (TI 200 VA inverter)"
+   },
+   {
+    "design": "slva578 (TI 200 VA inverter)",
+    "source": "https://www.ti.com/lit/pdf/slva578",
+    "inputVoltage": {
+     "minimum": 10.5,
+     "maximum": 14.5
+    },
+    "outputVoltage": 250,
+    "power": 200,
+    "switchingFrequency": 100000.0
+   },
+   {
+    "design": "STDJ 1 kW UPS front end",
+    "source": "https://stdj.scienceandtechnology.com.vn/index.php/stdj/article/download/1610/1947",
+    "inputVoltage": {
+     "minimum": 20.0,
+     "maximum": 24.0
+    },
+    "outputVoltage": 340,
+    "power": 1000,
+    "switchingFrequency": 20000.0
+   },
+   {
+    "design": "JPE 18(4) 2018 ZVS push-pull",
+    "source": "https://koreascience.kr/article/JAKO201822262292367.pdf",
+    "inputVoltage": {
+     "minimum": 45.0,
+     "maximum": 56.0
+    },
+    "outputVoltage": 200,
+    "power": 500,
+    "switchingFrequency": 100000.0
+   },
+   {
+    "design": "LM5030 EVB (AN-1305)",
+    "source": "https://www.ti.com/lit/pdf/snva078",
+    "inputVoltage": {
+     "minimum": 36.0,
+     "maximum": 75.0
+    },
+    "outputVoltage": 3.3,
+    "power": 33,
+    "switchingFrequency": 131000.0
+   },
+   {
+    "design": "UC1825BEVM-CVAL (SLUUBZ0)",
+    "source": "https://www.ti.com/lit/pdf/sluubz0",
+    "inputVoltage": {
+     "minimum": 22.0,
+     "maximum": 48.0
+    },
+    "outputVoltage": 5,
+    "power": 50,
+    "switchingFrequency": 215000.0
+   },
+   {
+    "design": "PMP21553",
+    "source": "TI reference design PMP21553",
+    "inputVoltage": {
+     "minimum": 4.85,
+     "maximum": 5.15
+    },
+    "outputVoltage": 19.0,
+    "power": 2.28,
+    "switchingFrequency": 450000.0,
+    "frequencyBorrowedFrom": "PMP22992"
+   },
+   {
+    "design": "PMP21561",
+    "source": "TI reference design PMP21561",
+    "inputVoltage": {
+     "minimum": 4.85,
+     "maximum": 5.15
+    },
+    "outputVoltage": 19.0,
+    "power": 2.28,
+    "switchingFrequency": 450000.0,
+    "frequencyBorrowedFrom": "PMP22992"
+   },
+   {
+    "design": "PMP30440",
+    "source": "TI reference design PMP30440",
+    "inputVoltage": {
+     "minimum": 21.6,
+     "maximum": 26.4
+    },
+    "outputVoltage": 12.0,
+    "power": 1.2,
+    "switchingFrequency": 450000.0,
+    "frequencyBorrowedFrom": "PMP22992"
+   },
+   {
+    "design": "PMP30555",
+    "source": "TI reference design PMP30555",
+    "inputVoltage": {
+     "minimum": 21.6,
+     "maximum": 26.4
+    },
+    "outputVoltage": 15.0,
+    "power": 1.8,
+    "switchingFrequency": 450000.0,
+    "frequencyBorrowedFrom": "PMP22992"
+   },
+   {
+    "design": "PMP30911",
+    "source": "TI reference design PMP30911",
+    "inputVoltage": {
+     "minimum": 3.686,
+     "maximum": 24.72
+    },
+    "outputVoltage": 12.0,
+    "power": 1.8,
+    "switchingFrequency": 450000.0,
+    "frequencyBorrowedFrom": "PMP22992"
+   },
+   {
+    "design": "PMP22992",
+    "source": "TI reference design PMP22992",
+    "inputVoltage": {
+     "minimum": 6.0,
+     "maximum": 36.0
+    },
+    "outputVoltage": 15.0,
+    "power": 4.0,
+    "switchingFrequency": 450000.0
+   },
+   {
+    "design": "DC511A",
+    "source": "published DC511A",
+    "inputVoltage": {
+     "minimum": 5.0,
+     "maximum": 5.0
+    },
+    "outputVoltage": 12,
+    "power": 1.92,
+    "switchingFrequency": 450000.0,
+    "frequencyBorrowedFrom": "PMP22992"
+   },
+   {
+    "design": "DC2049A",
+    "source": "published DC2049A",
+    "inputVoltage": {
+     "minimum": 10.0,
+     "maximum": 15.5
+    },
+    "outputVoltage": 12,
+    "power": 4.8,
+    "switchingFrequency": 1000000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "ahb": {
+  "designs": [
+   {
+    "design": "AN-4153 (FSFA design example)",
+    "source": "https://www.onsemi.com/pub/collateral/an-4153.pdf",
+    "inputVoltage": {
+     "minimum": 370.0,
+     "maximum": 410.0
+    },
+    "outputVoltage": 12,
+    "power": 360,
+    "switchingFrequency": 100000.0,
+    "config": {
+     "rectifierType": "currentDoubler"
+    }
+   },
+   {
+    "design": "Leu & Chen two-transformer AHB (NTU)",
+    "source": "https://scholars.lib.ntu.edu.tw/server/api/core/bitstreams/99078c69-7ddf-40a5-971b-c877a9a8351c/content",
+    "inputVoltage": {
+     "minimum": 400.0,
+     "maximum": 400.0
+    },
+    "outputVoltage": 24,
+    "power": 240,
+    "switchingFrequency": 200000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "pshb": {
+  "designs": [
+   {
+    "design": "AAU_HBTL_1kW",
+    "source": "https://vbn.aau.dk/ws/files/296035445/Zero_Voltage_Switching_PWM_Strategy_Based_Capacitor_Current_Balancing_Control_for_Half_Bridge_Three_Level_DC_DC_Converter.pdf",
+    "inputVoltage": {
+     "minimum": 450.0,
+     "maximum": 550.0
+    },
+    "outputVoltage": 50,
+    "power": 1000,
+    "switchingFrequency": 50000.0,
+    "config": {
+     "rectifierType": "fullBridge"
+    }
+   },
+   {
+    "design": "SUST_modularTL_1kW",
+    "source": "https://mdpi-res.com/d_attachment/energies/energies-12-03537/article_deploy/energies-12-03537.pdf",
+    "inputVoltage": {
+     "minimum": 500.0,
+     "maximum": 600.0
+    },
+    "outputVoltage": 250,
+    "power": 1000,
+    "switchingFrequency": 100000.0
+   },
+   {
+    "design": "Lin_interleavedTL_2014",
+    "source": "https://koreascience.or.kr/article/JAKO201415642602738.pdf",
+    "inputVoltage": {
+     "minimum": 750.0,
+     "maximum": 800.0
+    },
+    "outputVoltage": 48,
+    "power": 1920,
+    "switchingFrequency": 100000.0
+   },
+   {
+    "design": "Lin_parallelTL_2015",
+    "source": "https://koreascience.or.kr/article/JAKO201502755361528.pdf",
+    "inputVoltage": {
+     "minimum": 750.0,
+     "maximum": 800.0
+    },
+    "outputVoltage": 48,
+    "power": 1920,
+    "switchingFrequency": 100000.0,
+    "config": {
+     "rectifierType": "centerTapped"
+    }
+   },
+   {
+    "design": "Lin_wideTL_2020",
+    "source": "https://mdpi-res.com/d_attachment/electronics/electronics-09-00047/article_deploy/electronics-09-00047.pdf",
+    "inputVoltage": {
+     "minimum": 80.0,
+     "maximum": 800.0
+    },
+    "outputVoltage": 12,
+    "power": 300,
+    "switchingFrequency": 150000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "weinberg": {
+  "designs": [
+   {
+    "design": "Mazumder_DDCU_SiC",
+    "source": "https://mazumder.lab.uic.edu/wp-content/uploads/sites/504/2021/03/27.pdf",
+    "inputVoltage": {
+     "minimum": 117.0,
+     "maximum": 173.0
+    },
+    "outputVoltage": 125,
+    "power": 500,
+    "switchingFrequency": 250000.0
+   },
+   {
+    "design": "IJRTE_BDR_200W",
+    "source": "https://www.ijrte.org/wp-content/uploads/papers/v9i1/F1124038620.pdf",
+    "inputVoltage": {
+     "minimum": 42.0,
+     "maximum": 63.0
+    },
+    "outputVoltage": 24,
+    "power": 200,
+    "switchingFrequency": 40000.0
+   },
+   {
+    "design": "UMH_BepiColombo_boost",
+    "source": "https://arvc.umh.es/documentos/articulos/05937254.pdf",
+    "inputVoltage": {
+     "minimum": 57.0,
+     "maximum": 93.0
+    },
+    "outputVoltage": 100,
+    "power": 500,
+    "switchingFrequency": 100000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "src": {
+  "designs": [
+   {
+    "design": "Padova_SRC_600W",
+    "source": "http://www.dei.unipd.it/~pel/Articoli/1998/Ias/Ias98_2.PDF",
+    "inputVoltage": {
+     "minimum": 300.0,
+     "maximum": 300.0
+    },
+    "outputVoltage": 48,
+    "power": 600,
+    "switchingFrequency": 47400.0
+   },
+   {
+    "design": "TalTech_stepup_SRC_300W",
+    "source": "https://mdpi-res.com/d_attachment/energies/energies-13-03747/article_deploy/energies-13-03747.pdf",
+    "inputVoltage": {
+     "minimum": 10.0,
+     "maximum": 30.0
+    },
+    "outputVoltage": 350,
+    "power": 300,
+    "switchingFrequency": 95000.0
+   },
+   {
+    "design": "Plovdiv_bidirectional_SRC_200W",
+    "source": "https://mdpi-res.com/d_attachment/engproc/engproc-70-00003/article_deploy/engproc-70-00003.pdf",
+    "inputVoltage": {
+     "minimum": 100.0,
+     "maximum": 100.0
+    },
+    "outputVoltage": 100,
+    "power": 200,
+    "switchingFrequency": 43400.0
+   },
+   {
+    "design": "ARXIV1802_SRC_10kV",
+    "source": "https://arxiv.org/pdf/1802.06930",
+    "inputVoltage": {
+     "minimum": 625.0,
+     "maximum": 625.0
+    },
+    "outputVoltage": 10000,
+    "power": 10000,
+    "switchingFrequency": 98000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "lcc": {
+  "designs": [
+   {
+    "design": "PMP22083",
+    "source": "https://www.ti.com/tool/PMP22083 (report TIDT192)",
+    "inputVoltage": {
+     "minimum": 144.2,
+     "maximum": 186.7
+    },
+    "inputNote": "rectified peak of the stated mains input",
+    "outputVoltage": 22,
+    "power": 265,
+    "switchingFrequency": 200000.0
+   },
+   {
+    "design": "Cantabria_LCpCs_1kW",
+    "source": "https://mdpi-res.com/d_attachment/electronics/electronics-10-00266/article_deploy/electronics-10-00266.pdf",
+    "inputVoltage": {
+     "minimum": 400.0,
+     "maximum": 400.0
+    },
+    "outputVoltage": 48,
+    "power": 1070,
+    "switchingFrequency": 125000.0
+   },
+   {
+    "design": "XRAY_HV_42kW",
+    "source": "https://mdpi-res.com/d_attachment/wevj/wevj-13-00071/article_deploy/wevj-13-00071.pdf",
+    "inputVoltage": {
+     "minimum": 450.0,
+     "maximum": 550.0
+    },
+    "outputVoltage": 140000,
+    "power": 42000,
+    "switchingFrequency": 91650.0,
+    "frequencyNote": "geometric middle of the stated operating range"
+   },
+   {
+    "design": "ESP_80kW",
+    "source": "https://mdpi-res.com/d_attachment/energies/energies-10-02150/article_deploy/energies-10-02150.pdf",
+    "inputVoltage": {
+     "minimum": 800.0,
+     "maximum": 800.0
+    },
+    "outputVoltage": 80000,
+    "power": 80000,
+    "switchingFrequency": 37700.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "cllc": {
+  "designs": [
+   {
+    "design": "MDPI_GaN_400W",
+    "source": "https://mdpi-res.com/d_attachment/energies/energies-12-03859/article_deploy/energies-12-03859.pdf",
+    "inputVoltage": {
+     "minimum": 382.0,
+     "maximum": 408.0
+    },
+    "outputVoltage": 56,
+    "power": 400,
+    "switchingFrequency": 407080.0
+   },
+   {
+    "design": "Wolfspeed_CRD-22DD12N",
+    "source": "https://www.wolfspeed.com/products/power/reference-designs/crd-22dd12n/",
+    "inputVoltage": {
+     "minimum": 650.0,
+     "maximum": 900.0
+    },
+    "outputVoltage": 800,
+    "power": 22000,
+    "switchingFrequency": 183700.0,
+    "frequencyNote": "geometric middle of the stated operating range"
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "clllc": {
+  "designs": [
+   {
+    "design": "PMP21495",
+    "source": "https://www.ti.com/tool/PMP21495 (report TIDT094)",
+    "inputVoltage": {
+     "minimum": 380.0,
+     "maximum": 600.0
+    },
+    "outputVoltage": 450,
+    "power": 6600,
+    "switchingFrequency": 500000.0
+   },
+   {
+    "design": "PMP21999",
+    "source": "https://www.ti.com/tool/PMP21999 (report TIDT129)",
+    "inputVoltage": {
+     "minimum": 380.0,
+     "maximum": 600.0
+    },
+    "outputVoltage": 450,
+    "power": 6600,
+    "switchingFrequency": 500000.0
+   },
+   {
+    "design": "PMP22650",
+    "source": "https://www.ti.com/tool/PMP22650 (report TIDT249)",
+    "inputVoltage": {
+     "minimum": 400.0,
+     "maximum": 400.0
+    },
+    "outputVoltage": 450,
+    "power": 6600,
+    "switchingFrequency": 500000.0
+   },
+   {
+    "design": "PMP23461",
+    "source": "https://www.ti.com/tool/PMP23461 (report TIDT444)",
+    "inputVoltage": {
+     "minimum": 380.0,
+     "maximum": 450.0
+    },
+    "outputVoltage": 400,
+    "power": 4000,
+    "switchingFrequency": 500000.0
+   },
+   {
+    "design": "PMP41042",
+    "source": "https://www.ti.com/tool/PMP41042 (report TIDT367)",
+    "inputVoltage": {
+     "minimum": 380.0,
+     "maximum": 410.0
+    },
+    "outputVoltage": 60,
+    "power": 3600,
+    "switchingFrequency": 170000.0
+   },
+   {
+    "design": "TIDA-010933",
+    "source": "https://www.ti.com/tool/TIDA-010933 (report TIDUF63A)",
+    "inputVoltage": {
+     "minimum": 75.0,
+     "maximum": 75.0
+    },
+    "outputVoltage": 400,
+    "power": 1600,
+    "switchingFrequency": 400000.0
+   },
+   {
+    "design": "Infineon_REF-DAB11KIZSICSYS",
+    "source": "https://www.infineon.com/assets/row/public/documents/24/44/infineon-ref-dab11kizsicsys-usermanual-en.pdf",
+    "inputVoltage": {
+     "minimum": 700.0,
+     "maximum": 800.0
+    },
+    "outputVoltage": 800,
+    "power": 11000,
+    "switchingFrequency": 73000.0
+   },
+   {
+    "design": "MDPI_copolar_400_48",
+    "source": "https://mdpi-res.com/d_attachment/energies/energies-19-01820/article_deploy/energies-19-01820.pdf",
+    "inputVoltage": {
+     "minimum": 400.0,
+     "maximum": 400.0
+    },
+    "outputVoltage": 48,
+    "power": 1000,
+    "switchingFrequency": 250000.0
+   },
+   {
+    "design": "MDPI_digital_400W",
+    "source": "https://mdpi-res.com/d_attachment/electronics/electronics-14-03202/article_deploy/electronics-14-03202.pdf",
+    "inputVoltage": {
+     "minimum": 100.0,
+     "maximum": 220.0
+    },
+    "outputVoltage": 60,
+    "power": 400,
+    "switchingFrequency": 70000.0
+   },
+   {
+    "design": "MDPI_PV_storage_4k8",
+    "source": "https://mdpi-res.com/d_attachment/electronics/electronics-15-04918/article_deploy/electronics-15-04918.pdf",
+    "inputVoltage": {
+     "minimum": 360.0,
+     "maximum": 540.0
+    },
+    "outputVoltage": 60,
+    "power": 4800,
+    "switchingFrequency": 250000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "vienna": {
+  "designs": [
+   {
+    "design": "TIDM-1000",
+    "source": "https://www.ti.com/tool/TIDM-1000 (report TIDUCJ0G)",
+    "inputVoltage": {
+     "minimum": 120.1,
+     "maximum": 230.9
+    },
+    "inputNote": "phase voltage, from the stated line-to-line one",
+    "outputVoltage": 700,
+    "power": 2400,
+    "switchingFrequency": 50000.0
+   },
+   {
+    "design": "TIDA-010257",
+    "source": "https://www.ti.com/tool/TIDA-010257 (report TIDUFB1)",
+    "inputVoltage": {
+     "minimum": 120.1,
+     "maximum": 219.4
+    },
+    "inputNote": "phase voltage, from the stated line-to-line one",
+    "outputVoltage": 650,
+    "power": 10000,
+    "switchingFrequency": 40000.0
+   },
+   {
+    "design": "ST_STDES-30KWVRECT",
+    "source": "https://www.st.com/resource/en/user_manual/um3011-getting-started-with-the-stdes30kwvrect-30-kw-vienna-pfc-rectifier-reference-design-stmicroelectronics.pdf",
+    "inputVoltage": {
+     "minimum": 199.2,
+     "maximum": 265.6
+    },
+    "inputNote": "phase voltage, from the stated line-to-line one",
+    "outputVoltage": 850,
+    "power": 30000,
+    "switchingFrequency": 70000.0
+   },
+   {
+    "design": "ST_STDES-VRECTFD",
+    "source": "https://www.st.com/resource/en/user_manual/um2975-how-to-use-the-15-kw-threelevel-threephase-vienna-rectifier-with-digital-control-for-power-factor-correction-stmicroelectronics.pdf",
+    "inputVoltage": {
+     "minimum": 120.1,
+     "maximum": 277.1
+    },
+    "inputNote": "phase voltage, from the stated line-to-line one",
+    "outputVoltage": 800,
+    "power": 15000,
+    "switchingFrequency": 70000.0
+   },
+   {
+    "design": "Microchip_30kW_Vienna",
+    "source": "https://ww1.microchip.com/downloads/aemDocuments/documents/sic/ProductDocuments/UserGuides/30-kW-Vienna-3-Phase-PFC-Reference-Design-User-Guide.pdf",
+    "inputVoltage": {
+     "minimum": 219.4,
+     "maximum": 230.9
+    },
+    "inputNote": "phase voltage, from the stated line-to-line one",
+    "outputVoltage": 700,
+    "power": 30000,
+    "switchingFrequency": 140000.0
+   },
+   {
+    "design": "WUT_EVcharger_20kVA",
+    "source": "https://mdpi-res.com/d_attachment/energies/energies-16-05797/article_deploy/energies-16-05797.pdf",
+    "inputVoltage": {
+     "minimum": 230.9,
+     "maximum": 230.9
+    },
+    "inputNote": "phase voltage, from the stated line-to-line one",
+    "outputVoltage": 800,
+    "power": 20000,
+    "switchingFrequency": 66000.0
+   },
+   {
+    "design": "MDPI_softstart_9k8",
+    "source": "https://mdpi-res.com/d_attachment/electronics/electronics-13-01806/article_deploy/electronics-13-01806.pdf",
+    "inputVoltage": {
+     "minimum": 219.4,
+     "maximum": 219.4
+    },
+    "inputNote": "phase voltage, from the stated line-to-line one",
+    "outputVoltage": 700,
+    "power": 9800,
+    "switchingFrequency": 10000.0
+   },
+   {
+    "design": "MDPI_OCC_1kVA",
+    "source": "https://mdpi-res.com/d_attachment/energies/energies-12-03375/article_deploy/energies-12-03375.pdf",
+    "inputVoltage": {
+     "minimum": 120.1,
+     "maximum": 120.1
+    },
+    "inputNote": "phase voltage, from the stated line-to-line one",
+    "outputVoltage": 600,
+    "power": 1000,
+    "switchingFrequency": 50000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
  }
 }

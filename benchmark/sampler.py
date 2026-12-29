@@ -1,4 +1,4 @@
-"""Latin-hypercube converter specs. The same ranges, seed and count give the same specs, byte for byte."""
+"""Converter specs: Latin-hypercube samples of ranges, or published designs. Same input, seed and count, same specs, byte for byte."""
 import math
 
 from scipy.stats import qmc
@@ -33,6 +33,38 @@ def _frequency(u, power_position, r):
     return r["low"] * (top / r["low"]) ** u
 
 
+def _add_primary_rail(spec, rail):
+    """The Fly-Buck family regulates a rail on the primary side; the isolated one follows it."""
+    requirements, load = spec["designRequirements"], spec["operatingPoints"][0]["outputs"][0]
+    isolated = requirements["outputs"][0]
+    voltage = _round(min(isolated["voltage"]["nominal"], rail["highestToLowestInput"] * requirements["inputVoltage"]["minimum"]))
+    requirements["outputs"].insert(0, {"name": "primary", "voltage": {"nominal": voltage}, "regulation": "voltage"})
+    isolated["name"] = load["name"] = "isolated"
+    spec["operatingPoints"][0]["outputs"] = [{"name": "primary", "power": _round(rail["powerShare"] * load["power"])}, load]
+
+
+def _design_spec(wizard, d, u, r):
+    """One published design. Its operating point is the middle of its input range; a mains rectifier's, the highest line."""
+    low, high, mains = d["inputVoltage"]["minimum"], d["inputVoltage"]["maximum"], wizard == "vienna"
+    nominal = high if mains else _round((low + high) / 2)
+    requirements = {
+        "efficiency": r["efficiency"]["value"], "inputType": "acThreePhase" if mains else "dc",
+        "inputVoltage": {"minimum": low, "nominal": nominal, "maximum": high},
+        "switchingFrequency": {"nominal": d["switchingFrequency"]},
+        "outputs": [{"name": "out", "voltage": {"nominal": d["outputVoltage"]}, "regulation": "voltage"}]}
+    if mains:
+        requirements["lineFrequency"] = {"nominal": 50}
+    spec = {"designRequirements": requirements,
+            "operatingPoints": [{"name": "nominal input, full load", "inputVoltage": nominal,
+                                 "ambientTemperature": _round(_scaled(u[5], r["ambientTemperature"])),
+                                 "outputs": [{"name": "out", "power": d["power"]}]}]}
+    if "config" in d:
+        spec["config"] = dict(d["config"])
+    if "primaryRail" in r:
+        _add_primary_rail(spec, r["primaryRail"])
+    return spec
+
+
 def _converter_spec(wizard, u, r, variant):
     ambient = _round(_scaled(u[5], r["ambientTemperature"]))
     power = _round(_scaled(u[3], r["power"]))
@@ -54,10 +86,21 @@ def _converter_spec(wizard, u, r, variant):
         outputs = r["outputVoltage"]["values"]
         if "maximumStepRatio" in r["outputVoltage"]:
             outputs = [v for v in outputs if v <= r["outputVoltage"]["maximumStepRatio"] * voltage["minimum"]]
+        if "minimumToHighestInput" in r["outputVoltage"]:
+            outputs = [v for v in outputs if v >= r["outputVoltage"]["minimumToHighestInput"] * voltage["maximum"]
+                       and v <= r["outputVoltage"]["maximumToLowestInput"] * voltage["minimum"]]
+    output = _pick(u[2], outputs)
+    if "currentLimits" in r:
+        # No published design of this converter carries more current: the power stops there, on the same scale.
+        limits = r["currentLimits"]
+        top = min(r["power"]["high"], limits["input"] * voltage["minimum"], limits["output"] * output)
+        power = _round(_scaled(u[3], {**r["power"], "high": top}))
+        position = math.log(power / r["power"]["low"]) / math.log(r["power"]["high"] / r["power"]["low"])
+        frequency = _round(_frequency(u[4], position, r["switchingFrequency"]))
     requirements = {
         "efficiency": r["efficiency"]["value"], "inputType": kind, "inputVoltage": voltage,
         "switchingFrequency": {"nominal": frequency},
-        "outputs": [{"name": "out", "voltage": {"nominal": _pick(u[2], outputs)}, "regulation": "voltage"}]}
+        "outputs": [{"name": "out", "voltage": {"nominal": output}, "regulation": "voltage"}]}
     if wizard == "pfc":
         requirements["lineFrequency"] = {"nominal": r["lineFrequency"]["value"]}
     if "isolationVoltage" in r:
@@ -67,9 +110,10 @@ def _converter_spec(wizard, u, r, variant):
                                  "outputs": [{"name": "out", "power": power}]}]}
     if variant:
         spec["config"] = dict(variant)
+    if "primaryRail" in r:
+        _add_primary_rail(spec, r["primaryRail"])
     if wizard == "llc":
-        # Kirchhoff tunes the tank to the geometric middle of the regulation band, 80 to 200 kHz unless stated, and does
-        # not read switchingFrequency (docs/SPEC.md, llc). Same band proportions, centred on the sampled frequency.
+        # The regulation band Kirchhoff takes by default (docs/SPEC.md, llc), stated so that a spec does not depend on it.
         frequency = requirements["switchingFrequency"]["nominal"]
         spec["config"].update(resonantBandMin=_round(frequency / math.sqrt(2.5)), resonantBandMax=_round(frequency * math.sqrt(2.5)))
     return spec
@@ -89,13 +133,22 @@ def _choke_spec(u, r):
 
 
 def sample(wizard, ranges, count, seed=None, first_index=1):
-    """`count` specs of one wizard: [{id, wizard, spec}]. `seed` defaults to the open part's."""
+    """`count` specs of one wizard: [{id, wizard, spec}]. `seed` defaults to the open part's.
+
+    A wizard listed by its published designs gives each of them once, at most `count`, with the design it comes from.
+    """
     points = qmc.LatinHypercube(d=DIMENSIONS, seed=WIZARDS[wizard].seed if seed is None else seed).random(count)
     if not all(math.isfinite(x) for row in points for x in row):
         raise ValueError("non-finite sample")
     r, variants, out = ranges[wizard], WIZARDS[wizard].variants, []
     for i, u in enumerate(points):
         u = [float(x) for x in u]
+        if "designs" in r:
+            if i < len(r["designs"]):
+                d = r["designs"][i]
+                out.append({"id": f"{wizard}-{first_index + i:03d}", "wizard": wizard, "spec": _design_spec(wizard, d, u, r),
+                            "design": d["design"], "frequencyBorrowedFrom": d.get("frequencyBorrowedFrom")})
+            continue
         spec = _choke_spec(u, r) if wizard == "cmc" else _converter_spec(wizard, u, r, variants[i % len(variants)])
         out.append({"id": f"{wizard}-{first_index + i:03d}", "wizard": wizard, "spec": spec})
     return out
