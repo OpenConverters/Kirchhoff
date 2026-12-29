@@ -294,6 +294,20 @@ PfcDesign design_pfc(const json& tasInputs) {
     return d;
 }
 
+// The deck's largest time step: 0.2 us, or a tenth of the switch's on-time at the line peak when that is shorter.
+// The on-time is shortest there, and a low-power high-frequency design left only 4 steps for it (0.85 us at
+// 195 kHz): the integration then lost charge every cycle, the bus drooped and the inductor current came out wrong.
+static double line_cycle_maximum_time_step(const PfcDesign& d) {
+    constexpr double kLongestStep = 2e-7;
+    constexpr double kStepsPerOnTime = 10.0;
+    const double linePeak = d.inputVoltageRms * std::sqrt(2.0);
+    const bool buckBoost = d.topologyVariant == "sepic" || d.topologyVariant == "cuk";
+    const double duty = buckBoost ? d.outputVoltage / (d.outputVoltage + linePeak) : 1.0 - linePeak / d.outputVoltage;
+    if (!(duty > 0.0))
+        throw std::invalid_argument("pfc deck: the duty at the line peak must be > 0, got " + std::to_string(duty));
+    return std::min(kLongestStep, duty / d.switchingFrequency / kStepsPerOnTime);
+}
+
 // Variant deck builders (ABT #92) — defined after build_pfc_tas.
 static json build_pfc_totempole_tas(const PfcDesign& d);
 static json build_pfc_interleaved_tas(const PfcDesign& d);
@@ -586,7 +600,7 @@ json build_pfc_tas(const PfcDesign& d) {
         isc("nL", "wire", "", {sp("pfcPower", "nL"), sp("pfcControl", "nL")}),
         isc("drive", "wire", "", {sp("pfcControl", "g"), sp("pfcPower", "g")})});
 
-    json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.06); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 2e-7);
+    json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.06); an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, line_cycle_maximum_time_step(d));
     tas["simulation"]["analyses"] = json::array({an});
     // The controller drives the switch (closed loop) — no open-loop stimulus. Precharge the bus so steady
     // state is reached in a few line cycles (the bus-cap RC is far longer than the sim window).
@@ -808,7 +822,7 @@ static json build_pfc_totempole_tas(const PfcDesign& d) {
         isc("driveLo", "wire", "", {sp("pfcControl", "gLo"), sp("pfcPower", "gLo")})});
 
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.06);
-    an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 2e-7);
+    an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, line_cycle_maximum_time_step(d));
     tas["simulation"]["analyses"] = json::array({an});
     { json ic; ic["node"] = "Vout"; ic["voltage"] = d.outputVoltage;
       tas["simulation"]["initialConditions"] = json::array({ic}); }
@@ -1017,7 +1031,7 @@ static json build_pfc_interleaved_tas(const PfcDesign& d) {
     tas["topology"]["interStageConnections"] = iscs;
 
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.06);
-    an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 2e-7);
+    an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, line_cycle_maximum_time_step(d));
     tas["simulation"]["analyses"] = json::array({an});
     { json ic; ic["node"] = "Vout"; ic["voltage"] = d.outputVoltage;
       tas["simulation"]["initialConditions"] = json::array({ic}); }
@@ -1238,7 +1252,7 @@ static json build_pfc_buckboost_tas(const PfcDesign& d) {
         isc("drive", "wire", "", {sp("pfcControl", "g"), sp("pfcPower", "g")})});
 
     json an; an["type"] = "transient"; an["stopTime"] = cfg::tran_stop_time(d.config, 0.06);
-    an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, 2e-7);
+    an["maximumTimeStep"] = cfg::tran_max_timestep(d.config, line_cycle_maximum_time_step(d));
     tas["simulation"]["analyses"] = json::array({an});
     // Precharge the SIGNED bus (SEPIC +Vout, Ćuk −Vout) so steady state is reached in a few line cycles.
     { json ic; ic["node"] = "Vout"; ic["voltage"] = vbus;

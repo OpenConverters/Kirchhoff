@@ -165,3 +165,14 @@ TEST_CASE("LLC: the requested switching frequency tunes the tank", "[design-magn
     s["config"]["resonantBandMax"] = 200e3;
     CHECK(frequency() == Approx(std::sqrt(80e3 * 200e3)).epsilon(0.05));
 }
+
+// With a fixed 0.2 us step (four per on-time) the bus collapsed to 291 V while the converter drew three times its current (ABT #4212).
+TEST_CASE("PFC: a low-power, high-frequency design holds its bus in simulation", "[design-magnetics][pfc-time-step]") {
+    json s = spec(230, 390, 245.2, 195.3e3);
+    s["designRequirements"]["inputType"] = "acSinglePhase";
+    s["designRequirements"]["lineFrequency"] = {{"nominal", 50}};
+    const json m = magnetic(call("pfc", s, "ngspice"), "L");
+    const double simulated = current(m, 0).at("rms").get<double>();
+    CHECK(simulated == Approx(245.2 / 0.95 / 230).epsilon(0.05));   // power balance: P / (efficiency * line voltage)
+    CHECK(m.at("analyticalCurrentRms").at(0).get<double>() == Approx(simulated).epsilon(0.05));
+}
