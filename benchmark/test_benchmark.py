@@ -70,8 +70,7 @@ def test_specs_stay_inside_the_ranges_and_spread_the_variants(wizard):
         assert d["outputs"][0]["regulation"] == "voltage" and "ambientTemperature" in op
         if wizard == "buck":
             assert d["outputs"][0]["voltage"]["nominal"] <= 0.8 * d["inputVoltage"]["minimum"]
-    variants = [json.dumps(s.get("config", {})) for s in specs]
-    counts = [variants.count(json.dumps(v)) for v in WIZARDS[wizard].variants]
+    counts = [sum(v.items() <= s.get("config", {}).items() for s in specs) for v in WIZARDS[wizard].variants]
     assert sum(counts) == 16 and max(counts) - min(counts) <= 1
 
 
@@ -186,6 +185,13 @@ def test_a_good_spec_and_an_impossible_one(validator):
     impossible["designRequirements"]["outputs"][0]["voltage"]["nominal"] = 60
     [(row, inputs)] = pipeline.process({"id": "buck-002", "wizard": "buck", "spec": impossible}, validator)
     assert (row["status"], row["code"], inputs) == ("DESIGN_REFUSED", "DESIGN_REFUSED", None)
+
+
+def test_the_llc_runs_near_the_sampled_frequency(validator):
+    """Kirchhoff ignores an LLC's switchingFrequency: without the band every sample ran at 127 kHz."""
+    highest = max(sample("llc", RANGES, 16), key=lambda s: s["spec"]["designRequirements"]["switchingFrequency"]["nominal"])
+    for row, _ in pipeline.process(highest, validator):
+        assert row["requestedFrequency"] > 200e3 and row["frequency"] == pytest.approx(row["requestedFrequency"], rel=0.10)
 
 
 def test_a_setting_kirchhoff_does_not_use_stops_the_run(validator):

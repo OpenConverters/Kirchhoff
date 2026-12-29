@@ -67,6 +67,11 @@ def _converter_spec(wizard, u, r, variant):
                                  "outputs": [{"name": "out", "power": power}]}]}
     if variant:
         spec["config"] = dict(variant)
+    if wizard == "llc":
+        # Kirchhoff tunes the tank to the geometric middle of the regulation band, 80 to 200 kHz unless stated, and does
+        # not read switchingFrequency (docs/SPEC.md, llc). Same band proportions, centred on the sampled frequency.
+        frequency = requirements["switchingFrequency"]["nominal"]
+        spec["config"].update(resonantBandMin=_round(frequency / math.sqrt(2.5)), resonantBandMax=_round(frequency * math.sqrt(2.5)))
     return spec
 
 

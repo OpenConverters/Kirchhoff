@@ -51,6 +51,11 @@ def write(samples, rows, manifest):
                    [[f"{w} {m}", len(g), _span([r["rmsDifference"] for r in g], "%", 100), sum(r["rmsDifferenceFlag"] for r in g)]
                     for w, m in dict.fromkeys((r["wizard"], r["magnetic"]) for r in made if r["rmsDifference"] is not None)
                     for g in [[r for r in made if (r["wizard"], r["magnetic"]) == (w, m)]]]),
+            "## Frequency of the record against the requested one\n",
+            _table(["Wizard", "Difference (min / median / max)"],
+                   [[w, _span([abs(r["frequency"] / r["requestedFrequency"] - 1) for r in made if r["wizard"] == w], "%", 100)]
+                    for w in wizards if w not in ("cmc", "pfc")]),
+            "The PFC records span one line cycle; the choke has no switching frequency.\n",
             "## Sampled ranges (min / median / max)\n"]
     converters = [s for s in samples if s["wizard"] != "cmc"]
     first = lambda s: s["spec"]["operatingPoints"][0]
