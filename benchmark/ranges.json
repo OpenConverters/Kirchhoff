@@ -1,0 +1,385 @@
+{
+ "buck": {
+  "inputVoltage": {
+   "low": 6.5,
+   "high": 48,
+   "scale": "log",
+   "source": "TI reference-design survey, P5 to P95, middle of the input range, n=116"
+  },
+  "inputHalfRange": {
+   "low": 0.059,
+   "high": 0.776,
+   "scale": "log",
+   "source": "TI reference-design survey, P5 to P95, n=113"
+  },
+  "inputLimits": {
+   "low": 3.95,
+   "high": 60,
+   "scale": "log",
+   "source": "TI reference-design survey, P5 to P95 of the lowest and highest input, n=116"
+  },
+  "outputVoltage": {
+   "values": [
+    1.8,
+    3.3,
+    5,
+    12,
+    24
+   ],
+   "source": "TI reference-design survey, P5 to P95 and most common rails, n=135",
+   "maximumStepRatio": 0.8
+  },
+  "power": {
+   "low": 1.65,
+   "high": 300,
+   "scale": "log",
+   "source": "TI reference-design survey, P5 to P95, n=136"
+  },
+  "switchingFrequency": {
+   "low": 128000.0,
+   "highAtLowPower": 2240000.0,
+   "highAtHighPower": 485000.0,
+   "source": "TI reference-design survey, P5 to P95 from the report PDFs, n=52"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "flyback": {
+  "inputVoltage": {
+   "low": 6,
+   "high": 525,
+   "scale": "log",
+   "source": "TI reference-design survey, P5 to P95, middle of the input range, DC-fed designs, n=91"
+  },
+  "inputHalfRange": {
+   "low": 0.146,
+   "high": 0.877,
+   "scale": "log",
+   "source": "TI reference-design survey, P5 to P95, DC-fed designs, n=90"
+  },
+  "inputLimits": {
+   "low": 4,
+   "high": 900,
+   "scale": "log",
+   "source": "TI reference-design survey, P5 to P95 of the lowest and highest input, n=91"
+  },
+  "outputVoltage": {
+   "values": [
+    5,
+    12,
+    24,
+    48
+   ],
+   "source": "TI reference-design survey, P5 to P95 and most common rails, n=208"
+  },
+  "power": {
+   "low": 1.5,
+   "high": 81.6,
+   "scale": "log",
+   "source": "TI reference-design survey, P5 to P95, n=208"
+  },
+  "switchingFrequency": {
+   "low": 57800.0,
+   "highAtLowPower": 500000.0,
+   "highAtHighPower": 288000.0,
+   "source": "TI reference-design survey, P5 to P95 from the report PDFs, n=52"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 3000,
+   "source": "transformer test voltage in 57 Power Integrations reports"
+  }
+ },
+ "llc": {
+  "inputVoltage": {
+   "low": 325,
+   "high": 400,
+   "scale": "log",
+   "source": "24 TI and Power Integrations designs, middle of the P5 and of the P95 input limits"
+  },
+  "inputHalfRange": {
+   "low": 0.0256,
+   "high": 0.242,
+   "scale": "log",
+   "source": "24 designs, P5 to P95"
+  },
+  "inputLimits": {
+   "low": 250,
+   "high": 420,
+   "scale": "log",
+   "source": "24 designs, P5 lowest to P95 highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    12,
+    24,
+    48
+   ],
+   "source": "most common outputs of 27 designs"
+  },
+  "power": {
+   "low": 150,
+   "high": 1490,
+   "scale": "log",
+   "source": "26 designs, P5 to P95"
+  },
+  "switchingFrequency": {
+   "low": 95000.0,
+   "highAtLowPower": 250000.0,
+   "highAtHighPower": 500000.0,
+   "source": "nominal frequency of 23 designs; P95 of the low-power half, P95 of all for high power (GaN designs)"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 3000,
+   "source": "one Power Integrations LLC report"
+  }
+ },
+ "psfb": {
+  "inputVoltage": {
+   "low": 300,
+   "high": 650,
+   "scale": "log",
+   "source": "8 high-voltage designs, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.039,
+   "high": 0.385,
+   "scale": "log",
+   "source": "8 designs, lowest to highest"
+  },
+  "inputLimits": {
+   "low": 200,
+   "high": 900,
+   "scale": "log",
+   "source": "8 designs, lowest to highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    12,
+    14,
+    24,
+    54
+   ],
+   "source": "outputs of 8 designs"
+  },
+  "power": {
+   "low": 288,
+   "high": 3500,
+   "scale": "log",
+   "source": "8 designs, lowest to highest"
+  },
+  "switchingFrequency": {
+   "low": 100000.0,
+   "highAtLowPower": 140000.0,
+   "highAtHighPower": 200000.0,
+   "source": "8 designs: highest of the low-power and of the high-power half"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 3500,
+   "source": "TI PMP8606 (one design)"
+  }
+ },
+ "dab": {
+  "inputVoltage": {
+   "low": 395,
+   "high": 800,
+   "scale": "log",
+   "source": "4 designs, middle of the input range"
+  },
+  "inputHalfRange": {
+   "low": 0.038,
+   "high": 0.209,
+   "scale": "log",
+   "source": "4 designs, lowest to highest"
+  },
+  "inputLimits": {
+   "low": 360,
+   "high": 900,
+   "scale": "log",
+   "source": "4 designs, lowest to highest input"
+  },
+  "outputVoltage": {
+   "values": [
+    48,
+    400
+   ],
+   "source": "4 designs: 40-60 V, or 250-500 V batteries"
+  },
+  "power": {
+   "low": 3300,
+   "high": 11000,
+   "scale": "log",
+   "source": "4 designs, lowest to highest"
+  },
+  "switchingFrequency": {
+   "low": 100000.0,
+   "highAtLowPower": 100000.0,
+   "highAtHighPower": 100000.0,
+   "source": "100 kHz in every design found (n=4)"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "isolationVoltage": {
+   "value": 4000,
+   "source": "Microchip 11 kW design, press article (one design)"
+  }
+ },
+ "pfc": {
+  "inputVoltage": {
+   "values": [
+    115,
+    230
+   ],
+   "source": "engineering choice: the two mains the universal range covers"
+  },
+  "inputLimits": {
+   "low": 90,
+   "high": 265,
+   "scale": "log",
+   "source": "typical universal input, 26 designs (median lowest and highest)"
+  },
+  "outputVoltage": {
+   "values": [
+    380,
+    390,
+    400
+   ],
+   "source": "most common outputs of 25 designs"
+  },
+  "power": {
+   "low": 226,
+   "high": 5000,
+   "scale": "log",
+   "source": "28 designs, P5 to P95"
+  },
+  "switchingFrequency": {
+   "low": 65000.0,
+   "highAtLowPower": 200000.0,
+   "highAtHighPower": 100000.0,
+   "source": "P5 of 23 designs; highest of the low-power and of the high-power half (n=8 each)"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  },
+  "lineFrequency": {
+   "value": 50,
+   "source": "engineering choice"
+  }
+ },
+ "cmc": {
+  "operatingVoltage": {
+   "values": [
+    115,
+    230
+   ],
+   "source": "engineering choice"
+  },
+  "operatingCurrent": {
+   "low": 1.27,
+   "high": 13.3,
+   "scale": "log",
+   "source": "rated current of 75 Wuerth Elektronik mains chokes, P5 to P95 (catalogue, not usage)"
+  },
+  "lineFrequency": {
+   "value": 50,
+   "source": "engineering choice"
+  },
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "parasiticCapacitance": {
+   "low": 50,
+   "high": 500,
+   "scale": "log",
+   "source": "engineering choice around the one value found: 150 pF, 'hundreds of pF' (thesis)"
+  },
+  "dvdt": {
+   "low": 18,
+   "high": 80,
+   "scale": "log",
+   "source": "Infineon and TI SLYY221: silicon superjunction, examples from 18, below 80 V/ns"
+  },
+  "impedanceFrequency": {
+   "value": 150000,
+   "source": "start of the conducted-emission band (CISPR 32)"
+  },
+  "impedance": {
+   "source": "measured |Z| at 150 kHz of the same 75 chokes, P5 to P95 per band of rated current",
+   "byCurrent": [
+    {
+     "below": 3,
+     "low": 763,
+     "high": 63900,
+     "scale": "log"
+    },
+    {
+     "below": 8,
+     "low": 288,
+     "high": 26300,
+     "scale": "log"
+    },
+    {
+     "below": 16,
+     "low": 167,
+     "high": 6710,
+     "scale": "log"
+    }
+   ]
+  }
+ }
+}
