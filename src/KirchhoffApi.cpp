@@ -24,6 +24,8 @@
 #include <sstream>
 #include <iterator>
 #include <functional>
+#include <limits>
+#include <map>
 #include <utility>
 #include <vector>
 #include <string>
@@ -794,7 +796,7 @@ std::string extract_operating_point(const std::string& tas, const std::string& e
                                                                     magneticName,
                                                                     PEAS::fidelity_from_json(json::parse(fidelityJson)),
                                                                     junctionTemperature);
-        json j = op; return j.dump();
+        return Kirchhoff::strip_nulls(json(op)).dump();   // schema-valid: no null for an unset optional
     });
 }
 
@@ -842,21 +844,106 @@ std::string main_magnetic_inputs(const std::string& tas, const std::string& magn
     });
 }
 
+namespace {
+// The COMPONENT particular cases: a CMC / DMC / current transformer is not a converter — there is no TAS to build; the
+// Inputs come straight from the component designer. nullopt for everything else (a switching topology).
+std::optional<MAS::Inputs> component_magnetic_inputs(const std::string& topology, const std::string& spec) {
+    if (topology == "common_mode_choke" || topology == "cmc" || topology == "commonModeChoke")
+        return Kirchhoff::build_cmc_inputs(Kirchhoff::design_cmc(json::parse(spec)));
+    if (topology == "differential_mode_choke" || topology == "dmc" || topology == "differentialModeChoke")
+        return Kirchhoff::build_dmc_inputs(Kirchhoff::design_dmc(json::parse(spec)));
+    if (topology == "current_transformer" || topology == "currentTransformer")
+        return Kirchhoff::design_current_transformer(json::parse(spec));
+    return std::nullopt;
+}
+
+// Run one step of design_magnetics: a coded refusal passes unchanged, any other exception gets the step's code.
+template <class F>
+auto coded_step(KirchhoffErrorCode code, F&& body) -> decltype(body()) {
+    try {
+        return body();
+    } catch (const std::exception& e) {
+        if (coded_error()) throw;
+        throw KirchhoffError(code, e.what(), std::map<std::string, double>{});
+    }
+}
+
+// The fewest samples of any winding's current or voltage waveform, over every operating point. Throws WAVEFORM_MISSING
+// when a winding has none.
+size_t fewest_waveform_samples(const json& inputs, const std::string& magnetic, const std::string& engine) {
+    size_t fewest = std::numeric_limits<size_t>::max();
+    const json& operatingPoints = inputs.at("operatingPoints");
+    for (size_t p = 0; p < operatingPoints.size(); ++p) {
+        const json& windings = operatingPoints.at(p).at("excitationsPerWinding");
+        for (size_t w = 0; w < windings.size(); ++w)
+            for (const char* signal : {"current", "voltage"}) {
+                const json::json_pointer data(std::string("/") + signal + "/waveform/data");
+                if (!windings.at(w).contains(data) || windings.at(w).at(data).size() < 2)
+                    throw KirchhoffError(KirchhoffErrorCode::WAVEFORM_MISSING,
+                                         "design_magnetics: the " + engine + " engine has no " + signal + " waveform for winding " +
+                                             std::to_string(w) + " of magnetic '" + magnetic + "' (operating point " +
+                                             std::to_string(p) + ")",
+                                         std::map<std::string, double>{{"winding", static_cast<double>(w)},
+                                                                       {"operatingPoint", static_cast<double>(p)}});
+                fewest = std::min(fewest, windings.at(w).at(data).size());
+            }
+    }
+    return fewest;
+}
+
+// {name, isMain, inputs, waveformSamples} of one magnetic, checked to be complete.
+json complete_magnetic(const std::string& name, bool isMain, json inputs, const std::string& engine) {
+    const size_t samples = fewest_waveform_samples(inputs, name, engine);
+    return json{{"name", name}, {"isMain", isMain}, {"inputs", std::move(inputs)}, {"waveformSamples", samples}};
+}
+}  // namespace
+
 std::string design_magnetic_inputs(const std::string& topology, const std::string& spec) {
     return guarded([&] {
-        // The COMPONENT particular cases: a CMC / DMC / current transformer is not a converter — there is
-        // no TAS to build; the Inputs come straight from the component designer. Everything else is a
-        // switching topology (design_tas + main_magnetic_inputs).
-        MAS::Inputs in = [&]() -> MAS::Inputs {
-            if (topology == "common_mode_choke" || topology == "cmc" || topology == "commonModeChoke")
-                return Kirchhoff::build_cmc_inputs(Kirchhoff::design_cmc(json::parse(spec)));
-            if (topology == "differential_mode_choke" || topology == "dmc" || topology == "differentialModeChoke")
-                return Kirchhoff::build_dmc_inputs(Kirchhoff::design_dmc(json::parse(spec)));
-            if (topology == "current_transformer" || topology == "currentTransformer")
-                return Kirchhoff::design_current_transformer(json::parse(spec));
-            return Kirchhoff::main_magnetic_inputs(build_tas_for(topology, json::parse(spec)));
-        }();
-        return Kirchhoff::strip_nulls(json(in)).dump();
+        std::optional<MAS::Inputs> in = component_magnetic_inputs(topology, spec);
+        if (!in) in = Kirchhoff::main_magnetic_inputs(build_tas_for(topology, json::parse(spec)));
+        return Kirchhoff::strip_nulls(json(*in)).dump();
+    });
+}
+
+std::string design_magnetics(const std::string& topology, const std::string& spec, const std::string& engine) {
+    return guarded([&] {
+        const Kirchhoff::ExtractEngine source = engine_from(engine);
+        const std::string engineName = source == Kirchhoff::ExtractEngine::NGSPICE ? "ngspice" : "analytical";
+        json magnetics = json::array(), unusedSettings = json::array();
+        const std::optional<MAS::Inputs> component = coded_step(KirchhoffErrorCode::DESIGN_REFUSED, [&] {
+            return component_magnetic_inputs(topology, spec); });
+        if (component) {
+            if (source != Kirchhoff::ExtractEngine::ANALYTICAL)
+                throw std::invalid_argument("design_magnetics: '" + topology + "' is a component, not a converter: it has the "
+                                            "analytical engine only");
+            magnetics.push_back(complete_magnetic(topology, true, Kirchhoff::strip_nulls(json(*component)), engineName));
+        } else {
+            json tas, waveforms;
+            coded_step(KirchhoffErrorCode::DESIGN_REFUSED, [&] {
+                const json specJson = json::parse(spec);
+                const Kirchhoff::cfg::SettingReads reads;
+                tas = build_tas_for(topology, specJson);
+                waveforms = captured_waveforms_json();   // before anything else builds
+                unusedSettings = reads.unread(Kirchhoff::cfg::object_of(specJson));
+            });
+            for (const auto& m : Kirchhoff::topology_waveforms(tas)) {
+                json inputs = Kirchhoff::strip_nulls(json(m.inputs));
+                json rms = json::array();
+                for (const auto& winding : inputs.at("operatingPoints").at(0).at("excitationsPerWinding"))
+                    rms.push_back(winding.at("current").at("processed").at("rms"));
+                if (source == Kirchhoff::ExtractEngine::NGSPICE)
+                    inputs["operatingPoints"][0] = coded_step(KirchhoffErrorCode::WAVEFORM_EXTRACTION_FAILED, [&] {
+                        return Kirchhoff::strip_nulls(json(Kirchhoff::extract_operating_point(tas, source, m.name))); });
+                else if (waveforms.contains(m.name))
+                    inputs["operatingPoints"][0] = waveforms.at(m.name);
+                json entry = complete_magnetic(m.name, m.isMain, std::move(inputs), engineName);
+                entry["analyticalCurrentRms"] = std::move(rms);
+                magnetics.push_back(std::move(entry));
+            }
+        }
+        return json{{"topology", topology}, {"engine", engineName}, {"unusedSettings", std::move(unusedSettings)},
+                    {"magnetics", std::move(magnetics)}}.dump();
     });
 }
 

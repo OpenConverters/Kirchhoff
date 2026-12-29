@@ -688,6 +688,16 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
           "spec -> the magnetic's MAS Inputs for ANY topology, WITHOUT carrying a TAS —\n"
           "the entry point the OpenMagnetics wizards consume.");
 
+    m.def("design_magnetics",
+          [unwrap](const std::string& topology, const json& spec, const std::string& engine) {
+              return unwrap(Kirchhoff::api::design_magnetics(topology, spec.dump(), engine));
+          },
+          py::arg("topology"), py::arg("spec"), py::arg("engine"),
+          "spec -> EVERY magnetic as complete MAS Inputs, with waveforms on every winding from the stated engine\n"
+          "('analytical' | 'ngspice'): {topology, engine, unusedSettings, magnetics:[{name, isMain, inputs,\n"
+          "waveformSamples, analyticalCurrentRms}]}. Refusals carry DESIGN_REFUSED, WAVEFORM_EXTRACTION_FAILED or\n"
+          "WAVEFORM_MISSING, or a more specific code.");
+
     m.def("design_tas_full",
           [unwrap](const std::string& topology, const json& spec) {
               return unwrap(Kirchhoff::api::design_tas_full(topology, spec.dump()));

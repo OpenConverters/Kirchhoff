@@ -266,6 +266,16 @@ KH_API std::string process_converter(const std::string& topology, const std::str
 // which has no TAS at all — a CMC is a component, not a converter — and routes to the CMC designer.
 KH_API std::string design_magnetic_inputs(const std::string& topology, const std::string& specJson);
 
+// EVERY magnetic of a design as a complete MAS::Inputs: schema-valid, with time-domain current and voltage waveforms on
+// every winding, all from the ONE stated engine ("analytical" | "ngspice"; never switched when it cannot deliver).
+//   {topology, engine, unusedSettings:[...], magnetics:[{name, isMain, inputs, waveformSamples, analyticalCurrentRms}]}
+// waveformSamples is the fewest samples of any winding signal; analyticalCurrentRms [A] the analytical model's value per
+// winding, to compare engines. The chokes and the current transformer (names as in design_magnetic_inputs) return their
+// one magnetic, without analyticalCurrentRms, and have the analytical engine only.
+// Refusals: DESIGN_REFUSED, WAVEFORM_EXTRACTION_FAILED, WAVEFORM_MISSING, or the more specific code a refusal carries.
+// An AC-input converter (PFC, Vienna) wants "analytical": the ngspice extraction keeps 128 samples per line cycle.
+KH_API std::string design_magnetics(const std::string& topology, const std::string& specJson, const std::string& engine);
+
 // Common-mode choke one-shot (the calculate_cmc_inputs replacement, both normal and "advanced"
 // desiredInductance mode): wizard spec -> {"inputs": <MAS::Inputs>, "cmcDiagnostics":
 // {computedInductance, dominantFrequency, dominantImpedance}}. The Inputs object is returned intact

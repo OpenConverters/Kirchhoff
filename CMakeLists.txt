@@ -537,6 +537,9 @@ target_link_libraries(test_resonant_validation PRIVATE kirchhoff Catch2::Catch2W
 add_executable(test_extract tests/test_extract.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_extract PRIVATE kirchhoff Catch2::Catch2WithMain)
 
+add_executable(test_design_magnetics tests/test_design_magnetics.cpp src/KirchhoffApi.cpp)
+target_link_libraries(test_design_magnetics PRIVATE kirchhoff Catch2::Catch2WithMain)
+
 add_executable(test_cmc tests/test_cmc.cpp src/KirchhoffApi.cpp)
 target_link_libraries(test_cmc PRIVATE kirchhoff Catch2::Catch2WithMain)
 

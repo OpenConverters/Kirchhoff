@@ -116,6 +116,7 @@ EMSCRIPTEN_BINDINGS(kirchhoff) {
     em::function("process_converter", &api::process_converter);
     // spec -> magnetic MAS::Inputs for any topology (incl. "common_mode_choke"), no TAS round-trip
     em::function("design_magnetic_inputs", &api::design_magnetic_inputs);
+    em::function("design_magnetics", &api::design_magnetics);
     // the CMC one-shot (calculate_cmc_inputs replacement): {"inputs", "cmcDiagnostics"}
     em::function("design_cmc", &api::design_cmc);
     // the DMC one-shot (calculate_dmc_inputs) + its "help me" LC sizing (propose_dmc_design)

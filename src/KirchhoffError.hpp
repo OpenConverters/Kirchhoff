@@ -65,6 +65,14 @@ enum class KirchhoffErrorCode : int {
     SETTING_OUT_OF_RANGE = 17,
     // Two settings state the same quantity. setting() is the name of the one to leave out or keep alone.
     SETTINGS_CONFLICT = 18,
+    // design_magnetics: the steps of its answer, for a refusal that carries no code of its own (a coded one keeps its
+    // code). The design step refused the spec: malformed, or no feasible design. fields(): none.
+    DESIGN_REFUSED = 19,
+    // design_magnetics: extracting a magnetic's operating point failed. fields(): none.
+    WAVEFORM_EXTRACTION_FAILED = 20,
+    // design_magnetics: the chosen engine has no time-domain waveform for a winding. fields(): winding (its index),
+    // operatingPoint (its index).
+    WAVEFORM_MISSING = 21,
 };
 
 // The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
@@ -98,6 +106,9 @@ inline const char* to_string(KirchhoffErrorCode code) noexcept {
         case KirchhoffErrorCode::LEAKAGE_INFEASIBLE: return "LEAKAGE_INFEASIBLE";
         case KirchhoffErrorCode::SETTING_OUT_OF_RANGE: return "SETTING_OUT_OF_RANGE";
         case KirchhoffErrorCode::SETTINGS_CONFLICT: return "SETTINGS_CONFLICT";
+        case KirchhoffErrorCode::DESIGN_REFUSED: return "DESIGN_REFUSED";
+        case KirchhoffErrorCode::WAVEFORM_EXTRACTION_FAILED: return "WAVEFORM_EXTRACTION_FAILED";
+        case KirchhoffErrorCode::WAVEFORM_MISSING: return "WAVEFORM_MISSING";
     }
     return nullptr;
 }
@@ -123,7 +134,8 @@ public:
           fields_(std::move(fields)) {
         if (code != KirchhoffErrorCode::NOT_STEADY_STATE && code != KirchhoffErrorCode::STEADY_STATE_NOT_REACHED &&
             code != KirchhoffErrorCode::DEAD_TIME_INFEASIBLE && code != KirchhoffErrorCode::LEAKAGE_INFEASIBLE &&
-            code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
+            code != KirchhoffErrorCode::DESIGN_REFUSED && code != KirchhoffErrorCode::WAVEFORM_EXTRACTION_FAILED &&
+            code != KirchhoffErrorCode::WAVEFORM_MISSING && code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
             throw std::logic_error("KirchhoffError: UNCLASSIFIED and the *_REFUSAL codes are api codes, never thrown; "
                                    "a KirchhoffError must carry a real code");
         if (code == KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)

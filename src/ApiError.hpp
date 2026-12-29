@@ -18,7 +18,8 @@
 //                         simulatedTime; STEADY_STATE_NOT_REACHED: windingChange, windingChangeLimit,
 //                         winding, simulatedTime; DEAD_TIME_INFEASIBLE: onFraction, deadFraction,
 //                         switchingFrequency; LEAKAGE_INFEASIBLE: leakageInductance, leakageLimit; UNKNOWN_SETTING,
-//                         SETTING_WRONG_TYPE, SETTING_OUT_OF_RANGE, SETTINGS_CONFLICT: setting); {} for UNCLASSIFIED.
+//                         SETTING_WRONG_TYPE, SETTING_OUT_OF_RANGE, SETTINGS_CONFLICT: setting; WAVEFORM_MISSING:
+//                         winding, operatingPoint); {} for UNCLASSIFIED, DESIGN_REFUSED and WAVEFORM_EXTRACTION_FAILED.
 //                         A family's typed refusal (*_REFUSAL codes, ABT #2730) carries {"reason": the family's
 //                         reason enumerator name, "fields": [document paths]}; CATALOGUE_URI_REFUSAL adds
 //                         "failures": [{component, uri, reason, matches}]. Switch on code + data.reason.
@@ -149,7 +150,8 @@ inline constexpr const char* kErrorPrefix = "Exception: ";
     X(RESISTOR_CONVERSION_REFUSAL) X(MAGNETIC_CONVERSION_REFUSAL) X(CIRCUIT_CONVERSION_REFUSAL) X(CAPACITOR_CONVERSION_REFUSAL) \
     X(STEADY_STATE_NOT_REACHED) X(DEAD_TIME_INFEASIBLE) X(UNKNOWN_SETTING) X(SETTING_WRONG_TYPE) \
     X(ANALOG_CONVERSION_REFUSAL) \
-    X(LEAKAGE_INFEASIBLE) X(SETTING_OUT_OF_RANGE) X(SETTINGS_CONFLICT)
+    X(LEAKAGE_INFEASIBLE) X(SETTING_OUT_OF_RANGE) X(SETTINGS_CONFLICT) X(DESIGN_REFUSED) \
+    X(WAVEFORM_EXTRACTION_FAILED) X(WAVEFORM_MISSING)
 
 // reason_name(r): the enumerator's name; nullptr only for a value that is not an enumerator. Never throws.
 // reason_values(tag): every (name, value) pair, in declaration order (PyKirchhoff binds these as Python enums).
@@ -216,6 +218,9 @@ inline nlohmann::json error_data(const KirchhoffError& e) {
         case KirchhoffErrorCode::STEADY_STATE_NOT_REACHED:
         case KirchhoffErrorCode::DEAD_TIME_INFEASIBLE:
         case KirchhoffErrorCode::LEAKAGE_INFEASIBLE:
+        case KirchhoffErrorCode::DESIGN_REFUSED:
+        case KirchhoffErrorCode::WAVEFORM_EXTRACTION_FAILED:
+        case KirchhoffErrorCode::WAVEFORM_MISSING:
             return nlohmann::json(e.fields());
         case KirchhoffErrorCode::UNKNOWN_SETTING:
         case KirchhoffErrorCode::SETTING_WRONG_TYPE:

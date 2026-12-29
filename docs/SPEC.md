@@ -628,6 +628,15 @@ switching topologies it is `design_tas` + `main_magnetic_inputs` in one call. It
 component aliases: `"common_mode_choke"`/`"cmc"`, `"differential_mode_choke"`/`"dmc"`,
 `"current_transformer"` — routing to the component designers above (their bare `inputs`).
 
+### 6.4.1 `design_magnetics(topology, spec, engine)` — every magnetic, complete
+
+Returns **every** magnetic of the design as a schema-valid `MAS::Inputs` with time-domain current and voltage waveforms
+on every winding: `{topology, engine, unusedSettings, magnetics:[{name, isMain, inputs, waveformSamples,
+analyticalCurrentRms}]}`. `engine` (`"analytical"` | `"ngspice"`) has no default and is never switched: a winding it has
+no waveform for is refused with `WAVEFORM_MISSING`. Other refusals carry `DESIGN_REFUSED`, `WAVEFORM_EXTRACTION_FAILED`,
+or a more specific code. Use `"analytical"` for the AC-input converters: the ngspice extraction keeps 128 samples per line
+cycle, which loses the switching ripple. The component aliases of 6.4 work too, with the analytical engine only.
+
 ---
 
 ## 6.5 Per-node component waveforms — `component_waveforms(tas, fidelity)`
