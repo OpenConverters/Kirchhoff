@@ -1748,17 +1748,6 @@
     "switchingFrequency": 47400.0
    },
    {
-    "design": "TalTech_stepup_SRC_300W",
-    "source": "https://mdpi-res.com/d_attachment/energies/energies-13-03747/article_deploy/energies-13-03747.pdf",
-    "inputVoltage": {
-     "minimum": 10.0,
-     "maximum": 30.0
-    },
-    "outputVoltage": 350,
-    "power": 300,
-    "switchingFrequency": 95000.0
-   },
-   {
     "design": "Plovdiv_bidirectional_SRC_200W",
     "source": "https://mdpi-res.com/d_attachment/engproc/engproc-70-00003/article_deploy/engproc-70-00003.pdf",
     "inputVoltage": {
