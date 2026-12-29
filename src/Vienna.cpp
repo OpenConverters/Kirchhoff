@@ -182,7 +182,11 @@ json build_vienna_tas(const ViennaDesign& d) {
     // UI presents ("Phase A shown -- identical by symmetry"). The earlier unnamed (non-capturing)
     // call left analyticalWaveforms empty, so the wizard's waveform pane had nothing to plot
     // (ABT #150) -- the frontend does NOT re-synthesize traces from processed data.
-    const json indExcV = AN::excitations_processed(aopVienna, "La").at(0);
+    // Phase A alone: the model has one excitation per phase, but La has one winding. With all three recorded, MKF took
+    // them for three windings on one core and its core loss came out four times too high.
+    MAS::OperatingPoint phaseA = aopVienna;
+    phaseA.set_excitations_per_winding({aopVienna.get_excitations_per_winding().at(0)});
+    const json indExcV = AN::excitations_processed(phaseA, "La").at(0);
     auto resBrick = [&](double r, double powerW = -1.0) { json j; j["resistor"] = json::object();
         auto& dr = j["inputs"]["designRequirements"];
         dr["deviceType"] = "resistor";

@@ -176,3 +176,15 @@ TEST_CASE("PFC: a low-power, high-frequency design holds its bus in simulation",
     CHECK(simulated == Approx(245.2 / 0.95 / 230).epsilon(0.05));   // power balance: P / (efficiency * line voltage)
     CHECK(m.at("analyticalCurrentRms").at(0).get<double>() == Approx(simulated).epsilon(0.05));
 }
+
+// Phase A's inductor carried the excitations of all three phases, which MKF reads as three windings.
+TEST_CASE("Vienna: each phase inductor has the one excitation of its one winding", "[design-magnetics][vienna-phase]") {
+    json s = spec(230, 800, 10000, 50e3);
+    s["designRequirements"]["inputType"] = "acThreePhase";
+    s["designRequirements"]["lineFrequency"] = {{"nominal", 50}};
+    const json out = call("vienna", s, "analytical");
+    for (const char* name : {"La", "Lb", "Lc"}) {
+        CAPTURE(name);
+        CHECK(magnetic(out, name).at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").size() == 1);
+    }
+}
