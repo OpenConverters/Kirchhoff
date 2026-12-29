@@ -15,9 +15,9 @@ using nlohmann::json;
 
 namespace {
 double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
-// DCM is designed with this margin below the critical inductance at Vin,min, full load: at L = Lcrit the
-// valley sits exactly on zero and a few percent of tolerance tips the converter back into CCM.
-constexpr double kDcmMargin = 0.8;
+// The tolerance the inductor is ordered with (its designRequirements). DCM is designed for the largest inductor within
+// it: that one still reaches zero current at Vin,min, full load (as the flyback, ABT #3881).
+constexpr double kInductanceTolerance = 0.2;
 } // namespace
 
 InvertingBuckBoostDesign design_inverting_buck_boost(const json& tasInputs) {
@@ -68,7 +68,7 @@ InvertingBuckBoostDesign design_inverting_buck_boost(const json& tasInputs) {
     d.criticalInductance = lcrit(d.inputVoltageMin);
 
     if (d.dcm) {
-        d.inductance = req::provided_inductance(dr).value_or(kDcmMargin * d.criticalInductance);
+        d.inductance = req::provided_inductance(dr).value_or(d.criticalInductance / (1.0 + kInductanceTolerance));
         if (d.inductance >= d.criticalInductance)
             throw std::invalid_argument("design_inverting_buck_boost: mode 'dcm' with the pinned inductance "
                 + std::to_string(d.inductance) + " H, which is at or above the critical inductance "
@@ -136,7 +136,7 @@ json build_inverting_buck_boost_tas(const InvertingBuckBoostDesign& d) {
     const double IcoutRms = std::sqrt(std::max(0.0, IrmsL * IrmsL * (1.0 - Dmax) - iout * iout));
 
     json ind; ind["magnetic"] = json::object();
-    ind["inputs"] = req::magnetic_inputs(d.inductance, 0.2, {}, {"primary"}, std::nullopt, 25.0,
+    ind["inputs"] = req::magnetic_inputs(d.inductance, kInductanceTolerance, {}, {"primary"}, std::nullopt, 25.0,
                                          AN::excitations_processed(aopNom, "L1"));
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
     mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);

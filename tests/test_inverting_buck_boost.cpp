@@ -126,6 +126,8 @@ TEST_CASE("inverting buck-boost: DCM sizes below the critical inductance and ref
     const auto tm = Kirchhoff::analytical::inverting_buck_boost_timing(d.inputVoltageMin, d.outputVoltageMag,
         d.outputPower / d.outputVoltageMag, d.switchingFrequency, d.inductance, d.diodeDrop, d.efficiency);
     CHECK(tm.dcm);   // still dry at the corner where DCM is hardest to hold
+    // The largest inductor its 20 % order tolerance allows sits on the boundary.
+    CHECK_THAT(d.inductance * 1.2, WithinRel(d.criticalInductance, 1e-9));
 
     CHECK_THROWS(Kirchhoff::design_inverting_buck_boost(spec(24, -12, 24, 200e3, {{"mode", "dcm"}, {"rectifier", "synchronous"}})));
     CHECK_THROWS(Kirchhoff::design_inverting_buck_boost(spec(24, -12, 24, 200e3, {{"mode", "bcm"}})));
