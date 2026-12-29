@@ -508,8 +508,8 @@ export const KNOBS = {
   llc: [
     num('qualityFactor', 'Quality factor', 0.4, { tier: 1, sym: 'Q', min: 0.05, max: 2, step: 0.05, tip: '0.3–0.5 typical at full load (TI SLUP263).' }),
     num('inductanceRatio', 'Inductance ratio', 5, { tier: 1, sym: 'Ln=Lm/Lr', min: 1, max: 20, step: 0.5, tip: '3–7 typical.' }),
-    num('resonantBandMin', 'Freq band min', 80e3, { tier: 1, sym: 'fmin', unit: 'Hz', min: 0, tip: 'fr = √(fmin·fmax).' }),
-    num('resonantBandMax', 'Freq band max', 200e3, { tier: 1, sym: 'fmax', unit: 'Hz', min: 0 }),
+    num('resonantBandMin', 'Freq band min', null, { tier: 1, sym: 'fmin', unit: 'Hz', min: 0, tip: 'fr = √(fmin·fmax). Left empty with the maximum: centred on the switching frequency. 80 kHz if only the maximum is given.' }),
+    num('resonantBandMax', 'Freq band max', null, { tier: 1, sym: 'fmax', unit: 'Hz', min: 0, tip: '200 kHz if only the minimum is given.' }),
     boo('driveAtSwitchingFrequency', 'Drive at fsw', false, 1),
     kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('pinLr', 'Resonant inductance', null, { tier: 2, sym: 'Lr', unit: 'H', min: 0, pin: 'resonantInductance', tip: 'Pin Lr (overrides the Q/Ln/fr derivation).' }),

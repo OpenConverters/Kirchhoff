@@ -164,8 +164,14 @@ LlcDesign design_llc(const json& tasInputs) {
     // Resonant tank (FHA / Runo Nielsen TDA): Rac = 8n²/π²·Rload, Zr = Q·Rac, fr = √(fmin·fmax),
     // Lr = Zr/(2π·fr), Cr = 1/(2π·fr·Zr), Lm = Ln·Lr.   (MKF Llc::process_design_requirements)
     const double Rload = Vo / Iout;
-    const double bandMin = cfg::get(d.config, "resonantBandMin", kFmin);
-    const double bandMax = cfg::get(d.config, "resonantBandMax", kFmax);
+    // With neither a band nor a resonant frequency stated: the default band's proportions, centred on the requested
+    // switching frequency (ABT #4267). With driveAtSwitchingFrequency that frequency is the drive's, not the tank's.
+    const bool tuningStated = cfg::has(d.config, "resonantBandMin") || cfg::has(d.config, "resonantBandMax") ||
+                              cfg::has(d.config, "resonantFrequency") ||
+                              cfg::get_bool(d.config, "driveAtSwitchingFrequency", false);
+    const double bandScale = tuningStated ? 1.0 : d.switchingFrequency / std::sqrt(kFmin * kFmax);
+    const double bandMin = cfg::get(d.config, "resonantBandMin", kFmin * bandScale);
+    const double bandMax = cfg::get(d.config, "resonantBandMax", kFmax * bandScale);
     if (!(bandMin > 0.0) || !(bandMax >= bandMin))
         throw std::invalid_argument("design_llc: the switching-frequency band [" + std::to_string(bandMin) + ", " +
                                     std::to_string(bandMax) + "] Hz is not a band (need 0 < min <= max)");

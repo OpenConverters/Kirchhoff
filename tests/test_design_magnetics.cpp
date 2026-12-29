@@ -152,3 +152,16 @@ TEST_CASE("phase-shifted bridges: the output inductor's frequency is that of its
     for (size_t k = 0; k < data.size(); ++k) crossings += (data[k] > mean) != (data[(k + 1) % data.size()] > mean);
     CHECK(crossings == 2);
 }
+
+// The LLC tank is tuned to the requested switching frequency unless the caller states a band or a resonance (ABT #4267).
+TEST_CASE("LLC: the requested switching frequency tunes the tank", "[design-magnetics][llc-frequency]") {
+    const double requested = GENERATE(70e3, 247e3);
+    CAPTURE(requested);
+    json s = spec(400, 24, 500, requested, "fullBridge");
+    auto frequency = [&] { return magnetic(call("llc", s, "ngspice"), "T1").at("inputs").at("operatingPoints").at(0)
+                                      .at("excitationsPerWinding").at(0).at("frequency").get<double>(); };
+    CHECK(frequency() == Approx(requested).epsilon(0.05));
+    s["config"]["resonantBandMin"] = 80e3;      // a stated band keeps deciding
+    s["config"]["resonantBandMax"] = 200e3;
+    CHECK(frequency() == Approx(std::sqrt(80e3 * 200e3)).epsilon(0.05));
+}
