@@ -252,7 +252,8 @@ folded.
 | key | topologies | value |
 |---|---|---|
 | `config.outputCapacitance` | flyback, two_switch_flyback, active_clamp_flyback | F; a number for a single output, else an array with one value per output (wrong length throws) |
-| `config.outputCapacitance` | boost, weinberg, pfc | F, a number |
+| `config.outputCapacitance` | boost, sepic, weinberg, pfc | F, a number |
+| `config.inputInductance` | weinberg | H, a number: the coupled input inductor L1 |
 | `config.busCapacitance` | vienna | F, a number (each rail) |
 | `config.inputCapacitance` | flyback | F, a number |
 | `config.clampCapacitance` | acf | F, a number |

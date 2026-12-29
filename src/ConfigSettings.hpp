@@ -94,6 +94,7 @@ inline constexpr Setting kSettings[] = {
     {"inductanceRatio", SettingKind::NUMBER},
     {"inductorRippleRatio", SettingKind::NUMBER},
     {"inputCapacitance", SettingKind::CHECKED_BY_READER},
+    {"inputInductance", SettingKind::CHECKED_BY_READER},
     {"inputRippleFraction", SettingKind::NUMBER},
     {"inputVoltageStepRange", SettingKind::NUMBER},
     {"insulationAltitude", SettingKind::NUMBER},

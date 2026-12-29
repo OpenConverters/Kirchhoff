@@ -92,7 +92,8 @@ SepicDesign design_sepic(const json& tasInputs) {
     const double dVo = cfg::get(d.config, "outputCapRipple", kCoRipplePct) * d.outputVoltage;
     // The output is fed by the rectifier, which conducts only while Q1 is off: during the on-time Cout alone carries
     // the load, so it gives up Iout*D/fsw every cycle, most at Vin_min.
-    d.outputCapacitance = iout * duty(vinMin, d.outputVoltage, d.diodeDrop, d.efficiency) / (fsw * dVo);
+    d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "SEPIC").value_or(
+        iout * duty(vinMin, d.outputVoltage, d.diodeDrop, d.efficiency) / (fsw * dVo));
     // What the capacitors carry, with the inductors as they are: Cs carries L2's current while Q1 is on and L1's while it
     // is off, and the rectifier takes both inductors' current to the output while Q1 is off.
     for (double vin : {vinMin, vinMax}) {

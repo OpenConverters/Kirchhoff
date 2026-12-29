@@ -390,6 +390,28 @@ TEST_CASE("Design pins: honoured, and a malformed pin throws", "[input-range][pi
         s["config"]["outputCapacitance"] = json::array({1e-4, 1e-4});
         CHECK_THAT(run_error("flyback", s), ContainsSubstring("has 2 values but the design has 1 outputs"));
     }
+    SECTION("the design's own values, stated back, keep the parts when only the efficiency changes (SEPIC, Weinberg)") {
+        // The web sizes with the efficiency typed and simulates that design without it (ABT #2762).
+        for (const std::string topology : {"sepic", "weinberg"}) {
+            json s = ranged_spec(20.0, 25.0, 30.0, 25.0, {{48.0, 2.0}}, 200e3, 0.85);
+            const auto part = [&](const json& r, const char* list, const char* name, const char* field) {
+                for (const auto& c : r.at("diagnostics").at(list))
+                    if (c.at("name") == name) return c.at(field).get<double>();
+                throw std::runtime_error(std::string("no ") + name);
+            };
+            const json sized = run(topology, s);
+            const double cout = part(sized, "capacitors", "Cout", "capacitance");
+            s["designRequirements"]["efficiency"] = 1.0;
+            s["config"]["outputCapacitance"] = cout;
+            if (topology == "weinberg") {
+                const double l1 = part(sized, "magnetics", "L1", "magnetizingInductance");
+                CHECK(std::abs(part(run(topology, s), "magnetics", "L1", "magnetizingInductance") / l1 - 1.0) > 0.1);
+                s["config"]["inputInductance"] = l1;
+                CHECK(part(run(topology, s), "magnetics", "L1", "magnetizingInductance") == l1);
+            }
+            CHECK(part(run(topology, s), "capacitors", "Cout", "capacitance") == cout);
+        }
+    }
     SECTION("config.outputInductance (forward family)") {
         json s = customer_acf(74.5);
         s["config"]["outputInductance"] = -5e-6;

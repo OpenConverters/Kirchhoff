@@ -80,7 +80,8 @@ d.dutyCycle = duty_boost(Vin, Vo + Vd, d.turnsRatio, eta);
     const double Iin = Iout * Mboost / eta;
     const double dIL1 = cfg::get(d.config, "l1RippleRatio", kRippleRatio) * (Iin / 2.0);
     const double dEff = std::max(2.0 * Dmin - 1.0, Dmin);
-    d.inputInductance = vinMin * dEff / (dIL1 * Fs);
+    // Pinned input inductor (config.inputInductance): the design call's value, for an evaluation of that same design.
+    d.inputInductance = cfg::pinned_part(d.config, "inputInductance", "Weinberg").value_or(vinMin * dEff / (dIL1 * Fs));
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         d.inputInductance);   // Lpri_half ≈ L1 (MKF mirrors Lpri to the L1 magnitude)
 
