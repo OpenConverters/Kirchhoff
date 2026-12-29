@@ -485,6 +485,13 @@ std::map<std::string, double> steady_measure(const SteadyProbes& p, const Ngspic
                                           "so steady state cannot be judged");
         return v;
     };
+    const int runPeriods = static_cast<int>(std::floor(tEnd / period + 1e-9));
+    const int keptPeriods = static_cast<int>(std::floor((tEnd - r.time.front()) / period + 1e-9));
+    const int driftPeriods = std::min(keptPeriods,
+        std::max(kDriftMinPeriods, static_cast<int>(std::ceil(kDriftRunShare * runPeriods))));
+    if (driftPeriods < 2)
+        throw std::runtime_error("component_waveforms: the run holds fewer than two whole periods, so steady state "
+                                 "cannot be judged");
     double capacitorPower = 0.0, windingStep = 0.0;
     for (const auto& e : p.storage) {
         const std::vector<double>& i = r.vectors.at(e.iKey);
@@ -496,7 +503,12 @@ std::map<std::string, double> steady_measure(const SteadyProbes& p, const Ngspic
                               raw_stats(r.time, i, t0, period).at("mean").get<double>();
         } else {
             const double peak = raw_stats(r.time, i, t0, period).at("peak").get<double>();
-            if (peak > 0.0) windingStep = std::max(windingStep, std::abs(raw_at(r.time, i, tEnd) - raw_at(r.time, i, t0)) / peak);
+            // The period's mean current against the one before it: a current that still drifts moves it by its step per
+            // period. One instant would not do: the run ends where the switches change over, and there a nanosecond
+            // moves the current by several percent (AHB 7 %, isolated buck 2 %, both settled).
+            const double before = raw_stats(r.time, i, t0 - period, period).at("mean").get<double>();
+            const double now = raw_stats(r.time, i, t0, period).at("mean").get<double>();
+            if (peak > 0.0) windingStep = std::max(windingStep, std::abs(now - before) / peak);
         }
     }
     if (p.vinNode.empty() || p.iinKey.empty())
@@ -509,13 +521,6 @@ std::map<std::string, double> steady_measure(const SteadyProbes& p, const Ngspic
     if (!(std::abs(pin) > 0.0))
         throw std::runtime_error("component_waveforms: the input delivers no power over the period, so steady "
                                  "state cannot be judged");
-    const int runPeriods = static_cast<int>(std::floor(tEnd / period + 1e-9));
-    const int keptPeriods = static_cast<int>(std::floor((tEnd - r.time.front()) / period + 1e-9));
-    const int driftPeriods = std::min(keptPeriods,
-        std::max(kDriftMinPeriods, static_cast<int>(std::ceil(kDriftRunShare * runPeriods))));
-    if (driftPeriods < 2)
-        throw std::runtime_error("component_waveforms: the run holds fewer than two whole periods, so steady state "
-                                 "cannot be judged");
     if (p.outNodes.empty())
         throw std::runtime_error("component_waveforms: the run has no output voltage, so steady state cannot be "
                                  "judged");
@@ -779,8 +784,8 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
                     std::to_string(fields.at("simulatedTime") / period) + " periods): " +
                     std::to_string(100.0 * fields.at("storedFraction")) +
                     " % of the input power still charges the capacitors (limit " +
-                    std::to_string(100.0 * kSteadyStateStoredFraction) + " %), a winding current misses its value one "
-                    "period earlier by " + std::to_string(100.0 * fields.at("windingStep")) + " % of its peak (limit " +
+                    std::to_string(100.0 * kSteadyStateStoredFraction) + " %), a winding's mean current misses the "
+                    "period before by " + std::to_string(100.0 * fields.at("windingStep")) + " % of its peak (limit " +
                     std::to_string(100.0 * kSteadyStateWindingStep) + " %) and the output mean moves by " +
                     std::to_string(100.0 * fields.at("outputDrift")) + " % over the last " +
                     std::to_string(static_cast<int>(fields.at("driftPeriods"))) + " periods (limit " +

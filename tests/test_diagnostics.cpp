@@ -74,6 +74,28 @@ TEST_CASE("diagnostics: buck is CCM with a single inductor", "[diagnostics][buck
     CHECK(d.at("switchingFrequency").get<double>() == Catch::Approx(100000).epsilon(0.01));
 }
 
+TEST_CASE("diagnostics: the resonant inductance of LLC and SRC is the whole tank's, and pins the same design", "[diagnostics][llc][src]") {
+    // Stated back with its capacitor, it gives the same converter: the separate inductor alone would not, since the
+    // transformer's leakage is part of the tank (ABT #3880).
+    for (const bool llc : {true, false}) {
+        const auto build = [&](const json& spec) {
+            return Kirchhoff::diagnostics(llc ? Kirchhoff::build_llc_tas(Kirchhoff::design_llc(spec))
+                                              : Kirchhoff::build_src_tas(Kirchhoff::design_src(spec))); };
+        json spec = spec_for(400, 12, 120, 100000);
+        const json c = build(spec).at("computed");
+        const double tank = c.at("resonantInductance").get<double>();
+        const double separate = c.at("extraInductors").at(0).at("inductance").get<double>();
+        CHECK(tank > separate);
+        spec["designRequirements"]["desiredResonantInductance"] = tank;
+        spec["designRequirements"]["desiredResonantCapacitance"] = c.at("resonantCapacitance");
+        spec["designRequirements"]["magnetizingInductance"]["nominal"] = c.at("magnetizingInductance");
+        spec["designRequirements"]["turnsRatios"] = json::array({{{"nominal", c.at("turnsRatio")}}});
+        const json again = build(spec).at("computed");
+        CHECK(again.at("resonantInductance").get<double>() == Catch::Approx(tank).epsilon(1e-9));
+        CHECK(again.at("extraInductors").at(0).at("inductance").get<double>() == Catch::Approx(separate).epsilon(1e-9));
+    }
+}
+
 TEST_CASE("diagnostics: empty TAS throws (no silent fallback)", "[diagnostics][errors]") {
     CHECK_THROWS(Kirchhoff::diagnostics(json::object()));
 }

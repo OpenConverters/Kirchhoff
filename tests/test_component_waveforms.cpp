@@ -510,6 +510,23 @@ TEST_CASE("component_waveforms settles a DC run itself and refuses one capped sh
     CHECK(periods < 1000.0);
 }
 
+TEST_CASE("component_waveforms: a run that ends on a switching edge is judged by its period means", "[components][steady]") {
+    // The web's asymmetric half-bridge: settled, but its transformer's current is mid-edge where the period ends, and
+    // the value there moved by 7 % of the peak between two periods. The run went to its cap and was refused.
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice — skipped"); return; }
+    const json spec = json::parse(R"({"designRequirements":{"inputType":"dc","efficiency":0.95,
+        "inputVoltage":{"minimum":360,"nominal":400,"maximum":440},"switchingFrequency":{"nominal":100000},
+        "outputs":[{"name":"out","voltage":{"nominal":12},"regulation":"voltage"}]},
+        "operatingPoints":[{"name":"full_load","inputVoltage":400,"outputs":[{"name":"out","power":200}]}],
+        "config":{"maximumDutyCycle":0.7,"rectifierType":"centerTapped","operatingDutyCycle":0.3}})");
+    const json tas = Kirchhoff::build_ahb_tas(Kirchhoff::design_ahb(spec));
+    const std::string raw = Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})", R"({"at":"auto"})");
+    INFO(raw.substr(0, 600));
+    REQUIRE(raw.rfind("Exception:", 0) != 0);
+    const json steady = json::parse(raw).at("steadyState");
+    CHECK(steady.at("windingStep").get<double>() < 0.1 * steady.at("windingStepLimit").get<double>());
+}
+
 TEST_CASE("component period statistics come from the raw run, not the 128-point grid", "[components][stats]") {
     if (!Kirchhoff::ngspice_in_process_available()) SKIP("Kirchhoff built without libngspice");
     // The former clamp RC across the flyback primary (100 ohm, 140 pF) switched in tau = 14 ns, a fifth of the grid's

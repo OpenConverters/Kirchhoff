@@ -330,6 +330,10 @@ With `forcedDutyCycle` set, `diagnostics` carries two extra keys:
 | `forcedDutyCycle` | the duty the switch ran at (echo of the pin) |
 | `outputs` | one entry per requested output, in order: `{name, requestedVoltage, voltage, power}` — the voltage asked for next to the voltage [V] and power [W] the design delivers at the pinned duty (`voltage` carries the sign of `requestedVoltage`; `name` is the output's `name`, else `"output <i>"`). The isolated buck-boost and the isolated buck list its primary rail first |
 
+**`diagnostics.computed.resonantInductance`** (LLC, SRC): the whole tank's inductance, the separate `Lr` plus the
+leakage the transformer is expected to have. Send it back as `desiredResonantInductance` to keep the same tank; the `Lr`
+in `computed.extraInductors` alone is the smaller, separate part.
+
 **`diagnostics.dutyCycle` is the model's exact switch duty** (ABT #2134), pinned or not: the duty the analytical
 solver ran the main switch at for the main magnetic's operating point, not a measurement of the (128-point
 resampled) waveform. A 0.5 pin reports 0.5, not 0.5039. Definition per family:

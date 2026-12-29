@@ -23,7 +23,7 @@ enum class KirchhoffErrorCode : int {
     FORWARD_DUTY_ABOVE_RESET_LIMIT = 1,
     // A DC-input run's replayed switching period is not steady state (ABT #2731), judged loss-independently: the
     // capacitors still gain charge at more than storedLimit of the input power (capacitorPower = sum of mean(v) x
-    // mean(i)), a winding current misses its value one period earlier by more than windingStepLimit of its peak, or
+    // mean(i)), a winding's mean current misses the period before by more than windingStepLimit of its peak, or
     // an output's per-period mean still moves by more than driftLimit over the last driftPeriods periods (a slow swing
     // passes the other tests at its crest). fields(): capacitorPower [W], inputPower [W], storedFraction,
     // storedLimit, windingStep, windingStepLimit, outputDrift, driftLimit, driftPeriods, simulatedTime [s].

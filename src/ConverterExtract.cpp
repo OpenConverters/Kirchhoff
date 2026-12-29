@@ -944,6 +944,17 @@ json diagnostics(const json& tas) {
         j["inductance"] = PEAS::resolve_dimensional_values(dr.at("magnetizingInductance"));
         extraInductors.push_back(std::move(j));
     }
+    // The whole inductance of a series-resonant tank: the separate inductor plus the leakage the transformer is expected to
+    // have (LLC, SRC; all of it is leakage when the inductor is integrated). It is what desiredResonantInductance states.
+    const json& mainRequirements = mags[mi].inputs->at("designRequirements");
+    const auto resonantCaps = std::count_if(caps.begin(), caps.end(), [](const auto& c) { return c.role == "resonant"; });
+    if (resonantCaps == 1 && mainRequirements.contains("leakageInductance")
+        && mainRequirements.at("leakageInductance").at(0).contains("nominal")) {
+        double tank = mainRequirements.at("leakageInductance").at(0).at("nominal").get<double>();
+        for (const json& inductor : extraInductors)
+            if (inductor.at("name") == "Lr") tank += inductor.at("inductance").get<double>();
+        computed["resonantInductance"] = tank;
+    }
     if (!extraInductors.empty()) computed["extraInductors"] = std::move(extraInductors);
     d["computed"] = std::move(computed);
 
