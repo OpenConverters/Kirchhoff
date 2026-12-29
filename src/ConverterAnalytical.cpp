@@ -2953,11 +2953,16 @@ MAS::OperatingPoint analytical_asymmetric_half_bridge(double inputVoltage,
     const double Vsec_pos = +(1.0 - D) * Vin / n;
     const double Vsec_neg = +D * Vin / n;
 
-    const double Io_per_inductor = Io;  // center-tapped: single output inductor carries full Io
+    // One output inductor carries Io. A current doubler's two share it: the winding carries Lout's current for D and Lo2's
+    // back for 1-D, and its resistance settles them at (1-D)*Io and D*Io, where the winding has no DC current.
+    const bool currentDoubler = rectifier == SrcRectifier::CURRENT_DOUBLER;
+    if (currentDoubler && numOutputs > 1)
+        throw std::invalid_argument("analytical_asymmetric_half_bridge: a current doubler has one output");
+    const double Io_per_inductor = Io;
 
     // AHB DC magnetizing bias: the series Cb forces mean(i_pri)=0, so i_Lm carries the
     // offset mean(i_Lm) = (Io/n)·(1−2D) (Imbertson-Mohan 1993; TI SLUP223 fig.3).
-    const double iLm_dc_bias = (Io_per_inductor / n) * (1.0 - 2.0 * D);
+    const double iLm_dc_bias = currentDoubler ? 0.0 : (Io_per_inductor / n) * (1.0 - 2.0 * D);
     const double dILm_pp = (1.0 - D) * Vin * D * Tsw / Lm;
     const double Im0 = iLm_dc_bias - dILm_pp / 2.0;
 
@@ -2969,6 +2974,10 @@ MAS::OperatingPoint analytical_asymmetric_half_bridge(double inputVoltage,
     const double dILo1_pp = (Vsec_pos - Vo) * tA / Lo1;
     const double ILo1_min = Io_per_inductor - dILo1_pp / 2.0;
     const double ILo1_max = Io_per_inductor + dILo1_pp / 2.0;
+    // The current doubler's inductors: Lout charges from the winding during D, Lo2 during 1-D; both balance at
+    // D*(1-D)*Vin/n, the output with the rectifier drop.
+    const double balance = D * (1.0 - D) * Vin / n;
+    const double dDoublerA = (Vsec_pos - balance) * tA / Lo1, dDoublerC = (Vsec_neg - balance) * tC / Lo1;
 
     const int N = 128;
     std::vector<double> time, vPri, iPri, iLm, vSec_a, iSec_a, vSec_b, iSec_b;
@@ -3011,10 +3020,12 @@ MAS::OperatingPoint analytical_asymmetric_half_bridge(double inputVoltage,
         const double t = (k == M) ? Tsw : k * dtGrid;
         if (t < tA) {                          // interval A
             const double frac = t / tA;
-            emit(t, Vpri_pos, Im0 + frac * dILm_pp, ILo1_min + frac * dILo1_pp);
+            emit(t, Vpri_pos, Im0 + frac * dILm_pp,
+                 currentDoubler ? (1.0 - D) * Io + (frac - 0.5) * dDoublerA : ILo1_min + frac * dILo1_pp);
         } else {                               // interval C
             const double frac = (t - tA) / tC;
-            emit(t, Vpri_neg, (Im0 + dILm_pp) - frac * dILm_pp, ILo1_max - frac * dILo1_pp);
+            emit(t, Vpri_neg, (Im0 + dILm_pp) - frac * dILm_pp,
+                 currentDoubler ? D * Io + (frac - 0.5) * dDoublerC : ILo1_max - frac * dILo1_pp);
         }
     }
 
@@ -3056,7 +3067,8 @@ MAS::OperatingPoint analytical_asymmetric_half_bridge(double inputVoltage,
                 WP::complete_excitation(wfm(iSec_k, time), wfm(vSec_k, time), fsw,
                                         "Secondary " + std::to_string(k)));
         }
-    } else if (rectifier == SrcRectifier::FULL_BRIDGE) {
+    } else if (rectifier == SrcRectifier::FULL_BRIDGE || currentDoubler) {
+        // One secondary winding; a current doubler's carries Lout's current one way and Lo2's the other.
         // Full-bridge rectifier: ONE secondary winding. The bridge routes the full output-inductor
         // current through the winding at all times (2 diodes conduct), with the winding current sign
         // following the primary polarity: i_sec = sign(v_pri)·i_Lo = iSec_a − iSec_b, at the full ±Vsec

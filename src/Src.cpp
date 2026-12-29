@@ -33,6 +33,13 @@ double bus_split_cap(const json& config) { return cfg::get(config, "busSplitCap"
 
 } // namespace
 
+// A designed turns ratio: two decimals, but never fewer than three significant digits. A step-up ratio of 0.0068 rounded to
+// 0.01 lost a third of the output voltage (ABT #4288).
+static double windable_ratio(double ratio) {
+    const double scale = std::max(100.0, std::pow(10.0, 2.0 - std::floor(std::log10(ratio))));
+    return std::round(ratio * scale) / scale;
+}
+
 // The circuit around the series tank exactly as build_src_tas emits it into the deck (ABT #2179), from the same
 // values: T1's magnetizing inductance and coupling, the half bridge's split bus capacitors (Chi + Clo in series with
 // Cr for the tank current), the main rail's diode drop and, for the current doubler, its two output inductors. The deck's convergence aids (Csw, the rectifier node caps
@@ -218,7 +225,7 @@ SrcDesign design_src(const json& tasInputs) {
     }
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
-    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(std::round(n * 100.0) / 100.0);
+    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(windable_ratio(n));
     sizeTank(n);
     // MAS seriesResonant: Kirchhoff designs and operates the series tank AT resonance, fr = the operating
     // switching frequency, with an isolation transformer and a diode rectifier. Spec fields are checked against
@@ -277,7 +284,7 @@ SrcDesign design_src(const json& tasInputs) {
             leg.turnsRatio = d.turnsRatio;               // preserve the main rail's exact scalar
             leg.outputInductance = d.outputInductance;
         } else {
-            const double ni = std::round(nForRail(leg.voltage, leg.diodeDrop) * 100.0) / 100.0;
+            const double ni = windable_ratio(nForRail(leg.voltage, leg.diodeDrop));
             leg.turnsRatio = req::provided_turns_ratio(dr, wpo * i).value_or(ni);
             leg.outputInductance = leg.voltage /
                 (4.0 * d.resonantFrequency * cfg::ripple_ratio(d.config, 0.30) * iout_i);

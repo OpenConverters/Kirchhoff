@@ -155,8 +155,11 @@ AhbDesign design_ahb(const json& tasInputs) {
             (1.0 - dutyAt(vinMax)) * vinMax * dutyAt(vinMax) * Tsw / (2.0 * ImTarget));
         // Output inductor (CCM): Lo = Vo*(1 - 2*D*(1-D))/(ripple*Io*Fs).
         // The ripple is largest where the gain is smallest, at Vin_max.
+        // A current doubler's inductors carry (1-D)*Io and D*Io, with ripples Vo*(1-D)/(Lo*Fs) and Vo*D/(Lo*Fs): the same
+        // ratio of its own current in both, at every duty.
         const double Dhigh = dutyAt(vinMax);
-        d.outputInductance = Vo * (1.0 - 2.0 * Dhigh * (1.0 - Dhigh)) / (cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io * Fs);
+        const double swing = d.rectifierType == RectifierType::CurrentDoubler ? 1.0 : 1.0 - 2.0 * Dhigh * (1.0 - Dhigh);
+        d.outputInductance = Vo * swing / (cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * Io * Fs);
         // MAS asymmetricHalfBridge.outputInductance: an explicit output filter inductance is used as given.
         if (cfg::has(d.config, "outputInductance")) {
             d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
@@ -185,7 +188,9 @@ AhbDesign design_ahb(const json& tasInputs) {
     // D/(1-D)*Io/n; the magnetizing ripple rides on both.
     for (double vin : {vinMin, d.inputVoltage, vinMax}) {
         const double duty = dutyAt(vin), ripple = (1.0 - duty) * vin * duty * Tsw / d.magnetizingInductance;
-        const double on = (d.ahbFlyback ? 1.0 : 2.0 * (1.0 - duty)) * Io / n;
+        // (a current doubler's winding carries half of that: Lout's (1-D)Io, then Lo2's D*Io)
+        const double share = d.rectifierType == RectifierType::CurrentDoubler ? 1.0 : 2.0;
+        const double on = (d.ahbFlyback ? 1.0 : share * (1.0 - duty)) * Io / n;
         d.dcBlockingCapacitorPeakVoltage = std::max(d.dcBlockingCapacitorPeakVoltage,
                                                     (1.0 - duty) * vin + 0.5 * on * duty * Tsw / d.dcBlockingCapacitance);
         d.dcBlockingCapacitorCurrent = worst_of(d.dcBlockingCapacitorCurrent,
@@ -254,15 +259,8 @@ json build_ahb_tas(const AhbDesign& d) {
     const double IpriCtr = Io / N;                                      // reflected load current center
     const double IpriPk  = IpriCtr + dILm / 2.0;                        // + magnetizing ripple (line ~70)
     const double IpriRms = std::sqrt(Dn) * std::sqrt(IpriCtr * IpriCtr + dILm * dILm / 12.0);
-    const double IsecCtr = Io;                                          // secondary carries Io when conducting
-    const double dIsecRefl = dILm * N;                                  // ripple reflected to the secondary
-    const double IsecPk  = Io + dIsecRefl / 2.0;
-    const double IsecRms = std::sqrt(Dn) * std::sqrt(IsecCtr * IsecCtr + dIsecRefl * dIsecRefl / 12.0);
-    // Winding voltages (volt-second basis at nominal Vin): primary +Vin during D, ~0 during freewheel;
-    // secondary mirrors at Vin/N. Two-level rectangular -> vRms = sqrt(D*Von^2).
-    const double Vp = d.inputVoltage, Vs = Vp / N;
-    const double vPriPk = Vp, vPriPkPk = Vp, vPriRms = std::sqrt(Dn) * Vp;
-    const double vSecPk = Vs, vSecPkPk = Vs, vSecRms = std::sqrt(Dn) * Vs;
+    const double Vp = d.inputVoltage, Vs = Vp / N;   // the input voltage, and as the secondary sees it
+    const double vSecPk = Vs;
 
     // --- output inductor stresses: avg=Io, ripple dILo from Lo volt-seconds (CCM) ---
     const double dILo = Vo * (1.0 - 2.0 * Dn * (1.0 - Dn)) / (d.outputInductance * fsw);  // pk-pk (= ripple sizing)
@@ -304,8 +302,7 @@ json build_ahb_tas(const AhbDesign& d) {
 
     // Transformer excitations from the SINGLE FHA source — the SPICE-validated analytical AHB solver.
     // FULL_BRIDGE (default) emits Primary + ONE secondary; CENTER_TAPPED emits Primary + two half-windings;
-    // both line up with the wpo winding structure. CURRENT_DOUBLER is not modelled by the solver, so it
-    // keeps the inline model. currentRippleRatio is chosen so the solver's internal Lo matches the deck's
+    // CURRENT_DOUBLER emits Primary + ONE bipolar secondary. currentRippleRatio is chosen so the solver's internal Lo matches the deck's
     // actual output inductor (ripple = dILo/Io). This CORRECTS the inline secondary model, which used a
     // zero DC offset (real deck: Io*(2D-1) bias, carried by the gapped energy-transfer transformer) and a
     // sqrt(Dn) RMS factor (AHB conducts BOTH intervals — no freewheel — so RMS ~ Io); verified vs ngspice.
@@ -327,20 +324,13 @@ json build_ahb_tas(const AhbDesign& d) {
         xwindings.push_back(req::winding_excitation("flybackSecondary", fsw, IsecPkF, IsecRmsF, Io,
                                 std::max(IsecPkF - Io, 0.0) * 2.0, 1.0 - Dn, Vo, Vo * std::sqrt(std::max(1.0 - Dn, 1e-3)),
                                 0.0, Vo + d.inputVoltage / std::max(N, 1e-6)));
-    } else if (d.rectifierType == RectifierType::FullBridge || d.rectifierType == RectifierType::CenterTapped) {
-        const AN::SrcRectifier rect = (d.rectifierType == RectifierType::CenterTapped)
-                                      ? AN::SrcRectifier::CENTER_TAPPED : AN::SrcRectifier::FULL_BRIDGE;
+    } else {
+        const AN::SrcRectifier rect = d.rectifierType == RectifierType::CenterTapped ? AN::SrcRectifier::CENTER_TAPPED
+            : d.rectifierType == RectifierType::CurrentDoubler ? AN::SrcRectifier::CURRENT_DOUBLER : AN::SrcRectifier::FULL_BRIDGE;
         const double rippleRatio = dILo / Io;   // makes the solver's compute_lo_min Lo == d.outputInductance
         const MAS::OperatingPoint aopT1 = AN::analytical_asymmetric_half_bridge(
             d.inputVoltage, {Vo}, {Io}, {N}, fsw, Lm, Dn, rippleRatio, req::analytical_rectifier_drop(d.config), rect);
         xwindings = AN::excitations_processed(aopT1, "T1");
-    } else {
-        xwindings.push_back(req::winding_excitation("rectangular",   // zero-mean D / 1−D (DC-blocking cap); a PEAS label (ABT #1674)
-                                 fsw, IpriPk, IpriRms, 0.0, dILm, Dn,
-                                vPriPk, vPriRms, 0.0, vPriPkPk));
-        for (int w = 0; w < wpo; ++w)
-            xwindings.push_back(req::winding_excitation("rectangular", fsw, IsecPk, IsecRms, 0.0, dIsecRefl, Dn,
-                                    vSecPk, vSecRms, 0.0, vSecPkPk));
     }
     json xfmr; xfmr["magnetic"] = json::object();
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, turnsRatios, isoSides, std::nullopt, 25.0, xwindings,
@@ -374,6 +364,17 @@ json build_ahb_tas(const AhbDesign& d) {
         std::nullopt, 25.0, {
             req::winding_excitation("triangular", fsw, IloPk, IloRms, Io, dILo, std::nullopt,
                                     vLoPk, vLoRms, 0.0, vLoPkPk)});
+    // A current doubler's inductor: fed by the winding for `fed` of the period, it carries (1-fed)*Io (ABT #4287).
+    auto doublerInductor = [&](double fed) {
+        const double winding = (1.0 - fed) * d.inputVoltage / N, out = fed * winding;   // out: the volt-second balance
+        const double mean = (1.0 - fed) * Io, ripple = out * (1.0 - fed) / (d.outputInductance * fsw);
+        json m; m["magnetic"] = json::object();
+        m["inputs"] = req::magnetic_inputs(d.outputInductance, 0.2, {}, {"primary"}, std::nullopt, 25.0, {
+            req::winding_excitation("triangular", fsw, mean + ripple / 2.0, std::sqrt(mean * mean + ripple * ripple / 12.0),
+                                    mean, ripple, fed, std::max(winding - out, out),
+                                    std::sqrt(fed * (winding - out) * (winding - out) + (1.0 - fed) * out * out), 0.0, winding)});
+        return m; };
+    if (d.rectifierType == RectifierType::CurrentDoubler) lout = doublerInductor(Dn);
 
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
@@ -409,11 +410,7 @@ json build_ahb_tas(const AhbDesign& d) {
         return c; };   // across the primary: the blocking capacitor's voltage one way, the rest of the input the other
 
     // CURRENT_DOUBLER second output inductor + loop-breaker.
-    auto outInductor2 = [&]() { json m; m["magnetic"] = json::object();
-        m["inputs"] = req::magnetic_inputs(d.outputInductance, 0.2, {}, {"primary"}, std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IloPk, IloRms, Io, dILo, std::nullopt,
-                                    vLoPk, vLoRms, 0.0, vLoPkPk)});
-        return m; };
+    auto outInductor2 = [&]() { return doublerInductor(1.0 - Dn); };
     auto loopBreakR = [&]() { json c; c["resistor"] = json::object();
         auto& dr = c["inputs"]["designRequirements"]; dr["deviceType"] = "resistor";
         dr["resistance"]["nominal"] = cfg::loop_breaker_res(d.config, d.loadResistance);
@@ -557,18 +554,38 @@ json build_ahb_tas(const AhbDesign& d) {
     // loop and the output filter ring for thousands of periods; the extractor refines these values from
     // the deck's own settle (the design duty is loss-compensated, the deck is not, so they are a guess).
     { json ics = json::array();
-      json vo; vo["node"] = "Vout"; vo["voltage"] = d.outputVoltage; ics.push_back(vo);
+      double voutStart = d.outputVoltage, t1Start[3] = {0.0, 0.0, 0.0};
+      if (d.rectifierType == RectifierType::CurrentDoubler) {
+          // How two inductors share the load is set by resistances: the winding's drives them to (1-D)*Io and D*Io, where it
+          // carries no DC current (the model's split); their own towards equal halves. This deck has next to none of either
+          // and keeps the split it starts with, so it starts on its own steady state at the model's split, as Q1 turns on:
+          // Lout at its lowest, Lo2 at its highest and flowing in the winding, T1's magnetizing current at its lowest. An
+          // inconsistent start (T1 at 0 A, the rail at the loss-compensated target) moved the split by 2 A of 8 (ABT #4287).
+          const double T = 1.0 / d.switchingFrequency;
+          const double balance = D * (1.0 - D) * d.inputVoltage / d.turnsRatio;
+          voutStart = balance - req::rectifier_drop(d.config, d.outputPower / d.outputVoltage);
+          const double Io = voutStart / d.loadResistance, swing = balance * T / d.outputInductance / 2.0;
+          const double lo2 = D * (Io + swing), dILm = (1.0 - D) * d.inputVoltage * D * T / d.magnetizingInductance;
+          auto start = [&](const char* inductor, double current) {
+              json l; l["stage"] = "ahbCell"; l["component"] = inductor; l["winding"] = 0; l["current"] = current;
+              ics.push_back(l); };
+          start("Lout", (1.0 - D) * (Io - swing));
+          start("Lo2", lo2);
+          t1Start[0] = -dILm / 2.0 - lo2 / d.turnsRatio;
+          t1Start[1] = lo2;
+      }
+      json vo; vo["node"] = "Vout"; vo["voltage"] = voutStart; ics.push_back(vo);
       json cb; cb["node"] = "ahbCell.cb_mid"; cb["voltage"] = D * d.inputVoltage; ics.push_back(cb);
       if (!d.ahbFlyback && (d.rectifierType == RectifierType::CenterTapped || d.rectifierType == RectifierType::FullBridge)) {
           json lo; lo["stage"] = "ahbCell"; lo["component"] = "Lout"; lo["winding"] = 0;
           lo["current"] = d.outputPower / d.outputVoltage; ics.push_back(lo);
       }
-      // T1's winding currents too (0 A is what the run starts from anyway): declared, they are states the
+      // T1's winding currents too (0 A, a current doubler apart, is what the run starts from anyway): declared, they are states the
       // extractor re-estimates between runs. Left out, every restart re-excited the Cb–Lm–Lout mode, which
       // is undamped in this lossless deck and never decays on its own.
       const int nT1 = (!d.ahbFlyback && d.rectifierType == RectifierType::CenterTapped) ? 3 : 2;
       for (int w = 0; w < nT1; ++w) {
-          json it; it["stage"] = "ahbCell"; it["component"] = "T1"; it["winding"] = w; it["current"] = 0.0;
+          json it; it["stage"] = "ahbCell"; it["component"] = "T1"; it["winding"] = w; it["current"] = t1Start[w];
           ics.push_back(it);
       }
       tas["simulation"]["initialConditions"] = ics; }

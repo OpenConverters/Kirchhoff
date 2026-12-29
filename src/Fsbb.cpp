@@ -235,12 +235,17 @@ json build_fsbb_tas(const FsbbDesign& d) {
     const AN::FsbbMode kMode = (d.region == "buckBoost")
         ? (splitBand ? AN::FsbbMode::SPLIT_PWM : AN::FsbbMode::SIMULTANEOUS)
         : AN::FsbbMode::BUCK_BOOST_AUTO;
+    // The rating corner is evaluated in the region the converter runs there: Vin_min of a wide range is a boost point even
+    // when the nominal input lies in the transition band (ABT #4290).
+    const double band = cfg::get(d.config, "fsbbTransitionBand", 0.10);
+    const bool cornerInBand = srcWorst <= delV * (1.0 + band) && srcWorst >= delV * (1.0 - band);
+    const AN::FsbbMode worstMode = cornerInBand ? kMode : AN::FsbbMode::BUCK_BOOST_AUTO;
     const double maxDuty = cfg::get(d.config, "maximumDutyCycle", 0.95);   // ABT #95: configurable (default matches solver)
-    const MAS::OperatingPoint aopWorst = AN::analytical_fsbb(srcWorst, delV, Idel, fsw, L_H, d.efficiency, kMode, d.splitRatio, maxDuty);
+    const MAS::OperatingPoint aopWorst = AN::analytical_fsbb(srcWorst, delV, Idel, fsw, L_H, d.efficiency, worstMode, d.splitRatio, maxDuty);
     const MAS::OperatingPoint aopNom   = AN::analytical_fsbb(srcNom,   delV, Idel, fsw, L_H, d.efficiency, kMode, d.splitRatio, maxDuty);
-    const double IpkL  = AN::winding_current(aopWorst, 0, "peak");
+    const double IpkL  = std::max(AN::winding_current(aopWorst, 0, "peak"), AN::winding_current(aopNom, 0, "peak"));
     cfg::check_maximum_switch_current(d.config, IpkL, "build_fsbb_tas");
-    const double IrmsL = AN::winding_current(aopWorst, 0, "rms");
+    const double IrmsL = std::max(AN::winding_current(aopWorst, 0, "rms"), AN::winding_current(aopNom, 0, "rms"));
     json lind; lind["magnetic"] = json::object();
     lind["inputs"] = req::magnetic_inputs(d.inductance, 0.2, /*single winding*/ {}, {"primary"},
         std::nullopt, 25.0, AN::excitations_processed(aopNom, "L"));
@@ -476,15 +481,20 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     const AN::FsbbMode kMode = (d.region == "buckBoost")
         ? (splitBand ? AN::FsbbMode::SPLIT_PWM : AN::FsbbMode::SIMULTANEOUS)
         : AN::FsbbMode::BUCK_BOOST_AUTO;
+    // The rating corner is evaluated in the region the converter runs there: Vin_min of a wide range is a boost point even
+    // when the nominal input lies in the transition band (ABT #4290).
+    const double band = cfg::get(d.config, "fsbbTransitionBand", 0.10);
+    const bool cornerInBand = srcWorst <= delV * (1.0 + band) && srcWorst >= delV * (1.0 - band);
+    const AN::FsbbMode worstMode = cornerInBand ? kMode : AN::FsbbMode::BUCK_BOOST_AUTO;
     // Per-leg inductor excitation (identical across legs — the 360/N stagger does not change a leg's own
     // waveform SHAPE, only its phase, which magnetics sizing is agnostic to). d.inductance is already the
     // per-leg value (sized for Iout/N in design_fsbb).
     const double L_H = d.inductance;
-    const MAS::OperatingPoint aopWorst = AN::analytical_fsbb(srcWorst, delV, IdelPhase, fsw, L_H, d.efficiency, kMode, d.splitRatio);
+    const MAS::OperatingPoint aopWorst = AN::analytical_fsbb(srcWorst, delV, IdelPhase, fsw, L_H, d.efficiency, worstMode, d.splitRatio);
     const MAS::OperatingPoint aopNom   = AN::analytical_fsbb(srcNom,   delV, IdelPhase, fsw, L_H, d.efficiency, kMode, d.splitRatio);
-    const double IpkL  = AN::winding_current(aopWorst, 0, "peak");
+    const double IpkL  = std::max(AN::winding_current(aopWorst, 0, "peak"), AN::winding_current(aopNom, 0, "peak"));
     cfg::check_maximum_switch_current(d.config, IpkL, "build_fsbb_tas");
-    const double IrmsL = AN::winding_current(aopWorst, 0, "rms");
+    const double IrmsL = std::max(AN::winding_current(aopWorst, 0, "rms"), AN::winding_current(aopNom, 0, "rms"));
     const json indExc  = AN::excitations_processed(aopNom, "L").at(0);
 
     // Per-leg semiconductor stresses: each switch blocks the shared bus (max(Vin_max, Vo)) but carries only

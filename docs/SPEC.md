@@ -262,7 +262,7 @@ folded.
 | `config.outputInductance` | psfb, pshb, ahb | H (pre-existing pin) |
 | `config.inductanceL2` | sepic, zeta, cuk | H |
 | `config.couplingCapacitance` | sepic, zeta, cuk | F |
-| `config.snubberCap` | every energy-budget snubber (push_pull, half_bridge, full_bridge, dab, psfb, pshb, ahb, …) | F, one value for every such snubber; now validated (a non-positive or non-numeric value throws) |
+| `config.snubberCap` | every energy-budget snubber (push_pull, half_bridge, full_bridge, dab, psfb, pshb, ahb, …) | F, one value for every such snubber (push_pull: a secondary's is multiplied by min(1, (Np/Ns)²), so a step-up winding does not load the primary with more than its own); now validated (a non-positive or non-numeric value throws) |
 | `config.dcBlockingCapacitance` | ahb | F (pre-existing pin) |
 | `designRequirements.desiredSeriesInductance` | dab, psfb, pshb | H (pre-existing pin) |
 | `designRequirements.desiredResonantInductance` / `desiredResonantCapacitance` | llc, src, cllc | H / F (pre-existing pins); SRC now honours them on a multi-output design too (the tank is no longer re-sized for N reflected loads when pinned) |
@@ -401,6 +401,14 @@ a `leakageInductance` of `L1·(1-k²)`, so the ngspice path renders the pairwise
 does for a transformer. Coupling steers the ripple between windings without changing the DC transfer; the
 inverting Ćuk uses the opposite winding-dot orientation so the coupling does not shift its operating point.
 | **fsbb** (4-switch buck-boost) | 0.9 | inductance | `deadTimeFraction`(0.01), `inductorRippleRatio`(0.4), `outputCapacitance`(100e-6), `fsbbTransitionBand`(0.10), `transitionMode`(**splitPwm**), `fsbbSplitRatio`(0.5), `powerFlowDirection`(forward), `phaseCount`(1) | region-aware gate drive (buck@Vin>Vo / boost@Vo>Vin / buck-boost band); L = worst of buck@Vin_max / boost@Vin_min, unity fallback if Vin_min==Vin_max==Vo; `phaseCount` 2..6 builds interleaved multi-phase legs |
+
+**AHB current doubler (ABT #4287).** Lout charges from the winding during D, Lo2 during 1−D. The model shares the load as
+(1−D)·Io and D·Io, the split at which the winding carries no DC current. In hardware resistances decide: the winding's
+drives the split there, the inductors' own towards equal halves. The deck has next to none of either and keeps the split it
+starts with, so it starts at the model's. Both inductors have the same ripple ratio of their own current.
+
+**FSBB rating corner (ABT #4290).** The inductor is rated at the lowest input and at the nominal one, each in the region the
+converter runs there: the transition sub-mode only applies to an input inside `fsbbTransitionBand`.
 
 **FSBB transition sub-mode + bidirectional (ABT #94).** In the buck-boost transition band (`fsbbTransitionBand`,
 ±10% of Vo around Vin) the sub-mode selects the gate scheme. `transitionMode: "splitPwm"` (MKF default,

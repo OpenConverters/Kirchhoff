@@ -188,3 +188,69 @@ TEST_CASE("Vienna: each phase inductor has the one excitation of its one winding
         CHECK(magnetic(out, name).at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").size() == 1);
     }
 }
+
+// The asymmetric half bridge's current doubler had no waveform model: its transformer's secondary came out reversed and both
+// inductors were modelled with the whole load current (ABT #4287).
+TEST_CASE("AHB current doubler: the inductors share the load and the winding delivers it", "[design-magnetics][ahb-doubler]") {
+    const auto [vin, vout, power, fsw] = GENERATE(table<double, double, double, double>({{390, 12, 360, 100e3}, {400, 24, 240, 200e3}}));
+    CAPTURE(vin, vout);
+    const json s = spec(vin, vout, power, fsw, "currentDoubler");
+    const json sim = call("ahb", s, "ngspice");
+    double shared = 0.0;
+    for (const char* name : {"Lout", "Lo2"}) {
+        CAPTURE(name);
+        const json& m = magnetic(sim, name);
+        shared += current(m, 0).at("offset").get<double>();
+        CHECK(m.at("analyticalCurrentRms").at(0).get<double>() == Approx(current(m, 0).at("rms").get<double>()).epsilon(0.10));
+    }
+    CHECK(shared == Approx(power / vout).epsilon(0.10));
+    const json& t1 = magnetic(sim, "T1");
+    const json& e = t1.at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding");
+    std::vector<double> transferred;
+    for (size_t w = 0; w < 2; ++w) {
+        const auto v = e.at(w).at("voltage").at("waveform").at("data").get<std::vector<double>>();
+        const auto i = e.at(w).at("current").at("waveform").at("data").get<std::vector<double>>();
+        REQUIRE(v.size() == i.size());
+        double p = 0.0;
+        for (size_t k = 0; k < v.size(); ++k) p += v[k] * i[k] / v.size();
+        transferred.push_back(p);
+        CHECK(t1.at("analyticalCurrentRms").at(w).get<double>() == Approx(current(t1, w).at("rms").get<double>()).epsilon(0.15));
+    }
+    CHECK(transferred[0] > 0.9 * power);                                   // into the primary's dot
+    CHECK(transferred[1] == Approx(transferred[0]).epsilon(0.02));         // and out of the secondary's
+}
+
+// The secondary's snubber had the primary's capacitance, 400 times too much at 20 times the turns (ABT #4311).
+TEST_CASE("Push-pull: a step-up design simulates with its modelled currents", "[design-magnetics][push-pull-snubber]") {
+    const json t1 = magnetic(call("push_pull", spec(22, 340, 1000, 20e3), "ngspice"), "T1");
+    for (size_t w = 0; w < 4; ++w) {
+        CAPTURE(w);
+        CHECK(current(t1, w).at("rms").get<double>() == Approx(t1.at("analyticalCurrentRms").at(w).get<double>()).epsilon(0.15));
+    }
+}
+
+// 0.0068 rounded to 0.01 (ABT #4288).
+TEST_CASE("SRC: a step-up turns ratio keeps its precision", "[design-magnetics][src-ratio]") {
+    const json t1 = magnetic(call("src", spec(20, 350, 300, 95e3), "ngspice"), "T1");
+    const double ratio = t1.at("inputs").at("designRequirements").at("turnsRatios").at(0).at("nominal").get<double>();
+    CHECK(std::abs(ratio * 100.0 - std::round(ratio * 100.0)) > 1e-6);   // more than two decimals
+    CHECK(current(t1, 0).at("rms").get<double>() == Approx(t1.at("analyticalCurrentRms").at(0).get<double>()).epsilon(0.10));
+}
+
+// A nominal input near the output had its far lowest input evaluated as a transition-band point and refused (ABT #4290).
+TEST_CASE("FSBB: a wide input range around the output is designed", "[design-magnetics][fsbb-range]") {
+    json s = spec(36, 38, 100, 200e3);
+    s["designRequirements"]["inputVoltage"] = {{"minimum", 9.5}, {"nominal", 36}, {"maximum", 50}};
+    const json l = magnetic(call("fsbb", s, "ngspice"), "L");
+    CHECK(l.at("analyticalCurrentRms").at(0).get<double>() == Approx(current(l, 0).at("rms").get<double>()).epsilon(0.10));
+}
+
+// Two ordinary designs whose steady-state solve crawled past its iteration limit and was refused (ABT #4289).
+TEST_CASE("Active-clamp flyback: the steady state is found", "[design-magnetics][acf-flyback-solve]") {
+    const auto [low, vin, high, vout, power, fsw] = GENERATE(table<double, double, double, double, double, double>(
+        {{190.3, 278.6, 366.9, 28, 86.39, 130.5e3}, {166.0, 200.4, 234.8, 21, 45.67, 136.8e3}}));
+    CAPTURE(vin);
+    json s = spec(vin, vout, power, fsw);
+    s["designRequirements"]["inputVoltage"] = {{"minimum", low}, {"nominal", vin}, {"maximum", high}};
+    CHECK(call("active_clamp_flyback", s, "analytical").at("magnetics").size() >= 1);
+}

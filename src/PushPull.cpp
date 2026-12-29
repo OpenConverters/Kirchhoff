@@ -314,11 +314,14 @@ json build_push_pull_tas(const PushPullDesign& d) {
     // reactive charge that lifts Vout a few % (worst at the lowest current). The energy-budget cap is
     // still large enough to give the dead-time magnetizing current a finite-dV/dt path (decks converge),
     // while keeping the open-loop Vout on the analytical target. Overridable via config "snubberCap".
-    auto snub = [&](double peakVoltage) { json c; c["capacitor"] = json::object();
+    // A secondary's capacitor counts at the primary by its turns squared: in a step-up design it is scaled to the primary's
+    // own size there (ABT #4311: 108 nF on a 340 V winding was 43 uF at the 22 V primary).
+    auto snub = [&](double peakVoltage, double turnsRatio = 1.0) { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] =
             // Energy budget at the input range's highest blocking voltage (the smallest cap, so the budget holds at
             // every input voltage, ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
-            cfg::snubber_cap(d.config, totalOutputPower, 2.0 * d.inputVoltageMax, d.switchingFrequency);
+            cfg::snubber_cap(d.config, totalOutputPower, 2.0 * d.inputVoltageMax, d.switchingFrequency) *
+            std::min(1.0, turnsRatio * turnsRatio);
         c["inputs"]["designRequirements"]["ratedVoltage"] = peakVoltage / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
@@ -395,8 +398,8 @@ json build_push_pull_tas(const PushPullDesign& d) {
         conns.push_back(conn(("sec_bot" + sfx).c_str(),  {pin("T1", (half2 + "_end").c_str()),   pin(dbot.c_str(), "anode"), pin(csnB.c_str(), "1")}));
         conns.push_back(conn(("sec_rect" + sfx).c_str(), {pin(dtop.c_str(), "cathode"), pin(dbot.c_str(), "cathode"), pin(loutN.c_str(), "primary_start")}));
 
-        comps.push_back(comp(csnT.c_str(), snub(VdsStress / leg.turnsRatio)));
-        comps.push_back(comp(csnB.c_str(), snub(VdsStress / leg.turnsRatio)));
+        comps.push_back(comp(csnT.c_str(), snub(VdsStress / leg.turnsRatio, leg.turnsRatio)));
+        comps.push_back(comp(csnB.c_str(), snub(VdsStress / leg.turnsRatio, leg.turnsRatio)));
 
         // Rail polarity (ABT #904). A NEGATIVE rail is the SAME centre-tapped rectifier with its two
         // output terminals relabelled: the centre tap becomes the rail and the inductor's output end

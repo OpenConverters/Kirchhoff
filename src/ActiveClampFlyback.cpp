@@ -296,11 +296,14 @@ AcfFlybackSteadyState solve_active_clamp_flyback(const AcfFlybackCircuit& ci, do
         for (; it < 200 && norm(r) > kTol; ++it) {
             std::array<std::array<double, 4>, 4> J{};   // d r_i / d (z_k / scale_k)
             for (int k = 0; k < 4; ++k) {
-                std::array<double, 4> zp = z;
-                const double h = 1e-7;
+                // Central difference over a step well above the noise of the bisected switching events: a one-sided 1e-7
+                // had the damping creep up and the solve crawl past its iteration limit (ABT #4289).
+                std::array<double, 4> zp = z, zm = z;
+                const double h = 1e-5;
                 zp[k] += h * scale[k];
-                const std::array<double, 4> rp = residual(zp);
-                for (int i = 0; i < 4; ++i) J[i][k] = (rp[i] - r[i]) / h;
+                zm[k] -= h * scale[k];
+                const std::array<double, 4> rp = residual(zp), rm = residual(zm);
+                for (int i = 0; i < 4; ++i) J[i][k] = (rp[i] - rm[i]) / (2.0 * h);
             }
             std::array<std::array<double, 4>, 4> A{};
             std::array<double, 4> g{};
