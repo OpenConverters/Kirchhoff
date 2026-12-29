@@ -167,11 +167,10 @@ MAS::Inputs build_cmc_inputs(const CmcDesign& d) {
     else
         lmSpec.set_minimum(round_to(lm, 10));
 
-    // topology deliberately UNSET — MKF's CommonModeChoke::process_design_requirements did not set it
-    // (unlike DMC/CT), and the CM path routes off can_be_common_mode_choke (identical winding excitations)
-    // rather than the topology tag. Keep the emitted requirements identical to pre-cutover MKF.
+    // The topology names the choke, as for the DMC and the current transformer (ABT #1468). MKF reads the same role from
+    // it as from the subApplication (declared_magnetic_role).
     MAS::DesignRequirements dr = filter_choke_requirements(
-        "commonModeNoiseFiltering", std::nullopt,
+        "commonModeNoiseFiltering", MAS::Topology::COMMON_MODE_CHOKE,
         d.numberOfWindings, lmSpec, d.impedancePoints);
 
     // MAS commonModeChoke.maximumLeakageInductance (tight coupling): an upper bound on the leakage of every

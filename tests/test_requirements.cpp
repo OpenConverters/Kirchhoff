@@ -1043,7 +1043,7 @@ TEST_CASE("Kelvin part-search request carries no design-only key and no built-in
     using kr::SeedFamily;
     const std::map<SeedFamily, std::vector<std::string>> kNotSent = {
         {SeedFamily::Controller, {"topology", "switchingFrequency"}},
-        {SeedFamily::Magnetic, {"isolationSides", "insulation", "leakageInductance"}},
+        {SeedFamily::Magnetic, {"topology", "isolationSides", "insulation", "leakageInductance"}},
         {SeedFamily::Diode, {"maximumForwardVoltage", "maximumReverseRecoveryTime"}},
         {SeedFamily::Mosfet, {"onResistance", "gateThresholdVoltage"}},
         {SeedFamily::Capacitor, {"maximumEsr"}},

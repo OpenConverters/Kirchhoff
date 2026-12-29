@@ -180,9 +180,9 @@ TEST_CASE("build_cmc_inputs: designRequirements carry the full CMC contract", "[
     const auto& dr = in.get_design_requirements();
     CHECK(dr.get_application() == std::string("interferenceSuppression"));
     CHECK(dr.get_sub_application() == std::string("commonModeNoiseFiltering"));
-    // MKF parity: CommonModeChoke::process_design_requirements did NOT set the topology field (DMC/CT
-    // did). Preserved so the MagneticAdviser sees the exact requirements it saw pre-cutover.
-    CHECK_FALSE(dr.get_topology().has_value());
+    // Every magnetic states its topology (ABT #1468; Alf, 2026-12-29). It used to be left unset for parity with MKF's
+    // former CommonModeChoke; MKF now takes the same role from the topology and from the subApplication.
+    CHECK(dr.get_topology() == MAS::Topology::COMMON_MODE_CHOKE);
     // 3 windings → 2 turns ratios, all exactly 1:1.
     REQUIRE(dr.get_turns_ratios().size() == 2);
     for (const auto& tr : dr.get_turns_ratios()) CHECK(tr.get_nominal() == Approx(1.0));

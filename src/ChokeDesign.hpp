@@ -92,21 +92,17 @@ inline double round_to(double value, int decimals) {
 // Downstream advisers key off application/subApplication to restrict to toroids, favour high-µ lossy CM
 // materials, and lay out paired windings.
 //
-// `topology` is OPTIONAL and defaults to unset, matching MKF EXACTLY: MKF's CommonModeChoke::
-// process_design_requirements did NOT set the topology field, whereas DifferentialModeChoke DID (its
-// MagneticFilterSaturation routes inductor- vs transformer-style B off it). Preserving that asymmetry
-// keeps the emitted requirements byte-for-byte compatible with what the MagneticAdviser saw before the
-// Kirchhoff cutover; a caller that wants the tag passes it explicitly.
+// `topology` names the choke (COMMON_MODE_CHOKE / DIFFERENTIAL_MODE_CHOKE); both designers state it.
 inline MAS::DesignRequirements filter_choke_requirements(
     const std::string& subApplication,
-    std::optional<MAS::Topology> topology,
+    MAS::Topology topology,
     int numberOfWindings,
     const MAS::DimensionWithTolerance& magnetizingInductance,
     const std::vector<MAS::ImpedanceAtFrequency>& impedancePoints) {
     MAS::DesignRequirements dr;
     dr.set_application(std::string("interferenceSuppression"));
     dr.set_sub_application(subApplication);
-    if (topology) dr.set_topology(*topology);
+    dr.set_topology(topology);
 
     for (int i = 1; i < numberOfWindings; ++i) {
         MAS::DimensionWithTolerance ratio;

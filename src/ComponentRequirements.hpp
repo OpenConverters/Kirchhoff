@@ -245,6 +245,10 @@ inline bool is_switching_controller_category(const std::string& category) {
 // Kirchhoff::Topology (= MAS::Topology) value (e.g. Topology::FLYBACK_CONVERTER). The enum serializes
 // to the canonical CTAS string ("flybackConverter") via topology_to_string. Non-switching controller
 // seeds are left untouched.
+//
+// It also states the topology in the designRequirements of EVERY magnetic (ABT #1468, #2054): without it a consumer has
+// to guess whether a multi-winding magnetic stores or transfers energy (MKF judged DAB transformers as inductors). It
+// names the CONVERTER, so a resonant or output inductor carries it too.
 inline void finalize_control_seeds(json& tas, Topology topologyEnum) {
     const std::string topology = topology_to_string(topologyEnum);
     if (!tas.contains("topology") || !tas.at("topology").contains("stages")) return;
@@ -252,7 +256,11 @@ inline void finalize_control_seeds(json& tas, Topology topologyEnum) {
     for (auto& st : tas["topology"]["stages"]) {
         if (!st.contains("circuit") || !st.at("circuit").is_object()) continue;
         for (auto& c : st["circuit"]["components"]) {
-            if (!c.contains("data") || !c.at("data").contains("controller")) continue;
+            if (!c.contains("data")) continue;
+            if (c.at("data").contains("magnetic") && c.at("data").contains("inputs") &&
+                c.at("data").at("inputs").contains("designRequirements"))
+                c["data"]["inputs"]["designRequirements"]["topology"] = topology;
+            if (!c.at("data").contains("controller")) continue;
             // Only a controller carrying a CTAS designRequirements SEED gets topology+fsw injected. A
             // BEHAVIOURAL controller model (e.g. the CLLLC synchronous-rectifier `controller.behavioral`)
             // has no inputs.designRequirements — reading it via operator[] would auto-vivify a null node

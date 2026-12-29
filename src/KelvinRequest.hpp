@@ -16,6 +16,8 @@
 // Seed keys not sent to Kelvin:
 //   * controller  topology, switchingFrequency  — CTAS designRequirements requires both on a switching-
 //                 controller seed; Kelvin takes the converter's topology and frequency from its options.
+//   * magnetic    topology                      — MKF decides the magnetic's role (storing or transferring
+//                 energy) from it.
 //   * magnetic    isolationSides, insulation    — the magnetic adviser (MKF) groups windings and
 //                 coordinates the insulation from them.
 //   * magnetic    leakageInductance             — the deck emitter derives the winding coupling from it,
@@ -68,7 +70,7 @@ inline SeedFamily seed_family_of_component(const json& data) {
 
 // Why a seed key is not sent to Kelvin. A fixed enum: callers decide on it, never on a message.
 //   KirchhoffContext — design context or a simulation-model value another consumer of the TAS reads
-//                      (controller topology/frequency, magnetic isolation/insulation/leakage, the ideal
+//                      (controller topology/frequency, magnetic topology/isolation/insulation/leakage, the ideal
 //                      switch's R_DS(on)/V_GS(th)).
 //   RuleOfThumb      — a limit the builders derive from a built-in value or fraction, not one the design
 //                      states (the diode's V_F and older documents' trr, the capacitor ESR budgets).
@@ -95,7 +97,8 @@ inline const std::vector<NotSentKey>& not_sent_keys(SeedFamily family) {
     static const std::vector<NotSentKey> kNone;
     static const std::vector<NotSentKey> kController{{"topology", R::KirchhoffContext},
                                                      {"switchingFrequency", R::KirchhoffContext}};
-    static const std::vector<NotSentKey> kMagnetic{{"isolationSides", R::KirchhoffContext},
+    static const std::vector<NotSentKey> kMagnetic{{"topology", R::KirchhoffContext},
+                                                   {"isolationSides", R::KirchhoffContext},
                                                    {"insulation", R::KirchhoffContext},
                                                    {"leakageInductance", R::KirchhoffContext}};
     static const std::vector<NotSentKey> kMosfet{{"onResistance", R::KirchhoffContext},
