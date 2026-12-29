@@ -36,10 +36,38 @@ jobs:
 
     - uses: ilammy/msvc-dev-cmd@v1
 
-    - name: Install Ninja and quicktype
+    - name: Install Ninja
+      run: choco install ninja -y
+
+    # The pinned quicktype (cmake/PinnedQuicktype.cmake) is our fork, built from its tag. The recipe is Heaviside's.
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+
+    - name: Cache the built quicktype
+      id: quicktype
+      uses: actions/cache@v4
+      with:
+        path: ~/quicktype-local
+        key: quicktype-${{ runner.os }}-node24-v27.0.0-local.1
+
+    - name: Clone and build quicktype
+      if: steps.quicktype.outputs.cache-hit != 'true'
+      shell: bash
       run: |
-        choco install ninja -y
-        npm install -g quicktype@23.2.6
+        git clone --depth 1 --branch v27.0.0-local.1 https://github.com/AlfVII/quicktype.git "$HOME/quicktype-local"
+        cd "$HOME/quicktype-local"
+        test "$(git rev-parse HEAD)" = e47b7458fae1b7f14bf4ff15a3238b3cce63eaf3
+        # its scripts use rm -rf and brace expansion, which cmd does not have
+        npm config set script-shell "$(cygpath -w "$(command -v bash)")"
+        npm ci
+        npm run build
+
+    - name: Put quicktype on the PATH
+      shell: bash
+      run: |
+        npm install -g "$HOME/quicktype-local" --ignore-scripts
+        quicktype --version
 
     - name: Configure
       run: >

@@ -107,7 +107,7 @@ TEST_CASE("A bound real capacitor becomes a C+ESR model; seeds stay ideal", "[re
     // The librarian binds a real electrolytic (with ESR) for Cout, retaining the requirements it met.
     json realCap = json::parse(R"({
         "capacitor": { "manufacturerInfo": { "name": "Nichicon", "datasheetInfo": {
-            "part": { "partNumber": "UPW1V680MDD", "technology": "Alum. Electrolytic" },
+            "part": { "partNumber": "UPW1V680MDD", "technology": "aluminum-electrolytic-wet" },
             "electrical": { "capacitance": { "nominal": 6.8e-5 }, "ratedVoltage": 35, "esr": 0.12 },
             "mechanical": { "shape": { "assembly": "THT", "shapeType": "radial" } } } } },
         "inputs": { "designRequirements": { "capacitance": { "nominal": 6.8e-5 }, "ratedVoltage": 24 } }

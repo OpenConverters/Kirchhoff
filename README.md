@@ -54,7 +54,7 @@ generator under `tests/reference/` additionally links `libMKF.so` from an
 external OpenMagnetics/MKF checkout (`MKF_ROOT`); it is a one-off, not part of
 the normal build.
 
-Requirements: cmake≥3.15, ninja, a C++17 compiler, `quicktype` (Node) on PATH, `patch`, and (for
+Requirements: cmake≥3.15, ninja, a C++17 compiler, the pinned `quicktype` (`cmake/PinnedQuicktype.cmake`: our fork, Node ≥ 20.19) on PATH, `patch`, and (for
 WASM) emsdk at `/home/alf/emsdk`. All builds use Ninja with `-j4`.
 
 The native build compiles its own libngspice (`cmake/BundledNgspice.cmake`): the ngspice 47 release

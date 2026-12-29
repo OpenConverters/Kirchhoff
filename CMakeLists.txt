@@ -38,6 +38,7 @@ foreach(opt RAS_BUILD_TESTS RAS_BUILD_PYBIND CAS_BUILD_TESTS CAS_BUILD_PYBIND
     set(${opt} OFF CACHE BOOL "" FORCE)
 endforeach()
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/PinnedQuicktype.cmake")
 add_subdirectory("${PSMA_ROOT}/RAS"      "${CMAKE_BINARY_DIR}/RAS")
 add_subdirectory("${PSMA_ROOT}/CAS"      "${CMAKE_BINARY_DIR}/CAS")
 add_subdirectory("${PSMA_ROOT}/SAS"      "${CMAKE_BINARY_DIR}/SAS")
