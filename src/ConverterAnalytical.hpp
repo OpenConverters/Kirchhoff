@@ -168,6 +168,10 @@ inline double forward_output_ripple_ratio(double inputVoltage, double turnsRatio
     return (outputVoltage + diodeVoltageDrop) * (1.0 - duty) / (switchingFrequency * outputInductance * outputCurrent);
 }
 
+// Forward family, push-pull and hard-switched bridges: `leakageInductance` is the transformer's, at the primary (ABT #4227;
+// 0 = perfect coupling). The switch then stays on longer by what it costs: a ramp at turn-on that takes the current up
+// while the output gets nothing, and the coupled secondary voltage; after turn-off the current falls against the clamp.
+
 // Single-switch forward (CCM + DCM). `turnsRatios` is [demag(=1), sec0, sec1, …]; the
 // magnetizing inductance and the output-filter inductance (for the DCM boundary) are scalar
 // params. Pushes Primary, Demagnetization winding, and one Secondary i per output. Ported from
@@ -178,7 +182,8 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
                                        const std::vector<double>& turnsRatios,
                                        double switchingFrequency, double inductance,
                                        double mainOutputInductance, double currentRippleRatio,
-                                       double diodeVoltageDrop = 0.0);
+                                       double diodeVoltageDrop = 0.0,
+                                       double leakageInductance = 0.0);
 
 // Two-switch forward (CCM + DCM). `turnsRatios` is [sec0, sec1, …] (no demag winding). Pushes
 // "Primary" + one Secondary i per output. Ported from MKF TwoSwitchForward.cpp:41. Throws
@@ -189,7 +194,8 @@ MAS::OperatingPoint analytical_two_switch_forward(double inputVoltage,
                                                   const std::vector<double>& turnsRatios,
                                                   double switchingFrequency, double inductance,
                                                   double mainOutputInductance, double currentRippleRatio,
-                                                  double diodeVoltageDrop = 0.0);
+                                                  double diodeVoltageDrop = 0.0,
+                                       double leakageInductance = 0.0);
 
 // Push-pull, single main output (CCM + DCM). `turnsRatio` is the main-secondary ratio
 // (turnsRatios[1] in MKF); `inductance` is magnetizing, `outputInductance` the output filter L
@@ -207,7 +213,8 @@ MAS::OperatingPoint analytical_push_pull(double inputVoltage,
                                          const std::vector<double>& turnsRatios,
                                          double switchingFrequency, double inductance,
                                          double mainOutputInductance, double currentRippleRatio,
-                                         double diodeVoltageDrop = 0.0);
+                                         double diodeVoltageDrop = 0.0,
+                                       double leakageInductance = 0.0);
 
 // Scalar convenience (single output) — forwards to the N-output form. Keeps the historical
 // call sites / tests byte-identical (one output => one center-tapped secondary pair).
@@ -408,6 +415,10 @@ struct AcfSwitchNode {
     // With no stated dead time: the dead time both edges take when the derived ones do not fit the off-time (the
     // swing is too slow for the switching period). nullopt = such a design is refused.
     std::optional<double> designDeadTime;
+    // The on-time's volt-seconds beyond the ones that magnetize the core: what the transformer's leakage takes (the reset
+    // returns it) less what the node's fall adds.
+    double leakageVoltSeconds = 0.0;
+    double leakageInductance = 0.0;   // H, at the primary
 };
 // Where an ACF's dead times came from: stated by the design, derived from the node swing, or the design dead time
 // because the derived edges did not fit the off-time.
@@ -426,6 +437,8 @@ struct AcfTransitions {
     double offEdgeNegativeVs;   // Q1-off edge: the volt-seconds below 0 before the clamp holds -Vr, V·s (>= 0)
     double onEdgeNegativeVs;    // Sc-off edge: the volt-seconds below 0 after Sc turns off, V·s (>= 0)
     double onEdgePositiveVs;    // Sc-off edge: the volt-seconds above 0 before Q1 turns on, V·s
+    double leakageCurrentAtClamp;   // A at the primary, above the magnetizing current, when the clamp takes over
+    double magnetizingShift;        // A the magnetizing current sits lower for the leakage charge Cc takes
     double offEdgeHardStep;     // Q1-off edge: the voltage Sc switches hard when it turns on, V (0 = full ZVS)
     AcfDeadTimeSource deadTimeSource;
 };
@@ -437,16 +450,24 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
 // each transition, holds +Vin for D·T and -Vr for the clamp interval, so its volt-seconds balance exactly), the
 // transitions the solver derived from its own currents (Irefl = the primary peak less Im/2) and the duty it ran.
 // analytical_active_clamp_forward above is the ideal-switch model (no transitions: Vr = D·Vin/(1-D)).
+// The clamp switch and capacitor's current over the clamp interval. The charges are the capacitor's: its highest and its
+// lowest voltage, times its capacitance, around the mean; Q1 turns on at the lowest.
+struct AcfClampCurrent {
+    double rms, peak, peakToPeak, chargeAboveMean, chargeBelowMean;
+    double magnetizingValley;   // the primary current when Q1 turns on, A
+};
 struct AcfSolution {
     MAS::OperatingPoint operatingPoint;
     AcfTransitions transitions;
-    double dutyCycle;
+    double dutyCycle;           // Q1's
+    AcfClampCurrent clamp;
 };
 AcfSolution solve_active_clamp_forward(double inputVoltage, const std::vector<double>& outputVoltages,
                                        const std::vector<double>& outputCurrents,
                                        const std::vector<double>& turnsRatios, double switchingFrequency,
                                        double inductance, double mainOutputInductance, double currentRippleRatio,
-                                       double diodeVoltageDrop, const AcfSwitchNode& node);
+                                       double diodeVoltageDrop, const AcfSwitchNode& node,
+                                       double leakageInductance = 0.0);
 
 // ── Switch timing of the duty-pinnable PWM converters (ABT #2134) ───────────────────────────────────────
 // Each solver above derives its switch on-time from the operating point; these functions ARE that derivation,
@@ -595,7 +616,8 @@ MAS::OperatingPoint analytical_hard_switched_bridge(double inputVoltage, double 
                                                     double outputVoltage, double outputCurrent,
                                                     double turnsRatio, double switchingFrequency,
                                                     double magnetizingInductance, double outputInductance,
-                                                    double diodeVoltageDrop, SrcRectifier rectifier);
+                                                    double diodeVoltageDrop, SrcRectifier rectifier,
+                                                    double leakageInductance = 0.0);
 
 // Asymmetric half bridge (CCM, center-tapped). Complementary-duty half bridge with a
 // series DC-blocking cap Cb. Pushes Primary + center-tapped "Secondary 0a"/"Secondary 0b"
@@ -684,6 +706,8 @@ struct SrcTankNetwork {
     // Cs/Cr: the series tank capacitance, Cr in series with the bridge's own series capacitance (the half bridge's
     // split bus capacitors Chi ∥ Clo carry the tank current).
     double capacitanceRatio = 1.0;
+    // The separate resonant inductor over Lr, where the transformer's leakage is part of Lr (1: it is all of it).
+    double seriesRatio = 1.0;
     // Lm/Lr: the magnetizing inductance across the transformer primary. Absent: an ideal transformer.
     std::optional<double> magnetizingRatio;
     // The secondary leakage referred to the primary, /Lr, between Lm and the rectifier (needs Lm).
@@ -712,12 +736,12 @@ struct SrcTankNetwork {
     };
     std::optional<Synchronous> synchronous;
     bool bare() const {
-        return capacitanceRatio == 1.0 && !magnetizingRatio && leakageRatio == 0.0 && diodeDrop == 0.0 &&
+        return capacitanceRatio == 1.0 && seriesRatio == 1.0 && !magnetizingRatio && leakageRatio == 0.0 && diodeDrop == 0.0 &&
                !secondaryCapacitanceRatio && secondaryResistance == 0.0 && !synchronous &&
                rectifier != SrcRectifier::CURRENT_DOUBLER;
     }
     bool operator==(const SrcTankNetwork& o) const {
-        return capacitanceRatio == o.capacitanceRatio && magnetizingRatio == o.magnetizingRatio &&
+        return capacitanceRatio == o.capacitanceRatio && seriesRatio == o.seriesRatio && magnetizingRatio == o.magnetizingRatio &&
                leakageRatio == o.leakageRatio && rectifier == o.rectifier && diodeDrop == o.diodeDrop &&
                outputInductanceRatio == o.outputInductanceRatio &&
                secondaryCapacitanceRatio == o.secondaryCapacitanceRatio &&
@@ -728,6 +752,7 @@ struct SrcTankNetwork {
 struct SrcCircuit {
     std::optional<double> magnetizingInductance;    // Lm, H
     double transformerCoupling = 1.0;               // k primary-to-secondary; each secondary's leakage is Lm·(1/k² − 1)
+    bool leakageWithinSeriesInductance = false;     // the tank's Lr includes the leakage, Lm·(1 − k²) at the primary
     std::optional<double> bridgeSeriesCapacitance;  // F, in series with Cr (half bridge: Chi + Clo)
     SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED;
     double diodeDrop = 0.0;                         // V, one rectifier diode (main rail)

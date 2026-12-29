@@ -3,6 +3,7 @@
 #include "RectifiedRipple.hpp"
 #include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
+#include "CommutationLeakage.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
@@ -47,11 +48,15 @@ static std::pair<double, double> llc_winding_terminal(const LlcDesign& d, const 
 
 // The circuit around the tank as build_llc_tas emits it into the deck, from the same values: T1's magnetizing inductance
 // and coupling, the half bridge's split bus capacitors, the main rail's diode drop and the current doubler's inductors.
-// An integrated resonant inductor (T1's leakage) is solved as the discrete one it stands for.
+// The leakage is part of Lr;
+// an integrated resonant inductor (T1's leakage alone) is solved as the discrete one it stands for.
 analytical::SrcCircuit llc_tank_circuit(const LlcDesign& d) {
     analytical::SrcCircuit c;
     c.magnetizingInductance = d.magnetizingInductance;
-    c.transformerCoupling = cfg::get(d.config, "transformerCoupling", kTransformerCoupling);
+    c.leakageWithinSeriesInductance = !cfg::get_bool(d.config, "integratedResonantInductor", false);
+    c.transformerCoupling = c.leakageWithinSeriesInductance
+        ? commutation::resonant_transformer(d.config, d.magnetizingInductance, d.resonantInductance, kTransformerCoupling, "LLC: ").coupling
+        : cfg::get(d.config, "transformerCoupling", kTransformerCoupling);
     if (!d.fullBridge) c.bridgeSeriesCapacitance = 2.0 * cfg::get(d.config, "busSplitCap", kBusSplitCap);
     switch (d.rectifierType) {
         case RectifierType::CenterTapped:
@@ -464,7 +469,11 @@ json build_llc_tas(const LlcDesign& d) {
     // Resonant-inductor winding voltage (sinusoidal at fr): i·Zr, Zr=2π·fr·Lr. The TRANSFORMER winding
     // voltages come from the embedded analytical-LLC excitations below, not from an inline reflected-clamp
     // calc, so no vPri/vSec stresses are computed here.
-    const double Zr     = 2.0 * M_PI * fr * d.resonantInductance;
+    // Integrated: the whole resonant inductance is the transformer's leakage, and the separate part is folded out below.
+    const bool integrated = cfg::get_bool(d.config, "integratedResonantInductor", false);
+    const auto transformer = integrated ? commutation::ResonantTransformer{0.0, d.resonantInductance, d.resonantInductance}
+        : commutation::resonant_transformer(d.config, d.magnetizingInductance, d.resonantInductance, kTransformerCoupling, "build_llc_tas: ");
+    const double Zr     = 2.0 * M_PI * fr * transformer.separateInductance;
     const double vLrPk  = ItankPk * Zr, vLrRms = vLrPk / std::sqrt(2.0), vLrPkPk = 2.0 * vLrPk;
 
     // --- semiconductor requirements (sourceable) ---
@@ -491,7 +500,7 @@ json build_llc_tas(const LlcDesign& d) {
 
     // Resonant inductor Lr: its OWN single-winding magnetic (carries the full sinusoidal tank current).
     json lr; lr["magnetic"] = json::object();
-    lr["inputs"] = req::magnetic_inputs(d.resonantInductance, 0.2, /*single winding*/ {}, {"primary"},
+    lr["inputs"] = req::magnetic_inputs(transformer.separateInductance, 0.2, /*single winding*/ {}, {"primary"},
         std::nullopt, 25.0, {
             req::winding_excitation("sinusoidal", fr, ItankPk, ItankRms, 0.0, ItankPkPk, std::nullopt,
                                     vLrPk, vLrRms, 0.0, vLrPkPk)});
@@ -525,21 +534,11 @@ json build_llc_tas(const LlcDesign& d) {
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, turnsRatios, isoSides,
         std::nullopt, 25.0, windings);
-    // Leakage requirement (MAS field) instead of a raw coupling: L_leak = L_mag*(1-k^2) referred to
-    // the magnetizing winding; the emitter recovers k = sqrt(1 - L_leak/L_mag).
-    { const double kCpl = cfg::get(d.config, "transformerCoupling", kTransformerCoupling);
-      // ABT #172: ONE leakage entry PER SECONDARY winding — the CIAS emitter maps entry i to
-      // secondary i+1 and defaults missing entries to near-ideal coupling, so the old single
-      // entry gave a center-tapped transformer asymmetric halves (KT1_01=0.999, KT1_02≈1).
-      // Symmetric halves are the physical intent; each entry carries the same referred leakage.
-      // MAS llcResonant.integratedResonantInductor: the resonant inductor IS the transformer's leakage — each
-      // secondary pair then carries Ls (primary-referred) and the discrete Lr is folded out of the stage below.
-      const bool integrated = cfg::get_bool(d.config, "integratedResonantInductor", false);
-      json leaks = json::array();
-      for (size_t w = 0; w < turnsRatios.size(); ++w)
-          leaks.push_back(json{{"nominal", integrated ? d.resonantInductance
-                                                      : (1.0 - kCpl*kCpl) * d.magnetizingInductance}});
-      t1["inputs"]["designRequirements"]["leakageInductance"] = leaks; }
+    // One leakage entry PER SECONDARY winding (ABT #172): the CIAS emitter maps entry i to secondary i+1 and takes a missing
+    // one as near-ideal, which made a centre tap's halves unequal. MAS llcResonant.integratedResonantInductor: the
+    // transformer realises Lr; else it may have up to Lr, and the separate inductor is what its leakage leaves (ABT #4227).
+    if (integrated) req::set_leakage_requirement(t1["inputs"], std::vector<double>(turnsRatios.size(), transformer.leakage), "nominal");
+    else req::set_leakage_requirement(t1["inputs"], turnsRatios.size(), transformer.leakage, d.resonantInductance);
 
     // Bus split caps (establish the Vbus/2 midpoint the tank returns to).
     auto busCap = [&]() { json c; c["capacitor"] = json::object();

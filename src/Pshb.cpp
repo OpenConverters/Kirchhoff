@@ -67,8 +67,8 @@ PshbDesign design_pshb(const json& tasInputs) {
     const double Vdtot = rectifier_path_diodes(d.rectifierType) * req::rectifier_drop(d.config, Io);
 
     double nSeed = etaConv * vSizing * Dcmd / (Vo + Vdtot);
-    double Lr = std::min(2e-6, (Io > 0) ? 0.02 * std::max(nSeed, 0.1) * vSizing / (4.0 * Io * Fs) : 2e-6);
-    Lr = std::max(Lr, 1e-7);
+    // The largest series inductance the allowed duty loss leaves room for (as the PSFB, ABT #4227).
+    double Lr = cfg::commutation_duty_loss(d.config) * nSeed * vSizing / (4.0 * Io * Fs);
     // Pinned Lr (desiredSeriesInductance / config["seriesInductance"]) overrides the duty-loss-capped
     // default; the turns-ratio iteration sizes around the pinned value (ABT #100 P3, mirrors PSFB/DAB).
     std::optional<double> pinnedLr = req::provided_series_inductance(dr);

@@ -35,6 +35,7 @@
 #include "KirchhoffApi.hpp"
 #include "WaveformCompare.hpp"
 #include "conduction.hpp"
+#include "leakage_expectation.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -810,14 +811,10 @@ TEST_CASE("convention: active-clamp forward at D > 0.5 matches the ngspice deck"
     for (const auto& ic : tas.at("simulation").at("initialConditions"))
         if (ic.value("node", "") == "acfCell.clamp_node") vclampModel = ic.at("voltage").get<double>() - 2.0 * vin;
     REQUIRE(vclampModel > 0.0);
-    // The clamp node starts at the bottom of the clamp capacitor's ripple, 2/3 of it below the mean Vr (ABT #3973): over
-    // Sc's on-time the magnetizing current runs from +Im/2 to -Im/2 through Cc, a charge of Im*interval/8.
-    for (const auto& stage : tas.at("topology").at("stages"))
-        if (stage.contains("circuit") && stage.at("circuit").contains("components"))
-            for (const auto& c : stage.at("circuit").at("components"))
-                if (c.at("name") == "Cc")
-                    vclampModel += 2.0 / 3.0 * mPkPk * stimulus_conduction(tas, "Sc").onFraction / fs /
-                                   (8.0 * c.at("data").at("inputs").at("designRequirements").at("capacitance").at("nominal").get<double>());
+    // The clamp node starts at the bottom of the clamp capacitor's ripple (ABT #3973), which carries the leakage's current on
+    // top of the magnetizing ramp (ABT #4227).
+    const auto parts = leakage_expectation::active_clamp(tas, vin, fs);
+    vclampModel += leakage_expectation::clamp(tas, parts, vout + vdSr, iout, vclampModel).belowMean;
     INFO("Vr ideal switch " << vclamp << " V, model " << vclampModel << " V");
     struct Levels { double vHigh, vLow, duty, magPkPk; };
     auto levels = [&](const MAS::OperatingPoint& x) {
@@ -845,7 +842,7 @@ TEST_CASE("convention: active-clamp forward at D > 0.5 matches the ngspice deck"
     std::printf("[acf D>0.5] closed form: D %.4f  +Vin %.3f  -Vclamp %.3f  Im pk-pk %.3f A\n", D, vin, -vclamp, mPkPk);
     std::printf("[acf D>0.5] analytical : D %.4f  high %.3f  low %.3f  Im pk-pk %.3f A\n", la.duty, la.vHigh, la.vLow, la.magPkPk);
     std::printf("[acf D>0.5] ngspice    : D %.4f  high %.3f  low %.3f  Im pk-pk %.3f A\n", ls.duty, ls.vHigh, ls.vLow, ls.magPkPk);
-    CHECK(la.duty == Catch::Approx(D).margin(0.01));
+    CHECK(la.duty == Catch::Approx(leakage_expectation::duty(parts, vout + vdSr, iout)).margin(0.01));
     CHECK(la.vLow == Catch::Approx(-vclampModel).epsilon(0.01));   // was -D/(1-D)·Vin = -29.53 V, now the model -Vr = -30.99 V: the derived dead times shorten the clamp window
     CHECK(ls.duty == Catch::Approx(la.duty).margin(0.05));
     CHECK(ls.vHigh == Catch::Approx(la.vHigh).epsilon(0.05));

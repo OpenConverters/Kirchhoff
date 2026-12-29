@@ -37,6 +37,7 @@
 #include "TwoSwitchForward.hpp"
 #include "Weinberg.hpp"
 #include "Zeta.hpp"
+#include "conduction.hpp"
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 
@@ -358,7 +359,10 @@ template <class D> struct SimulatedFrequency<D, std::void_t<decltype(std::declva
     static double of(const D& d) { return d.operatingFrequency; }
 };
 
-double capacitor_rms(const Settled& s, const std::string& name, double frequency) {
+// `clamping`: an active clamp's capacitor carries the converter's current while its switch conducts; at the switching edges
+// only the simulation's own node capacitor loads it. All of the interval counts: its first microampere-seconds are the
+// leakage's current, not a needle (ABT #4227).
+double capacitor_rms(const Settled& s, const std::string& name, double frequency, std::optional<Conduction> clamping = std::nullopt) {
     std::string lower = "c" + name;   // the device in its brick's subcircuit: @c.x<brick>.c<name>[i]
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
     const std::vector<double>* current = nullptr;
@@ -380,9 +384,11 @@ double capacitor_rms(const Settled& s, const std::string& name, double frequency
             REQUIRE((i > 0 && i < s.run.time.size()));
             const double w = (t - s.run.time[i - 1]) / (s.run.time[i] - s.run.time[i - 1]);
             cycle[p] = (*current)[i - 1] + w * ((*current)[i] - (*current)[i - 1]);
+            const double phase = (p + 0.5) / cycle.size();
+            if (clamping && !(phase >= clamping->startFraction && phase < clamping->startFraction + clamping->onFraction)) cycle[p] = 0.0;
         }
         std::sort(cycle.begin(), cycle.end(), [](double a, double b) { return std::fabs(a) < std::fabs(b); });
-        const std::size_t kept = cycle.size() * 98 / 100;
+        const std::size_t kept = clamping ? cycle.size() : cycle.size() * 98 / 100;
         for (std::size_t p = 0; p < kept; ++p) mean += cycle[p] / kept;
         double square = 0.0;
         for (std::size_t p = 0; p < kept; ++p) square += (cycle[p] - mean) * (cycle[p] - mean) / kept;
@@ -403,6 +409,13 @@ std::map<std::string, json> stated_capacitors(const json& tas) {
 }
 }  // namespace
 
+// The active clamp's switch, in a converter that has one (the Zeta's Cc is its coupling capacitor).
+static std::optional<Conduction> clamp_conduction(const json& tas) {
+    for (const auto& st : tas.at("simulation").at("stimulus"))
+        if (st.at("component") == "Sc") return conduction(st.at("waveform"));
+    return std::nullopt;
+}
+
 TEST_CASE("capacitors state the ripple current they carry", "[promises][capacitor_current]") {
     const auto check = [](auto design, auto build, const std::vector<Rail>& rails, json config,
                           const std::set<std::string>& names, double low, double high, bool fixedInput = false) {
@@ -417,7 +430,8 @@ TEST_CASE("capacitors state the ripple current they carry", "[promises][capacito
                 if (!stated.count(name) || dr.at("minimumRippleCurrent") > stated.at(name).at("minimumRippleCurrent")) stated[name] = dr;
             const Settled s = simulate(tas, d.loadResistance * d.outputCapacitance);
             for (const auto& name : names) {
-                const double rms = capacitor_rms(s, name, SimulatedFrequency<std::decay_t<decltype(d)>>::of(d));
+                const double rms = capacitor_rms(s, name, SimulatedFrequency<std::decay_t<decltype(d)>>::of(d),
+                                                 name == "Cc" ? clamp_conduction(tas) : std::nullopt);
                 UNSCOPED_INFO("at Vin " << vin << " (output " << s.mean("v(Vout)") << " V) " << name << " carries " << rms << " A");
                 worst[name] = std::max(worst[name], rms);
             }

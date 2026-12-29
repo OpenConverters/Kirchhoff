@@ -1258,6 +1258,13 @@ json to_json(const BomOnlyController& b) {
     return j;
 }
 
+json to_json(const DroppedInitialCondition& d) {
+    if (d.winding)
+        return json{{"stage", d.winding->stage}, {"component", d.winding->component}, {"winding", d.winding->index},
+                    {"current", d.winding->current}, {"field", d.field}, {"reason", to_string(d.reason)}};
+    return json{{"node", d.node}, {"field", d.field}, {"voltage", d.voltage}, {"reason", to_string(d.reason)}};
+}
+
 json to_json(const CapacitorEsr& c) {
     const char* source = api::reason_name(c.source);
     if (!source) throw std::logic_error("to_json(CapacitorEsr): unknown CAS::EsrSource enumerator");
@@ -1327,6 +1334,7 @@ json to_json(const ChipBead& b) {
 const char* to_string(InitialConditionDropReason reason) {
     switch (reason) {
         case InitialConditionDropReason::NoMatrixDiagonal: return "NoMatrixDiagonal";
+        case InitialConditionDropReason::WindingInSubcircuit: return "WindingInSubcircuit";
     }
     throw std::logic_error("to_string(InitialConditionDropReason): unknown enumerator");
 }
@@ -1460,6 +1468,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
     // (deduplicated by reference); stage bodies only instantiate them via an X line. They can't be
     // inlined in a stage brick — the brick serializer mangles nested .subckt/.param/.ends.
     std::ostringstream magSubckts;
+    std::set<std::pair<std::string, std::string>> magneticSubcircuits;   // (stage, component) lowered to one
     std::set<std::string> seenMagRefs;
     // (stage,component,pin) -> the stage port it is exposed on (for the stimulus to reach it).
     std::map<std::tuple<std::string, std::string, std::string>, std::string> pinPort;
@@ -3079,6 +3088,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 && data.at("outputs").is_object()
                 && data.at("outputs").contains("spiceSubcircuit")) {
                 deckHasRealComponent = true;   // an MKF_MODEL magnetic is a stiff real core -> needs rshunt too
+                magneticSubcircuits.insert({sname, cname});
                 const json& sk = data.at("outputs").at("spiceSubcircuit");
                 if (seenMagRefs.insert(sk.at("reference").get<std::string>()).second) {
                     std::string text = sk.at("text").get<std::string>();
@@ -4431,15 +4441,29 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         std::string subcktText = conv.to_subckt(CIAS::CiasCircuit::from_json(sub));
         // Initial winding currents (TAS initialBranchCurrent): IC=<A> on that winding's inductor line in
         // this stage's subcircuit; the transient then runs with UIC (see the .tran below). The CIAS
-        // serializer names a magnetic's windings L<comp>_pri, L<comp>_sec1, ... — a winding without such
-        // a line (e.g. a real-fidelity magnetic rendered as an MKF subcircuit) cannot take an initial
-        // current here, and that is an error, not something to skip.
+        // serializer names a magnetic's windings L<comp>_pri, L<comp>_sec1, ... A magnetic lowered to a real part's
+        // own subcircuit has no such line: its start current is left out, named in a deck comment and reported
+        // (droppedInitialConditions, WindingInSubcircuit). Any other winding without a line is an error.
         if (tasDoc.contains("simulation") && tasDoc.at("simulation").contains("initialConditions")) {
-            for (const auto& ic : tasDoc.at("simulation").at("initialConditions")) {
+            const json& stated = tasDoc.at("simulation").at("initialConditions");
+            for (size_t icIndex = 0; icIndex < stated.size(); ++icIndex) {
+                const json& ic = stated.at(icIndex);
                 if (!ic.contains("current")) continue;
                 if (ic.at("stage").get<std::string>() != sname) continue;
                 const std::string comp = ic.at("component").get<std::string>();
                 const int winding = ic.value("winding", 0);
+                if (magneticSubcircuits.count({sname, comp})) {
+                    const double current = ic.at("current").get<double>();
+                    subcktText = "* start current of " + sname + "." + comp + " winding " + std::to_string(winding) +
+                                 " not stated: the magnetic is a subcircuit\n" + subcktText;
+                    if (report) {
+                        DroppedInitialCondition dropped{"", "simulation.initialConditions[" + std::to_string(icIndex) + "].current",
+                                                        0.0, InitialConditionDropReason::WindingInSubcircuit};
+                        dropped.winding = DroppedInitialCondition::Winding{sname, comp, winding, current};
+                        report->droppedInitialConditions.push_back(dropped);
+                    }
+                    continue;
+                }
                 const std::string suffix = winding == 0 ? std::string("pri") : "sec" + std::to_string(winding);
                 const std::string want = to_lower("L" + comp + "_" + suffix);
                 std::istringstream in(subcktText);

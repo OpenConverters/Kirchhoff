@@ -44,7 +44,7 @@ struct LlcDesign {
     double resonantCapacitorPeakVoltage;   // the tank capacitor's, at the worst input voltage
     double outputVoltage, outputPower, switchingFrequency, efficiency;
     double turnsRatio;                // n = (k_bridge·Vin_nom) / Vout (per CT half-winding; doubled for VD)
-    double resonantInductance;        // Lr
+    double resonantInductance;        // Lr, the transformer's leakage included (the separate inductor is the rest)
     double resonantCapacitance;       // Cr
     double magnetizingInductance;     // Lm = Ln·Lr
     double resonantFrequency;         // fr = config.resonantFrequency, else √(fmin·fmax)

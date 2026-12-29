@@ -58,6 +58,13 @@ enum class KirchhoffErrorCode : int {
     // AAS::AasConversionError (AasConversionReason; Alf ruling 256): an analog part the AAS lowering refuses, e.g. an
     // operational amplifier (no lowering) or a datasheet-only comparator. data.fields: the analog function(s) it met.
     ANALOG_CONVERSION_REFUSAL = 15,
+    // The transformer's stated leakage is as large as the inductance it has to be part of (the magnetizing inductance, or
+    // a series-resonant tank's Lr) (ABT #4227). fields(): leakageInductance [H], leakageLimit [H].
+    LEAKAGE_INFEASIBLE = 16,
+    // A setting's value is of the right type but outside what it can mean. setting() is its name.
+    SETTING_OUT_OF_RANGE = 17,
+    // Two settings state the same quantity. setting() is the name of the one to leave out or keep alone.
+    SETTINGS_CONFLICT = 18,
 };
 
 // The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
@@ -88,6 +95,9 @@ inline const char* to_string(KirchhoffErrorCode code) noexcept {
         case KirchhoffErrorCode::UNKNOWN_SETTING: return "UNKNOWN_SETTING";
         case KirchhoffErrorCode::SETTING_WRONG_TYPE: return "SETTING_WRONG_TYPE";
         case KirchhoffErrorCode::ANALOG_CONVERSION_REFUSAL: return "ANALOG_CONVERSION_REFUSAL";
+        case KirchhoffErrorCode::LEAKAGE_INFEASIBLE: return "LEAKAGE_INFEASIBLE";
+        case KirchhoffErrorCode::SETTING_OUT_OF_RANGE: return "SETTING_OUT_OF_RANGE";
+        case KirchhoffErrorCode::SETTINGS_CONFLICT: return "SETTINGS_CONFLICT";
     }
     return nullptr;
 }
@@ -112,7 +122,7 @@ public:
         : std::invalid_argument(message), code_(code), required_(0.0), limit_(0.0), maximumTurnsRatio_(0.0),
           fields_(std::move(fields)) {
         if (code != KirchhoffErrorCode::NOT_STEADY_STATE && code != KirchhoffErrorCode::STEADY_STATE_NOT_REACHED &&
-            code != KirchhoffErrorCode::DEAD_TIME_INFEASIBLE &&
+            code != KirchhoffErrorCode::DEAD_TIME_INFEASIBLE && code != KirchhoffErrorCode::LEAKAGE_INFEASIBLE &&
             code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
             throw std::logic_error("KirchhoffError: UNCLASSIFIED and the *_REFUSAL codes are api codes, never thrown; "
                                    "a KirchhoffError must carry a real code");
@@ -124,7 +134,8 @@ public:
     KirchhoffError(KirchhoffErrorCode code, const std::string& message, std::string setting)
         : std::invalid_argument(message), code_(code), required_(0.0), limit_(0.0), maximumTurnsRatio_(0.0),
           setting_(std::move(setting)) {
-        if (code != KirchhoffErrorCode::UNKNOWN_SETTING && code != KirchhoffErrorCode::SETTING_WRONG_TYPE)
+        if (code != KirchhoffErrorCode::UNKNOWN_SETTING && code != KirchhoffErrorCode::SETTING_WRONG_TYPE &&
+            code != KirchhoffErrorCode::SETTING_OUT_OF_RANGE && code != KirchhoffErrorCode::SETTINGS_CONFLICT)
             throw std::logic_error("KirchhoffError: only the setting codes carry a setting's name");
     }
     // The same refusal, its code and numbers intact, with context put ahead of its message (a caller that adds where

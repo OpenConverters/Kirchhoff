@@ -1,5 +1,6 @@
 #include "ConverterAnalytical.hpp"
 #include "processors/WaveformProcessor.h"   // the shared DSP (MKF), reused — not re-implemented
+#include "CommutationLeakage.hpp"   // coupling, lost_duty — shared with the designs
 #include "PwmBridgeSolver.h"  // phase-shifted-bridge kernel — RELOCATED into KH (was MKF converter_models/)
 
 #include <algorithm>
@@ -903,6 +904,62 @@ MAS::OperatingPoint analytical_flyback(double inputVoltage,
     return with_model_duty(std::move(operatingPoint), dutyCycle);
 }
 
+namespace {
+// What a transformer's leakage adds around the power interval of a hard-switched converter (ABT #4227): after turn-on
+// the winding voltage first takes the primary current up through the leakage (`ramp`, the secondary still freewheeling),
+// then the output gets the coupling's share of it less what the leakage takes for the inductor's ripple (`power`); after
+// turn-off the clamped winding gives those extra volt-seconds back (`fall`, at `fallVoltage`). Without leakage: 0, the
+// ideal time, 0. The designs drive the switch for the same time (commutation::winding_swing).
+struct LeakageTiming {
+    double coupling, ramp, power, fall;
+    double on() const { return ramp + power; }
+    double share(double idealTime) const { return idealTime / power; }   // of the ideal secondary voltage, while powering
+};
+LeakageTiming leakage_timing(double leakage, double magnetizingInductance, double windingVoltage, double fallVoltage,
+                             const commutation::Swing& swing, double idealTime, double period, const std::string& who) {
+    if (leakage == 0.0) return {1.0, 0.0, idealTime, 0.0};
+    if (!(leakage > 0.0)) throw std::invalid_argument(who + "the leakage inductance must be >= 0, got " + std::to_string(leakage));
+    const double valley = std::max(0.0, swing.toValley);
+    LeakageTiming t{};
+    t.coupling = commutation::coupling(leakage, magnetizingInductance, who);
+    t.ramp = commutation::lost_duty(leakage, windingVoltage, valley, 1.0 / period) * period;
+    t.power = idealTime / t.coupling + commutation::lost_duty(leakage, windingVoltage, swing.toPeak - valley, 1.0 / period) * period;
+    t.fall = (t.on() - idealTime) * windingVoltage / fallVoltage;
+    return t;
+}
+// The primary-side voltages of the forward family: +V while the switch is on, -Vr over the reset, 0 after it.
+MAS::Waveform forward_primary_voltage(double v, double vr, const LeakageTiming& lk, double resetTime, double period) {
+    const double off = lk.on(), end = off + lk.fall + resetTime;
+    MAS::Waveform w;
+    w.set_data(std::vector<double>{0, v, v, -vr, -vr, 0, 0});
+    w.set_time(std::vector<double>{0, 0, off, off, end, end, period});
+    w.set_ancillary_label(MAS::WaveformLabel::CUSTOM);
+    return w;
+}
+// A secondary's: nothing while its rectifiers commutate (ramp, fall), what the leakage leaves in between, then the reset's.
+MAS::Waveform forward_secondary_voltage(double v, double vr, const LeakageTiming& lk, double idealTime, double resetTime, double period) {
+    if (lk.ramp == 0.0) return forward_primary_voltage(v, vr, lk, resetTime, period);
+    const double off = lk.on(), start = off + lk.fall, end = start + resetTime;
+    MAS::Waveform w;
+    const double seen = v * lk.share(idealTime);
+    w.set_data(std::vector<double>{0, 0, seen, seen, 0, 0, -vr, -vr, 0, 0});
+    w.set_time(std::vector<double>{0, lk.ramp, lk.ramp, off, off, start, start, end, end, period});
+    w.set_ancillary_label(MAS::WaveformLabel::CUSTOM);
+    return w;
+}
+// `held`: how long after turn-off the switching node still falls and the current keeps its peak (active clamp).
+MAS::Waveform forward_secondary_current(double low, double high, const LeakageTiming& lk, double frequency, double held = 0.0) {
+    const double period = 1.0 / frequency;
+    if (lk.ramp == 0.0)
+        return WP::create_waveform(MAS::WaveformLabel::FLYBACK_PRIMARY, high - low, frequency, lk.power / period, low, 0);
+    MAS::Waveform w;
+    w.set_data(std::vector<double>{0, low, high, high, 0, 0});
+    w.set_time(std::vector<double>{0, lk.ramp, lk.on(), lk.on() + held, lk.on() + held + lk.fall, period});
+    w.set_ancillary_label(MAS::WaveformLabel::CUSTOM);
+    return w;
+}
+}  // namespace
+
 // Ported from MKF converter_models/SingleSwitchForward.cpp:43.
 MAS::OperatingPoint analytical_forward(double inputVoltage,
                                        const std::vector<double>& outputVoltages,
@@ -910,7 +967,7 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
                                        const std::vector<double>& turnsRatios,
                                        double switchingFrequency, double inductance,
                                        double mainOutputInductance, double currentRippleRatio,
-                                       double diodeVoltageDrop) {
+                                       double diodeVoltageDrop, double leakageInductance) {
     using Lbl = MAS::WaveformLabel;
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         turnsRatios.size() != outputVoltages.size() + 1)
@@ -935,11 +992,23 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
     // Reset limit: the core must reset (t_d = t1/n_d) inside the off-time, t1 + t1/n_d <= T, so the switch duty
     // is limited to D_max = n_d/(1+n_d) (1/2 for the 1:1 demag winding). Above it the core walks into saturation.
     // A coded refusal: the caller can offer the largest Np/Ns that runs here, D_max·Vin/(Vo+Vd).
-    const auto check_reset_limit = [&](double onTime) {
+    const auto with_leakage = [&](double idealTime) {
+        const double ripple = currentRippleRatio * mainOutputCurrent;   // discontinuous: it starts at 0
+        const commutation::Swing swing = commutation::winding_swing(timing.dcm ? 0.5 * ripple : mainOutputCurrent, ripple, 0.0,
+                                                                    mainSecondaryTurnsRatio);
+        return leakage_timing(leakageInductance, inductance, inputVoltage, demagTurnsRatio * inputVoltage, swing,
+                              idealTime, period, "analytical_forward: "); };
+    const auto check_reset_limit = [&](double idealTime) {
         const double limit = demagTurnsRatio / (1.0 + demagTurnsRatio);
-        const double duty = onTime / period;
+        const LeakageTiming lk = with_leakage(idealTime);
+        const double duty = lk.on() / period;
         if (duty <= limit) return;
-        const double maximumTurnsRatio = limit * inputVoltage / (mainOutputVoltage + diodeVoltageDrop);
+        // Every ratio scales with the main one; what the leakage takes goes with its inverse.
+        const double seen = idealTime / lk.coupling, taken = lk.on() - seen;
+        const double scale = commutation::ratio_for_duty(1.0, limit,
+            [&](double x) { return (x * seen + taken / x) / period; },
+            [&](double x) { return x * seen / period; }, "analytical_forward: ");
+        const double maximumTurnsRatio = scale * mainSecondaryTurnsRatio;
         throw KirchhoffError(KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT,
             "analytical_forward: infeasible at Vin = " + std::to_string(inputVoltage) + " V: turns ratio Np/Ns = " +
             std::to_string(mainSecondaryTurnsRatio) + " needs a switch duty of " + std::to_string(duty) +
@@ -1006,8 +1075,9 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
         }
     }
 
+    const LeakageTiming lk = with_leakage(t1);
     double td = t1 / demagTurnsRatio;  // reset time: Vin·t1 = n_d·Vin·t_d
-    double deadTime = period - t1 - td;
+    double deadTime = period - lk.on() - lk.fall - td;
     if (deadTime < 0)
         throw std::invalid_argument("analytical_forward: the demagnetization interval t1/n_d (n_d = " +
                                     std::to_string(demagTurnsRatio) + ") does not fit in the off-time; the core "
@@ -1020,11 +1090,13 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
         double primaryCurrentPeakToPeak = maximumPrimaryCurrent - minimumPrimaryCurrent;
         MAS::Waveform currentWaveform = WP::create_waveform(Lbl::FLYBACK_PRIMARY, primaryCurrentPeakToPeak,
                                                             switchingFrequency, actualDutyCycle, minimumPrimaryCurrent, deadTime);
-        MAS::Waveform voltageWaveform;
-        voltageWaveform.set_data(std::vector<double>{0, inputVoltage, inputVoltage, -demagTurnsRatio * inputVoltage,
-                                                     -demagTurnsRatio * inputVoltage, 0, 0});
-        voltageWaveform.set_time(std::vector<double>{0, 0, t1, t1, t1 + td, t1 + td, period});
-        voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
+        if (lk.ramp > 0.0) {
+            currentWaveform = MAS::Waveform();
+            currentWaveform.set_data(std::vector<double>{0, minimumPrimaryCurrent, maximumPrimaryCurrent, 0, 0});
+            currentWaveform.set_time(std::vector<double>{0, lk.ramp, lk.on(), lk.on(), period});
+            currentWaveform.set_ancillary_label(Lbl::CUSTOM);
+        }
+        const MAS::Waveform voltageWaveform = forward_primary_voltage(inputVoltage, demagTurnsRatio * inputVoltage, lk, td, period);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Primary"));
     }
@@ -1038,17 +1110,19 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
         MAS::Waveform currentWaveform = WP::create_waveform(Lbl::FLYBACK_SECONDARY_WITH_DEADTIME,
                                                             demagTurnsRatio * magnetizationCurrent,
                                                             switchingFrequency, actualDutyCycle, 0.0, deadTime);
-        MAS::Waveform voltageWaveform;
-        voltageWaveform.set_data(std::vector<double>{0, inputVoltage / demagTurnsRatio, inputVoltage / demagTurnsRatio,
-                                                     -inputVoltage, -inputVoltage, 0, 0});
-        voltageWaveform.set_time(std::vector<double>{0, 0, t1, t1, t1 + td, t1 + td, period});
-        voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
+        if (lk.ramp > 0.0) {   // it also takes the load's current until the rectifiers have commutated
+            currentWaveform = MAS::Waveform();
+            currentWaveform.set_data(std::vector<double>{0, 0, demagTurnsRatio * maximumPrimaryCurrent,
+                                                         demagTurnsRatio * magnetizationCurrent, 0, 0});
+            currentWaveform.set_time(std::vector<double>{0, lk.on(), lk.on(), lk.on() + lk.fall, lk.on() + lk.fall + td, period});
+            currentWaveform.set_ancillary_label(Lbl::CUSTOM);
+        }
+        const MAS::Waveform voltageWaveform = forward_primary_voltage(inputVoltage / demagTurnsRatio, inputVoltage, lk, td, period);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Demagnetization winding"));
     }
     // Secondaries
     for (size_t i = 0; i < outputVoltages.size(); ++i) {
-        double secondaryCurrentPeakToPeak = maximumSecondaryCurrents[i] - minimumSecondaryCurrents[i];
         size_t turnsRatioSecondaryIndex = 1 + i;
         // Dot-reference secondary voltage = the primary voltage reflected by N_s/N_p at every instant:
         // +Vin/n during t1, -n_d·Vin/n during the reset, 0 in the dead time. (The RECTANGULAR_WITH_DEADTIME
@@ -1056,18 +1130,14 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
         // the delivered power no longer matched the load.)
         const double n_s = turnsRatios[turnsRatioSecondaryIndex];
 
-        MAS::Waveform currentWaveform = WP::create_waveform(Lbl::FLYBACK_PRIMARY, secondaryCurrentPeakToPeak,
-                                                            switchingFrequency, actualDutyCycle, minimumSecondaryCurrents[i], 0);
-        MAS::Waveform voltageWaveform;
-        voltageWaveform.set_data(std::vector<double>{0, inputVoltage / n_s, inputVoltage / n_s,
-                                                     -demagTurnsRatio * inputVoltage / n_s,
-                                                     -demagTurnsRatio * inputVoltage / n_s, 0, 0});
-        voltageWaveform.set_time(std::vector<double>{0, 0, t1, t1, t1 + td, t1 + td, period});
-        voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
+        const MAS::Waveform currentWaveform = forward_secondary_current(minimumSecondaryCurrents[i], maximumSecondaryCurrents[i],
+                                                                        lk, switchingFrequency);
+        const MAS::Waveform voltageWaveform = forward_secondary_voltage(inputVoltage / n_s, demagTurnsRatio * inputVoltage / n_s,
+                                                                        lk, t1, td, period);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Secondary " + std::to_string(i)));
     }
-    return with_model_duty(std::move(operatingPoint), actualDutyCycle);
+    return with_model_duty(std::move(operatingPoint), lk.on() / period);
 }
 
 // Ported from MKF converter_models/TwoSwitchForward.cpp:41.
@@ -1077,7 +1147,7 @@ MAS::OperatingPoint analytical_two_switch_forward(double inputVoltage,
                                                   const std::vector<double>& turnsRatios,
                                                   double switchingFrequency, double inductance,
                                                   double mainOutputInductance, double currentRippleRatio,
-                                                  double diodeVoltageDrop) {
+                                                  double diodeVoltageDrop, double leakageInductance) {
     using Lbl = MAS::WaveformLabel;
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         turnsRatios.size() != outputVoltages.size())
@@ -1144,7 +1214,10 @@ MAS::OperatingPoint analytical_two_switch_forward(double inputVoltage,
     double maximumPrimarySideTransformerVoltage = inputVoltage;
     // Reset time from volt-second balance against the diode-clamped reset voltage (Vin + 2 Vd).
     double td = t1 * inputVoltage / (inputVoltage + 2 * diodeVoltageDrop);
-    if (t1 + td > period)
+    const LeakageTiming lk = leakage_timing(leakageInductance, inductance, inputVoltage, inputVoltage + 2 * diodeVoltageDrop,
+                                            {minimumSecondaryCurrents[0] / mainSecondaryTurnsRatio,
+                                             maximumSecondaryCurrents[0] / mainSecondaryTurnsRatio}, t1, period, "analytical_two_switch_forward: ");
+    if (lk.on() + lk.fall + td > period)
         throw std::invalid_argument("analytical_two_switch_forward: the reset interval does not fit in the off-time");
 
     MAS::OperatingPoint operatingPoint;
@@ -1157,35 +1230,26 @@ MAS::OperatingPoint analytical_two_switch_forward(double inputVoltage,
         // The leading (0, 0) point makes the t = 0 edge read "before the step", exactly as the secondary's
         // FLYBACK_PRIMARY shape does — so the resampled winding currents stay ampere-turn consistent there.
         currentWaveform.set_data(std::vector<double>{0, minimumPrimaryCurrent, maximumPrimaryCurrent, magnetizationCurrent, 0, 0});
-        currentWaveform.set_time(std::vector<double>{0, 0, t1, t1, t1 + td, period});
+        currentWaveform.set_time(std::vector<double>{0, lk.ramp, lk.on(), lk.on() + lk.fall, lk.on() + lk.fall + td, period});
         currentWaveform.set_ancillary_label(Lbl::CUSTOM);
-        voltageWaveform.set_data(std::vector<double>{0, maximumPrimarySideTransformerVoltage, maximumPrimarySideTransformerVoltage,
-                                                     minimumPrimarySideTransformerVoltage, minimumPrimarySideTransformerVoltage, 0, 0});
-        voltageWaveform.set_time(std::vector<double>{0, 0, t1, t1, t1 + td, t1 + td, period});
-        voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
+        voltageWaveform = forward_primary_voltage(maximumPrimarySideTransformerVoltage, -minimumPrimarySideTransformerVoltage, lk, td, period);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Primary"));
     }
     double actualDutyCycle = t1 / period;
     for (size_t i = 0; i < outputVoltages.size(); ++i) {
-        double secondaryCurrentPeakToPeak = maximumSecondaryCurrents[i] - minimumSecondaryCurrents[i];
         // Dot-reference secondary voltage = the primary voltage reflected by N_s/N_p at every instant (the
         // RECTANGULAR_WITH_DEADTIME builder rebalanced the levels over the period, off by ~17 %).
         const double n_s = turnsRatios[i];
 
-        MAS::Waveform currentWaveform = WP::create_waveform(Lbl::FLYBACK_PRIMARY, secondaryCurrentPeakToPeak,
-                                                            switchingFrequency, actualDutyCycle, minimumSecondaryCurrents[i], 0);
-        MAS::Waveform voltageWaveform;
-        voltageWaveform.set_data(std::vector<double>{0, maximumPrimarySideTransformerVoltage / n_s,
-                                                     maximumPrimarySideTransformerVoltage / n_s,
-                                                     minimumPrimarySideTransformerVoltage / n_s,
-                                                     minimumPrimarySideTransformerVoltage / n_s, 0, 0});
-        voltageWaveform.set_time(std::vector<double>{0, 0, t1, t1, t1 + td, t1 + td, period});
-        voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
+        const MAS::Waveform currentWaveform = forward_secondary_current(minimumSecondaryCurrents[i], maximumSecondaryCurrents[i],
+                                                                        lk, switchingFrequency);
+        const MAS::Waveform voltageWaveform = forward_secondary_voltage(maximumPrimarySideTransformerVoltage / n_s,
+                                                                        -minimumPrimarySideTransformerVoltage / n_s, lk, t1, td, period);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Secondary " + std::to_string(i)));
     }
-    return with_model_duty(std::move(operatingPoint), actualDutyCycle);
+    return with_model_duty(std::move(operatingPoint), lk.on() / period);
 }
 
 // Ported from MKF converter_models/PushPull.cpp:71. Vectorized for N isolated outputs (ABT #86):
@@ -1199,7 +1263,7 @@ MAS::OperatingPoint analytical_push_pull(double inputVoltage,
                                          const std::vector<double>& turnsRatios,
                                          double switchingFrequency, double inductance,
                                          double mainOutputInductance, double currentRippleRatio,
-                                         double diodeVoltageDrop) {
+                                         double diodeVoltageDrop, double leakageInductance) {
     using Lbl = MAS::WaveformLabel;
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         turnsRatios.size() != outputVoltages.size())
@@ -1272,15 +1336,25 @@ MAS::OperatingPoint analytical_push_pull(double inputVoltage,
 
     if (minimumPrimaryCurrent > 0) {  // CCM
         double minPriI = minimumPrimaryCurrent, maxPriI = maximumPrimaryCurrent;
-        double minPriV = -inputVoltage, maxPriV = inputVoltage;
-        pushCustom({minPriI, maxPriI, 0, 0}, {0, t1, t1, period},
-                   {maxPriV, maxPriV, 0, 0, minPriV, minPriV, 0, 0},
-                   {0, t1, t1, period / 2, period / 2, period / 2 + t1, period / 2 + t1, period},
-                   "Primary Half 1", false);
-        pushCustom({0, 0, minPriI, maxPriI, 0, 0}, {0, period / 2, period / 2, period / 2 + t1, period / 2 + t1, period},
-                   {minPriV, minPriV, 0, 0, maxPriV, maxPriV, 0, 0},
-                   {0, t1, t1, period / 2, period / 2, period / 2 + t1, period / 2 + t1, period},
-                   "Primary Half 2", true);
+        const double minPriV = -inputVoltage, maxPriV = inputVoltage, half = period / 2;
+        // With leakage (LeakageTiming): the current ramps up while the secondary still freewheels; after turn-off the
+        // other half's body diode takes it back down against Vin, until the other switch turns on at the latest.
+        LeakageTiming lk = leakage_timing(leakageInductance, inductance, inputVoltage, inputVoltage,
+            commutation::winding_swing(outputCurrents[0], maxSec[0] - minSec[0],
+                                       0.5 * (minSec[0] + turnsRatios[0] * magnetizationCurrent / 2), turnsRatios[0]),
+                                          t1, period, "analytical_push_pull: ");
+        if (lk.on() > half)
+            throw std::invalid_argument("analytical_push_pull: infeasible at Vin = " + std::to_string(inputVoltage) + " V: with "
+                                        "the transformer's leakage a switch has to stay on for " + std::to_string(lk.on() / period) +
+                                        " of the period, above 0.5; lower the turns ratio or the leakage");
+        lk.fall = std::min(lk.fall, half - lk.on());
+        const double on = lk.on(), quiet = on + lk.fall;
+        const std::vector<double> priVTime{0, on, on, quiet, quiet, half, half, half + on, half + on, half + quiet, half + quiet, period};
+        const std::vector<double> priV{maxPriV, maxPriV, minPriV, minPriV, 0, 0, minPriV, minPriV, maxPriV, maxPriV, 0, 0};
+        pushCustom({0, minPriI, maxPriI, 0, 0, 0, -maxPriI, 0, 0},
+                   {0, lk.ramp, on, on, half, half + on, half + on, half + quiet, period}, priV, priVTime, "Primary Half 1", false);
+        pushCustom({0, 0, -maxPriI, 0, 0, minPriI, maxPriI, 0, 0},
+                   {0, on, on, quiet, half, half + lk.ramp, half + on, half + on, period}, negated(priV), priVTime, "Primary Half 2", true);
         // Per-rail center-tapped secondary pair. Each half anchors its freewheel share to that rail's
         // MAXIMUM secondary current (the shared magnetizing splits equally across both halves), with the
         // decay term using that rail's OWN inductor ripple. Generalizes the historical Secondary 0 pair.
@@ -1292,19 +1366,17 @@ MAS::OperatingPoint analytical_push_pull(double inputVoltage,
             const double maxSecT2Other = (maxSec[i] / N_i + magnetizationCurrent / 2) / 2 * N_i;
             const double minSecT2OfFET = minSec[i] - minSecT2Other;
             const double maxSecT2OfFET = maxSec[i] - maxSecT2Other;
-            const double minSecV = -inputVoltage / N_i, maxSecV = inputVoltage / N_i;
+            const double secV = lk.share(t1) * inputVoltage / N_i;
+            const std::vector<double> secVTime{0, lk.ramp, lk.ramp, on, on, half + lk.ramp, half + lk.ramp, half + on, half + on, period};
+            const std::vector<double> secVFirst{0, 0, secV, secV, 0, 0, -secV, -secV, 0, 0};   // positive in the first half
+            const std::vector<double> secTime{0, lk.ramp, on, quiet, half, half + lk.ramp, half + on, half + quiet, period};
             const std::string tag = "Secondary " + std::to_string(i);
-            pushCustom({0, 0, maxSecT2Other, minSecT2Other, minSecT1OfFET, maxSecT1OfFET, maxSecT2OfFET, minSecT2OfFET},
-                       {0, t1, t1, period / 2, period / 2, period / 2 + t1, period / 2 + t1, period},
-                       {minSecV, minSecV, 0, 0, maxSecV, maxSecV, 0, 0},
-                       {0, t1, t1, period / 2, period / 2, period / 2 + t1, period / 2 + t1, period},
-                       tag + " Half 1", true);
-            pushCustom({minSecT1OfFET, maxSecT1OfFET, maxSecT2OfFET, minSecT2OfFET, 0, 0, maxSecT2Other, minSecT2Other},
-                       {0, t1, t1, period / 2, period / 2, period / 2 + t1, period / 2 + t1, period},
-                       {maxSecV, maxSecV, 0, 0, minSecV, minSecV, 0, 0},
-                       {0, t1, t1, period / 2, period / 2, period / 2 + t1, period / 2 + t1, period},
-                       tag + " Half 2", false);
+            pushCustom({minSecT2OfFET, 0, 0, maxSecT2Other, minSecT2Other, minSecT1OfFET, maxSecT1OfFET, maxSecT2OfFET, minSecT2OfFET},
+                       secTime, negated(secVFirst), secVTime, tag + " Half 1", true);
+            pushCustom({minSecT2Other, minSecT1OfFET, maxSecT1OfFET, maxSecT2OfFET, minSecT2OfFET, 0, 0, maxSecT2Other, minSecT2Other},
+                       secTime, secVFirst, secVTime, tag + " Half 2", false);
         }
+        t1 = on;   // the time a switch is on
     } else {  // DCM
         if (outputVoltages.size() > 1)
             throw std::invalid_argument("analytical_push_pull: multi-output DCM is not modeled — "
@@ -2077,9 +2149,8 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
     if (!(reflectedLoadPeak >= 0.0))
         throw std::invalid_argument("acf_switching_transitions: the reflected load current must not be negative");
     const double T = 1.0 / switchingFrequency, offTime = (1.0 - D) * T, forwardVs = Vin * D * T;
-    const double imHalf = 0.5 * forwardVs / Lm;
+    const double imHalf = 0.5 * (forwardVs - node.leakageVoltSeconds) / Lm;
     const double z = std::sqrt(Lm / C), w = 1.0 / std::sqrt(Lm * C), pi = std::acos(-1.0);
-    const double tFall = C * Vin / (reflectedLoadPeak + imHalf);   // +Vin -> 0, load current + Im/2
     std::ostringstream where;
     where << "Active clamp forward: at " << Vin << " V input";
     // Derived edges that do not fit the off-time hand over to the design dead time (when the design has one).
@@ -2096,9 +2167,14 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
         }
     }
 
+    // The leakage's current, once it reaches the clamp, lowers the magnetizing current by its charge over the clamp interval
+    // (the clamp capacitor carries no DC): the step before gives that interval.
+    double clampIntervalBefore = offTime, magnetizingShift = 0.0;
     // One fixed-point step: the edges and their volt-seconds for a reset voltage vr, and the vr they balance to.
     auto step = [&](double vr) {
         AcfTransitions t{};
+        const double peakCurrent = reflectedLoadPeak + imHalf - magnetizingShift;
+        const double tFall = C * Vin / peakCurrent;   // +Vin -> 0, load current + Im/2
         t.fallTime = tFall;
         // Q1 off -> Sc on: the linear fall, then the arc of Lm and C from (0 V, Im/2): v = -Z·(Im/2)·sin(w·s),
         // i = (Im/2)·cos(w·s), until it reaches -Vr (Sc's body diode clamps it there) or Sc turns on hard.
@@ -2111,18 +2187,43 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
         // time. Kirchhoff 8eb4f22 refused such designs instead (a 48 V -> 3.3 V, 30 W, 250 kHz ACF at 43.2 V).
         const double valley = tFall + pi / (2.0 * w);
         t.mainOffToClampOn = node.statedDeadTime ? *node.statedDeadTime : (reachable ? tFall + arcFull : valley);
+        // With the transformer's leakage the secondary takes over the winding at 0 V and the load current the leakage
+        // still carries swings the node on to -Vr, much faster than the magnetizing current.
+        const double zk = std::sqrt(node.leakageInductance / C);
+        const bool leakageReaches = node.leakageInductance > 0.0 && zk * peakCurrent > vr;
+        const double leakageArc = leakageReaches ? std::asin(vr / (zk * peakCurrent)) * std::sqrt(node.leakageInductance * C) : 0.0;
+        if (leakageReaches && !node.statedDeadTime) t.mainOffToClampOn = tFall + leakageArc;
         const double tOff = t.mainOffToClampOn;
         double clampCurrent;   // the magnetizing current when the primary reaches -Vr
+        // The leakage current left when the clamp takes over flows into Cc on top of the magnetizing current.
+        const auto leakage_into_clamp = [&](double totalCurrent) {
+            if (!(node.leakageInductance > 0.0)) return imHalf;
+            t.leakageCurrentAtClamp = std::max(0.0, totalCurrent - imHalf + magnetizingShift);
+            t.magnetizingShift = 0.5 * node.leakageInductance * t.leakageCurrentAtClamp * t.leakageCurrentAtClamp / (vr * clampIntervalBefore);
+            return imHalf + t.magnetizingShift;
+        };
         if (tOff <= tFall) {   // Sc turns on hard during the fall: the node steps to -Vr
             t.offEdgePositiveVs = Vin * (tOff - tOff * tOff / (2.0 * tFall));
             t.offEdgeNegativeVs = 0.0;
             t.clampStart = tOff;
-            clampCurrent = imHalf;
+            clampCurrent = leakage_into_clamp(peakCurrent);
             t.offEdgeHardStep = Vin * (1.0 - tOff / tFall) + vr;
         } else {
             t.offEdgePositiveVs = Vin * tFall / 2.0;
             const double s = tOff - tFall;
-            if (reachable && s >= arcFull * (1.0 - 1e-12)) {   // the node reached -Vr inside the edge
+            if (leakageReaches && s >= leakageArc * (1.0 - 1e-12)) {
+                t.offEdgeNegativeVs = node.leakageInductance * peakCurrent * (1.0 - std::cos(std::asin(vr / (zk * peakCurrent))));
+                t.clampStart = tFall + leakageArc;
+                // the node's swing took part of the leakage's energy
+                clampCurrent = leakage_into_clamp(std::sqrt(peakCurrent * peakCurrent - vr * vr / (zk * zk)));
+                t.offEdgeHardStep = 0.0;
+            } else if (leakageReaches) {   // Sc turns on hard while the leakage current still swings the node
+                const double arc = s / std::sqrt(node.leakageInductance * C);
+                t.offEdgeNegativeVs = node.leakageInductance * peakCurrent * (1.0 - std::cos(arc));
+                t.clampStart = tOff;
+                clampCurrent = leakage_into_clamp(peakCurrent * std::cos(arc));
+                t.offEdgeHardStep = vr - zk * peakCurrent * std::sin(arc);
+            } else if (reachable && s >= arcFull * (1.0 - 1e-12)) {   // the node reached -Vr inside the edge
                 t.offEdgeNegativeVs = Lm * imHalf * (1.0 - std::cos(w * arcFull));
                 t.clampStart = tFall + arcFull;
                 clampCurrent = imHalf * std::cos(w * arcFull);
@@ -2208,11 +2309,13 @@ AcfTransitions acf_switching_transitions(double inputVoltage, double dutyCycle, 
             // counted in Vc), as before Kirchhoff 8eb4f22 derived them. Alf, 2026-12-03.
             AcfTransitions designed = acf_switching_transitions(inputVoltage, dutyCycle, switchingFrequency,
                                           magnetizingInductance, reflectedLoadPeak,
-                                          AcfSwitchNode{node.nodeCapacitance, node.designDeadTime, std::nullopt});
+                                          AcfSwitchNode{node.nodeCapacitance, node.designDeadTime, std::nullopt, node.leakageVoltSeconds, node.leakageInductance});
             designed.deadTimeSource = AcfDeadTimeSource::DESIGN;
             return designed;
         }
         if (std::fabs(next.resetVoltage - vr) <= 1e-12 * vr) return next;
+        clampIntervalBefore = next.clampInterval;
+        magnetizingShift = next.magnetizingShift;
         vr = next.resetVoltage;
     }
     throw std::logic_error("acf_switching_transitions: the reset voltage and the transition times did not converge "
@@ -2230,7 +2333,7 @@ AcfSolution active_clamp_forward_core(double inputVoltage,
                                       const std::vector<double>& turnsRatios,
                                       double switchingFrequency, double inductance,
                                       double mainOutputInductance, double currentRippleRatio,
-                                      double diodeVoltageDrop, const std::optional<AcfSwitchNode>& node) {
+                                      double diodeVoltageDrop, const std::optional<AcfSwitchNode>& node, double leakageInductance) {
     using Lbl = MAS::WaveformLabel;
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         turnsRatios.size() != outputVoltages.size())
@@ -2298,17 +2401,34 @@ AcfSolution active_clamp_forward_core(double inputVoltage,
         }
     }
 
-    const double actualDutyCycle = t1 * switchingFrequency;   // < 1: requireDutyBelowOne(t1) held above
+    // With the transformer's leakage (LeakageTiming) Q1 stays on longer; the clamp takes the volt-seconds back.
+    LeakageTiming lk = leakage_timing(leakageInductance, inductance, inputVoltage, inputVoltage,
+                                      {minimumSecondaryCurrents[0] / mainSecondaryTurnsRatio,
+                                       maximumSecondaryCurrents[0] / mainSecondaryTurnsRatio}, t1, period, "analytical_active_clamp_forward: ");
+    const double reflectedLoadPeak = maximumPrimaryCurrent - magnetizationCurrent / 2;
+    // After Q1 turns off the winding keeps Vin while the switching node falls through it: half of that time counts.
+    const double nodeFall = node ? node->nodeCapacitance * inputVoltage / maximumPrimaryCurrent : 0.0;
+    lk.power -= 0.5 * nodeFall;
+    if (!(lk.power > 0.0))
+        throw std::invalid_argument("Active clamp forward: at " + std::to_string(inputVoltage) + " V input the switching node takes " +
+                                    std::to_string(nodeFall) + " s to fall, longer than the output needs the input voltage");
+    requireDutyBelowOne(lk.on());
+    const double actualDutyCycle = lk.on() * switchingFrequency;
+    std::optional<AcfSwitchNode> loadedNode = node;
+    if (loadedNode) {
+        loadedNode->leakageVoltSeconds = inputVoltage * (lk.on() - t1);
+        loadedNode->leakageInductance = leakageInductance;
+    }
     // The ideal switch resets over the whole off-time (Vr = D·Vin/(1-D)); with the switching node's transitions the
     // reset holds over what they leave of it (acf_switching_transitions, fed this solver's own primary peak).
     const AcfTransitions transitions = node
         ? acf_switching_transitions(inputVoltage, actualDutyCycle, switchingFrequency, inductance,
-                                    maximumPrimaryCurrent - magnetizationCurrent / 2, *node)
+                                    reflectedLoadPeak, *loadedNode)
         : [&] {
               AcfTransitions ideal{};   // ideal switches: no edges, the clamp holds the whole off-time
               ideal.resetVoltage = actualDutyCycle / (1.0 - actualDutyCycle) * inputVoltage;
               ideal.clampVoltage = inputVoltage / (1.0 - actualDutyCycle);
-              ideal.clampInterval = ideal.clampGateInterval = period - t1;
+              ideal.clampInterval = ideal.clampGateInterval = period - lk.on();
               return ideal;
           }();
     const double clampVoltage = transitions.resetVoltage;
@@ -2316,8 +2436,44 @@ AcfSolution active_clamp_forward_core(double inputVoltage,
 
     const double maxPriV = inputVoltage;
     const double minPriV = -clampVoltage;
-    const double minPriIT2 = -magnetizationCurrent / 2;
-    const double maxPriIT2 = magnetizationCurrent / 2;
+    // Q1 off: the load current the leakage still carries runs into the clamp capacitor until Vr has taken it down
+    // (lk.fall). The capacitor carries no DC, so the magnetizing current sits lower by that charge over the interval.
+    const double clampInterval = transitions.clampInterval;
+    const double leakageCurrent = node ? transitions.leakageCurrentAtClamp : reflectedLoadPeak;
+    if (leakageInductance > 0.0) lk.fall = leakageInductance * leakageCurrent / clampVoltage;
+    if (!(lk.fall < clampInterval)) {
+        std::ostringstream m;
+        m << "Active clamp forward: at " << inputVoltage << " V input the transformer's leakage current needs " << lk.fall
+          << " s to fall, longer than the " << clampInterval << " s the clamp holds";
+        throw KirchhoffError(KirchhoffErrorCode::LEAKAGE_INFEASIBLE, m.str(),
+                             std::map<std::string, double>{{"leakageInductance", leakageInductance},
+                                                           {"leakageLimit", clampInterval * clampVoltage / leakageCurrent}});
+    }
+    const double magnetizingShift = -0.5 * leakageCurrent * lk.fall / clampInterval;
+    const double minPriIT2 = -magnetizationCurrent / 2 + magnetizingShift;
+    const double maxPriIT2 = magnetizationCurrent / 2 + magnetizingShift;
+    minimumPrimaryCurrent += magnetizingShift;
+    maximumPrimaryCurrent += magnetizingShift;
+    // The clamp's current: the leakage's triangle on top of the magnetizing ramp, two straight pieces.
+    AcfClampCurrent clamp{};
+    {
+        const double start = maxPriIT2 + (lk.fall > 0.0 ? leakageCurrent : 0.0), rest = clampInterval - lk.fall;
+        const double knee = maxPriIT2 - magnetizationCurrent * lk.fall / clampInterval, end = minPriIT2;
+        const auto squares = [](double a, double b, double h) { return h * (a * a + a * b + b * b) / 3.0; };
+        clamp.peak = std::max(start, -end);
+        clamp.peakToPeak = start - end;
+        clamp.rms = std::sqrt((squares(start, knee, lk.fall) + squares(knee, end, rest)) / period);
+        const double kneeCharge = 0.5 * (start + knee) * lk.fall;
+        const double top = knee > 0.0 ? kneeCharge + 0.5 * knee * knee * rest / (knee - end)
+                                      : 0.5 * start * start * lk.fall / (start - knee);
+        const double mean = (lk.fall * lk.fall * (2.0 * start + knee) / 6.0 + kneeCharge * rest +
+                             rest * rest * (2.0 * knee + end) / 6.0) / clampInterval;
+        clamp.chargeAboveMean = top - mean;
+        clamp.chargeBelowMean = mean;
+        clamp.magnetizingValley = end;
+    }
+    const double share = lk.ramp > 0.0 ? t1 / (lk.power + 0.5 * nodeFall) : 1.0;
+    t1 = lk.on();   // from here on, the time Q1 is on
 
     // The primary voltage (scaled by 1/n for a secondary): +Vin for t1, -Vr while the clamp holds the reset, and
     // across each edge its own volt-seconds drawn as steps between the three levels (exact balance, the levels
@@ -2343,6 +2499,23 @@ AcfSolution active_clamp_forward_core(double inputVoltage,
         if (!node) return std::vector<double>{hi, hi, lo, lo, hi};
         return std::vector<double>{hi, hi, hi, 0.0, 0.0, lo, lo, 0.0, 0.0, hi, hi, hi};
     };
+    // A secondary's: nothing while its rectifiers commutate (after turn-on, and while the leakage current falls).
+    std::vector<double> secondaryVoltageTime = primaryVoltageTime;
+    if (lk.ramp > 0.0) {
+        for (size_t i = node ? 4 : 2; i < (node ? 6u : 3u); ++i) secondaryVoltageTime[i] += lk.fall;
+        secondaryVoltageTime.insert(secondaryVoltageTime.begin() + 1, {lk.ramp, lk.ramp});
+        if (!node) secondaryVoltageTime.insert(secondaryVoltageTime.begin() + 4, {t1, t1 + lk.fall});
+    }
+    auto secondaryVoltage = [&](double turnsRatio) {
+        std::vector<double> v = primaryVoltage(1.0 / turnsRatio);
+        if (lk.ramp > 0.0) {
+            v[0] = 0.0;
+            v[1] *= share;
+            v.insert(v.begin() + 1, {0.0, v[1]});
+            if (!node) v.insert(v.begin() + 4, {0.0, 0.0});
+        }
+        return v;
+    };
     MAS::OperatingPoint operatingPoint;
     // Primary — CUSTOM: ramp up during t1 (forward), magnetizing ramp down during reset.
     {
@@ -2352,7 +2525,12 @@ AcfSolution active_clamp_forward_core(double inputVoltage,
         // the secondary's FLYBACK_PRIMARY shape does (0 before it starts conducting) — so the resampled winding
         // currents stay ampere-turn consistent at t = 0.
         // With transitions the magnetizing current waits at its extremes while the node swings.
-        if (node) {
+        if (lk.ramp > 0.0) {
+            const double falls = t1 + transitions.fallTime, settled = falls + lk.fall, down = std::max(settled, t1 + transitions.clampStart);
+            currentWaveform.set_data(std::vector<double>{minPriIT2, minimumPrimaryCurrent, maximumPrimaryCurrent, maximumPrimaryCurrent,
+                                                         maxPriIT2, maxPriIT2, minPriIT2, minPriIT2});
+            currentWaveform.set_time(std::vector<double>{0, lk.ramp, t1, falls, settled, down, period - tOn, period});
+        } else if (node) {
             currentWaveform.set_data(std::vector<double>{minPriIT2, minimumPrimaryCurrent, maximumPrimaryCurrent,
                                                          maxPriIT2, maxPriIT2, minPriIT2, minPriIT2});
             currentWaveform.set_time(std::vector<double>{0, 0, t1, t1, t1 + tOff, period - tOn, period});
@@ -2368,22 +2546,21 @@ AcfSolution active_clamp_forward_core(double inputVoltage,
     }
     // Secondaries
     for (size_t i = 0; i < outputVoltages.size(); ++i) {
-        double secondaryCurrentPeakToPeak = maximumSecondaryCurrents[i] - minimumSecondaryCurrents[i];
         // The secondary conducts over exactly the primary's t1 (D = t1/T), so N_p i_p - N_s i_s stays the
         // magnetizing triangle at every instant. Its dot-reference voltage is the primary's reflected by
         // N_s/N_p: +Vin/n during t1, -Vclamp/n for the rest (the RECTANGULAR_WITH_DEADTIME builder, fed a
         // separately supplied duty, did not reproduce these levels or edges).
         const double n_s = turnsRatios[i];
-        MAS::Waveform currentWaveform = WP::create_waveform(Lbl::FLYBACK_PRIMARY, secondaryCurrentPeakToPeak,
-                                                            switchingFrequency, actualDutyCycle, minimumSecondaryCurrents[i], 0);
+        const MAS::Waveform currentWaveform = forward_secondary_current(minimumSecondaryCurrents[i], maximumSecondaryCurrents[i],
+                                                                        lk, switchingFrequency, transitions.fallTime);
         MAS::Waveform voltageWaveform;
-        voltageWaveform.set_data(primaryVoltage(1.0 / n_s));
-        voltageWaveform.set_time(primaryVoltageTime);
+        voltageWaveform.set_data(secondaryVoltage(n_s));
+        voltageWaveform.set_time(secondaryVoltageTime);
         voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Secondary " + std::to_string(i)));
     }
-    return AcfSolution{with_model_duty(std::move(operatingPoint), actualDutyCycle), transitions, actualDutyCycle};
+    return AcfSolution{with_model_duty(std::move(operatingPoint), actualDutyCycle), transitions, actualDutyCycle, clamp};
 }
 }  // namespace
 
@@ -2396,16 +2573,16 @@ MAS::OperatingPoint analytical_active_clamp_forward(double inputVoltage,
                                                     double diodeVoltageDrop) {
     return active_clamp_forward_core(inputVoltage, outputVoltages, outputCurrents, turnsRatios, switchingFrequency,
                                      inductance, mainOutputInductance, currentRippleRatio, diodeVoltageDrop,
-                                     std::nullopt).operatingPoint;
+                                     std::nullopt, 0.0).operatingPoint;
 }
 
 AcfSolution solve_active_clamp_forward(double inputVoltage, const std::vector<double>& outputVoltages,
                                        const std::vector<double>& outputCurrents,
                                        const std::vector<double>& turnsRatios, double switchingFrequency,
                                        double inductance, double mainOutputInductance, double currentRippleRatio,
-                                       double diodeVoltageDrop, const AcfSwitchNode& node) {
+                                       double diodeVoltageDrop, const AcfSwitchNode& node, double leakageInductance) {
     return active_clamp_forward_core(inputVoltage, outputVoltages, outputCurrents, turnsRatios, switchingFrequency,
-                                     inductance, mainOutputInductance, currentRippleRatio, diodeVoltageDrop, node);
+                                     inductance, mainOutputInductance, currentRippleRatio, diodeVoltageDrop, node, leakageInductance);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3243,10 +3420,11 @@ struct SrcGuards {   // at most two per mode (no allocation in the stepping loop
 
 // The tank + network at clamp M: each mode's system matrix and the guards that end it.
 struct SrcPwl {
-    double M, lam, a, l, Ed, eo, beta, lam2 = 0.0, rho, Mdiode, on = 0.0, off = 0.0;
+    double M, lam, sigma, a, l, Ed, eo, beta, lam2 = 0.0, rho, Mdiode, on = 0.0, off = 0.0;
     bool hasLm, fb, cd, c2, sr;
     SrcPwl(const SrcTankNetwork& n, double gain) : M(gain) {
         lam = n.capacitanceRatio;
+        sigma = n.seriesRatio;
         hasLm = n.magnetizingRatio.has_value();
         a = hasLm ? *n.magnetizingRatio : 0.0;
         l = n.leakageRatio;
@@ -3270,18 +3448,18 @@ struct SrcPwl {
     double clamp(int mode) const { return mode == kCP ? M : mode == kCN ? -M : mode == kDP ? Mdiode : -Mdiode; }
     // FREE0's winding voltage (the magnetizing share of the tank drive; the whole drive without Lm).
     double free0_w(double s, const SrcZ& z) const {
-        return (hasLm ? a * (s - z[kV]) / (1.0 + a) : (s - z[kV])) - (c2 ? z[kV2] : 0.0);
+        return (hasLm ? a * (s - z[kV]) / (sigma + a) : (s - z[kV])) - (c2 ? z[kV2] : 0.0);
     }
     // Current doubler, CP (sg = +1) / CN (sg = −1): the conducting inductor (referred β = n²·Lo/Lr) sits in series
     // with the secondary leakage l, and the rectifier node it does not feed is held at −Ed by its diode, so that
     // series branch sees the clamp sg·(eo + Ed) = sg·M:  (l + β)·d(i − im)/dτ = vP − sg·M. With the tank
-    // (di/dτ = s − v − vP, Lm: a·dim/dτ = vP) the magnetizing node is vP = pV·v + pOne. The winding voltage is what
+    // (σ·di/dτ = s − v − vP, Lm: a·dim/dτ = vP) the magnetizing node is vP = pV·v + pOne. The winding voltage is what
     // the leakage leaves of vP: w = vP − l·d(i − im)/dτ.
     struct CdBranch { double Lp, pV, pOne; };
     CdBranch cd_branch(double sg, double s) const {
         const double Lp = l + beta;
-        const double den = 1.0 + Lp + (hasLm ? Lp / a : 0.0);
-        return {Lp, -Lp / den, (Lp * s + sg * M) / den};
+        const double den = sigma + Lp + (hasLm ? Lp * sigma / a : 0.0);
+        return {Lp, -Lp / den, (Lp * s + sigma * sg * M) / den};
     }
     double cd_w(int mode, double s, double v) const {
         if (mode == kShort) return 0.0;
@@ -3296,15 +3474,15 @@ struct SrcPwl {
         if (cd) {
             if (mode == kShort) {
                 // Both diodes short the winding: the clamp rows below at w = 0; both inductors freewheel into eo + Ed.
-                const double den = 1.0 + l + (hasLm ? l / a : 0.0);
+                const double den = sigma + l + (hasLm ? l * sigma / a : 0.0);
                 const double pV = -l / den, pOne = l * s / den;
-                A[kI][kV] = -1.0 - pV; A[kI][kOne] = s - pOne;
+                A[kI][kV] = (-1.0 - pV) / sigma; A[kI][kOne] = (s - pOne) / sigma;
                 if (hasLm) { A[kIm][kV] = pV / a; A[kIm][kOne] = pOne / a; }
                 A[kL1][kOne] = -M / beta; A[kL2][kOne] = -M / beta;
             } else {
                 const double sg = mode == kCP ? 1.0 : -1.0;
                 const CdBranch b = cd_branch(sg, s);
-                A[kI][kV] = -1.0 - b.pV; A[kI][kOne] = s - b.pOne;
+                A[kI][kV] = (-1.0 - b.pV) / sigma; A[kI][kOne] = (s - b.pOne) / sigma;
                 if (hasLm) { A[kIm][kV] = b.pV / a; A[kIm][kOne] = b.pOne / a; }
                 // The conducting inductor carries the winding current sg·(i − im); the other freewheels.
                 const int on = mode == kCP ? kL1 : kL2, off = mode == kCP ? kL2 : kL1;
@@ -3318,7 +3496,7 @@ struct SrcPwl {
         }
         if (mode == kFree0) {
             if (hasLm) {
-                const double L = 1.0 + a;   // Lr + Lm in series (the leakage carries no current)
+                const double L = sigma + a;   // Lr + Lm in series (the leakage carries no current)
                 A[kI][kV] = -1.0 / L; A[kI][kOne] = s / L;
                 A[kIm][kV] = -1.0 / L; A[kIm][kOne] = s / L;
                 A[kW][kI] = -a / (lam * L);
@@ -3328,13 +3506,13 @@ struct SrcPwl {
             return A;
         }
         // Lr carries i, Lm carries im, the leakage carries i − im: the magnetizing node voltage vP.
-        const double den = 1.0 + l + (hasLm ? l / a : 0.0);
-        const double pV = -l / den, pW = 1.0 / den, pOne = l * s / den;   // vP = pV·v + pW·w + pOne
-        A[kI][kV] = -1.0 - pV; A[kI][kW] = -pW; A[kI][kOne] = s - pOne;
+        const double den = sigma + l + (hasLm ? l * sigma / a : 0.0);
+        const double pV = -l / den, pW = sigma / den, pOne = l * s / den;   // vP = pV·v + pW·w + pOne
+        A[kI][kV] = (-1.0 - pV) / sigma; A[kI][kW] = -pW / sigma; A[kI][kOne] = (s - pOne) / sigma;
         if (hasLm) { A[kIm][kV] = pV / a; A[kIm][kW] = pW / a; A[kIm][kOne] = pOne / a; }
         // Beyond the leakage the branch holds w plus the second capacitor's voltage and the resistance's drop.
         auto inBranch = [&](int state, double volts) {
-            A[kI][state] -= pW * volts;
+            A[kI][state] -= pW * volts / sigma;
             if (hasLm) A[kIm][state] += pW * volts / a;
         };
         if (rho != 0.0) { inBranch(kI, rho); inBranch(kIm, -rho); }
@@ -3799,6 +3977,11 @@ SrcTankNetwork src_tank_network(const SrcCircuit& circuit, double resonantInduct
         // The deck couples the primary (L = Lm) to each secondary at k (and the secondaries to each other at k²):
         // all the leakage sits on the secondary side, Lm·(1/k² − 1) referred to the primary.
         net.leakageRatio = Lm * (1.0 / (k * k) - 1.0) / Lr;
+        if (circuit.leakageWithinSeriesInductance) {
+            net.seriesRatio = 1.0 - (1.0 - k * k) * Lm / Lr;
+            if (!(net.seriesRatio > 0.0))
+                throw std::invalid_argument("src_tank_network: the transformer's leakage reaches the whole resonant inductance");
+        }
     } else if (k < 1.0) {
         throw std::invalid_argument("src_tank_network: a transformer coupling below 1 needs its magnetizing inductance");
     }
@@ -5392,7 +5575,7 @@ MAS::OperatingPoint analytical_hard_switched_bridge(double inputVoltage, double 
                                                     double outputVoltage, double outputCurrent,
                                                     double turnsRatio, double switchingFrequency,
                                                     double magnetizingInductance, double outputInductance,
-                                                    double diodeVoltageDrop, SrcRectifier rectifier) {
+                                                    double diodeVoltageDrop, SrcRectifier rectifier, double leakageInductance) {
     using Lbl = MAS::WaveformLabel;
     const std::string fn = "analytical_hard_switched_bridge: ";
     if (!(inputVoltage > 0) || !(outputVoltage > 0) || !(outputCurrent > 0) || !(turnsRatio > 0) ||
@@ -5434,39 +5617,61 @@ MAS::OperatingPoint analytical_hard_switched_bridge(double inputVoltage, double 
     // that the active polarity feeds (FB/CT: the single Lo; CD: Lo1 on the + half, Lo2 on the − half — and
     // Lo2 at t is Lo1 at t − T/2, so on the − half it ramps up exactly as Lo1 did on the + half).
     const double iLoAtT1 = iLoMax;   // every rectifier: the power interval starts at the minimum and ends at the max
-    std::vector<double> time{0.0, t1, t1, th, th, th + t1, th + t1, T};
-    std::vector<double> im{-0.5 * dIm, 0.5 * dIm, 0.5 * dIm, 0.5 * dIm, 0.5 * dIm, -0.5 * dIm, -0.5 * dIm, -0.5 * dIm};
-    std::vector<double> iSecNet{iLoMin, iLoAtT1, -n * 0.5 * dIm, -n * 0.5 * dIm, -iLoMin, -iLoAtT1, n * 0.5 * dIm, n * 0.5 * dIm};
-    std::vector<double> iPri(time.size()), vPri{Vb, Vb, 0.0, 0.0, -Vb, -Vb, 0.0, 0.0}, vSec(time.size());
-    for (size_t k = 0; k < time.size(); ++k) {
-        iPri[k] = im[k] + iSecNet[k] / n;
-        vSec[k] = vPri[k] / n;
-    }
-    // Freewheel: the primary current is exactly zero (both switches of the pair are off).
-    iPri[2] = iPri[3] = iPri[6] = iPri[7] = 0.0;
-    auto wfm = [&](const std::vector<double>& d) {
-        MAS::Waveform w; w.set_ancillary_label(Lbl::CUSTOM); w.set_data(d); w.set_time(time); return w; };
+    // With leakage (LeakageTiming) each half starts with the primary current ramping up while the rectifier still
+    // freewheels, and its body diodes take the current back down against Vb after turn-off; the next switch does if it
+    // turns on first, so the fall ends there at the latest. Without leakage both are steps.
+    LeakageTiming lk = leakage_timing(leakageInductance, magnetizingInductance, Vb, Vb,
+        commutation::winding_swing(iShare, dILo, rectifier == SrcRectifier::CENTER_TAPPED ? 0.5 * (iLoMin + n * 0.5 * dIm)
+                                                                                       : n * 0.5 * dIm, n), t1, T, fn);
+    if (!(lk.on() < th))
+        throw std::invalid_argument(fn + "infeasible at Vin = " + std::to_string(inputVoltage) + " V: with the transformer's "
+                                    "leakage a switch has to stay on for " + std::to_string(lk.on() / T) + " of the period, 0.5 or more");
+    lk.fall = std::min(lk.fall, th - lk.on());
+    const double off = lk.on(), quiet = off + lk.fall, idle = 0.5 * dIm;   // idle: the magnetizing current while clamped
+    const double freewheelSlope = dILo / (cd ? T - lk.power : th - lk.power);
+    // One half period: start, end of the ramp, turn-off, end of the fall, end; the other half is its negative.
+    const std::vector<double> half{0.0, lk.ramp, off, quiet, th};
+    const std::vector<double> halfPri{0.0, iLoMin / n - idle, iLoAtT1 / n + idle, 0.0, 0.0};
+    const std::vector<double> halfSec{n * idle, iLoMin, iLoAtT1, -n * idle, -n * idle};
+    const std::vector<double> halfLo{iLoMin + freewheelSlope * lk.ramp, iLoMin, iLoMax, iLoMax - freewheelSlope * lk.fall,
+                                     iLoMin + freewheelSlope * lk.ramp};
+    std::vector<double> time, iPri, iSecNet, iLo;
+    for (int h = 0; h < 2; ++h)
+        for (size_t k = 0; k < half.size(); ++k) {
+            const double sign = h == 0 ? 1.0 : -1.0;
+            time.push_back(h * th + half[k]);
+            iPri.push_back(sign * halfPri[k]);
+            iSecNet.push_back(sign * halfSec[k]);
+            iLo.push_back(halfLo[k]);
+        }
+    const double Vsk = lk.share(t1) * Vs;
+    const std::vector<double> timeV{0.0, off, off, quiet, quiet, th, th, th + off, th + off, th + quiet, th + quiet, T};
+    const std::vector<double> vPri{Vb, Vb, -Vb, -Vb, 0.0, 0.0, -Vb, -Vb, Vb, Vb, 0.0, 0.0};
+    const std::vector<double> timeVs{0.0, lk.ramp, lk.ramp, off, off, th, th, th + lk.ramp, th + lk.ramp, th + off, th + off, T};
+    const std::vector<double> vSec{0.0, 0.0, Vsk, Vsk, 0.0, 0.0, 0.0, 0.0, -Vsk, -Vsk, 0.0, 0.0};
+    auto shape = [&](const std::vector<double>& d, const std::vector<double>& t) {
+        MAS::Waveform w; w.set_ancillary_label(Lbl::CUSTOM); w.set_data(d); w.set_time(t); return w; };
+    auto wfm = [&](const std::vector<double>& d) { return shape(d, time); };
     MAS::OperatingPoint operatingPoint;
     operatingPoint.get_mutable_excitations_per_winding().push_back(
-        WP::complete_excitation(wfm(iPri), wfm(vPri), switchingFrequency, "Primary"));
+        WP::complete_excitation(wfm(iPri), shape(vPri, timeV), switchingFrequency, "Primary"));
     if (rectifier != SrcRectifier::CENTER_TAPPED) {
         operatingPoint.get_mutable_excitations_per_winding().push_back(
-            WP::complete_excitation(wfm(iSecNet), wfm(vSec), switchingFrequency, "Secondary 0"));
-        return with_model_duty(std::move(operatingPoint), D);
+            WP::complete_excitation(wfm(iSecNet), shape(vSec, timeVs), switchingFrequency, "Secondary 0"));
+        return with_model_duty(std::move(operatingPoint), lk.on() / T);
     }
     // Centre tap: i_a − i_b = iLo and i_a + i_b = net (same split as analytical_pshb). The inductor current
     // repeats at T/2: it rises over each power interval and falls over each dead interval.
-    std::vector<double> iLo{iLoMin, iLoMax, iLoMax, iLoMin, iLoMin, iLoMax, iLoMax, iLoMin};
     std::vector<double> iA(time.size()), iB(time.size());
     for (size_t k = 0; k < time.size(); ++k) {
         iA[k] = 0.5 * (iLo[k] + iSecNet[k]);
         iB[k] = 0.5 * (iSecNet[k] - iLo[k]);
     }
     operatingPoint.get_mutable_excitations_per_winding().push_back(
-        WP::complete_excitation(wfm(iA), wfm(vSec), switchingFrequency, "Secondary 0a"));
+        WP::complete_excitation(wfm(iA), shape(vSec, timeVs), switchingFrequency, "Secondary 0a"));
     operatingPoint.get_mutable_excitations_per_winding().push_back(
-        WP::complete_excitation(wfm(iB), wfm(vSec), switchingFrequency, "Secondary 0b"));
-    return with_model_duty(std::move(operatingPoint), D);
+        WP::complete_excitation(wfm(iB), shape(vSec, timeVs), switchingFrequency, "Secondary 0b"));
+    return with_model_duty(std::move(operatingPoint), lk.on() / T);
 }
 
 } // namespace analytical

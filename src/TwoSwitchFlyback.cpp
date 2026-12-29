@@ -60,17 +60,21 @@ json build_two_switch_flyback_tas(const TwoSwitchFlybackDesign& d) {
     for (auto& st : tas.at("topology").at("stages")) if (st.at("name") == "inverter") inv = &st;
     if (!inv) throw std::logic_error("build_two_switch_flyback_tas: the flyback TAS has no 'inverter' stage");
     json brick = inv->at("circuit");
-    json q1, cin, cclmp, rclmp;
+    json q1, cin;
     for (const auto& c : brick.at("components")) {
         if (c.at("name") == "Q1") q1 = c.at("data");
         if (c.at("name") == "Cin") cin = c.at("data");
-        if (c.at("name") == "Cclmp") cclmp = c.at("data");
-        if (c.at("name") == "Rclmp") rclmp = c.at("data");
         if (c.at("name") == "Cres")
             throw std::logic_error("build_two_switch_flyback_tas: a resonant drain capacitor is not modelled here");
     }
-    if (q1.is_null() || cin.is_null() || cclmp.is_null() || rclmp.is_null())
-        throw std::logic_error("build_two_switch_flyback_tas: the flyback switch stage lacks Q1, Cin or its RC clamp");
+    if (q1.is_null() || cin.is_null())
+        throw std::logic_error("build_two_switch_flyback_tas: the flyback switch stage lacks Q1 or Cin");
+    // The clamp diodes return the leakage's energy to the input, so the single-switch stage's clamp and the leakage it
+    // allows do not apply here.
+    for (auto& st : tas.at("topology").at("stages"))
+        if (st.at("circuit").is_object())
+            for (auto& c : st.at("circuit").at("components"))
+                if (c.at("name") == "T1") c.at("data").at("inputs").at("designRequirements").erase("leakageInductance");
 
     // Each switch, and each clamp diode, blocks Vin. (The clamps are Dc1/Dc2: D1 is the output rectifier.)
     const double ipk = q1.at("inputs").at("designRequirements").at("ratedContinuousDrainCurrent").get<double>();
@@ -97,10 +101,17 @@ json build_two_switch_flyback_tas(const TwoSwitchFlybackDesign& d) {
     snb["inputs"]["designRequirements"]["ratedVoltage"] = d.inputVoltageMax / cfg::v_derate_capacitor(d.config);
     cfg::mark_numerical_aid(snb);
 
-    // The flyback's RC damper stays, now across the primary itself (hi to sw): the clamp diodes return the
+    // An RC damper across the primary itself (hi to sw): the clamp diodes return the
     // leakage energy to Vin, but once they stop conducting the leakage inductance rings against the switches'
-    // capacitance, and without damping that ring drives ngspice to "timestep too small" at 375 V. Same part,
-    // same energy-budget sizing as the single-switch stage.
+    // capacitance, and without damping that ring drives ngspice to "timestep too small" at 375 V. Sized from
+    // the snubbers' energy budget at the voltage a single switch would block.
+    double power = 0.0;
+    for (const auto& leg : d.outputs) power += leg.power;
+    const double vDamper = d.inputVoltageMax + d.turnsRatio * (d.dutyPinned ? std::max(d.outputVoltage, d.requestedVoltages[0])
+                                                                            : d.outputVoltage);
+    const auto damper = req::snubber(cfg::snubber_cap(d.config, power, vDamper, d.switchingFrequency), cfg::snubber_res(d.config),
+                                     vDamper, d.switchingFrequency, cfg::v_derate_capacitor(d.config));
+    const json &cclmp = damper.first, &rclmp = damper.second;
     brick["components"] = json::array({comp("Q1", sw), comp("Q2", sw), comp("Dc1", clamp), comp("Dc2", clamp),
                                        comp("Cin", cin), comp("Csn1", snb), comp("Csn2", snb),
                                        comp("Cclmp", cclmp), comp("Rclmp", rclmp)});
@@ -136,6 +147,12 @@ json build_two_switch_flyback_tas(const TwoSwitchFlybackDesign& d) {
     if (q2stim.is_null()) throw std::logic_error("build_two_switch_flyback_tas: no Q1 gate stimulus to mirror");
     q2stim["component"] = "Q2";
     tas["simulation"]["stimulus"].push_back(q2stim);
+
+    // The flyback's start state, less its diode clamp's node: here the clamp diodes return the leakage's energy to the input.
+    json start = json::array();
+    for (const auto& ic : tas.at("simulation").at("initialConditions"))
+        if (ic.value("node", "") != "inverter.clmp") start.push_back(ic);
+    tas["simulation"]["initialConditions"] = start;
 
     req::finalize_control_seeds(tas, Topology::TWO_SWITCH_FLYBACK_CONVERTER);
     reference_ideal_gate_drives(tas);

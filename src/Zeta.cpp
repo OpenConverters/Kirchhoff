@@ -1,4 +1,5 @@
 #include "Zeta.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_zeta + excitations_processed/winding_current
@@ -277,10 +278,32 @@ json build_zeta_tas(const ZetaDesign& d) {
         const double dt = d.deadFraction;
         json st2; st2["stage"] = "zetaCell"; st2["component"] = "Q2"; st2["signal"] = "gate";
         st2["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st2["waveform"]); st2["waveform"]["frequency"] = d.switchingFrequency;
-        st2["waveform"]["dutyCycle"] = std::max(0.0, (1.0 - d.dutyCycle) - 2.0 * dt);
-        st2["waveform"]["phase"] = (d.dutyCycle + dt) * 360.0;
+        // Both switches state the dead time before their turn-on (DriveTiming.hpp). A duty that leaves the rectifier
+        // no on-time is refused (KirchhoffErrorCode::DEAD_TIME_INFEASIBLE), as in the buck and the boost.
+        drive_timing::set_pwm_timing(tas["simulation"]["stimulus"][0]["waveform"], d.dutyCycle, 0.0, dt,
+                                     d.switchingFrequency);
+        drive_timing::set_pwm_timing(st2["waveform"], (1.0 - d.dutyCycle) - 2.0 * dt, (d.dutyCycle + dt) * 360.0, dt,
+                                     d.switchingFrequency);
         tas["simulation"]["stimulus"].push_back(st2);
     }
+    // Start from the state the converter repeats just before Q1 turns on, the rectifier still conducting (as the SEPIC,
+    // ABT #3988): from rest this lossless circuit rings for thousands of periods. Node X is clamped a drop below ground,
+    // the switch node lies the coupling capacitor's Vout below it, both inductors are at the valley of their ripple.
+    { const double coupling = d.coupledInductor ? 1.0 + d.couplingCoefficient : 1.0;   // both windings see one voltage
+      const double onVoltSeconds = d.inputVoltage * d.dutyCycle / d.switchingFrequency;
+      // The duty makes up for the losses the efficiency states, which this circuit does not have: its output settles
+      // above the nominal one, at the voltage the duty gives.
+      const double vo = d.inputVoltage * d.dutyCycle / (1.0 - d.dutyCycle) - d.diodeDrop;
+      const double iOut = d.outputPower / d.outputVoltage * vo / d.outputVoltage;
+      const double valley1 = iOut * d.dutyCycle / (1.0 - d.dutyCycle) - 0.5 * onVoltSeconds / (d.inductanceL1 * coupling);
+      const double valley2 = iOut - 0.5 * onVoltSeconds / ((d.coupledInductor ? d.inductanceL1 : d.inductanceL2) * coupling);
+      auto winding = [&](const char* component, int index, double current) {
+          json ic; ic["stage"] = "zetaCell"; ic["component"] = component; ic["winding"] = index; ic["current"] = current; return ic; };
+      auto node = [](const char* name, double voltage) { json ic; ic["node"] = name; ic["voltage"] = voltage; return ic; };
+      tas["simulation"]["initialConditions"] = json::array({node("Vout", vo),
+          node("zetaCell.node_x", -d.diodeDrop), node("zetaCell.node_sw", -d.diodeDrop - vo),
+          winding(d.coupledInductor ? "L12" : "L1", 0, valley1),
+          d.coupledInductor ? winding("L12", 1, valley2) : winding("L2", 0, valley2)}); }
     req::finalize_control_seeds(tas, Topology::ZETA_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
     wire_controller_seeds(tas);

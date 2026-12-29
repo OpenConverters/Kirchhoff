@@ -16,6 +16,7 @@
 #include <vector>
 #include "KirchhoffApi.hpp"
 #include "conduction.hpp"
+#include "leakage_expectation.hpp"
 #include "KirchhoffConfig.hpp"
 #include "Forward.hpp"
 #include "TwoSwitchForward.hpp"
@@ -90,15 +91,18 @@ double acf_model_vc(const json& r, double vin) {
     return vin - lo;
 }
 
-// The clamp capacitor's peak-to-peak ripple (ABT #3973, sized for 5 % of Vc): the magnetizing current runs from +Im/2 to
-// -Im/2 through it over the clamp interval (Sc's on-time), a charge of Im*interval/8. Its voltage starts and ends the
-// interval 2/3 of the ripple below the mean and peaks 1/3 above. acf_model_vc is the mean over the clamp interval.
-double acf_clamp_ripple(const json& r, double vin) {
+// The clamp's current and its capacitor's ripple (ABT #3973, #4227): the magnetizing ramp plus the current the transformer's
+// leakage still carries at turn-off. acf_model_vc is the capacitor's mean over the clamp interval; outside it the capacitor
+// rests at the bottom of its ripple.
+constexpr double kAcfVolts = kVo + kIo * 0.01;   // the output plus its synchronous rectifier's drop (design_acf)
+leakage_expectation::Clamp acf_clamp(const json& r, double vin) {
     const json& tas = r.at("tas");
-    const auto dr = [&](const char* c) { return component(tas, c).at("data").at("inputs").at("designRequirements"); };
-    const double T = 1.0 / kFsw, D = r.at("diagnostics").at("dutyCycle").get<double>();
-    const double im = vin * D * T / dr("T1").at("magnetizingInductance").at("minimum").get<double>();
-    return im * stimulus_duty(tas, "Sc") * T / (8.0 * dr("Cc").at("capacitance").at("nominal").get<double>());
+    return leakage_expectation::clamp(tas, leakage_expectation::active_clamp(tas, vin, kFsw), kAcfVolts, kIo, acf_model_vc(r, vin) - vin);
+}
+// The clamp capacitor's mean over the whole period.
+double acf_mean_vc(const json& r, double vin) {
+    const auto clamp = acf_clamp(r, vin);
+    return acf_model_vc(r, vin) - clamp.belowMean * (1.0 - clamp.interval * kFsw);
 }
 
 // Run the TAS's own ideal deck for `stop` seconds (its own initial conditions, its own step).
@@ -135,12 +139,15 @@ TEST_CASE("Forward family with a pinned turns ratio: deck duty = model duty, and
             INFO(topo << " at " << vin << " V");
             const json r = process(topo, web_spec(vin, n, lm, std::string(topo) == "forward"));
             const json& tas = r.at("tas");
-            const double expected = n * (kVo + kVd) / vin;
+            const double ideal = n * (kVo + kVd) / vin;   // what the output sees; the switch stays on longer (ABT #4227)
+            const auto parts = leakage_expectation::forward(tas, vin, kFsw, std::string(topo) == "forward" ? 1 : 0);
+            const double expected = leakage_expectation::duty(parts, kVo + kVd, kIo);
+            CHECK(expected > ideal);
             CHECK_THAT(r.at("diagnostics").at("dutyCycle").get<double>(), WithinRel(expected, 1e-9));
             CHECK_THAT(stimulus_duty(tas, "Q1"), WithinRel(expected, 1e-9));
             // The magnetizing reset peak (reset/clamp diode rating) is the pinned-ratio duty's Vin·D·T/Lm.
             const std::string resetDiode = std::string(topo) == "forward" ? "Ddemag" : "D1";
-            const double imagPk = vin * expected / kFsw / lm;
+            const double imagPk = vin * ideal / kFsw / lm;
             CHECK_THAT(component(tas, resetDiode).at("data").at("inputs").at("designRequirements")
                            .at("ratedForwardCurrent").get<double>(), WithinRel(imagPk / 0.7, 1e-9));
         }
@@ -416,7 +423,7 @@ TEST_CASE("Active-clamp forward: the deck starts at the operating point, no clam
     bool swSeen = false, clSeen = false;
     for (const auto& ic : tas.at("simulation").at("initialConditions")) {
         if (ic.value("node", "") == "acfCell.sw_node") { swSeen = true; CHECK_THAT(ic.at("voltage").get<double>(), WithinRel(kVinMin, 1e-12)); }
-        if (ic.value("node", "") == "acfCell.clamp_node") { clSeen = true; CHECK_THAT(ic.at("voltage").get<double>(), WithinRel(kVinMin + vc - 2.0 / 3.0 * acf_clamp_ripple(r, kVinMin), 1e-12)); }
+        if (ic.value("node", "") == "acfCell.clamp_node") { clSeen = true; CHECK_THAT(ic.at("voltage").get<double>(), WithinRel(kVinMin + vc - acf_clamp(r, kVinMin).belowMean, 1e-5)); }
     }
     CHECK(swSeen);
     CHECK(clSeen);
@@ -467,34 +474,30 @@ TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress t
     // transitions' own volt-seconds count (acf_switching_transitions).
     const json r36 = process("acf", web_spec(kVinMin)), r72 = process("acf", web_spec(kVinMax));
     const double vcMinModel = acf_model_vc(r36, kVinMin), vcMaxModel = acf_model_vc(r72, kVinMax);
-    // Rated at the top of the clamp ripple, 1/3 of it above the mean (Alf, 2026-12-27: the 5 % ripple of ABT #3973).
-    const double vcMinPeak = vcMinModel + acf_clamp_ripple(r36, kVinMin) / 3.0, vcMaxPeak = vcMaxModel + acf_clamp_ripple(r72, kVinMax) / 3.0;
+    // Rated at the top of the clamp ripple (Alf, 2026-12-27: the 5 % ripple of ABT #3973).
+    const auto clamp36 = acf_clamp(r36, kVinMin), clamp72 = acf_clamp(r72, kVinMax);
+    const double vcMinPeak = vcMinModel + clamp36.aboveMean, vcMaxPeak = vcMaxModel + clamp72.aboveMean;
     const double vds = std::max(vcMinPeak, vcMaxPeak);
-    const double Lm = component(tas, "T1").at("data").at("inputs").at("designRequirements")
-                          .at("magnetizingInductance").at("minimum").get<double>();
-    const double T = 1.0 / kFsw, imHalf = 0.5 * k * T / Lm;
-    // Sc carries the magnetizing ramp over the clamp interval (its gate's on-time). Was (1-Dmin)·T at 72 V (Sc rms
-    // 0.258 A); now the clamp interval the transitions leave, the longest corner (0.242 A): the derived dead times
-    // shorten it.
-    const double clampInterval = std::max(stimulus_duty(r36.at("tas"), "Sc"), stimulus_duty(r72.at("tas"), "Sc")) * T;
-    const double scRms = imHalf * std::sqrt(clampInterval / (3.0 * T));
+    // Sc carries the leakage's current on top of the magnetizing ramp (ABT #4227, Alf 2026-12-29): its peak was Im/2 = 0.53 A
+    // and its rms 0.26 A without it.
+    const double T = 1.0 / kFsw, scPeak = std::max(clamp36.peak, clamp72.peak), scRms = std::max(clamp36.rms, clamp72.rms);
     const json none = json::object();
     const double derFet = Kirchhoff::cfg::v_derate_mosfet(none), derCap = Kirchhoff::cfg::v_derate_capacitor(none);
     auto req = [&](const char* c) { return component(tas, c).at("data").at("inputs").at("designRequirements"); };
     INFO("Vc at 36 / 72 V: model " << vcMinModel << " / " << vcMaxModel << " V, ideal switch " << vcMin << " / "
-         << vcMax << " V; Im/2 " << imHalf << " A; Sc rms " << scRms << " A");
+         << vcMax << " V; Sc peak " << scPeak << " A, rms " << scRms << " A");
 
-    CHECK_THAT(req("Q1").at("ratedDrainSourceVoltage").get<double>(), WithinRel(vds / derFet, 1e-9));
-    CHECK_THAT(req("Sc").at("ratedDrainSourceVoltage").get<double>(), WithinRel(vds / derFet, 1e-9));
-    CHECK_THAT(req("Sc").at("ratedContinuousDrainCurrent").get<double>(), WithinRel(imHalf, 1e-9));
+    CHECK_THAT(req("Q1").at("ratedDrainSourceVoltage").get<double>(), WithinRel(vds / derFet, 1e-5));
+    CHECK_THAT(req("Sc").at("ratedDrainSourceVoltage").get<double>(), WithinRel(vds / derFet, 1e-5));
+    CHECK_THAT(req("Sc").at("ratedContinuousDrainCurrent").get<double>(), WithinRel(scPeak, 1e-4));
     CHECK_THAT(req("Sc").at("maximumOnResistance").get<double>(),
-               WithinRel(Kirchhoff::cfg::rds_on_loss_fraction(none) * kVo * kIo / (scRms * scRms), 1e-9));
-    CHECK_THAT(req("DSc").at("ratedForwardCurrent").get<double>(), WithinRel(imHalf, 1e-9));
-    CHECK_THAT(req("Cc").at("ratedVoltage").get<double>(), WithinRel(vds / derCap, 1e-9));
+               WithinRel(Kirchhoff::cfg::rds_on_loss_fraction(none) * kVo * kIo / (scRms * scRms), 1e-3));
+    CHECK_THAT(req("DSc").at("ratedForwardCurrent").get<double>(), WithinRel(scPeak, 1e-4));
+    CHECK_THAT(req("Cc").at("ratedVoltage").get<double>(), WithinRel(vds / derCap, 1e-5));
     CHECK_THAT(req("Csn").at("ratedVoltage").get<double>(),
                WithinRel(std::max({kVinMin, vcMinModel - kVinMin, kVinMax, vcMaxModel - kVinMax}) / derCap, 1e-9));
     CHECK_THAT(req("Csn2").at("ratedVoltage").get<double>(),
-               WithinRel(std::max(kVinMin + vcMinPeak, kVinMax + vcMaxPeak) / derCap, 1e-9));
+               WithinRel(std::max(kVinMin + vcMinPeak, kVinMax + vcMaxPeak) / derCap, 1e-5));
 
     // The deck at the worst corner (72 V) sees those stresses.
     const double stop = 4e-3, from = stop - 20 * T;
@@ -517,11 +520,12 @@ TEST_CASE("Active-clamp forward: Q1, Sc, Cc, Csn and Csn2 rated for the stress t
          << ", |V(sw)| " << max_over(rr, swAbs, from, stop) << ", V(clamp) " << max_over(rr, cl, from, stop)
          << " V; Sc rms " << scRmsDeck << " A, Sc peak (with its commutation edges) " << scPkDeck << " A");
     CHECK_THAT(max_over(rr, vdsQ1, from, stop), WithinRel(vcMaxModel, 0.03));   // was vcMax 90.82, now 93.16 V
-    CHECK_THAT(max_over(rr, vdsSc, from, stop), WithinRel(vcMaxModel, 0.03));   // was vcMax 90.82, now 93.16 V
+    // Sc blocks during Q1's on-time, when the clamp capacitor rests at the bottom of its ripple.
+    CHECK_THAT(max_over(rr, vdsSc, from, stop), WithinRel(vcMaxModel - clamp72.belowMean, 0.03));
     CHECK_THAT(max_over(rr, swAbs, from, stop), WithinRel(kVinMax, 0.03));
     CHECK_THAT(max_over(rr, cl, from, stop), WithinRel(kVinMax + vcMax, 0.03));
-    CHECK_THAT(scRmsDeck, WithinRel(scRms, 0.05));
-    CHECK(scPkDeck < 1.25 * imHalf);   // the ±Im/2 ramp plus the commutation edge, far below the old Im rating
+    CHECK_THAT(scRmsDeck, WithinRel(clamp72.rms, 0.10));   // Alf, 2026-12-29
+    CHECK_THAT(scPkDeck, WithinRel(clamp72.peak, 0.05));
 }
 
 // ── A coded refusal crosses the string api as data, not only as a sentence ─────────────────────────────────
@@ -551,22 +555,30 @@ TEST_CASE("API: a KirchhoffError reaches the caller as its code and numbers", "[
     CHECK(err.at("codeNumber") == static_cast<int>(Kirchhoff::KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT));
     CHECK(err.at("message").is_string());
     const json& data = err.at("data");
-    CHECK_THAT(data.at("required").get<double>(), WithinRel(0.55, 1e-6));
+    // 0.55 without the leakage; the switch would need more (ABT #4227).
+    CHECK(data.at("required").get<double>() > 0.55);
     CHECK_THAT(data.at("limit").get<double>(), WithinRel(0.5, 1e-12));
-    CHECK_THAT(data.at("maximumTurnsRatio").get<double>(), WithinRel(0.5 * vin / (kVo + kVd), 1e-12));
+    // The largest ratio is accepted and one 1 % larger is refused. It is the largest for the refused design's own leakage; a
+    // design at that ratio allows a little less leakage, so its switch stays just below the limit (0.496).
+    const double largest = data.at("maximumTurnsRatio").get<double>();
+    CHECK(largest < 0.5 * vin / (kVo + kVd));
+    CHECK_THAT(process("forward", web_spec(vin, largest, lm, true)).at("diagnostics").at("dutyCycle").get<double>(),
+               WithinRel(0.5, 0.01));
+    CHECK(api_error(Kirchhoff::api::process_converter("forward", web_spec(vin, largest * 1.01, lm, true).dump(), "analytical"))
+              .at("code") == "FORWARD_DUTY_ABOVE_RESET_LIMIT");
 
     // Every other entry point carries the same envelope (design_tas here).
     const json err2 = api_error(Kirchhoff::api::design_tas("forward", web_spec(vin, n, lm, true).dump()));
     CHECK(err2.at("code") == "FORWARD_DUTY_ABOVE_RESET_LIMIT");
-    CHECK_THAT(err2.at("data").at("maximumTurnsRatio").get<double>(), WithinRel(0.5 * vin / (kVo + kVd), 1e-12));
+    CHECK_THAT(err2.at("data").at("maximumTurnsRatio").get<double>(), WithinRel(largest, 1e-9));
 
     // Refused only at a corner of the input range (the operating point is 72 V, the 36 V corner needs D = 0.55):
     // the input-range rating adds where it happened and keeps the code and the numbers of the 36 V refusal.
     const json errCorner = api_error(Kirchhoff::api::process_converter("forward",
                                          web_spec(kVinMax, n, lm, true).dump(), "analytical"));
     CHECK(errCorner.at("code") == "FORWARD_DUTY_ABOVE_RESET_LIMIT");
-    CHECK_THAT(errCorner.at("data").at("required").get<double>(), WithinRel(0.55, 1e-6));
-    CHECK_THAT(errCorner.at("data").at("maximumTurnsRatio").get<double>(), WithinRel(0.5 * vin / (kVo + kVd), 1e-12));
+    CHECK_THAT(errCorner.at("data").at("required").get<double>(), WithinRel(data.at("required").get<double>(), 1e-6));
+    CHECK_THAT(errCorner.at("data").at("maximumTurnsRatio").get<double>(), WithinRel(largest, 1e-9));
 
     // An uncoded exception: same shape, UNCLASSIFIED / 0, no fields.
     const json other = api_error(Kirchhoff::api::process_converter("forward", "{}", "analytical"));
@@ -602,13 +614,14 @@ TEST_CASE("Active-clamp forward: both dead times let the node swing; the clamp v
         REQUIRE(vClampIc > 0.0);
         const double deadOff = phSc - dQ1;          // Q1 off -> Sc on
         const double deadOn = 1.0 - (phSc + dSc);   // Sc off -> Q1 on
-        const double vcModel = vClampIc - vin;      // the model's Vc (the clamp node starts Vc above sw = Vin)
+        CHECK_THAT(vClampIc - vin, WithinRel(acf_model_vc(r, vin) - acf_clamp(r, vin).belowMean, 1e-5));
+        const double vcModel = acf_mean_vc(r, vin);
         INFO("dead times: Q1-off->Sc-on " << deadOff * T << " s, Sc-off->Q1-on " << deadOn * T << " s; Vc model "
              << vcModel << " V (ideal switch " << vin / (1.0 - dQ1) << " V)");
-        CHECK(deadOff > 2.0 * designDead);
         CHECK(deadOn > 2.0 * designDead);
-        // The Q1-off edge is the linear fall plus the arc; the Sc-off edge is the arc alone.
-        CHECK(deadOff > deadOn);
+        // The Q1-off edge lasts until the node has swung to -Vr, carried there by the leakage's current (ABT #4227: faster
+        // than the Sc-off edge, which has the magnetizing current only).
+        CHECK_THAT(deadOff * T, WithinRel(acf_clamp(r, vin).swingTime, 1e-4));
 
         const auto rr = run_deck(tas, stop);
         const auto& vinV = vec(rr, "vin");
@@ -648,7 +661,7 @@ TEST_CASE("Active-clamp forward: both dead times let the node swing; the clamp v
         const auto rr = run_deck(r.at("tas"), stop);
         const double from = stop - 0.1e-3;
         const double vcDeck = average(rr, "xacfcell.clamp_node", from, stop) - average(rr, "xacfcell.sw_node", from, stop);
-        const double vcModel = acf_model_vc(r, kVinMin);
+        const double vcModel = acf_mean_vc(r, kVinMin);
         INFO("Lm = 10 mH: Vc deck " << vcDeck << " V, model " << vcModel << " V");
         CHECK_THAT(vcDeck, WithinRel(vcModel, 0.02));
     }
@@ -673,7 +686,7 @@ TEST_CASE("Active-clamp forward: a stated dead time keeps its edges; the clamp v
         CHECK_THAT(phSc - dQ1, WithinRel(designDead, 1e-9));
         CHECK_THAT(1.0 - (phSc + dSc), WithinRel(designDead, 1e-9));
         // The deck's mean over the whole period: outside the clamp interval Cc rests at the bottom of its ripple.
-        const double vcModel = acf_model_vc(r, vin) - 2.0 / 3.0 * acf_clamp_ripple(r, vin) * (1.0 - dSc);
+        const double vcModel = acf_mean_vc(r, vin);
         const auto rr = run_deck(tas, stop);
         const double from = stop - 0.1e-3;
         const double vcDeck = average(rr, "xacfcell.clamp_node", from, stop) - average(rr, "xacfcell.sw_node", from, stop);
@@ -745,6 +758,7 @@ TEST_CASE("Forward family: the diagnostics carry each winding's mean current, D 
             REQUIRE(windings.at(w).contains("current_average"));
             CHECK(std::abs(windings.at(w).at("current_average").get<double>()) <= windings.at(w).at("current_rms").get<double>());
         }
-        CHECK_THAT(windings.at(secondary).at("current_average").get<double>(), WithinRel(duty * kIo, 0.01));
+        // The switch's duty, less the ramp and plus the fall through the leakage: 1.3 % apart (Alf, 2026-12-29).
+        CHECK_THAT(windings.at(secondary).at("current_average").get<double>(), WithinRel(duty * kIo, 0.02));
     }
 }

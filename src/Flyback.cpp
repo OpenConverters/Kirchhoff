@@ -8,6 +8,8 @@
 #include "CiasCircuitConverter.hpp"
 #include "LoweringRequests.hpp"
 #include "ComponentRequirements.hpp"
+#include "CommutationLeakage.hpp"
+#include "DiodeClamp.hpp"
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_flyback + excitations_processed/winding_current
 #include "KirchhoffConfig.hpp"
 #include "DutyPin.hpp"
@@ -517,8 +519,13 @@ json build_flyback_tas(const FlybackDesign& d) {
     // Primary-switch stresses (the one switch carries every rail's reflected power). VOLTAGES at Vin_max;
     // the reflected voltage n_i·(Vout_i+Vd_i) is the shared Vor, so the main-rail term sizes the drain.
     // Pinned duty (ABT #2134): the reflected voltage of whichever main rail is higher, requested or delivered.
-    const double VdsStress = d.inputVoltageMax + n * (d.dutyPinned ? std::max(d.outputVoltage, d.requestedVoltages[0])
-                                                                   : d.outputVoltage);
+    const double Vreflected = n * ((d.dutyPinned ? std::max(d.outputVoltage, d.requestedVoltages[0]) : d.outputVoltage) + d.diodeDrop);
+    // The diode clamp takes the leakage's energy at every turn-off; the switch blocks the input plus the clamp's voltage.
+    // Ipk^2*fs is largest at the lowest input, where the current rating is taken too.
+    const DiodeClamp clamp = design_diode_clamp(d.config, Vreflected, IpkPri, totalOutputPower,
+                                                d.dutyPinned ? fsw : d.switchingFrequencyAtMinimumInput, 1, "build_flyback_tas: ");
+    const DiodeClampParts clampParts = diode_clamp_parts(d.config, clamp, d.inputVoltageMax + clamp.voltage, IpkPri);
+    const double VdsStress = d.inputVoltageMax + clamp.voltage;
     cfg::check_maximum_drain_source_voltage(d.config, VdsStress, "build_flyback_tas");
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn  = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IrmsPri * IrmsPri);   // <=1% of total Pout conduction
@@ -533,34 +540,32 @@ json build_flyback_tas(const FlybackDesign& d) {
     json mag; mag["magnetic"] = json::object();
     mag["inputs"] = req::magnetic_inputs(Lm, kMagnetizingInductanceTolerance, ratios, isoSides,
                                          isoV, 25.0, AN::excitations_processed(aopNom, "T1"), {}, false, d.config);
+    req::set_leakage_requirement(mag["inputs"], std::vector<double>(ratios.size(), clamp.leakage), "maximum");
 
     json capCin; capCin["capacitor"] = json::object();
     capCin["inputs"]["designRequirements"] = req::capacitor(
         d.inputCapacitance, d.inputVoltageMax / cfg::v_derate_capacitor(d.config), IcinRms,
         cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION) * d.inputVoltage / IpkPri,
         "inputFilter");
-    // REAL RC clamp/snubber across the primary winding (dc+ ↔ sw = the primary, since primary_start=VIN and
-    // primary_end=drain). The flyback is HARD-switched: at turn-off the leakage energy rings the drain up
-    // past Vin+n·Vout, so a real RC clamp is a genuine board part here (an RCD clamp's damping network),
-    // sourced + rendered — NOT a sim-only numerical aid. Sized from the ENERGY BUDGET (cfg::snubber_cap =
-    // eps·P/(Vds²·fsw)) + cfg::snubber_res, rated to the drain stress. REAL refdes (Cclmp/Rclmp, role
-    // "snubber") -> not matched by the numerical-aid strip (Csn*/Rsn*/Csw*).
-    const double clampSnubC = cfg::snubber_cap(d.config, totalOutputPower, VdsStress, fsw);
-    const auto clampSnub = req::snubber(clampSnubC, cfg::snubber_res(d.config), VdsStress, fsw, cfg::v_derate_capacitor(d.config));
-    const json& clampCap = clampSnub.first;
-    const json& clampRes = clampSnub.second;
+    // Numerical node cap (ABT #96): with ideal parts nothing but the clamp loads the drain, and once the leakage has run
+    // down it would ring against no capacitance at all. Real parts bring their own, so it is not bought.
+    json nodeCap; nodeCap["capacitor"] = json::object();
+    nodeCap["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::snubber_cap(d.config, totalOutputPower, VdsStress, fsw);
+    nodeCap["inputs"]["designRequirements"]["ratedVoltage"] = VdsStress / cfg::v_derate_capacitor(d.config);
+    cfg::mark_numerical_aid(nodeCap);
 
     // --- stage bricks ---
     json inv; inv["name"] = "primary-switch";
     inv["ports"] = json::array({port("dc+"), port("sw"), port("gate"), port("dc-")});
     inv["components"] = json::array({comp("Q1", mosfet), comp("Cin", capCin),
-                                     comp("Cclmp", clampCap), comp("Rclmp", clampRes)});
+                                     comp("Dclmp", clampParts.diode), comp("Cclmp", clampParts.capacitor),
+                                     comp("Rclmp", clampParts.resistor), comp("Csn1", nodeCap)});
     inv["connections"] = json::array({
-        conn("dc_pos", {pin("Cin", "1"), pin("Cclmp", "1"), prt("dc+")}),
-        conn("sw",     {pin("Q1", "drain"), pin("Rclmp", "2"), prt("sw")}),
-        conn("clmp_mid", {pin("Cclmp", "2"), pin("Rclmp", "1")}),
+        conn("dc_pos", {pin("Cin", "1"), pin("Cclmp", "2"), pin("Rclmp", "2"), prt("dc+")}),
+        conn("sw",     {pin("Q1", "drain"), pin("Dclmp", "anode"), pin("Csn1", "1"), prt("sw")}),
+        conn("clmp",   {pin("Dclmp", "cathode"), pin("Cclmp", "1"), pin("Rclmp", "1")}),
         conn("gate",   {pin("Q1", "gate"), prt("gate")}),
-        conn("dc_neg", {pin("Q1", "source"), pin("Cin", "2"), prt("dc-")})});
+        conn("dc_neg", {pin("Q1", "source"), pin("Cin", "2"), pin("Csn1", "2"), prt("dc-")})});
     // QRM: REAL drain-source resonant capacitor (CAS role "resonant") — the valley-timing element the
     // design solves around (t_v = π·√(Lm·Cres)): physically the lumped switch Coss + transformer winding
     // capacitance (plus any added ZVS-extension C). Included as a sourced part so the simulated drain
@@ -741,8 +746,26 @@ json build_flyback_tas(const FlybackDesign& d) {
     tas["simulation"]["analyses"] = json::array({an});
     json st; st["stage"] = "inverter"; st["component"] = "Q1"; st["signal"] = "gate";
     st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-    st["waveform"]["dutyCycle"] = d.dutyCycle;
+    // The secondary sees the coupling's share of the input voltage, so the switch stays on longer for the same output:
+    // k*D'/(1-D') = D/(1-D) in continuous conduction. In the other modes the on-time sets the energy, k^2 of it the
+    // output's: 1/k longer.
+    const double k = commutation::coupling(clamp.leakage, Lm, "build_flyback_tas: ");
+    const double driven = d.dutyPinned ? d.dutyCycle
+        : d.mode == "ccm" ? d.dutyCycle / (k * (1.0 - d.dutyCycle) + d.dutyCycle) : d.dutyCycle / k;
+    st["waveform"]["dutyCycle"] = driven;
     tas["simulation"]["stimulus"] = json::array({st});
+    // Start in the steady state: the clamp capacitor and the output capacitors charged, and in continuous conduction the
+    // winding at its valley current. From rest the clamp alone needs thousands of periods to charge.
+    { json ics = json::array();
+      for (size_t i = 0; i < nOut; ++i) {
+          json ic; ic["node"] = (i == 0) ? std::string("Vout") : "Vout" + std::to_string(i + 1);
+          ic["voltage"] = d.outputs[i].polarity * d.outputs[i].voltage; ics.push_back(ic); }
+      json node; node["node"] = "inverter.clmp"; node["voltage"] = d.inputVoltage + clamp.voltage; ics.push_back(node);
+      const double charge = d.inputVoltage * d.dutyCycle / fsw;   // V*s the winding takes in the on-time
+      const double valley = totalOutputPower / d.inputVoltage / d.dutyCycle - 0.5 * charge / Lm;
+      json ic; ic["stage"] = "transformer"; ic["component"] = "T1"; ic["winding"] = 0;
+      ic["current"] = std::max(0.0, valley); ics.push_back(ic);
+      tas["simulation"]["initialConditions"] = ics; }
     req::finalize_control_seeds(tas, Topology::FLYBACK_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
     wire_controller_seeds(tas);

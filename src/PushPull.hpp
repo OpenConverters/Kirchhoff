@@ -31,6 +31,8 @@ struct PushPullDesign {
     double maxDutyCycle;            // per-switch max duty (D < 0.5); MKF default 0.48
     double turnsRatio;             // N = primary-half : secondary-half (main output)
     double dutyCycle;              // operating per-switch duty at nominal Vin
+    double drivenDutyCycle;        // the duty the switch is driven at: dutyCycle plus what the leakage costs
+    double leakageInductance;      // largest each secondary may have, at the primary (CommutationLeakage.hpp)
     double magnetizingInductance;  // Lm per half-winding
     double outputInductance;       // Lout (main output)
     double loadResistance;

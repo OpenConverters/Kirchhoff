@@ -24,7 +24,9 @@ struct HardSwitchedBridgeDesign {
     double outputVoltage, outputPower, switchingFrequency, efficiency;
     double diodeDrop;              // per diode, at the operating rectifier current
     double maxDutyCycle;           // per-switch duty at Vin_min (< 0.5; the rest of each half period is dead)
-    double dutyCycle;              // per-switch duty at the operating point
+    double dutyCycle;              // per-switch duty the output sees at the operating point
+    double drivenDutyCycle;        // the duty the switches are driven at: dutyCycle plus what the leakage costs
+    double leakageInductance;      // largest the transformer may have, at the primary (CommutationLeakage.hpp)
     double bridgeVoltage;          // Vb at the operating point (Vin/2 or Vin)
     double turnsRatio;             // n = Np : Ns (CT: primary : one half-winding)
     double magnetizingInductance;  // Lm, a minimum: an energy-transfer transformer
@@ -44,7 +46,7 @@ struct HardSwitchedBridgeDesign {
  *
  * config: rectifierType (centerTapped | fullBridge | currentDoubler), maxDutyCycle (0.45),
  * inductorRippleRatio (0.3), magnetizingCurrentFraction (0.2: n·ΔIm/2 over the per-inductor current),
- * splitCapacitorRipple (0.02 of Vin/2). Pinned turnsRatios[0] / magnetizingInductance are honoured.
+ * splitCapacitorRipple (0.02 of Vin/2), commutationDutyLoss (0.02) or leakageInductance (H). Pinned turnsRatios[0] / magnetizingInductance are honoured.
  * Throws when the pinned values cannot regulate at Vin_min or would let a rectifier diode drop out.
  */
 HardSwitchedBridgeDesign design_half_bridge(const nlohmann::json& tasInputs);

@@ -15,6 +15,7 @@
 // Run directly:  ./build/test_requirements   (or a single one: ./build/test_requirements "[boost]")
 #include "Boost.hpp"
 #include "KirchhoffConfig.hpp"
+#include "KirchhoffError.hpp"
 #include "Buck.hpp"
 #include "Flyback.hpp"
 #include "Forward.hpp"
@@ -861,6 +862,39 @@ TEST_CASE("The tank, blocking and split capacitors are rated at the peak the cir
     }
 }
 
+// ABT #3979: in the isolated Cuk no winding carries a mean voltage, so C1 holds Vin and C1b |Vo|; each cycle they move
+// Iout*D/n and Iout*D, and the transformer sees Vin while the switch is on. Sized and rated for that, checked in the circuit.
+TEST_CASE("isolated Cuk: the coupling capacitors and the transformer are sized for the isolated cell (ABT #3979)",
+          "[requirements][cuk-isolated]") {
+    for (const double n : {2.0, 0.5}) {
+        json di = fixture_inputs("cuk");
+        const double vin = di.at("designRequirements").at("inputVoltage").at("nominal").get<double>();
+        di["designRequirements"]["inputVoltage"] = {{"nominal", vin}};   // one input: the design's worst case is simulated
+        di["config"]["isolated"] = true;
+        di["config"]["turnsRatio"] = n;
+        const auto d = Kirchhoff::design_cuk(di);
+        const double iout = d.outputPower / d.outputVoltageMag, period = 1.0 / d.switchingFrequency;
+        INFO("n " << n << ", duty " << d.dutyCycle);
+        CHECK_THAT(iout / n * d.dutyCycle * period / d.couplingCapacitance, Catch::Matchers::WithinRel(0.05 * vin, 1e-6));
+        CHECK_THAT(iout * d.dutyCycle * period / d.secondaryCouplingCapacitance, Catch::Matchers::WithinRel(0.05 * d.outputVoltageMag, 1e-6));
+        CHECK_THAT(vin * d.dutyCycle * period / d.magnetizingInductance, Catch::Matchers::WithinRel(0.10 * iout / n, 1e-6));
+        Built b;
+        for (const auto& t : topologies()) if (t.name == "cuk") b = t.build(di);
+        PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+        const SettledDeck sd = settled_deck(Kirchhoff::tas_to_ngspice(b.tas, ideal), di, b.loadR, b.settleCap);
+        const auto r = Kirchhoff::run_ngspice_in_process(sd.deck, 900.0);
+        INFO(Kirchhoff::to_string(r.status) << " " << r.error);
+        REQUIRE(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+        for (const auto& [ref, rated] : {std::pair<std::string, double>{"C1", d.couplingCapacitorPeakVoltage},
+                                         {"C1b", d.secondaryCouplingCapacitorPeakVoltage}}) {
+            const double peak = simulated_peak(sd.deck, r, ref, 5.0 * sd.period);
+            UNSCOPED_INFO(ref << ": rated for " << rated << " V, the circuit reaches " << peak << " V");
+            CHECK(peak < 1.02 * rated);
+            CHECK(rated < 1.10 * peak);
+        }
+    }
+}
+
 // ABT #3975: the PSFB's and PSHB's primary snubber sits on the transformer's side of Lr and damps it critically; a stage
 // whose bridges hold the primary (DAB, or Lr realised as the transformer's leakage) has none; the push-pull's and AHB's
 // 10 ohm + 1 nF is a simulation aid, not a part.
@@ -905,6 +939,94 @@ TEST_CASE("The primary snubber damps the series inductor, or is not there (ABT #
         const json parts = stage_of(build(name, json::object()).tas).parts;
         CHECK(Kirchhoff::cfg::is_numerical_aid(parts.at("Rdmp")));
         CHECK(Kirchhoff::cfg::is_numerical_aid(parts.at("Cdmp")));
+    }
+}
+
+// ABT #4227: what each converter asks of its transformer's leakage, and the parts that depend on it.
+namespace {
+json parts_of(const json& tas) {
+    json parts = json::object();
+    for (const auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").is_object())
+            for (const auto& c : st.at("circuit").at("components")) parts[c.at("name").get<std::string>()] = c.at("data");
+    return parts;
+}
+const json& asked(const json& parts, const std::string& ref) { return parts.at(ref).at("inputs").at("designRequirements"); }
+// The code a build is refused with; nullopt when it is not refused.
+std::optional<Kirchhoff::KirchhoffErrorCode> refusal(const std::function<void()>& build) {
+    try { build(); } catch (const Kirchhoff::KirchhoffError& e) { return e.code(); }
+    return std::nullopt;
+}
+json built_parts(const std::string& name, const json& config = json::object()) {
+    json di = fixture_inputs(name);
+    for (const auto& [k, v] : config.items()) di["config"][k] = v;
+    for (const auto& t : topologies()) if (t.name == name) return parts_of(t.build(di).tas);
+    FAIL("no builder for " << name);
+    return {};
+}
+}  // namespace
+
+TEST_CASE("Hard-switched converters accept the leakage that costs 2 % of the duty (ABT #4227)", "[requirements][leakage]") {
+    for (const std::string name : {"forward", "two_switch_forward", "acf", "push_pull", "half_bridge", "full_bridge"}) {
+        INFO(name);
+        // the forward's reset winding and the push-pull's other half (entry 0) follow their clamp instead
+        const size_t main = name == "forward" || name == "push_pull" ? 1 : 0;
+        auto leakage = [&](const json& config) {
+            return asked(built_parts(name, config), "T1").at("leakageInductance").at(main).at("maximum").get<double>(); };
+        CHECK_THAT(leakage({{"leakageInductance", 1e-7}}), Catch::Matchers::WithinRel(1e-7, 1e-9));
+        const double two = leakage(json::object()), one = leakage({{"commutationDutyLoss", 0.01}});
+        // half the loss, half the leakage; the ratio, and with it the reflected current, moves a little
+        CHECK_THAT(two / one, Catch::Matchers::WithinRel(2.0, 0.05));
+        CHECK(asked(built_parts(name), "T1").at("leakageInductance").size() == asked(built_parts(name), "T1").at("turnsRatios").size());
+    }
+}
+
+TEST_CASE("The diode clamp holds its voltage and burns 2 % of the power (ABT #4227)", "[requirements][leakage][diode-clamp]") {
+    struct Case { std::string name, cap, res, diode; int clamps; };
+    for (const auto& c : {Case{"flyback", "Cclmp", "Rclmp", "Dclmp", 1}, Case{"forward", "Cclmp", "Rclmp", "Dclmp", 1},
+                          Case{"push_pull", "Cclmp1", "Rclmp1", "Dclmp1", 2}}) {
+        // one input voltage, so that the design's worst case is the one simulated
+        json di = fixture_inputs(c.name);
+        const double vin = di.at("designRequirements").at("inputVoltage").at("nominal").get<double>();
+        di["designRequirements"]["inputVoltage"] = {{"nominal", vin}};
+        Built b;
+        for (const auto& t : topologies()) if (t.name == c.name) b = t.build(di);
+        const json parts = parts_of(b.tas);
+        const double volts = asked(parts, c.cap).at("ratedVoltage").get<double>() * 0.8;
+        const double ohms = asked(parts, c.res).at("resistance").at("nominal").get<double>();
+        const double power = di.at("operatingPoints").at(0).at("outputs").at(0).at("power").get<double>();
+        INFO(c.name << ": clamp " << volts << " V, " << ohms << " ohm");
+        CHECK_THAT(c.clamps * volts * volts / ohms, Catch::Matchers::WithinRel(0.02 * power, 1e-6));
+        CHECK_THAT(asked(parts, "Q1").at("ratedDrainSourceVoltage").get<double>(), Catch::Matchers::WithinRel((vin + volts) / 0.8, 1e-6));
+        PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
+        const SettledDeck sd = settled_deck(Kirchhoff::tas_to_ngspice(b.tas, ideal), di, b.loadR, b.settleCap);
+        const auto r = Kirchhoff::run_ngspice_in_process(sd.deck, 900.0);
+        INFO(Kirchhoff::to_string(r.status) << " " << r.error);
+        REQUIRE(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+        const double peak = simulated_peak(sd.deck, r, c.cap, 5.0 * sd.period);
+        UNSCOPED_INFO(c.name << ": the circuit's clamp reaches " << peak << " V");
+        CHECK(peak < 1.03 * 1.025 * volts);   // its mean within 3 %, and half of its 5 % ripple above that
+        CHECK(peak > volts / 1.5);   // above the reset voltage: it takes the leakage only
+    }
+    CHECK(refusal([] { built_parts("flyback", {{"clampVoltageRatio", 1.0}}); }) == Kirchhoff::KirchhoffErrorCode::SETTING_OUT_OF_RANGE);
+}
+
+TEST_CASE("A series-resonant tank's Lr includes the transformer's leakage (ABT #4227)", "[requirements][leakage][resonant-leakage]") {
+    for (const std::string name : {"llc", "src"}) {
+        INFO(name);
+        const json parts = built_parts(name);
+        const json& entry = asked(parts, "T1").at("leakageInductance").at(0);
+        const double tank = entry.at("maximum").get<double>(), leakage = entry.at("nominal").get<double>();
+        const double separate = asked(parts, "Lr").at("magnetizingInductance").at("nominal").get<double>();
+        CHECK_THAT(separate + leakage, Catch::Matchers::WithinRel(tank, 1e-9));
+        // a chosen transformer's own leakage: the separate inductor gives way, the tank stays
+        const json chosen = built_parts(name, {{"leakageInductance", 0.3 * tank}});
+        CHECK_THAT(asked(chosen, "T1").at("leakageInductance").at(0).at("nominal").get<double>(), Catch::Matchers::WithinRel(0.3 * tank, 1e-9));
+        CHECK_THAT(asked(chosen, "Lr").at("magnetizingInductance").at("nominal").get<double>() + 0.3 * tank,
+                   Catch::Matchers::WithinRel(asked(chosen, "T1").at("leakageInductance").at(0).at("maximum").get<double>(), 1e-9));
+        CHECK(refusal([&] { built_parts(name, {{"leakageInductance", 1.2 * tank}}); }) == Kirchhoff::KirchhoffErrorCode::LEAKAGE_INFEASIBLE);
+        CHECK(refusal([&] { built_parts(name, {{"leakageInductance", 0.3 * tank}, {"transformerCoupling", 0.99}}); })
+              == Kirchhoff::KirchhoffErrorCode::SETTINGS_CONFLICT);
     }
 }
 
@@ -1296,12 +1418,12 @@ TEST_CASE("rectifier drop: the design's Vf is the bound part's fitted card at Io
     CHECK(st.source == Kirchhoff::RectifierDropSource::STATED_DROP);
     CHECK(st.voltage == 0.7);
 
-    // The design sizes n with it, at the lowest input (45.6 V): 2Vd of the bound card -> n 2.18; the ideal seed -> n 2.28.
+    // The design sizes n with it, at the lowest input (45.6 V): 2Vd of the bound card -> n 2.17; the ideal seed -> n 2.26.
     json dib = di; dib["config"]["rectifierDiode"] = rectifier_binding(parts.diode);
     const auto db = Kirchhoff::design_psfb(dib);
     const auto d0 = Kirchhoff::design_psfb(di);
-    CHECK(db.turnsRatio == Catch::Approx(2.18).margin(1e-12));
-    CHECK(d0.turnsRatio == Catch::Approx(2.28).margin(1e-12));
+    CHECK(db.turnsRatio == Catch::Approx(2.17).margin(1e-12));
+    CHECK(d0.turnsRatio == Catch::Approx(2.26).margin(1e-12));
 }
 
 TEST_CASE("rectifier drop: an unresolvable binding is refused, typed (ABT #3480)", "[rectdrop]") {

@@ -80,8 +80,15 @@ TEST_CASE("advanced: LLC honors pinned resonant Lr (and Cr)", "[advanced][llc]")
     spec["config"]["resonantBandMax"] = 300e3;
 
     json tas = Kirchhoff::build_llc_tas(Kirchhoff::design_llc(spec));
-    // Lr is its own single-winding magnetic named "Lr" — its magnetizingInductance is the resonant L.
-    CHECK(tas_magnetizing_inductance(tas, "Lr") == Catch::Approx(pinnedLr).epsilon(1e-6));
+    // The pinned inductance is the whole tank's: the transformer's leakage and the separate inductor "Lr" (ABT #4227).
+    double leakage = -1.0;
+    for (const auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").contains("components"))
+            for (const auto& c : st.at("circuit").at("components"))
+                if (c.at("name") == "T1")
+                    leakage = c.at("data").at("inputs").at("designRequirements").at("leakageInductance").at(0).at("nominal").get<double>();
+    CHECK(leakage > 0.0);
+    CHECK(tas_magnetizing_inductance(tas, "Lr") + leakage == Catch::Approx(pinnedLr).epsilon(1e-6));
 
     // Cr surfaces as the role="resonant" capacitor's designRequirements.capacitance — walk the circuit.
     double crFound = -1;
@@ -101,7 +108,7 @@ TEST_CASE("advanced: LLC honors pinned resonant Lr (and Cr)", "[advanced][llc]")
 }
 
 TEST_CASE("advanced: PSFB and PSHB honor a pinned series inductance (ABT #100 P3)", "[advanced][psfb]") {
-    const double pinnedLr = 8e-6;   // far above the 2 uH duty-loss-capped default
+    const double pinnedLr = 8e-6;   // half the duty-limited default
     json spec = spec_for(400, 12, 240, 100000);
     spec["designRequirements"]["desiredSeriesInductance"]["nominal"] = pinnedLr;
 
@@ -110,11 +117,11 @@ TEST_CASE("advanced: PSFB and PSHB honor a pinned series inductance (ABT #100 P3
     auto dPshb = Kirchhoff::design_pshb(spec);
     CHECK(dPshb.seriesInductance == Catch::Approx(pinnedLr));
 
-    // unpinned keeps the duty-loss-capped default, and the duty-loss iteration
-    // must run WITH the pinned value: a 4x bigger Lr eats commutation duty
+    // unpinned it is as large as the duty limit allows (ABT #4227), and the duty-loss iteration
+    // must run WITH the pinned value: a smaller Lr eats less commutation duty
     auto dFree = Kirchhoff::design_psfb(spec_for(400, 12, 240, 100000));
-    CHECK(dFree.seriesInductance <= 2e-6);
-    CHECK(dPsfb.effectiveDuty < dFree.effectiveDuty);
+    CHECK(dFree.seriesInductance == Catch::Approx(16.41e-6).epsilon(0.01));
+    CHECK(dPsfb.effectiveDuty > dFree.effectiveDuty);
 }
 
 TEST_CASE("advanced: esrRippleFraction config scales the ESR budget (ABT #100 P3)", "[advanced][buck]") {

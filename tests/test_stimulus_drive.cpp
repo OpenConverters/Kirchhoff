@@ -16,6 +16,10 @@
 #include "Vienna.hpp"
 #include "Pfc.hpp"
 #include "Buck.hpp"
+#include "InvertingBuckBoost.hpp"
+#include "Cuk.hpp"
+#include "Sepic.hpp"
+#include "Zeta.hpp"
 #include "DriveTiming.hpp"
 #include "KirchhoffError.hpp"
 #include <nlohmann/json.hpp>
@@ -23,6 +27,7 @@
 #include <catch2/catch_approx.hpp>
 #include <regex>
 #include <array>
+#include <functional>
 #include <vector>
 #include <string>
 
@@ -785,5 +790,40 @@ TEST_CASE("Synchronous buck: dead bands that leave the rectifier no on-time are 
         CHECK(e.code() == Kirchhoff::KirchhoffErrorCode::DEAD_TIME_INFEASIBLE);
         CHECK(e.fields().at("onFraction") == Approx(1.0 - d.dutyCycle - 0.6));
         CHECK(e.fields().at("deadFraction") == 0.3);
+    }
+}
+
+// ABT #3984: the other synchronous choppers clamped a rectifier without on-time to a duty of 0; now they refuse it too.
+TEST_CASE("Synchronous inverting buck-boost, Cuk, SEPIC and Zeta: the dead time is stated, and refused when nothing is left",
+          "[stimulus][deadtime][builder][refusal]") {
+    const std::vector<std::pair<std::string, std::function<std::pair<json, double>(const json&)>>> choppers = {
+        {"inverting buck-boost", [](const json& s) { const auto d = Kirchhoff::design_inverting_buck_boost(s);
+             return std::pair{Kirchhoff::build_inverting_buck_boost_tas(d), d.dutyCycle}; }},
+        {"Cuk", [](const json& s) { const auto d = Kirchhoff::design_cuk(s);
+             return std::pair{Kirchhoff::build_cuk_tas(d), d.dutyCycle}; }},
+        {"SEPIC", [](const json& s) { const auto d = Kirchhoff::design_sepic(s);
+             return std::pair{Kirchhoff::build_sepic_tas(d), d.dutyCycle}; }},
+        {"Zeta", [](const json& s) { const auto d = Kirchhoff::design_zeta(s);
+             return std::pair{Kirchhoff::build_zeta_tas(d), d.dutyCycle}; }}};
+    for (const auto& [name, build] : choppers) {
+        INFO(name);
+        const auto [tas, D] = build(buck_spec(0.01));
+        const double T = 1.0 / 100e3;
+        const std::string deck = deck_of(tas);
+        std::string cell;
+        for (const auto& st : tas.at("simulation").at("stimulus")) cell = st.at("stage").get<std::string>();
+        const auto [td1, ton1] = pulse_of(deck, "Vstim_" + cell + "_Q1");
+        const auto [td2, ton2] = pulse_of(deck, "Vstim_" + cell + "_Q2");
+        CHECK(td1 == Approx(0.0).margin(1e-15));
+        CHECK(ton1 == Approx(D * T).epsilon(1e-9));
+        CHECK(td2 == Approx((D + 0.01) * T).epsilon(1e-9));
+        CHECK(ton2 == Approx((1.0 - D - 0.02) * T).epsilon(1e-9));
+        CHECK(waveform_of(tas, "Q1").at("deadTime").get<double>() == Approx(0.01 * T));
+        try {
+            build(buck_spec(0.35));   // D is about 1/3: two dead bands of 0.35 leave the rectifier nothing
+            FAIL("expected a KirchhoffError");
+        } catch (const Kirchhoff::KirchhoffError& e) {
+            CHECK(e.code() == Kirchhoff::KirchhoffErrorCode::DEAD_TIME_INFEASIBLE);
+        }
     }
 }

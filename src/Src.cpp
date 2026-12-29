@@ -1,6 +1,7 @@
 #include "Src.hpp"
 #include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
+#include "CommutationLeakage.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
@@ -28,7 +29,6 @@ constexpr double kSwitchDuty    = 0.45;
 constexpr double kTransformerCoupling = 0.999;   // T1 primary-to-secondary coupling (config transformerCoupling)
 constexpr double kBusSplitCap   = 10e-6;   // each half-bridge split bus capacitor (config busSplitCap)
 
-double transformer_coupling(const json& config) { return cfg::get(config, "transformerCoupling", kTransformerCoupling); }
 double bus_split_cap(const json& config) { return cfg::get(config, "busSplitCap", kBusSplitCap); }
 
 } // namespace
@@ -45,7 +45,9 @@ namespace {
 analytical::SrcCircuit tank_circuit(const SrcDesign& d, double diodeDrop) {
     analytical::SrcCircuit c;
     c.magnetizingInductance = d.magnetizingInductance;
-    c.transformerCoupling = transformer_coupling(d.config);
+    c.transformerCoupling = commutation::resonant_transformer(d.config, d.magnetizingInductance, d.resonantInductance,
+                                                              kTransformerCoupling, "SRC: ").coupling;
+    c.leakageWithinSeriesInductance = true;
     if (!d.fullBridge) c.bridgeSeriesCapacitance = 2.0 * bus_split_cap(d.config);
     switch (d.rectifierType) {
         case RectifierType::CenterTapped:   c.rectifier = analytical::SrcRectifier::CENTER_TAPPED; break;
@@ -525,7 +527,9 @@ json build_src_tas(const SrcDesign& d) {
     const double IsecPk = (M_PI / 2.0) * Iout;
     // Resonant-inductor winding voltage (sinusoidal at fr): i·Zr, Zr=2π·fr·Lr. The TRANSFORMER winding
     // voltages come from the embedded analytical-SRC excitations below, not an inline reflected-clamp calc.
-    const double Zr     = 2.0 * M_PI * fr * d.resonantInductance;
+    const auto transformer = commutation::resonant_transformer(d.config, d.magnetizingInductance, d.resonantInductance,
+                                                               kTransformerCoupling, "build_src_tas: ");
+    const double Zr     = 2.0 * M_PI * fr * transformer.separateInductance;
     const double vLrPk  = ItankPk * Zr, vLrRms = vLrPk / std::sqrt(2.0), vLrPkPk = 2.0 * vLrPk;
 
     // --- semiconductor requirements (sourceable) ---
@@ -554,7 +558,7 @@ json build_src_tas(const SrcDesign& d) {
 
     // Resonant inductor Lr: its OWN single-winding magnetic (carries the full sinusoidal tank current).
     json lr; lr["magnetic"] = json::object();
-    lr["inputs"] = req::magnetic_inputs(d.resonantInductance, 0.2, /*single winding*/ {}, {"primary"},
+    lr["inputs"] = req::magnetic_inputs(transformer.separateInductance, 0.2, /*single winding*/ {}, {"primary"},
         std::nullopt, 25.0, {
             req::winding_excitation("sinusoidal", fr, ItankPk, ItankRms, 0.0, ItankPkPk, std::nullopt,
                                     vLrPk, vLrRms, 0.0, vLrPkPk)});
@@ -583,15 +587,9 @@ json build_src_tas(const SrcDesign& d) {
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, turnsRatios, isoSides,
         std::nullopt, 25.0, windings);
-    { const double kCpl = transformer_coupling(d.config);
-      // ABT #172: ONE leakage entry PER SECONDARY winding — the CIAS emitter maps entry i to
-      // secondary i+1 and defaults missing entries to near-ideal coupling, so the old single
-      // entry gave a center-tapped transformer asymmetric halves (KT1_01=0.999, KT1_02≈1).
-      // Symmetric halves are the physical intent; each entry carries the same referred leakage.
-      json leaks = json::array();
-      for (size_t w = 0; w < turnsRatios.size(); ++w)
-          leaks.push_back(json{{"nominal", (1.0 - kCpl*kCpl) * d.magnetizingInductance}});
-      t1["inputs"]["designRequirements"]["leakageInductance"] = leaks; }
+    // One leakage entry PER SECONDARY winding (ABT #172, as the LLC): up to Lr, and the separate inductor is what the
+    // transformer's own leakage leaves (ABT #4227).
+    req::set_leakage_requirement(t1["inputs"], turnsRatios.size(), transformer.leakage, d.resonantInductance);
 
     auto busCap = [&]() { json c; c["capacitor"] = json::object();
         c["inputs"]["designRequirements"]["capacitance"]["nominal"] = bus_split_cap(d.config);

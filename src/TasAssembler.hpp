@@ -578,7 +578,8 @@ struct DerivedControllerValues {
  * Such an `.ic` is left out (a deck comment names it) and reported here. Callers switch on the enum.
  */
 enum class InitialConditionDropReason {
-    NoMatrixDiagonal   // no element stamps a diagonal MNA entry on the node (TasAssembler .ic rule)
+    NoMatrixDiagonal,  // no element stamps a diagonal MNA entry on the node (TasAssembler .ic rule)
+    WindingInSubcircuit   // a winding's start current: its magnetic is a real part's subcircuit, whose inductors are its own
 };
 const char* to_string(InitialConditionDropReason reason);
 
@@ -588,7 +589,11 @@ struct DroppedInitialCondition {
                           // voltage for a source node)
     double voltage = 0.0; // the value that was not stated, V
     InitialConditionDropReason reason;
+    // WindingInSubcircuit: the winding and its current (A) instead of a node and a voltage.
+    struct Winding { std::string stage, component; int index = 0; double current = 0.0; };
+    std::optional<Winding> winding = std::nullopt;
 };
+nlohmann::json to_json(const DroppedInitialCondition& d);
 
 /**
  * @brief The series ESR a DATASHEET capacitor was lowered with, and where CAS read it (ABT #3049, ruling 42).

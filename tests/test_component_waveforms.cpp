@@ -486,14 +486,14 @@ TEST_CASE("component_waveforms settles a DC run itself and refuses one capped sh
           "[components][steady]") {
     if (!Kirchhoff::ngspice_in_process_available()) SKIP("Kirchhoff built without libngspice");
     const json tas = default_flyback_tas(102);   // the TAS's own stop time no longer bounds the component run
-    // Capped at 102 periods (the web's former 100 + 2): the open-loop start-up still overshoots (Vout 12.5 V on
-    // its way to 12.0 V) and about a quarter of the input power goes into Cout.
+    // Capped at 102 periods (the web's former 100 + 2): the flyback starts near its steady state (ABT #3988), and 1.5 % of
+    // the input power still goes into the capacitors.
     const std::string cut = Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})",
                                                                 R"({"maxPeriods":102})");
     REQUIRE(cut.rfind("Exception: ", 0) == 0);
     const json err = json::parse(cut.substr(std::string("Exception: ").size())).at("error");
     CHECK(err.at("code") == "NOT_STEADY_STATE");
-    CHECK(err.at("data").at("storedFraction").get<double>() > 0.1);
+    CHECK(err.at("data").at("storedFraction").get<double>() > 0.01);
     CHECK(err.at("data").at("storedLimit").get<double>() == Catch::Approx(0.01));
     CHECK(err.at("data").at("simulatedTime").get<double>() == Catch::Approx(102 / 100e3).epsilon(1e-3));
 
@@ -512,8 +512,9 @@ TEST_CASE("component_waveforms settles a DC run itself and refuses one capped sh
 
 TEST_CASE("component period statistics come from the raw run, not the 128-point grid", "[components][stats]") {
     if (!Kirchhoff::ngspice_in_process_available()) SKIP("Kirchhoff built without libngspice");
-    // The clamp RC across the flyback primary (100 ohm, 140 pF) switches in tau = 14 ns, a fifth of the grid's
-    // 78 ns spacing: read off the grid its resistor took 0.42 W (196 % of its 0.24 W rating). The reference here is
+    // The former clamp RC across the flyback primary (100 ohm, 140 pF) switched in tau = 14 ns, a fifth of the grid's
+    // 78 ns spacing: read off the grid its resistor took 0.42 W (196 % of its 0.24 W rating). Now it is the resistor of the
+    // diode clamp, across the clamp capacitor (ABT #4227). The reference here is
     // independent of component_waveforms: ngspice's own INTEG of v^2/R over the same window of the same deck.
     const json tas = default_flyback_tas(1000);   // the reference deck runs past the auto-settled stop
     const json w = json::parse(Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})", "{}"));
@@ -525,11 +526,20 @@ TEST_CASE("component period statistics come from the raw run, not the 128-point 
     const double t0 = w.at("window").at("start").get<double>(), t1 = w.at("window").at("end").get<double>();
     std::string deck = Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS));
     deck = deck.substr(0, deck.find(".control"));
-    // the assembler's names: the clamp sits in stage "inverter" between its internal node clmp_mid and the
-    // switch node (deck node sw_node); R = 100 ohm in the TAS
+    // the assembler's names: the clamp sits in stage "inverter" between its internal node clmp and the input rail
+    double ohms = 0.0, rating = 0.0;
+    for (const auto& st : tas.at("topology").at("stages"))
+        if (st.contains("circuit") && st.at("circuit").contains("components"))
+            for (const auto& c : st.at("circuit").at("components"))
+                if (c.at("name") == "Rclmp") {
+                    const json& dr = c.at("data").at("inputs").at("designRequirements");
+                    ohms = dr.at("resistance").at("nominal").get<double>();
+                    rating = dr.at("powerRating").get<double>();
+                }
+    REQUIRE(ohms > 0.0);
     std::ostringstream ctl;
     ctl.precision(15);
-    ctl << ".control\nrun\nlet vr = v(xinverter.clmp_mid)-v(sw_node)\nlet pr = vr*vr/100\n"
+    ctl << ".control\nrun\nlet vr = v(xinverter.clmp)-v(vin)\nlet pr = vr*vr/" << ohms << "\n"
         << "meas tran er INTEG pr from=" << t0 << " to=" << t1 << "\n.endc\n.end\n";
     const std::string out = Kirchhoff::run_ngspice_console(deck + ctl.str());
     std::smatch m;
@@ -537,5 +547,5 @@ TEST_CASE("component period statistics come from the raw run, not the 128-point 
     const double pRef = std::stod(m[1].str()) / (t1 - t0);
     INFO("periodStats " << pStats << " W, ngspice INTEG " << pRef << " W");
     CHECK(pStats == Catch::Approx(pRef).epsilon(0.02));
-    CHECK(pStats < 0.24);   // the design's rating 2*C*Vds^2*f; dissipated C*dV^2*f = 0.096 W
+    CHECK(pStats < rating);
 }

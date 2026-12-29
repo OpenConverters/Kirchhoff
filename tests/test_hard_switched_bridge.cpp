@@ -89,7 +89,12 @@ TEST_CASE("hard-switched bridge design: duty at Vin_min, Lm against the freewhee
             const double k = c.full ? 1.0 : 0.5, g = std::string(r) == "currentDoubler" ? 1.0 : 2.0;
             const double vd = (std::string(r) == "fullBridge" ? 2.0 : 1.0) * d.diodeDrop;
             // The turns ratio uses the whole duty at Vin_min (2-dp floor) and the operating duty follows from it.
-            const double dMin = d.turnsRatio * (c.vout + vd) / (g * k * c.vin * 0.9);
+            // With the leakage it is the switch's own on-time that reaches it (ABT #4227).
+            json lowest = spec(c.vin, c.vout, c.power, c.fsw, {{"rectifierType", r}});
+            lowest["operatingPoints"][0]["inputVoltage"] = 0.9 * c.vin;
+            const auto atMin = c.full ? Kirchhoff::design_full_bridge(lowest) : Kirchhoff::design_half_bridge(lowest);
+            CHECK(atMin.turnsRatio == d.turnsRatio);
+            const double dMin = atMin.drivenDutyCycle;
             CHECK(dMin <= 0.45 + 1e-12);
             CHECK(dMin > 0.45 - 0.01 * 0.45);
             CHECK_THAT(d.dutyCycle, WithinRel(d.turnsRatio * (c.vout + vd) / (g * k * c.vin), 1e-12));
@@ -186,7 +191,7 @@ TEST_CASE("hard-switched bridge in ngspice: Vout, primary current as solved, mid
             const double io = c.power / c.vout;
             const auto op = Kirchhoff::analytical::analytical_hard_switched_bridge(
                 c.vin, c.full ? 1.0 : 0.5, c.vout, io, d.turnsRatio, c.fsw, d.magnetizingInductance,
-                d.outputInductance, d.diodeDrop, solver_rect(r));
+                d.outputInductance, d.diodeDrop, solver_rect(r), d.leakageInductance);
             const auto anSamples = Kirchhoff::analytical::winding_current_samples(op, 0, T);
             // The solver's MAS waveform holds one period WITHOUT its closing sample (the last at T·(N−1)/N); close it
             // at T with its first value (periodic) rather than hold the last sample past it.
@@ -210,10 +215,10 @@ TEST_CASE("hard-switched bridge in ngspice: Vout, primary current as solved, mid
             CHECK(nrmse < 0.08);
             CHECK_THAT(std::fabs(pkSim), WithinRel(pkAn, 0.03));
             // The deck starts Q1 at phase 0 and the window starts on a period boundary, so sample k is phase k/400.
-            // Mid power interval: magnetizing plus reflected inductor current, as solved. Mid dead time: the bridge
+            // Mid power interval: magnetizing plus reflected inductor current, as solved. End of the dead time: the bridge
             // is open and the rectifier carries everything, so the primary current is zero.
             const int kMid = static_cast<int>(std::lround(0.5 * d.dutyCycle * 400));
-            const int kDead = static_cast<int>(std::lround(0.5 * (d.dutyCycle + 0.5) * 400));
+            const int kDead = 198;   // just before the next turn-on: the leakage has rung out by then
             const double sgn = (sim[kMid] * an[kMid] < 0) ? -1.0 : 1.0;
             CHECK_THAT(sgn * sim[kMid], WithinRel(an[kMid], 0.02));
             CHECK_THAT(sgn * sim[kMid + 200], WithinRel(an[kMid + 200], 0.02));

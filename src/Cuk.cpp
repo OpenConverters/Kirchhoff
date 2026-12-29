@@ -1,4 +1,5 @@
 #include "Cuk.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
@@ -126,10 +127,12 @@ CukDesign design_cuk(const json& tasInputs) {
         return duty(d.reverse ? d.outputVoltageMag : vin, d.reverse ? vin : (d.outputVoltageMag * n),
                     dutyDrop, d.efficiency); };
     auto l2At = [&](double vin) { return d.outputVoltageMag * (1.0 - dutyAt(vin)) / (dIL2 * fsw); };
-    auto vc1At = [&](double vin) { return vin / (1.0 - dutyAt(vin)); };   // = Vin + |Vo|
+    // C1 holds Vin + |Vo|. Isolated, no winding carries a mean voltage, so C1 holds Vin alone (C1b holds |Vo|). Its
+    // charge is what the output current takes from it while the switch is on, Iout/n seen from the primary (ABT #3979).
+    auto vc1At = [&](double vin) { return d.isolated ? vin : vin / (1.0 - dutyAt(vin)); };
     auto c1At = [&](double vin) {
         const double dVC1 = cfg::get(d.config, "couplingCapRipple", kC1RipplePct) * vc1At(vin);
-        return iout * dutyAt(vin) / (dVC1 * fsw); };
+        return iout / n * dutyAt(vin) / (dVC1 * fsw); };
     auto worst = [&](auto&& f) { return std::max(f(vinMin), f(vinMax)); };
     d.inductanceL2 = worst(l2At);
     d.couplingCapacitance = worst(c1At);
@@ -152,13 +155,15 @@ CukDesign design_cuk(const json& tasInputs) {
         if (d.isolated) d.secondaryCouplingCapacitorCurrent = worst_of(d.secondaryCouplingCapacitorCurrent,
                                                                        {n * coupling.rms, n * coupling.peakToPeak});
     }
+    // The charge per cycle over the capacitance is its ripple: the rating's half of it, at the voltage it is rated at.
+    d.couplingCapacitorPeakVoltage = (d.isolated ? vinMax : vinMax + d.outputVoltageMag * n)
+        + 0.5 * iout / n * dutyAt(vinMax) / (d.couplingCapacitance * fsw);
     d.loadResistance = d.outputVoltageMag * d.outputVoltageMag / d.outputPower;
     if (d.isolated) {
-        // Secondary coupling cap C1b (holds ~|Vo|/D on the secondary side) — same ripple fraction as C1.
+        // Secondary coupling cap C1b: holds |Vo| and gives Iout while the switch is on; same ripple fraction as C1.
         auto c1bAt = [&](double vin) {
-            const double VC1b = d.outputVoltageMag / std::max(dutyAt(vin), 1e-3);
-            const double dVC1b = cfg::get(d.config, "couplingCapRipple", kC1RipplePct) * VC1b;
-            return iout * (1.0 - dutyAt(vin)) / (dVC1b * fsw); };
+            const double dVC1b = cfg::get(d.config, "couplingCapRipple", kC1RipplePct) * d.outputVoltageMag;
+            return iout * dutyAt(vin) / (dVC1b * fsw); };
         d.secondaryCouplingCapacitance = worst(c1bAt);
         // An explicit secondary coupling capacitance (MAS cuk.couplingCapacitanceSecondary) is used as given.
         if (cfg::has(d.config, "couplingCapacitanceSecondary")) {
@@ -167,9 +172,11 @@ CukDesign design_cuk(const json& tasInputs) {
                 throw std::invalid_argument("design_cuk: couplingCapacitanceSecondary must be > 0 F");
             d.secondaryCouplingCapacitance = cb;
         }
+        d.secondaryCouplingCapacitorPeakVoltage = d.outputVoltageMag
+            + 0.5 * iout * dutyAt(vinMin) / (d.secondaryCouplingCapacitance * fsw);
         // Transformer magnetizing inductance: large enough that the magnetizing current is a small fraction
         // of the reflected load current (the transformer stores no net power — the Ćuk moves energy through
-        // the coupling caps). ΔIm = VC1·D·T/Lm ≤ ImagFrac·(iout/n).
+        // the coupling caps). C1 puts Vin across it while the switch is on: ΔIm = Vin·D·T/Lm ≤ ImagFrac·(iout/n).
         const double ImagFrac = cfg::get(d.config, "magnetizingCurrentFraction", 0.10);
         const double IrefLoad = iout / n;
         d.magnetizingInductance = worst([&](double vin) {
@@ -213,7 +220,6 @@ json build_cuk_tas(const CukDesign& d) {
     // worst-case corner for VOLTAGE ratings
     const double vSwitchRating = d.inputVoltageMax + voReflected;
     const double vRectifierRating = d.inputVoltageMax / N + d.outputVoltageMag;
-    const double vC1Rating = d.isolated ? d.inputVoltageMax : vSwitchRating;   // C1b holds the output's share
     // maximumDutyCycle gate (ABT #95): default 0.95 matches the analytical solver's historical cap.
     const double maxDuty = cfg::get(d.config, "maximumDutyCycle", 0.95);
     const MAS::OperatingPoint aopWorst = AN::analytical_cuk(d.inputVoltageMin, voReflected, ioReflected, fsw,
@@ -272,7 +278,7 @@ json build_cuk_tas(const CukDesign& d) {
     };
     json c1; c1["capacitor"] = json::object();
     c1["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.couplingCapacitance;
-    c1["inputs"]["designRequirements"]["ratedVoltage"] = vC1Rating / cfg::v_derate_capacitor(d.config);
+    c1["inputs"]["designRequirements"]["ratedVoltage"] = d.couplingCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(c1["inputs"]["designRequirements"], d.couplingCapacitorCurrent, (d.isolated ? d.inputVoltageMin : d.inputVoltageMin + d.outputVoltageMag),
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json capd; capd["capacitor"] = json::object();
@@ -356,7 +362,7 @@ json build_cuk_tas(const CukDesign& d) {
         c1b["capacitor"] = json::object();
         c1b["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.secondaryCouplingCapacitance;
         c1b["inputs"]["designRequirements"]["ratedVoltage"] =
-            (d.outputVoltageMag / std::max(d.dutyCycle, 1e-3)) * 2.0 / cfg::v_derate_capacitor(d.config);
+            d.secondaryCouplingCapacitorPeakVoltage / cfg::v_derate_capacitor(d.config);
         req::state_capacitor_current(c1b["inputs"]["designRequirements"], d.secondaryCouplingCapacitorCurrent, d.outputVoltageMag,
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     }
@@ -484,10 +490,52 @@ json build_cuk_tas(const CukDesign& d) {
     if (d.synchronousRectifier) {
         json st2; st2["stage"] = "cukCell"; st2["component"] = compSw; st2["signal"] = "gate";
         st2["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st2["waveform"]); st2["waveform"]["frequency"] = d.switchingFrequency;
-        st2["waveform"]["dutyCycle"] = std::max(0.0, (1.0 - d.dutyCycle) - 2.0 * dt);
-        st2["waveform"]["phase"] = (d.dutyCycle + dt) * 360.0;
+        // Both switches state the dead time before their turn-on (DriveTiming.hpp). A duty that leaves the rectifier
+        // no on-time is refused (KirchhoffErrorCode::DEAD_TIME_INFEASIBLE), as in the buck and the boost.
+        drive_timing::set_pwm_timing(tas["simulation"]["stimulus"][0]["waveform"], d.dutyCycle, 0.0, dt,
+                                     d.switchingFrequency);
+        drive_timing::set_pwm_timing(st2["waveform"], (1.0 - d.dutyCycle) - 2.0 * dt, (d.dutyCycle + dt) * 360.0, dt,
+                                     d.switchingFrequency);
         tas["simulation"]["stimulus"].push_back(st2);
     }
+    // Start from the state the converter repeats just before the main switch turns on, the rectifier still conducting
+    // (as the SEPIC, ABT #3988): from rest this lossless circuit rings for thousands of periods. Every inductor is at
+    // the low end of its ripple. The duty makes up for the losses the efficiency states, which this circuit does not have:
+    // its output settles above the nominal one, at the voltage the duty gives. The output's current runs from Vout through L2 into node B, against L2's own direction.
+    { const double vd = d.diodeDrop, n = d.isolated ? d.turnsRatio : 1.0;
+      const double source = d.reverse ? d.outputVoltageMag : d.inputVoltage;
+      const double delivered = source / n * d.dutyCycle / (1.0 - d.dutyCycle) - vd;
+      const double vo = d.reverse ? d.outputVoltageMag : delivered, vin = d.reverse ? delivered : d.inputVoltage;
+      const double coupling = d.coupledInductor ? 1.0 + d.couplingCoefficient : 1.0;   // both windings see one voltage
+      const double onTime = d.dutyCycle / d.switchingFrequency;
+      const double v1 = d.reverse ? vo : vin, v2 = d.reverse ? vo : vin / n;   // on, across L1, L2
+      const double nominal = d.reverse ? d.inputVoltage : d.outputVoltageMag, gain = d.dutyCycle / (1.0 - d.dutyCycle);
+      const double load = d.outputPower / nominal * delivered / nominal;   // into the load's resistance
+      const double iOut = d.reverse ? load * gain : load, iIn = d.reverse ? load : load / n * gain;
+      const double valley1 = iIn - 0.5 * v1 * onTime / (d.inductanceL1 * coupling);
+      const double valley2 = iOut - 0.5 * v2 * onTime / ((d.coupledInductor ? d.inductanceL1 : d.inductanceL2) * coupling);
+      auto winding = [&](const char* component, int index, double current) {
+          json ic; ic["stage"] = "cukCell"; ic["component"] = component; ic["winding"] = index; ic["current"] = current; return ic; };
+      auto node = [](const char* name, double voltage) { json ic; ic["node"] = name; ic["voltage"] = voltage; return ic; };
+      const double flow = d.reverse ? -1.0 : 1.0;
+      json ics = json::array({winding(d.coupledInductor ? "L12" : "L1", 0, flow * valley1),
+                              d.coupledInductor ? winding("L12", 1, flow * valley2) : winding("L2", 0, -flow * valley2)});
+      ics.push_back(d.reverse ? node("Vin", vin) : node("Vout", -vo));   // the other one is the source
+      if (d.isolated) {
+          // C1 holds Vin, C1b |Vo|; the secondary sits a drop above |Vo|. L1's current flows through C1 into the primary.
+          const double magnetizing = 0.5 * vin * onTime / d.magnetizingInductance;
+          ics.push_back(node("cukCell.nodeA", vin + n * (vo + vd)));
+          ics.push_back(node("cukCell.nodeP", n * (vo + vd)));
+          ics.push_back(node("cukCell.nodeS", vo + vd));
+          ics.push_back(node("cukCell.nodeB", vd));
+          ics.push_back(winding("T1", 0, valley1));
+          ics.push_back(winding("T1", 1, n * (magnetizing - valley1)));
+      } else {
+          // C1 holds Vin + |Vo|. Reverse, node A is the one its rectifier clamps, a drop below ground.
+          ics.push_back(node("cukCell.nodeA", d.reverse ? -vd : vin + vo + vd));
+          ics.push_back(node("cukCell.nodeB", d.reverse ? -(vin + vo + vd) : vd));
+      }
+      tas["simulation"]["initialConditions"] = ics; }
     req::finalize_control_seeds(tas, Topology::CUK_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
     wire_controller_seeds(tas);

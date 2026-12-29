@@ -1,5 +1,7 @@
 #include "PushPull.hpp"
 #include "DimensionJson.hpp"
+#include "CommutationLeakage.hpp"
+#include "DiodeClamp.hpp"
 #include "KirchhoffConfig.hpp"
 #include "DutyPin.hpp"
 #include "ComponentRequirements.hpp"
@@ -22,28 +24,28 @@ constexpr double kRippleRatio = 0.4;  // output-inductor current ripple
 // 2-dp rounding of a derived N and the diode-drop estimate; anything wider is a genuine contradiction).
 constexpr double kDutyAgreement = 0.02;
 
-// The centre-tapped push-pull delivers Vo + Vd = 2·D·Vin/N with a per-switch duty D <= 0.5; at the worst
-// corner (Vin_min) the turns ratio therefore needs D = N·(Vo+Vd)/(2·Vin_min). Throws when that exceeds 0.5,
-// and when a pinned turns ratio and an explicitly pinned config.maxDutyCycle contradict each other.
-void check_push_pull_duty(double N, double voPlusVd, double vinMin, bool nPinned, const json& config,
-                          const std::string& which) {
-    const double neededDuty = N * voPlusVd / (2.0 * vinMin);
-    const double maximumTurnsRatio = vinMin / voPlusVd;   // D = 0.5
+// The centre-tapped push-pull delivers Vo + Vd = 2·D·Vin/N with a per-switch duty D, and each switch is driven longer
+// than that by what the transformer's leakage costs (D/coupling + lostDuty), 0.5 at most. The lowest input is the worst.
+// Throws when a turns ratio needs more, and when a pinned one and an explicitly pinned config.maxDutyCycle contradict
+// each other.
+void check_push_pull_duty(double N, double voPlusVd, double vinMin, double coupling, double lostDuty, bool nPinned,
+                          const json& config, const std::string& which) {
+    const double neededDuty = commutation::driven_duty(N * voPlusVd / (2.0 * vinMin), coupling, lostDuty);
+    const auto ratio_at = [&](double duty) { return (duty - lostDuty) * coupling * 2.0 * vinMin / voPlusVd; };
     if (neededDuty > 0.5)
         throw std::invalid_argument("design_push_pull: " + which + ": turns ratio N = " + std::to_string(N) +
-                                    (nPinned ? " (pinned)" : "") + " needs a per-switch duty N·(Vo+Vd)/(2·Vin_min) = " +
+                                    (nPinned ? " (pinned)" : "") + " needs a per-switch duty of " +
                                     std::to_string(neededDuty) + " > 0.5 at Vin_min = " + std::to_string(vinMin) +
-                                    " V; the maximum turns ratio is Vin_min/(Vo+Vd) = " +
-                                    std::to_string(maximumTurnsRatio));
+                                    " V, the leakage's ramp included; the maximum turns ratio is " +
+                                    std::to_string(ratio_at(0.5)));
     if (nPinned && cfg::has(config, "maxDutyCycle")) {
         const double pinnedDuty = cfg::get(config, "maxDutyCycle", 0.0);
         if (std::fabs(neededDuty - pinnedDuty) > kDutyAgreement * pinnedDuty)
             throw std::invalid_argument("design_push_pull: " + which + ": pinned maxDutyCycle = " +
                                         std::to_string(pinnedDuty) + " and pinned turns ratio N = " +
-                                        std::to_string(N) + " disagree: N needs D = N·(Vo+Vd)/(2·Vin_min) = " +
+                                        std::to_string(N) + " disagree: N needs a per-switch duty of " +
                                         std::to_string(neededDuty) + " at Vin_min = " + std::to_string(vinMin) +
-                                        " V (the duty implies N = 2·D·Vin_min/(Vo+Vd) = " +
-                                        std::to_string(2.0 * pinnedDuty * vinMin / voPlusVd) + ")");
+                                        " V (the duty implies N = " + std::to_string(ratio_at(pinnedDuty)) + ")");
     }
 }
 } // namespace
@@ -75,8 +77,26 @@ PushPullDesign design_push_pull(const json& tasInputs) {
     const double iout = d.outputPower / d.outputVoltage, fsw = d.switchingFrequency, T = 1.0 / fsw;
     // Turns ratio (MKF): N = D_max * 2 * Vin_min / (Vout + Vd). Rounded to 2 dp.
     d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage);  // bound rectifier diode Vf at the operating current (ABT #3480)
-    double N = d.maxDutyCycle * 2.0 * vinMin / (d.outputVoltage + d.diodeDrop);
-    N = std::round(N * 100.0) / 100.0;
+    // The switches are driven longer than the outputs' duty by what the transformer's leakage costs (CommutationLeakage.hpp).
+    std::vector<commutation::ForwardRail> rails;
+    for (size_t i = 0; i < dr.at("outputs").size(); ++i) {
+        const double v = std::fabs(nominal(dr.at("outputs").at(i).at("voltage")));
+        const bool stated = tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty();
+        const double current = (stated ? tasInputs.at("operatingPoints").at(0).at("outputs").at(i).at("power").get<double>()
+                                       : nominal(dr.at("outputs").at(i).at("power"))) / v;
+        rails.push_back({v + req::rectifier_drop(d.config, current), current, req::provided_turns_ratio(dr, 1 + i)});
+    }
+    // Magnetizing inductance per half (MKF): Lm = Vin_min * tOn / Iprimary, tOn = D_max*T,
+    // Iprimary = Pout / Vin_min / eff.
+    d.magnetizingInductance = req::provided_inductance(dr).value_or(
+        vinMin * d.maxDutyCycle * T / (d.outputPower / vinMin / d.efficiency));
+    // The main output inductor a ratio leads to (sized below).
+    auto filter_at = [&](double ratio) {
+        return (vinMax / ratio - d.outputVoltage) * 0.5 * T * rails[0].voltage * ratio /
+            vinMax / (cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * rails[0].current); };
+    const double nMax = commutation::forward_ratio(d.config, rails, vinMin, d.maxDutyCycle, fsw,
+        [&](double) { return d.magnetizingInductance; }, filter_at, "design_push_pull: ", 2);
+    double N = std::floor(nMax * 100.0) / 100.0;   // DOWN, so that the rounding never pushes the duty past the maximum
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value, so the rest of the stage is sized around the fixed transformer. The
     // primary:secondary step-down ratio is turnsRatios[1] — index 0 is the centre-tapped primary-half
@@ -84,17 +104,14 @@ PushPullDesign design_push_pull(const json& tasInputs) {
     const std::optional<double> pinnedN = req::provided_turns_ratio(dr, 1);
     N = pinnedN.value_or(N);
     d.turnsRatio = N;
-    // Feasibility at the worst corner (Vin_min): the centre-tapped push-pull delivers Vo + Vd = 2·D·Vin/N with
-    // a per-switch duty D <= 0.5, so it needs D = N·(Vo+Vd)/(2·Vin_min) <= 0.5. A turns ratio above
-    // Vin_min/(Vo+Vd) cannot regulate — fail HERE with the numbers instead of the solver's opaque
-    // "T1 cannot be larger than period/2".
-    check_push_pull_duty(N, d.outputVoltage + d.diodeDrop, vinMin, pinnedN.has_value(), d.config, "output 0");
-    // Magnetizing inductance per half (MKF): Lm = Vin_min * tOn / Iprimary, tOn = D_max*T,
-    // Iprimary = Pout / Vin_min / eff.
-    const double tOn = d.maxDutyCycle * T;
-    const double iPrimary = d.outputPower / vinMin / d.efficiency;
-    d.magnetizingInductance = req::provided_inductance(dr).value_or(
-        vinMin * tOn / iPrimary);
+    // Feasibility at the worst corner (Vin_min), with the leakage this ratio's design accepts.
+    const double reflected = commutation::forward_reflected_current(rails, N);
+    const double leakageAtN = commutation::largest_leakage(d.config, vinMin, reflected, 2, fsw, "design_push_pull: ");
+    const double coupling = commutation::coupling(leakageAtN, d.magnetizingInductance, "design_push_pull: ");
+    const double lostDuty = commutation::lost_duty(leakageAtN, vinMin,
+        commutation::forward_swing(rails[0].current, reflected, rails[0].voltage, N, vinMin, filter_at(N),
+                                   d.magnetizingInductance, fsw, 2).toPeak, fsw);
+    check_push_pull_duty(N, d.outputVoltage + d.diodeDrop, vinMin, coupling, lostDuty, pinnedN.has_value(), d.config, "output 0");
     // Output inductor (MKF, worst case = max Vin): tOn_sec = (T/2)*(Vout+Vd)*N/Vin; ΔI = ripple*Iout;
     // Lout = (Vin/N - Vout) * tOn_sec / ΔI.
     const double tOnSec = (T / 2.0) * (d.outputVoltage + d.diodeDrop) * N / vinMax;
@@ -127,11 +144,11 @@ PushPullDesign design_push_pull(const json& tasInputs) {
             leg.diodeDrop = d.diodeDrop;      // preserve the main rail's exact scalar value
             leg.outputInductance = d.outputInductance;
         } else {
-            double ni = d.maxDutyCycle * 2.0 * vinMin / (leg.voltage + leg.diodeDrop);
+            double ni = nMax * rails[0].voltage / rails[i].voltage;
             ni = std::round(ni * 100.0) / 100.0;
             const std::optional<double> pinnedNi = req::provided_turns_ratio(dr, 1 + i);
             leg.turnsRatio = pinnedNi.value_or(ni);
-            check_push_pull_duty(leg.turnsRatio, leg.voltage + leg.diodeDrop, vinMin, pinnedNi.has_value(), d.config,
+            check_push_pull_duty(leg.turnsRatio, leg.voltage + leg.diodeDrop, vinMin, coupling, lostDuty, pinnedNi.has_value(), d.config,
                                  "output " + std::to_string(i));
             const double tOnSec_i = (T / 2.0) * (leg.voltage + leg.diodeDrop) * leg.turnsRatio / vinMax;
             leg.outputInductance = (vinMax / leg.turnsRatio - leg.voltage) * tOnSec_i / (ripple * iout_i);
@@ -151,10 +168,12 @@ PushPullDesign design_push_pull(const json& tasInputs) {
                                            : cfg::capacitance_for_ripple_current(d.config, dI, 2.0 / T, leg.voltage);
     }
     d.outputCapacitance = d.outputs[0].outputCapacitance;
+    commutation::finish_forward(d, "design_push_pull: ", 2);
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives each switch at exactly that duty;
     // the rails it delivers into the requested loads become the result (DutyPin.hpp).
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config))
-        duty_pin::pin_push_pull(d, *forcedDuty, ripple, "Push-pull");
+        commutation::pin_forward_drive(d, *forcedDuty, [&](PushPullDesign& at, double duty) {
+            duty_pin::pin_push_pull(at, duty, ripple, "Push-pull"); }, "Push-pull: ", 2);
     return d;
 }
 
@@ -192,7 +211,6 @@ json build_push_pull_tas(const PushPullDesign& d) {
     // takes the full {Vout_i}/{Iout_i}/{N_i} vectors (primary halves carry the summed reflected current);
     // the deck loops a rectifier + output filter per rail. Single-output reproduces the canonical deck.
     namespace AN = Kirchhoff::analytical;
-    const double rippleRatio = cfg::get(d.config, "inductorRippleRatio", kRippleRatio);
     const size_t nOut = d.outputs.size();
     std::vector<double> Vouts, iouts, turnsN;
     double totalOutputPower = 0.0;
@@ -202,6 +220,10 @@ json build_push_pull_tas(const PushPullDesign& d) {
         turnsN.push_back(leg.turnsRatio);
         totalOutputPower += leg.power;
     }
+    // The main output inductor's own ripple at an input voltage, over its mean current (as the forwards').
+    const auto ripple_at = [&](double vin, double vout, double load) {
+        const double volts = vout + d.diodeDrop, duty = turnsN.at(0) * volts / (2.0 * vin);
+        return volts * (0.5 - duty) / (fsw * d.outputInductance * load); };
     // A pinned duty (ABT #2134) runs the nominal point open loop on the delivered rails; the Vin_min corner is
     // still rated on the REQUESTED rails (what the regulated converter carries there), and each rating takes
     // the larger of the two corners.
@@ -212,9 +234,11 @@ json build_push_pull_tas(const PushPullDesign& d) {
             worstIouts[i] = d.requestedPowers[i] / d.requestedVoltages[i];
         }
     const MAS::OperatingPoint aopWorst = AN::analytical_push_pull(d.inputVoltageMin, worstVouts, worstIouts, turnsN, fsw,
-                                            Lm, d.outputInductance, rippleRatio, d.diodeDrop);
+                                            Lm, d.outputInductance, ripple_at(d.inputVoltageMin, worstVouts.at(0), worstIouts.at(0)),
+                                            d.diodeDrop, d.leakageInductance);
     const MAS::OperatingPoint aopNom   = AN::analytical_push_pull(d.inputVoltage,    Vouts, iouts, turnsN, fsw,
-                                            Lm, d.outputInductance, rippleRatio, d.diodeDrop);
+                                            Lm, d.outputInductance, ripple_at(d.inputVoltage, Vouts.at(0), iouts.at(0)),
+                                            d.diodeDrop, d.leakageInductance);
     auto rating = [&](const char* what) {
         const double worst = AN::winding_current(aopWorst, 0, what);
         return d.dutyPinned ? std::max(worst, AN::winding_current(aopNom, 0, what)) : worst;
@@ -228,11 +252,14 @@ json build_push_pull_tas(const PushPullDesign& d) {
     const double D2 = std::min(1.0, 2.0 * Dn);
 
     // --- semiconductor stresses (push-pull, center-tapped) ---
-    // Each primary switch blocks 2*Vin: when its half is off, the conducting half drives the center tap
-    // such that the off switch drain sees the rail (Vin) plus the reflected opposite half (Vin) = 2*Vin.
-    // Worst case at the max input corner: ratedVds = 2*Vin_max / V_DERATE. RdsOn budget spans the TOTAL
+    // Each primary switch blocks 2*Vin while the other half conducts (the rail plus the reflected opposite half), and
+    // Vin plus its diode clamp's voltage at turn-off, until the other half has taken its current through the leakage
+    // between the two (DiodeClamp.hpp, one clamp per switch).
+    // Worst case at the max input corner: ratedVds = (Vin_max + Vclamp) / V_DERATE. RdsOn budget spans the TOTAL
     // rail power (all outputs flow through the one primary pair).
-    const double VdsStress = 2.0 * d.inputVoltageMax;
+    const DiodeClamp clamp = design_diode_clamp(d.config, d.inputVoltageMax, IpkPri, totalOutputPower, fsw, 2, "build_push_pull_tas: ");
+    const DiodeClampParts clampParts = diode_clamp_parts(d.config, clamp, d.inputVoltageMax + clamp.voltage, IpkPri);
+    const double VdsStress = d.inputVoltageMax + clamp.voltage;
     cfg::check_maximum_drain_source_voltage(d.config, VdsStress, "build_push_pull_tas");
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn  = (IrmsPri > 0.0)
@@ -270,6 +297,8 @@ json build_push_pull_tas(const PushPullDesign& d) {
         // window makes the magnetic adviser GAP the core down onto it; minimum-only leaves it ungapped,
         // as PSFB/AHB-forward (abt #56/#58). The derived Lm stays the floor and drives the excitations. (ABT #1484)
         /*lmIsMinimum=*/true);
+    { std::vector<double> leakage(xfmrRatios.size(), d.leakageInductance); leakage.at(0) = clamp.leakage;
+      req::set_leakage_requirement(xfmr["inputs"], leakage, "maximum"); }
     json capd; capd["capacitor"] = json::object();      // main-rail output cap (output-filter stage)
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
@@ -294,29 +323,26 @@ json build_push_pull_tas(const PushPullDesign& d) {
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
 
-    // Series-RC leakage damper across the primary (drain-to-drain), mirroring the AHB Rdmp/Cdmp fix
-    // (src/Ahb.cpp). The push-pull transformer is tightly coupled (K=0.9999), so its leakage (~Lm(1-K^2))
-    // is tiny and rings (a few MHz) against the switch Coss / the node-snubber caps at every dead-time
-    // commutation; with ideal zero-DCR windings nothing damps it, so ngspice keeps shrinking dt to track
-    // the ring and the transient crawls / hangs ("Timestep too small") — worst under datasheet models and
-    // many settle cycles (ABT #79). This RC damps that ring — R ~ tank Z0 = sqrt(Lleak/Coss) — while the
-    // series C is high-impedance at fsw (~1.6 kohm at 100 kHz for 1 nF), so it barely loads the switching
-    // fundamental (loss ~ mW) and leaves the open-loop Vout on the analytical target. This
-    // stage's "dmp" parts are a simulation aid (ABT #3975): the 10 ohm and 1 nF are not derived from the leakage, which
-    // the design does not know, so they are not bought and leave the deck with real parts, like Csn*/Csw*.
+    // Series-RC across the primary (drain-to-drain): the transformer's leakage rings against the node capacitors at every
+    // turn-off and nothing in the ideal circuit damps it (ABT #79). Critical damping of the leakage between the halves,
+    // with a capacitor from the same energy budget as theirs: it swings twice the input voltage, and a fixed 1 nF held
+    // the winding at the input voltage long enough after each turn-off to lift the output by up to 7 % (ABT #4241). A
+    // simulation aid (ABT #3975): not bought, and gone from the deck with real parts, like Csn*/Csw*.
+    const double dampCapacitance = cfg::get(d.config, "leakDampC",
+        cfg::snubber_cap(d.config, totalOutputPower, 2.0 * d.inputVoltageMax, d.switchingFrequency));
     auto dampR = [&]() { json c; c["resistor"] = json::object();
         auto& dr = c["inputs"]["designRequirements"]; dr["deviceType"] = "resistor";
-        dr["resistance"]["nominal"] = cfg::get(d.config, "leakDampR", 10.0);
+        dr["resistance"]["nominal"] = cfg::get(d.config, "leakDampR", 2.0 * std::sqrt(clamp.leakage / dampCapacitance));
         dr["powerRating"] = 1.0; dr["role"] = "damping"; cfg::mark_numerical_aid(c); return c; };
     auto dampC = [&]() { json c; c["capacitor"] = json::object();
-        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::get(d.config, "leakDampC", 1.0e-9);
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = dampCapacitance;
         c["inputs"]["designRequirements"]["ratedVoltage"] = VdsStress / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c); return c; };
 
     // Per-output filter inductor Lout_i (SEPARATE magnetic): DC-biased triangle, avg=Iout_i; sees
     // +(Vin/N_i - Vout_i) when either of the rail's diodes conducts (combined duty 2·Dn), -Vout_i otherwise.
     auto loutMag = [&](double N_i, double Vout_i, double iout_i, double Lo_i) {
-        const double dILout = rippleRatio * iout_i;
+        const double dILout = cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * iout_i;
         const double IpkLout = iout_i + dILout / 2.0;
         const double IrmsLout = std::sqrt(iout_i * iout_i + dILout * dILout / 12.0);
         const double vLoutOn = Vin / N_i - Vout_i;
@@ -331,11 +357,20 @@ json build_push_pull_tas(const PushPullDesign& d) {
     // Base components (primary side, shared): transformer + two low-side switches; per-rail rectifier +
     // output inductor (+ per-rail snubbers) are appended in the loop; primary snubbers + leakage damper last.
     std::vector<json> comps{comp("T1", xfmr), comp("Q1", mosfetReq()), comp("Q2", mosfetReq())};
+    for (const char* k : {"1", "2"}) {
+        const std::string sfx(k);
+        comps.push_back(comp(("Dclmp" + sfx).c_str(), clampParts.diode));
+        comps.push_back(comp(("Cclmp" + sfx).c_str(), clampParts.capacitor));
+        comps.push_back(comp(("Rclmp" + sfx).c_str(), clampParts.resistor));
+    }
     std::vector<json> cports{port("vin"), port("gnd"), port("sgnd"), port("vout"), port("gate1"), port("gate2")};
     std::vector<json> conns;
-    conns.push_back(conn("vin_net", {pin("T1", "primary_end"), pin("T1", "secondary1_start"), prt("vin")}));
-    conns.push_back(conn("pri_top", {pin("T1", "primary_start"), pin("Q1", "drain"), pin("Csn1", "1"), pin("Rdmp", "1")}));
-    conns.push_back(conn("pri_bot", {pin("T1", "secondary1_end"), pin("Q2", "drain"), pin("Csn2", "1"), pin("Cdmp", "2")}));
+    conns.push_back(conn("vin_net", {pin("T1", "primary_end"), pin("T1", "secondary1_start"), prt("vin"),
+                                    pin("Cclmp1", "2"), pin("Rclmp1", "2"), pin("Cclmp2", "2"), pin("Rclmp2", "2")}));
+    conns.push_back(conn("clmp1", {pin("Dclmp1", "cathode"), pin("Cclmp1", "1"), pin("Rclmp1", "1")}));
+    conns.push_back(conn("clmp2", {pin("Dclmp2", "cathode"), pin("Cclmp2", "1"), pin("Rclmp2", "1")}));
+    conns.push_back(conn("pri_top", {pin("T1", "primary_start"), pin("Q1", "drain"), pin("Csn1", "1"), pin("Rdmp", "1"), pin("Dclmp1", "anode")}));
+    conns.push_back(conn("pri_bot", {pin("T1", "secondary1_end"), pin("Q2", "drain"), pin("Csn2", "1"), pin("Cdmp", "2"), pin("Dclmp2", "anode")}));
     conns.push_back(conn("dmp_mid", {pin("Rdmp", "2"), pin("Cdmp", "1")}));
     std::vector<json> gndEps{pin("Q1", "source"), pin("Q2", "source")};
     // The secondary centre tap is its OWN node (ABT #778). It used to join gnd_net with the primary
@@ -466,7 +501,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = "pushPullCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-        st["waveform"]["dutyCycle"] = d.dutyCycle; st["waveform"]["phase"] = phaseDeg;
+        st["waveform"]["dutyCycle"] = d.drivenDutyCycle; st["waveform"]["phase"] = phaseDeg;
         return st; };
     tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q2", 180.0)});
     req::finalize_control_seeds(tas, Topology::PUSH_PULL_CONVERTER);  // CTAS seed: topology+fsw for switching controllers

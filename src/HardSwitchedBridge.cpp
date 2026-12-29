@@ -1,5 +1,6 @@
 #include "HardSwitchedBridge.hpp"
 #include "DimensionJson.hpp"
+#include "CommutationLeakage.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
@@ -72,46 +73,72 @@ HardSwitchedBridgeDesign design_bridge(const json& tasInputs, bool fullBridge) {
     if (!(d.maxDutyCycle > 0 && d.maxDutyCycle < 0.5))
         throw std::invalid_argument(std::string(who) + "maxDutyCycle must be in (0, 0.5), got " + std::to_string(d.maxDutyCycle));
 
-    // Turns ratio from the duty at Vin_min, rounded DOWN to 2 dp so the rounding never pushes D past the maximum.
+    const double frac = cfg::get(d.config, "magnetizingCurrentFraction", kMagnetizingFraction);
+    if (!(frac > 0)) throw std::invalid_argument(std::string(who) + "magnetizingCurrentFraction must be > 0");
+    // ΔIm = Vb·D·T/Lm is the same at every Vin (Vb·D is fixed by the output).
+    auto magnetizing_at = [&](double ratio) {
+        return req::provided_inductance(dr).value_or(ratio * (voPlusVd * ratio / g) * T / (2.0 * frac * iShare)); };
+    auto leakage_at = [&](double ratio) {
+        return commutation::largest_leakage(d.config, k * d.inputVoltageMin, iShare / ratio, 2, d.switchingFrequency, who); };
+    auto effective_duty = [&](double vin, double ratio) { return ratio * voPlusVd / (g * k * vin); };
+    const double ripple = cfg::get(d.config, "inductorRippleRatio", kRippleRatio);
+    // The output inductor falls for (1/2 - D)*T (full-wave) or (1 - D)*T (current doubler), longest at Vin_max.
+    auto fall_time = [&](double vin, double ratio) { return ((cd ? 1.0 : 0.5) - effective_duty(vin, ratio)) * T; };
+    if (cfg::has(d.config, "outputInductance") && !(cfg::get(d.config, "outputInductance", 0.0) > 0))
+        throw std::invalid_argument(std::string(who) + "outputInductance must be > 0 H");
+    auto filter_at = [&](double ratio) {
+        return cfg::has(d.config, "outputInductance") ? cfg::get(d.config, "outputInductance", 0.0)
+                                                      : voPlusVd * fall_time(d.inputVoltageMax, ratio) / (ripple * iShare); };
+    auto driven_duty = [&](double vin, double ratio) {
+        const double leakage = leakage_at(ratio);
+        // While the primary is clamped the secondary carries the magnetizing current; a centre tap's halves share the
+        // inductor's as well.
+        const double rippleNow = voPlusVd * fall_time(vin, ratio) / filter_at(ratio);
+        const double magnetizing = ratio * 0.5 * k * vin * effective_duty(vin, ratio) * T / magnetizing_at(ratio);
+        const double freewheeling = d.rectifierType == RectifierType::CenterTapped
+            ? 0.5 * (iShare - 0.5 * rippleNow + magnetizing) : magnetizing;
+        const commutation::Swing swing = commutation::winding_swing(iShare, rippleNow, freewheeling, ratio);
+        return commutation::driven_duty(effective_duty(vin, ratio), commutation::coupling(leakage, magnetizing_at(ratio), who),
+                                        commutation::lost_duty(leakage, k * vin, swing.toPeak, d.switchingFrequency)); };
+
+    // Turns ratio from the driven duty at Vin_min, rounded DOWN to 2 dp so the rounding never pushes it past the maximum.
     const std::optional<double> pinnedN = req::provided_turns_ratio(dr, 0);
-    const double nDerived = std::floor(d.maxDutyCycle * g * k * d.inputVoltageMin / voPlusVd * 100.0) / 100.0;
+    const double nMax = commutation::ratio_for_duty(d.maxDutyCycle * g * k * d.inputVoltageMin / voPlusVd, d.maxDutyCycle,
+        [&](double ratio) { return driven_duty(d.inputVoltageMin, ratio); },
+        [&](double ratio) { return effective_duty(d.inputVoltageMin, ratio); }, who);
+    const double nDerived = std::floor(nMax * 100.0) / 100.0;
     if (!pinnedN && !(nDerived > 0))
         throw std::invalid_argument(std::string(who) + "Vin_min = " + std::to_string(d.inputVoltageMin) +
                                     " V is too low for any turns ratio");
     d.turnsRatio = pinnedN.value_or(nDerived);
     const double n = d.turnsRatio;
-    auto duty_at = [&](double vin) { return n * voPlusVd / (g * k * vin); };
-    const double dAtVinMin = duty_at(d.inputVoltageMin);
-    if (dAtVinMin > d.maxDutyCycle * (1.0 + 1e-9))
+    auto duty_at = [&](double vin) { return effective_duty(vin, n); };
+    const double dAtVinMin = duty_at(d.inputVoltageMin), drivenAtVinMin = driven_duty(d.inputVoltageMin, n);
+    if (drivenAtVinMin > d.maxDutyCycle * (1.0 + 1e-9))
         throw std::invalid_argument(std::string(who) + "turns ratio n = " + std::to_string(n) + (pinnedN ? " (pinned)" : "") +
-                                    " needs a per-switch duty " + std::to_string(dAtVinMin) + " at Vin_min = " +
+                                    " needs a per-switch duty " + std::to_string(drivenAtVinMin) + " at Vin_min = " +
                                     std::to_string(d.inputVoltageMin) + " V, above maxDutyCycle " +
                                     std::to_string(d.maxDutyCycle) + "; the largest ratio is " +
-                                    std::to_string(d.maxDutyCycle * g * k * d.inputVoltageMin / voPlusVd));
+                                    std::to_string(nMax));
     d.dutyCycle = duty_at(d.inputVoltage);
+    d.drivenDutyCycle = driven_duty(d.inputVoltage, n);
+    d.leakageInductance = leakage_at(n);
     d.bridgeVoltage = k * d.inputVoltage;
     const double dAtVinMax = duty_at(d.inputVoltageMax);
 
     // Output inductor: the ripple is largest at Vin_max (shortest power interval, longest freewheel). It falls
     // at (Vo + Vd_path)/Lo for (½ − D)·T (full-wave) or (1 − D)·T (current doubler).
-    const double ripple = cfg::get(d.config, "inductorRippleRatio", kRippleRatio);
     const double tFall = (cd ? 1.0 - dAtVinMax : 0.5 - dAtVinMax) * T;
     d.outputInductance = voPlusVd * tFall / (ripple * iShare);
-    if (cfg::has(d.config, "outputInductance")) {
-        d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
-        if (!(d.outputInductance > 0)) throw std::invalid_argument(std::string(who) + "outputInductance must be > 0 H");
-    }
+    if (cfg::has(d.config, "outputInductance")) d.outputInductance = cfg::get(d.config, "outputInductance", 0.0);
     const double iLoMinAtVinMax = iShare - 0.5 * voPlusVd * tFall / d.outputInductance;
     if (!(iLoMinAtVinMax > 0))
         throw std::invalid_argument(std::string(who) + "the output inductor runs discontinuous at Vin_max (DCM is not designed)");
 
-    // Magnetizing inductance. ΔIm = Vb·D·T/Lm is the same at every Vin (Vb·D is fixed by the output); during the
-    // dead time the rectifier carries n·ΔIm/2 against the freewheeling inductor current, so it must stay below
+    // Magnetizing inductance. During the dead time the rectifier carries n·ΔIm/2 against the freewheeling inductor current, so it must stay below
     // the smallest one (Vin_max) or a diode drops out and the transformer is no longer clamped.
     const double vbD = voPlusVd * n / g;
-    const double frac = cfg::get(d.config, "magnetizingCurrentFraction", kMagnetizingFraction);
-    if (!(frac > 0)) throw std::invalid_argument(std::string(who) + "magnetizingCurrentFraction must be > 0");
-    d.magnetizingInductance = req::provided_inductance(dr).value_or(n * vbD * T / (2.0 * frac * iShare));
+    d.magnetizingInductance = magnetizing_at(n);
     const double nImHalf = n * 0.5 * vbD * T / d.magnetizingInductance;
     if (!(nImHalf < iLoMinAtVinMax))
         throw std::invalid_argument(std::string(who) + "the reflected magnetizing current n·ΔIm/2 = " + std::to_string(nImHalf) +
@@ -168,9 +195,9 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
 
     // Transformer excitations from the exact solver: the nominal point is embedded, the Vin_min corner (longest
     // power interval, largest inductor current peak) rates the switches.
-    const MAS::OperatingPoint aopNom = AN::analytical_hard_switched_bridge(Vin, k, Vo, Io, n, fsw, Lm, Lo, d.diodeDrop, rect);
+    const MAS::OperatingPoint aopNom = AN::analytical_hard_switched_bridge(Vin, k, Vo, Io, n, fsw, Lm, Lo, d.diodeDrop, rect, d.leakageInductance);
     const MAS::OperatingPoint aopWorst = AN::analytical_hard_switched_bridge(d.inputVoltageMin, k, Vo, Io, n, fsw, Lm, Lo,
-                                                                             d.diodeDrop, rect);
+                                                                             d.diodeDrop, rect, d.leakageInductance);
     const double IpriPk = AN::winding_current(aopWorst, 0, "peak");
     const double IpriRms = AN::winding_current(aopWorst, 0, "rms");
     cfg::check_maximum_switch_current(d.config, IpriPk, who);
@@ -203,6 +230,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, turnsRatios, isoSides, std::nullopt, 25.0,
                                           AN::excitations_processed(aopNom, "T1"), ceil,
                                           /*lmIsMinimum: an energy-transfer transformer*/ true);
+    req::set_leakage_requirement(xfmr["inputs"], std::vector<double>(turnsRatios.size(), d.leakageInductance), "maximum");
 
     // --- output inductor(s), at the nominal point: rising over the power interval, falling over the rest.
     const double voPlusVd = Vo + rectifier_path_diodes(d.rectifierType) * d.diodeDrop;
@@ -235,10 +263,13 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
     // current) that no real winding capacitance of this order produces.
     auto secSnub = [&]() { json c = cap(cfg::rectifier_snubber_cap(d.config), vrStress / cfg::v_derate_capacitor(d.config));
         cfg::mark_numerical_aid(c); return c; };
-    // REAL series-RC damper across the primary: the tightly coupled transformer's leakage rings against the node
-    // caps at every hard turn-off and nothing else damps it (ideal windings) — same rule as PSHB's Crc_pri.
+    // REAL series-RC damper across the primary: the transformer's leakage rings against the node caps at every hard
+    // turn-off and nothing else damps it (ideal windings). Critical damping of that leakage, as PSHB's of its Lr.
     const double vPri = k * d.inputVoltageMax;
-    const auto rc = req::snubber(cfg::snubber_cap(d.config, d.outputPower, vPri, fsw), cfg::snubber_res(d.config), vPri, fsw, cfg::v_derate_capacitor(d.config));
+    const double rcC = cfg::snubber_cap(d.config, d.outputPower, vPri, fsw);
+    const double rcR = cfg::critical_snubber_res(d.config, d.leakageInductance, rcC);
+    const auto rc = req::snubber(rcC, rcR, vPri * (1.0 + cfg::snubber_overshoot(rcR, d.leakageInductance, rcC)), fsw,
+                                 cfg::v_derate_capacitor(d.config));
 
     std::vector<json> comps, conns;
     std::vector<json> gndEps, sgndEps;
@@ -371,7 +402,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
     auto stim = [&](const char* sw, double phaseDeg) {
         json st; st["stage"] = cellName; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fsw;
-        st["waveform"]["dutyCycle"] = d.dutyCycle; st["waveform"]["phase"] = phaseDeg; return st; };
+        st["waveform"]["dutyCycle"] = d.drivenDutyCycle; st["waveform"]["phase"] = phaseDeg; return st; };
     if (d.fullBridge)
         tas["simulation"]["stimulus"] = json::array({stim("Q1", 0.0), stim("Q4", 0.0), stim("Q3", 180.0), stim("Q2", 180.0)});
     else

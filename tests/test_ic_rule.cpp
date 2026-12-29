@@ -6,6 +6,7 @@
 #include "NgspiceRunner.hpp"
 #include "Fidelity.hpp"
 #include "Cllc.hpp"
+#include "Flyback.hpp"
 #include <nlohmann/json.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <algorithm>
@@ -76,4 +77,30 @@ TEST_CASE("Assembler .ic rule: the CLLC deck runs to the end under KLU", "[ic][k
     const auto r = Kirchhoff::run_ngspice_in_process(deck);
     INFO(r.error);
     CHECK(r.status == Kirchhoff::NgspiceRunStatus::COMPLETED);
+}
+
+// A winding's start current cannot be stated inside a real part's subcircuit: left out and reported, the node voltages
+// stay (ABT #3988). The ideal deck of the same document states it.
+TEST_CASE("A start current of a magnetic lowered to a subcircuit is reported, not refused", "[ic][subcircuit]") {
+    const json s = json::parse(R"({"designRequirements": {"efficiency": 0.9, "inputVoltage": {"minimum": 45, "nominal": 48, "maximum": 50},
+        "switchingFrequency": {"nominal": 100000}, "outputs": [{"name": "out", "voltage": {"nominal": 12}, "regulation": "voltage"}]},
+        "operatingPoints": [{"inputVoltage": 48, "ambientTemperature": 25, "outputs": [{"power": 24}]}]})");
+    json tas = Kirchhoff::build_flyback_tas(Kirchhoff::design_flyback(s));
+    Kirchhoff::AssemblyReport ideal, real;
+    Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS), Kirchhoff::AssemblyOptions{}, ideal);
+    CHECK(ideal.droppedInitialConditions.empty());
+    for (auto& st : tas["topology"]["stages"]) {
+        if (!st.contains("circuit") || !st["circuit"].contains("components")) continue;
+        for (auto& c : st["circuit"]["components"])
+            if (c.at("name") == "T1")
+                c["data"]["outputs"]["spiceSubcircuit"] = {{"reference", "FLYT"},
+                    {"text", ".subckt FLYT P1+ P1- P2+ P2-\nL1 P1+ P1- 200u\nL2 P2+ P2- 12.5u\nK1 L1 L2 0.999\n.ends FLYT\n"}};
+    }
+    Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::MKF_MODEL), Kirchhoff::AssemblyOptions{}, real);
+    REQUIRE(real.droppedInitialConditions.size() == 1);
+    const auto& d = real.droppedInitialConditions.front();
+    CHECK(d.reason == Kirchhoff::InitialConditionDropReason::WindingInSubcircuit);
+    REQUIRE(d.winding.has_value());
+    CHECK(d.winding->component == "T1");
+    CHECK(d.winding->index == 0);
 }

@@ -3354,7 +3354,10 @@ TEST_CASE("SRC driveAtSwitchingFrequency: the tank resonates at config.resonantF
             // tank steps down from there (M < 1). The turns ratio is sized at the range minimum 380 V (ABT #2160), so
             // driven at 400 V the resonant rail is 400/380 above the headroom point: 1.08·(48 + Vd)·400/380 − Vd = 54.7 V
             // (it was 1.08·(48 + Vd) − Vd = 51.9 V with n sized at the 400 V operating point).
-            const double resonantRail = 1.08 * (48.0 + Vd) * 400.0 / 380.0 - Vd;
+            // The transformer's leakage is part of Lr (ABT #4227): across Lm it lifts the gain at resonance to 1/k^2.
+            const double coupling = Kirchhoff::src_tank_circuit(d).transformerCoupling;
+            CHECK(coupling < 1.0);
+            const double resonantRail = 1.08 * (48.0 + Vd) * 400.0 / 380.0 / (coupling * coupling) - Vd;
             if (fsw == 100e3) CHECK(d.outputVoltage == Catch::Approx(resonantRail).epsilon(1e-3));
             else { CHECK(M < 1.0); CHECK(d.outputVoltage < resonantRail); }
 
@@ -3402,7 +3405,8 @@ TEST_CASE("SRC driveAtSwitchingFrequency: the tank resonates at config.resonantF
             // bridge edges, so the balance is exact only in continuous time. The emitted power is the 256-sample
             // trapezoid of v·i, whose sampling error is ~1e-3 (0.08 % at 140 kHz): the transformer stays lossless to
             // within that.
-            CHECK(s1.power + s2.power == Catch::Approx(pri.power).epsilon(1e-3));
+            // 0.14-0.19 % here, the same for any leakage (Alf, 2026-12-29: 0.2 %).
+            CHECK(s1.power + s2.power == Catch::Approx(pri.power).epsilon(2e-3));
             // Alf 2026-10-31: the tank model includes Lm (ABT #2179); the waveforms are emitted from the network
             // driven lossless at k·Vin, not at the derated η·k·Vin the design's rail is sized at. That drive's network
             // gain M' gives the transformer current that drive delivers, Io' = (M'·k·Vin/n − Vd)/Rload, and the

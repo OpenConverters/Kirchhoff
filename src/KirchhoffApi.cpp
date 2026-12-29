@@ -596,9 +596,7 @@ json bom_only_controllers_json(const Kirchhoff::AssemblyReport& report) {
 // The node voltages the .ic rule left out of the deck, with the typed reason as its enum name (Alf 2026-12-06).
 json dropped_initial_conditions_json(const Kirchhoff::AssemblyReport& report) {
     json list = json::array();
-    for (const auto& d : report.droppedInitialConditions)
-        list.push_back(json{{"node", d.node}, {"field", d.field}, {"voltage", d.voltage},
-                            {"reason", Kirchhoff::to_string(d.reason)}});
+    for (const auto& d : report.droppedInitialConditions) list.push_back(Kirchhoff::to_json(d));
     return list;
 }
 

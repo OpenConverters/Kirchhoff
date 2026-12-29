@@ -17,11 +17,13 @@
 #include "ConverterAnalytical.hpp"
 #include "KirchhoffApi.hpp"
 #include "KirchhoffError.hpp"
+#include "NgspiceRunner.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -841,6 +843,52 @@ TEST_CASE("SEPIC: the simulation reaches steady state at every input voltage", "
             const std::string out = Kirchhoff::api::process_converter("sepic", s.dump(), "ngspice");
             INFO(out.substr(0, 400));
             REQUIRE(out.rfind("Exception", 0) != 0);
+        }
+}
+
+// ABT #3988: a run started in the converter's own steady state stays there. Every inductor winding's average over a cycle
+// stays within the extractor's own steady-state tolerance (5 % of the largest current) of its middle; from rest it swings
+// by over 100 %. Not here: the coupled inductors, whose windings trade a resonant current through their leakage, and the
+// reverse Cuk, whose simulation does not reach its output (ABT #4240).
+TEST_CASE("SEPIC, Cuk and Zeta start in their steady state", "[extract][start-state]") {
+    const std::vector<std::pair<std::string, json>> cases = {
+        {"cuk", json::object()}, {"cuk", {{"rectifier", "synchronous"}}},
+        {"cuk", {{"isolated", true}, {"turnsRatio", 2.0}}}, {"cuk", {{"isolated", true}, {"turnsRatio", 0.5}}},
+        {"zeta", json::object()}, {"zeta", {{"rectifier", "synchronous"}}},
+        {"sepic", json::object()}, {"sepic", {{"rectifier", "synchronous"}}}};
+    const double period = 1.0 / 250e3;
+    constexpr int kCycles = 100;
+    for (const auto& [name, config] : cases)
+        for (double vin : {9.0, 16.0}) {
+            INFO(name << " " << config.dump() << " Vin " << vin);
+            json s = dc_dc_spec(vin);
+            s["config"].update(config);
+            s["config"]["tranStopTime"] = kCycles * period;
+            s["config"]["tranMaxTimeStep"] = period / 400.0;
+            const json tas = name == "cuk"    ? Kirchhoff::build_cuk_tas(Kirchhoff::design_cuk(s))
+                             : name == "zeta" ? Kirchhoff::build_zeta_tas(Kirchhoff::design_zeta(s))
+                                              : Kirchhoff::build_sepic_tas(Kirchhoff::design_sepic(s));
+            const auto run = Kirchhoff::run_ngspice_in_process(
+                Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS)), 300.0);
+            INFO(run.error);
+            REQUIRE(run.success);
+            double largest = 0.0, moved = 0.0;
+            size_t windings = 0;
+            for (const auto& [vector, samples] : run.vectors) {
+                if (vector.find("#branch") == std::string::npos || vector.rfind("l.", 0) != 0) continue;
+                ++windings;
+                double low = std::numeric_limits<double>::max(), high = std::numeric_limits<double>::lowest();
+                for (int k = 1; k + 1 < kCycles; ++k) {
+                    const auto mean = run.average(vector, k * period, (k + 1) * period);
+                    REQUIRE(mean.has_value());
+                    low = std::min(low, *mean);
+                    high = std::max(high, *mean);
+                }
+                largest = std::max({largest, std::fabs(low), std::fabs(high)});
+                moved = std::max(moved, 0.5 * (high - low));
+            }
+            CHECK(windings >= 2);
+            CHECK(moved <= 0.05 * largest);
         }
 }
 

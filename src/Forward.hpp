@@ -31,6 +31,8 @@ struct ForwardDesign {
     double outputVoltage, outputPower, switchingFrequency, efficiency, diodeDrop;
     double turnsRatio;             // n = primary:secondary (main output)
     double dutyCycle;              // operating duty at nominal Vin = n*(Vout+Vd)/Vin
+    double drivenDutyCycle;        // the duty the switch is driven at: dutyCycle plus what the leakage costs
+    double leakageInductance;      // largest each secondary may have, at the primary (CommutationLeakage.hpp)
     double magnetizingInductance;  // Lm (primary; demag is 1:1)
     double outputInductance;       // Lout (the buck-like output filter inductor, main output)
     double loadResistance;

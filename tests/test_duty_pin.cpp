@@ -17,6 +17,7 @@
 #include <vector>
 #include "KirchhoffApi.hpp"
 #include "conduction.hpp"
+#include "leakage_expectation.hpp"
 #include "Psfb.hpp"
 #include "IsolatedBuck.hpp"
 #include "ConverterAnalytical.hpp"
@@ -120,8 +121,10 @@ TEST_CASE("Customer ACF at a pinned duty of 0.5 runs the deck and the model at 0
         const json& o = d.at("outputs").at(0);
         CHECK(o.at("name") == "out0");
         CHECK(o.at("requestedVoltage").get<double>() == 13.0);
-        const double vo = 0.5 * vin / 1.0 - vd;
-        CHECK_THAT(o.at("voltage").get<double>(), WithinRel(vo, 1e-9));
+        // The delivered rail is the one whose switch, with the transformer's leakage, is on for half the period (ABT #4227).
+        const double vo = o.at("voltage").get<double>();
+        CHECK(vo < 0.5 * vin / 1.0 - vd);
+        CHECK_THAT(leakage_expectation::duty(leakage_expectation::active_clamp(r.at("tas"), vin, 140e3), vo + vd, vo / R), WithinRel(0.5, 1e-6));
         CHECK_THAT(o.at("power").get<double>(), WithinRel(vo * vo / R, 1e-9));
         // The TAS carries the delivered rail, so the deck's synthesized load stays the requested R.
         const json& tasOut = r.at("tas").at("inputs").at("operatingPoints").at(0).at("outputs").at(0);
@@ -131,7 +134,7 @@ TEST_CASE("Customer ACF at a pinned duty of 0.5 runs the deck and the model at 0
 
 TEST_CASE("Without the pin the ACF still derives its duty from the requested rail", "[duty-pin][acf]") {
     const json r = process("acf", customer_acf(74.5, json::object()));
-    CHECK_THAT(stimulus_duty(r, "Q1"), WithinRel((13.0 + 0.24) * 1.0 / 74.5, 1e-12));
+    CHECK_THAT(stimulus_duty(r, "Q1"), WithinRel(leakage_expectation::duty(leakage_expectation::active_clamp(r.at("tas"), 74.5, 140e3), 13.0 + 0.24, 24.0), 1e-6));
     CHECK_FALSE(r.at("diagnostics").contains("outputs"));
     CHECK_FALSE(r.at("diagnostics").contains("forcedDutyCycle"));
 }

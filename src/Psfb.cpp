@@ -84,12 +84,10 @@ PsfbDesign design_psfb(const json& tasInputs) {
     // center-tapped and current-doubler secondaries conduct through one at a time (Vo+Vd).
     const double Vdtot = rectifier_path_diodes(d.rectifierType) * req::rectifier_drop(d.config, Io);
 
-    // Series (resonant + leakage) inductor Lr: the smaller of a 2 uH default and the value giving
-    // <= 2% duty loss at rated load (MKF Psfb::process_design_requirements).
+    // Series (resonant + leakage) inductor Lr: the largest the allowed duty loss leaves room for at rated load, so the
+    // legs keep as much energy for zero-voltage switching as it can buy (ABT #4227).
     double nSeed = etaConv * vSizing * Dcmd / (Vo + Vdtot);
-    double LrCap = (Io > 0) ? 0.02 * std::max(nSeed, 0.1) * vSizing / (4.0 * Io * Fs) : 2e-6;
-    double Lr = std::min(2e-6, LrCap);
-    Lr = std::max(Lr, 1e-7);
+    double Lr = cfg::commutation_duty_loss(d.config) * nSeed * vSizing / (4.0 * Io * Fs);
     // della-Pollock / MKF AdvancedPsfb: a pinned Lr (desiredSeriesInductance in designRequirements,
     // or config["seriesInductance"]) fixes the commutation inductor and the duty-loss iteration
     // below sizes the turns ratio around THAT value (ABT #100 P3).

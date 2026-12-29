@@ -433,6 +433,15 @@ inline double capacitance_for_resonant_pulses(const json& in, double current, do
     return capacitance_for_unfed_time(in, current, chargeTime, outputVoltage);
 }
 
+// Share of the power pulse's time that reversing the current through the transformer's leakage (or the series inductor
+// that works with it) may take at rated load. It sets the PSFB's and PSHB's series inductance and the largest leakage the
+// hard-switched converters accept. config "commutationDutyLoss" (ABT #4227).
+inline double commutation_duty_loss(const json& in) {
+    const double loss = get(in, "commutationDutyLoss", 0.02);
+    if (!(loss > 0.0 && loss < 1.0))
+        throw std::invalid_argument("commutationDutyLoss must be between 0 and 1, got " + std::to_string(loss));
+    return loss;
+}
 // Switch Rds(on) loss budget as a fraction of rated power (the maxOnResistance requirement). config "rdsOnLossFraction".
 inline double rds_on_loss_fraction(const json& in, double dflt = 0.01) { return get(in, "rdsOnLossFraction", dflt); }
 

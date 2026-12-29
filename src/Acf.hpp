@@ -33,7 +33,9 @@ struct AcfOutputLeg {
 struct AcfDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
     double outputVoltage, outputPower, switchingFrequency, efficiency, diodeDrop;
-    double dutyCycle;              // D = main-switch duty (operating point, fixed)
+    double dutyCycle;              // D: the duty the outputs see at the operating point
+    double drivenDutyCycle;        // the duty the switch is driven at: dutyCycle plus what the leakage costs
+    double leakageInductance;      // largest the transformer may have, at the primary (CommutationLeakage.hpp)
     double deadFraction;          // dead time fraction between main & clamp switches
     // The design STATES its dead time (config.forcedDeadTime or config.deadTimeFraction): then it applies to both
     // edges as stated. Otherwise the Sc-off -> Q1-on edge gets the dead time its transition needs (build_acf_tas).

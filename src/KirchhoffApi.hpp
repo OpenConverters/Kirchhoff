@@ -106,8 +106,9 @@ KH_API std::string simulate_ngspice(const std::string& tasJson, const std::strin
 // (Alf ruling 218): kind a CTAS::ConfigurationStrap::Kind name ("TiedLow" / "TiedHigh" / "ResistorToGround" / "Open"),
 // resistor {stage, component, value} for ResistorToGround, else null; [] when the record states no configuration pins.
 // And "droppedInitialConditions": [{node, field, voltage, reason}] -- each node voltage the assembler's .ic rule did
-// not state (reason is a Kirchhoff::InitialConditionDropReason name, today only "NoMatrixDiagonal": the node owns no
-// diagonal matrix entry, which the KLU solver needs for an .ic).
+// not state (reason is a Kirchhoff::InitialConditionDropReason name: "NoMatrixDiagonal", the node owns no diagonal
+// matrix entry, which the KLU solver needs for an .ic). A winding's start current left out because its magnetic is a
+// real part's subcircuit is {stage, component, winding, current, field, reason: "WindingInSubcircuit"}.
 // And "capacitorEsr": [{stage, component, esr, source, esrFrequency, switchingFrequency}] -- the ESR each DATASHEET
 // capacitor was lowered with; source is the CAS::EsrSource name: "ESR_POINTS" (the maker's curve at the switching
 // frequency), "ESR_FROM_DF" (the maker's dissipation factor at esrFrequency, because the part has no curve or its

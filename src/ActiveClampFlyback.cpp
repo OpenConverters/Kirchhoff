@@ -682,6 +682,7 @@ json build_active_clamp_flyback_tas(const ActiveClampFlybackDesign& d) {
     fd.resonantCapacitance = 0.0;
     fd.valleyDeadTime = 0.0;
     json tas = build_flyback_tas(fd);
+    tas["simulation"].erase("initialConditions");   // the diode-clamped flyback's start state, not this converter's
 
     const double io = output_current(d);
     const auto ssNom = AN::solve_active_clamp_flyback(circuit_at(d, f.inputVoltage), io);

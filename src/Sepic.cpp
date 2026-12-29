@@ -1,4 +1,5 @@
 #include "Sepic.hpp"
+#include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_sepic + excitations_processed/winding_current
@@ -289,22 +290,30 @@ json build_sepic_tas(const SepicDesign& d) {
         const double dt = d.deadFraction;
         json st2; st2["stage"] = "sepicCell"; st2["component"] = "Q2"; st2["signal"] = "gate";
         st2["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st2["waveform"]); st2["waveform"]["frequency"] = d.switchingFrequency;
-        st2["waveform"]["dutyCycle"] = std::max(0.0, (1.0 - d.dutyCycle) - 2.0 * dt);
-        st2["waveform"]["phase"] = (d.dutyCycle + dt) * 360.0;
+        // Both switches state the dead time before their turn-on (DriveTiming.hpp). A duty that leaves the rectifier
+        // no on-time is refused (KirchhoffErrorCode::DEAD_TIME_INFEASIBLE), as in the buck and the boost.
+        drive_timing::set_pwm_timing(tas["simulation"]["stimulus"][0]["waveform"], d.dutyCycle, 0.0, dt,
+                                     d.switchingFrequency);
+        drive_timing::set_pwm_timing(st2["waveform"], (1.0 - d.dutyCycle) - 2.0 * dt, (d.dutyCycle + dt) * 360.0, dt,
+                                     d.switchingFrequency);
         tas["simulation"]["stimulus"].push_back(st2);
     }
     // Start from the state the converter repeats just before Q1 turns on, the rectifier still conducting: the output
     // charged, node B a drop above it, node A higher by the coupling capacitor's Vin, both inductors at the valley of
     // their ripple. From rest this lossless circuit rings for thousands of periods; stated in full, this state is what
-    // the extractor solves the steady state from (it samples at the same instant).
-    { const double onVoltSeconds = d.inputVoltage * d.dutyCycle / fsw;   // across L1, and through Cs across L2
-      const double valley1 = iout * d.dutyCycle / (1.0 - d.dutyCycle) - 0.5 * onVoltSeconds / d.inductanceL1;
-      const double valley2 = iout - 0.5 * onVoltSeconds / d.inductanceL2;
+    // the extractor solves the steady state from (it samples at the same instant). The duty makes up for the losses the
+    // efficiency states, which this circuit does not have: its output settles above the nominal one, where the duty puts it.
+    { const double coupling = d.coupledInductor ? 1.0 + d.couplingCoefficient : 1.0;   // both windings see one voltage
+      const double onVoltSeconds = d.inputVoltage * d.dutyCycle / fsw / coupling;   // across L1, and through Cs across L2
+      const double settled = d.inputVoltage * d.dutyCycle / (1.0 - d.dutyCycle) - d.diodeDrop;
+      const double load = iout * settled / d.outputVoltage;   // into the load's resistance
+      const double valley1 = load * d.dutyCycle / (1.0 - d.dutyCycle) - 0.5 * onVoltSeconds / d.inductanceL1;
+      const double valley2 = load - 0.5 * onVoltSeconds / (d.coupledInductor ? d.inductanceL1 : d.inductanceL2);
       auto winding = [&](const char* component, int index, double current) {
           json ic; ic["stage"] = "sepicCell"; ic["component"] = component; ic["winding"] = index; ic["current"] = current; return ic; };
-      json vo; vo["node"] = "Vout"; vo["voltage"] = d.outputVoltage;
-      json vb; vb["node"] = "sepicCell.nodeB"; vb["voltage"] = d.outputVoltage + d.diodeDrop;
-      json va; va["node"] = "sepicCell.nodeA"; va["voltage"] = d.inputVoltage + d.outputVoltage + d.diodeDrop;
+      json vo; vo["node"] = "Vout"; vo["voltage"] = settled;
+      json vb; vb["node"] = "sepicCell.nodeB"; vb["voltage"] = settled + d.diodeDrop;
+      json va; va["node"] = "sepicCell.nodeA"; va["voltage"] = d.inputVoltage + settled + d.diodeDrop;
       tas["simulation"]["initialConditions"] = json::array({vo, va, vb, winding(d.coupledInductor ? "L12" : "L1", 0, valley1),
           d.coupledInductor ? winding("L12", 1, valley2) : winding("L2", 0, valley2)}); }
     req::finalize_control_seeds(tas, Topology::SEPIC_CONVERTER);  // CTAS seed: topology+fsw for switching controllers

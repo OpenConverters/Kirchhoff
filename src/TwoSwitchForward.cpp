@@ -2,6 +2,7 @@
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_two_switch_forward + excitations_processed/winding_current
+#include "CommutationLeakage.hpp"
 #include "KirchhoffConfig.hpp"
 #include "DutyPin.hpp"
 #include <cmath>
@@ -46,21 +47,24 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
     const double iout = d.outputPower / d.outputVoltage;
     d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage);  // bound rectifier diode Vf at the operating current (ABT #3480)
     const double maxDuty = cfg::get(d.config, "maxDutyCycle", kMaxDuty);
-    double n = etaConv * vinMin * maxDuty / (d.outputVoltage + d.diodeDrop);
-    n = std::round(n * 100.0) / 100.0;
-    // n is sized off Vin_min but the solver is evaluated at Vin_NOMINAL, where the duty must stay
-    // within the reset-limited maximum. With no input headroom (Vin_nom == Vin_min, e.g. a nominal-
-    // only inputVoltage spec) the 2-dp rounding can tip D_nom just past maxDuty and
-    // analytical_two_switch_forward rejects it (t1 > T/2). Cap n at the largest 2-dp ratio keeping
-    // D_nom <= maxDuty; slack (unchanged) for any spec with real input range, so the golden designs
-    // stay byte-identical.
-    // The cap is taken at the range MINIMUM, where the duty is largest (ABT #2160): the 2-dp rounding of n off
-    // Vin_min can tip D(Vin_min) just past maxDuty, and the design must run at every input of its range (its
-    // parts are rated over the range by building it at the corners). Taken at the operating point or at the
-    // range nominal, a ratio rounded up made the design throw t1 > T/2 at its own range minimum. A spec without a
-    // range (Vin_min = its nominal) is unchanged.
-    const double vinDesign = vinMin;
-    n = std::min(n, std::floor((etaConv * maxDuty * vinDesign / (d.outputVoltage + d.diodeDrop)) * 100.0) / 100.0);
+    // The switch is driven longer than the outputs' duty by what the transformer's leakage costs (CommutationLeakage.hpp).
+    std::vector<commutation::ForwardRail> rails;
+    for (size_t i = 0; i < dr.at("outputs").size(); ++i) {
+        const double v = std::fabs(nominal(dr.at("outputs").at(i).at("voltage")));
+        const bool stated = tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty();
+        const double current = (stated ? tasInputs.at("operatingPoints").at(0).at("outputs").at(i).at("power").get<double>()
+                                       : nominal(dr.at("outputs").at(i).at("power"))) / v;
+        rails.push_back({v + req::rectifier_drop(d.config, current), current, req::provided_turns_ratio(dr, i)});
+    }
+    auto magnetizing_at = [&](double ratio) { return req::provided_inductance(dr).value_or(vinMin * ratio / (d.switchingFrequency * iout)); };
+    // The main output inductor a ratio leads to (sized below), or the pinned one.
+    const auto pinnedFilter = cfg::pinned_parts_per_output(d.config, "outputInductance", rails.size(), "Two-switch forward");
+    auto filter_at = [&](double ratio) {
+        return pinnedFilter ? pinnedFilter->at(0) : d.outputVoltage * (1.0 - ratio * rails[0].voltage / vinMax) /
+            (d.switchingFrequency * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * rails[0].current); };
+    const double nMax = commutation::forward_ratio(d.config, rails, vinMin, etaConv * maxDuty, d.switchingFrequency, magnetizing_at, filter_at, "design_two_switch_forward: ");
+    // Rounded DOWN to 2 dp, so that the rounding never pushes the duty at Vin_min past the maximum (ABT #2160).
+    const double n = std::floor(nMax * 100.0) / 100.0;
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
     d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(n);
@@ -68,8 +72,7 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
     // duty-derived n above is only its default). The analytical solver derives the duty from d.turnsRatio, so
     // the deck duty and Lm must too: a pinned n = 1 at 36 V ran the deck at D = 0.459 (the sized n = 1.30) while
     // the model solved D = 0.353, and the deck delivered 15.6 V for a 12 V design.
-    d.magnetizingInductance = req::provided_inductance(dr).value_or(
-        vinMin * d.turnsRatio / (d.switchingFrequency * iout));
+    d.magnetizingInductance = magnetizing_at(d.turnsRatio);
     // Output inductor (ABT #2160): Lout = Vout*(1-D)/(fsw * rippleRatio * Iout), the ripple ratio relative to the
     // output current. The peak-to-peak ripple grows with Vin, so D is the switch duty at the worst ripple corner,
     // Vin_max: D(Vin_max) = n*(Vout+Vd)/Vin_max (the deck's duty law). One inductor for the whole input range.
@@ -99,7 +102,7 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
             leg.outputInductance = d.outputInductance;
         } else {
             leg.diodeDrop = req::rectifier_drop(d.config, iout_i);
-            double ni = etaConv * vinMin * cfg::get(d.config, "maxDutyCycle", kMaxDuty) / (leg.voltage + leg.diodeDrop);
+            double ni = nMax * rails[0].voltage / rails[i].voltage;
             ni = std::round(ni * 100.0) / 100.0;
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);
             // Every rail shares the one switch, so its inductor sees the same worst-corner duty.
@@ -124,10 +127,13 @@ TwoSwitchForwardDesign design_two_switch_forward(const json& tasInputs) {
                                            : cfg::capacitance_for_ripple_current(d.config, dILout, d.switchingFrequency, leg.voltage);
     }
     d.outputCapacitance = d.outputs[0].outputCapacitance;
+    commutation::finish_forward(d, "design_two_switch_forward: ");
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives the switch at exactly that duty;
     // the rails it delivers into the requested loads become the result (DutyPin.hpp).
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config))
-        duty_pin::pin_forward_family(d, *forcedDuty, ripple, 0.5, "the clamp diodes need the rest of the period to reset the core", "Two-switch forward");
+        commutation::pin_forward_drive(d, *forcedDuty, [&](TwoSwitchForwardDesign& at, double duty) {
+            duty_pin::pin_forward_family(at, duty, ripple, 0.5, "the clamp diodes need the rest of the period to reset the core", "Two-switch forward");
+        }, "Two-switch forward: ");
     return d;
 }
 
@@ -184,7 +190,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     const double rippleOp = AN::forward_output_ripple_ratio(Vin, turnsRatios.at(0), Vouts.at(0), d.outputs[0].diodeDrop,
                                                             fsw, d.outputs[0].outputInductance, iouts.at(0));
     const MAS::OperatingPoint aopNom = AN::analytical_two_switch_forward(Vin, Vouts, iouts, turnsRatios, fsw, Lm,
-                                                             d.outputs[0].outputInductance, rippleOp, d.outputs[0].diodeDrop);
+                                                             d.outputs[0].outputInductance, rippleOp, d.outputs[0].diodeDrop, d.leakageInductance);
     const double IpkPri  = AN::winding_current(aopNom, 0, "peak");   // primary peak (switch rating)
     cfg::check_maximum_switch_current(d.config, IpkPri, "build_two_switch_forward_tas");
     const double IrmsPri = AN::winding_current(aopNom, 0, "rms");    // primary rms (switch RdsOn conduction)
@@ -211,6 +217,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
         // window makes the magnetic adviser GAP the core down onto it; minimum-only leaves it ungapped,
         // as PSFB/AHB-forward (abt #56/#58). The derived Lm stays the floor and drives the excitations. (ABT #1484)
         /*lmIsMinimum=*/true);
+    req::set_leakage_requirement(xfmr["inputs"], std::vector<double>(turnsRatios.size(), d.leakageInductance), "maximum");
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
     capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltage / cfg::v_derate_capacitor(d.config);
@@ -377,7 +384,7 @@ json build_two_switch_forward_tas(const TwoSwitchForwardDesign& d) {
     auto stim = [&](const char* sw) {
         json st; st["stage"] = "forwardCell"; st["component"] = sw; st["signal"] = "gate";
         st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = d.switchingFrequency;
-        st["waveform"]["dutyCycle"] = d.dutyCycle;
+        st["waveform"]["dutyCycle"] = d.drivenDutyCycle;
         return st; };
     tas["simulation"]["stimulus"] = json::array({stim("Q1"), stim("Q2")});
     // Precharge the output rail(s) to their design voltage. From 0 V the deck spent its whole simulated

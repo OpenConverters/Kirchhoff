@@ -503,6 +503,12 @@ inline void set_leakage_requirement(json& magneticInputs, const std::vector<doub
     }
     magneticInputs["designRequirements"]["leakageInductance"] = arr;
 }
+// The same, for a transformer that may have up to `maximum` and is taken to have `expected` until it is chosen.
+inline void set_leakage_requirement(json& magneticInputs, size_t secondaries, double expected, double maximum) {
+    set_leakage_requirement(magneticInputs, std::vector<double>(secondaries, maximum), "maximum");
+    if (expected > 0)   // an ideally coupled transformer expects none
+        for (auto& entry : magneticInputs["designRequirements"]["leakageInductance"]) entry["nominal"] = expected;
+}
 
 // Append a second operating point to a magnetic's inputs: the first operating point with the primary (winding 0)
 // current raised by `deltaCurrent` at every sample — a magnetizing-current (flux) excursion the secondaries do

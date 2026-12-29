@@ -2,6 +2,8 @@
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"   // single FHA source: analytical_forward + excitations_processed/winding_current
+#include "CommutationLeakage.hpp"
+#include "DiodeClamp.hpp"
 #include "KirchhoffConfig.hpp"
 #include "DutyPin.hpp"
 #include <cmath>
@@ -47,22 +49,24 @@ ForwardDesign design_forward(const json& tasInputs) {
     // Turns ratio n = Vin_min*D_max/(Vout+Vd) so D(Vin_min)=D_max (MKF). Rounded to 2 dp.
     d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage);  // bound rectifier diode Vf at the operating current (ABT #3480)
     const double maxDuty = cfg::get(d.config, "maxDutyCycle", kMaxDuty);
-    double n = etaConv * vinMin * maxDuty / (d.outputVoltage + d.diodeDrop);
-    n = std::round(n * 100.0) / 100.0;
-    // n is sized off Vin_min so D reaches maxDuty at the lowest input; the solver, however, is
-    // evaluated at Vin_NOMINAL (below), where the duty must stay within the reset-limited maximum.
-    // With no input headroom (Vin_nom == Vin_min, e.g. a nominal-only inputVoltage spec) the 2-dp
-    // rounding of n can tip D_nom just past maxDuty, and analytical_forward then rejects the design
-    // (t1 > T/2). Cap n at the largest 2-dp ratio keeping D_nom <= maxDuty. For a spec with real
-    // input range this is slack (D_nom < maxDuty by headroom) and leaves n untouched, so the golden
-    // MKF-equivalence designs are byte-unchanged; it only bites the degenerate no-headroom case.
-    // The cap is taken at the range MINIMUM, where the duty is largest (ABT #2160): the 2-dp rounding of n off
-    // Vin_min can tip D(Vin_min) just past maxDuty, and the design must run at every input of its range (its
-    // parts are rated over the range by building it at the corners). Taken at the operating point or at the
-    // range nominal, a ratio rounded up made the design throw t1 > T/2 at its own range minimum. A spec without a
-    // range (Vin_min = its nominal) is unchanged.
-    const double vinDesign = vinMin;
-    n = std::min(n, std::floor((etaConv * maxDuty * vinDesign / (d.outputVoltage + d.diodeDrop)) * 100.0) / 100.0);
+    // The switch is driven longer than the outputs' duty by what the transformer's leakage costs (CommutationLeakage.hpp).
+    std::vector<commutation::ForwardRail> rails;
+    for (size_t i = 0; i < dr.at("outputs").size(); ++i) {
+        const double v = std::fabs(nominal(dr.at("outputs").at(i).at("voltage")));
+        const bool stated = tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty();
+        const double current = (stated ? tasInputs.at("operatingPoints").at(0).at("outputs").at(i).at("power").get<double>()
+                                       : nominal(dr.at("outputs").at(i).at("power"))) / v;
+        rails.push_back({v + req::rectifier_drop(d.config, current), current, req::provided_turns_ratio(dr, 1 + i)});
+    }
+    auto magnetizing_at = [&](double ratio) { return req::provided_inductance(dr).value_or(vinMin * ratio / (d.switchingFrequency * iout)); };
+    // The main output inductor a ratio leads to (sized below), or the pinned one.
+    const auto pinnedFilter = cfg::pinned_parts_per_output(d.config, "outputInductance", rails.size(), "Forward");
+    auto filter_at = [&](double ratio) {
+        return pinnedFilter ? pinnedFilter->at(0) : d.outputVoltage * (1.0 - ratio * rails[0].voltage / vinMax) /
+            (d.switchingFrequency * cfg::get(d.config, "inductorRippleRatio", kRippleRatio) * rails[0].current); };
+    const double nMax = commutation::forward_ratio(d.config, rails, vinMin, etaConv * maxDuty, d.switchingFrequency, magnetizing_at, filter_at, "design_forward: ");
+    // Rounded DOWN to 2 dp, so that the rounding never pushes the duty at Vin_min past the maximum (ABT #2160).
+    const double n = std::floor(nMax * 100.0) / 100.0;
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
     d.turnsRatio = req::provided_turns_ratio(dr, 1).value_or(n);
@@ -71,8 +75,7 @@ ForwardDesign design_forward(const json& tasInputs) {
     // deck duty, the magnetizing current and Lm must too (a pinned n = 1 used to run the deck at the sized
     // n = 1.30's duty while the model solved n = 1's).
     // Magnetizing inductance: Lm = Vin_min / (fsw * reflected secondary current), reflected = Iout/n.
-    d.magnetizingInductance = req::provided_inductance(dr).value_or(
-        vinMin * d.turnsRatio / (d.switchingFrequency * iout));
+    d.magnetizingInductance = magnetizing_at(d.turnsRatio);
     // Output inductor (ABT #2160): Lout = Vout*(1-D)/(fsw * rippleRatio * Iout), the ripple ratio relative to the
     // output current. The peak-to-peak ripple grows with Vin, so D is the switch duty at the worst ripple corner,
     // Vin_max: D(Vin_max) = n*(Vout+Vd)/Vin_max (the deck's duty law). One inductor for the whole input range.
@@ -104,7 +107,7 @@ ForwardDesign design_forward(const json& tasInputs) {
             leg.diodeDrop = d.diodeDrop;      // preserve the main rail's exact scalar value
             leg.outputInductance = d.outputInductance;
         } else {
-            double ni = etaConv * vinMin * cfg::get(d.config, "maxDutyCycle", kMaxDuty) / (leg.voltage + leg.diodeDrop);
+            double ni = nMax * rails[0].voltage / rails[i].voltage;
             ni = std::round(ni * 100.0) / 100.0;
             leg.turnsRatio = req::provided_turns_ratio(dr, 1 + i).value_or(ni);
             // Every rail shares the one switch, so its inductor sees the same worst-corner duty.
@@ -129,10 +132,13 @@ ForwardDesign design_forward(const json& tasInputs) {
                                            : cfg::capacitance_for_ripple_current(d.config, dILout, d.switchingFrequency, leg.voltage);
     }
     d.outputCapacitance = d.outputs[0].outputCapacitance;
+    commutation::finish_forward(d, "design_forward: ");
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives the switch at exactly that duty;
     // the rails it delivers into the requested loads become the result (DutyPin.hpp).
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config))
-        duty_pin::pin_forward_family(d, *forcedDuty, ripple, 0.5, "the demagnetizing winding needs the rest of the period to reset the core", "Forward");
+        commutation::pin_forward_drive(d, *forcedDuty, [&](ForwardDesign& at, double duty) {
+            duty_pin::pin_forward_family(at, duty, ripple, 0.5, "the demagnetizing winding needs the rest of the period to reset the core", "Forward");
+        }, "Forward: ");
     return d;
 }
 
@@ -192,7 +198,7 @@ json build_forward_tas(const ForwardDesign& d) {
     const double rippleOp = AN::forward_output_ripple_ratio(Vin, turnsRatios.at(1), Vouts.at(0), d.outputs[0].diodeDrop,
                                                             fsw, d.outputs[0].outputInductance, iouts.at(0));
     const MAS::OperatingPoint aopNom = AN::analytical_forward(Vin, Vouts, iouts, turnsRatios, fsw, Lm,
-                                                             d.outputs[0].outputInductance, rippleOp, d.outputs[0].diodeDrop);
+                                                             d.outputs[0].outputInductance, rippleOp, d.outputs[0].diodeDrop, d.leakageInductance);
     const double IpkPri  = AN::winding_current(aopNom, 0, "peak");   // primary trapezoid peak (switch rating)
     cfg::check_maximum_switch_current(d.config, IpkPri, "build_forward_tas");
     const double IrmsPri = AN::winding_current(aopNom, 0, "rms");    // primary rms (switch RdsOn conduction)
@@ -211,13 +217,19 @@ json build_forward_tas(const ForwardDesign& d) {
         // window makes the magnetic adviser GAP the core down onto it; minimum-only leaves it ungapped,
         // as PSFB/AHB-forward (abt #56/#58). The derived Lm stays the floor and drives the excitations. (ABT #1484)
         /*lmIsMinimum=*/true);
+    // The reset winding takes the switch's current at turn-off. Until its leakage has let it, the diode clamp across the
+    // primary holds the switch: above the reset voltage, Vin with the 1:1 winding (DiodeClamp.hpp). The secondaries'
+    // leakage costs duty instead.
+    const DiodeClamp clamp = design_diode_clamp(d.config, d.inputVoltageMax, IpkPri, totalOutputPower, fsw, 1, "build_forward_tas: ");
+    const DiodeClampParts clampParts = diode_clamp_parts(d.config, clamp, d.inputVoltageMax + clamp.voltage, IpkPri);
+    { std::vector<double> leakage(turnsRatios.size(), d.leakageInductance); leakage.at(0) = clamp.leakage;
+      req::set_leakage_requirement(xfmr["inputs"], leakage, "maximum"); }
 
     // --- semiconductor stresses (single-switch forward, 1:1 demag reset) ---
-    // Primary switch blocks Vin_max + the reflected reset voltage. With a 1:1 demag winding the core
-    // resets at -Vin, so during reset the open switch sees Vin_max (rail) + Vin_max (reflected demag)
-    // = 2*Vin_max. Evaluated at the max-input corner. ratedVds = stress / V_DERATE. RdsOn budget uses the
+    // Primary switch blocks Vin_max + the clamp's voltage at turn-off, then 2*Vin_max while the 1:1 demag winding
+    // resets the core at -Vin. Evaluated at the max-input corner. ratedVds = stress / V_DERATE. RdsOn budget uses the
     // TOTAL output power (all rails flow through the one primary switch).
-    const double VdsStress = 2.0 * d.inputVoltageMax;
+    const double VdsStress = d.inputVoltageMax + clamp.voltage;
     const double ratedVds  = VdsStress / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn  = cfg::rds_on_loss_fraction(d.config) * totalOutputPower / (IrmsPri * IrmsPri);
     // Demag diode (anode at the demag winding's end, cathode at Vin): during the on-time the reversed demag
@@ -238,14 +250,16 @@ json build_forward_tas(const ForwardDesign& d) {
     // secondary in-phase; demag reversed). The main rail (output 0) keeps its Cout in the output-filter
     // stage (byte-identical single-output deck); extra rails carry Cout_i inside the cell + an external
     // vout_i port whose load the assembler synthesizes. ---
-    std::vector<json> comps{comp("Q1", mosfet), comp("T1", xfmr), comp("Ddemag", ddemag)};
+    std::vector<json> comps{comp("Q1", mosfet), comp("T1", xfmr), comp("Ddemag", ddemag),
+                            comp("Dclmp", clampParts.diode), comp("Cclmp", clampParts.capacitor), comp("Rclmp", clampParts.resistor)};
     std::vector<json> cports{port("vin"), port("gnd"), port("sgnd"), port("vout"), port("gate")};
     std::vector<json> conns;
     conns.push_back(conn("vin_net",  {pin("Q1", "drain"), pin("Ddemag", "cathode"), prt("vin")}));
-    conns.push_back(conn("pri_node", {pin("Q1", "source"), pin("T1", "primary_start")}));
+    conns.push_back(conn("pri_node", {pin("Q1", "source"), pin("T1", "primary_start"), pin("Dclmp", "cathode")}));
+    conns.push_back(conn("clmp", {pin("Dclmp", "anode"), pin("Cclmp", "1"), pin("Rclmp", "1")}));   // sits at -Vclamp
     // demag (secondary1): start at gnd (reversed), end -> demag diode anode
     conns.push_back(conn("demag_in", {pin("T1", "secondary1_end"), pin("Ddemag", "anode")}));
-    std::vector<json> gndEps{pin("T1", "primary_end"), pin("T1", "secondary1_start")};
+    std::vector<json> gndEps{pin("T1", "primary_end"), pin("T1", "secondary1_start"), pin("Cclmp", "2"), pin("Rclmp", "2")};
     // The secondary return is its OWN node. It used to be pushed onto gnd_net with the primary's,
     // which put both sides of T1 on one net and left the drawing asserting an isolation the netlist
     // did not have (ABT #778). The demag winding (secondary1) is PRIMARY-side and stays above.
@@ -393,7 +407,7 @@ json build_forward_tas(const ForwardDesign& d) {
     tas["simulation"]["analyses"] = json::array({an});
     json st; st["stage"] = "forwardCell"; st["component"] = "Q1"; st["signal"] = "gate";
     st["waveform"]["type"] = "pwm"; set_ideal_gate_drive(st["waveform"]); st["waveform"]["frequency"] = fsw;
-    st["waveform"]["dutyCycle"] = d.dutyCycle;
+    st["waveform"]["dutyCycle"] = d.drivenDutyCycle;
     tas["simulation"]["stimulus"] = json::array({st});
     req::finalize_control_seeds(tas, Topology::SINGLE_SWITCH_FORWARD_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);

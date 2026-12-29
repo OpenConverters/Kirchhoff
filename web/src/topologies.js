@@ -331,6 +331,14 @@ const kSplitRipple = () => num('splitCapacitorRipple', 'Split-cap ripple', 0.02,
   { tier: 2, min: 0.001, max: 0.2, step: 0.005, tip: 'Midpoint ripple over Vin,min/2: sizes the two bus-splitting capacitors.' })
 const kSplitCap = () => num('splitCapacitance', 'Split capacitance', null,
   { tier: 2, unit: 'F', min: 0, tip: 'Explicit value of each bus-splitting capacitor (else sized from the midpoint ripple).' })
+// The transformer's leakage (ABT #4227): a chosen transformer's own, and what the converter accepts until there is one.
+const kLeakage = (tip = 'The chosen transformer\'s leakage inductance, at the primary (else the largest the converter accepts).') =>
+  num('leakageInductance', 'Transformer leakage', null, { tier: 2, sym: 'Llk', unit: 'H', min: 0, tip })
+const kDutyLoss = () => num('commutationDutyLoss', 'Duty lost to leakage', 0.02, { tier: 2, min: 0.001, max: 0.2, step: 0.005,
+  tip: 'Share of the period the leakage may take at each switching, at the lowest input: sets the largest leakage.' })
+const kClamp = () => [
+  num('clampVoltageRatio', 'Clamp voltage ratio', 1.5, { tier: 2, min: 1.05, max: 4, step: 0.05, tip: 'Clamp voltage over the reset (reflected) voltage. The switch is rated for the highest input plus the clamp.' }),
+  num('clampLossFraction', 'Clamp loss', 0.02, { tier: 2, min: 0.001, max: 0.2, step: 0.005, tip: 'Share of the output power the clamps may burn: sets the largest leakage.' })]
 const kVderate = () => num('vDerate', 'Voltage derating', 0.8,
   { sym: 'kV', min: 0.3, max: 1, step: 0.05, tip: 'Global device voltage-derating factor (IPC-9592 ≈ 0.8).' })
 
@@ -390,7 +398,7 @@ export const KNOBS = {
     num('resonantCapacitance', 'QR valley cap', 220e-12, { tier: 1, sym: 'Cres', unit: 'F', min: 0, tip: 'Quasi-resonant valley-switching capacitance (QRM mode only).' }),
     num('inputRippleFraction', 'Input ripple', 0.05, { tier: 2, min: 0.001, max: 0.5, step: 0.005, tip: 'Peak-to-peak input-voltage ripple over the lowest input voltage; sizes the input capacitor.' }),
     num('inputCapacitance', 'Input capacitance', null, { tier: 2, sym: 'Cin', unit: 'F', min: 0, tip: 'Explicit input capacitor (else sized from the input ripple).' }),
-    kVderate()],
+    kLeakage(), ...kClamp(), kVderate()],
   two_switch_flyback: [kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('maxDutyCycle', 'Max duty cycle', 0.45, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.49, step: 0.01, tip: 'Must stay below 0.5: it sets Vor below Vin,min so the clamp diodes stay off through the reset.' }),
     num('inductorRippleRatio', 'Magnetizing ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kVderate()],
@@ -409,34 +417,34 @@ export const KNOBS = {
     num('inductorRippleRatio', 'Inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kMaxIsw(), kVderate()],
   forward: [kPinL('Magnetizing inductance', 'Lm'),
     num('maxDutyCycle', 'Max duty cycle', 0.5, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.5, step: 0.01, tip: '≤ 0.5 with a 1:1 reset winding.' }),
-    num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kVderate()],
+    num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kLeakage(), kDutyLoss(), ...kClamp(), kVderate()],
   two_switch_forward: [kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('maxDutyCycle', 'Max duty cycle', 0.5, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.5, step: 0.01 }),
-    num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kVderate()],
+    num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kLeakage(), kDutyLoss(), kVderate()],
   acf: [kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('operatingDutyCycle', 'Duty cycle', 0.45, { tier: 1, sym: 'D', min: 0.05, max: 0.75, step: 0.01 }),
     num('clampCapacitorRipple', 'Clamp-cap ripple', 0.05, { tier: 2, min: 0.001, max: 0.5, step: 0.005, tip: 'Peak-to-peak ripple of the clamp capacitor over its voltage; sizes it, and the switches are rated for the peak.' }),
     num('clampCapacitance', 'Clamp capacitance', null, { tier: 2, sym: 'Cc', unit: 'F', min: 0, tip: 'Explicit clamp capacitor (else sized from its ripple).' }),
-    num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kDead(0.01), kVderate()],
+    num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }), kDead(0.01), kLeakage(), kDutyLoss(), kVderate()],
 
   // ── Isolated Bridge / Push-Pull ──────────────────────────────────────────────
   push_pull: [kPinL('Magnetizing inductance', 'Lm'),
     num('maxDutyCycle', 'Max duty cycle', 0.48, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.49, step: 0.01, tip: '< 0.5 per switch.' }),
     num('inductorRippleRatio', 'Output-inductor ripple', 0.4, { sym: 'ΔIL', min: 0.01, max: 2, step: 0.05 }),
     kOutCap(100e-6),
-    num('leakDampR', 'Leak damper R', 10, { sym: 'R', unit: 'Ω', min: 0 }),
-    num('leakDampC', 'Leak damper C', 1e-9, { sym: 'C', unit: 'F', min: 0 }), kMaxIsw(), kVderate()],
+    num('leakDampR', 'Leak damper R', null, { sym: 'R', unit: 'Ω', min: 0, tip: 'Simulation aid across the primary (else critical damping of the transformer\'s leakage).' }),
+    num('leakDampC', 'Leak damper C', null, { sym: 'C', unit: 'F', min: 0, tip: 'Simulation aid across the primary (else as large as the switches\' snubber capacitors).' }), kMaxIsw(), kLeakage(), kDutyLoss(), ...kClamp(), kVderate()],
   half_bridge: [kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('maxDutyCycle', 'Max duty cycle', 0.45, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.49, step: 0.01, tip: 'Per switch at Vin,min (< 0.5): sets the turns ratio.' }),
     num('inductorRippleRatio', 'Output-inductor ripple', 0.3, { sym: 'ΔIL', min: 0.01, max: 1.5, step: 0.05, tip: 'At Vin,max, where it is largest.' }),
     num('magnetizingCurrentFraction', 'Magnetizing-current fraction', 0.2, { tier: 2, min: 0.01, max: 0.9, step: 0.01, tip: 'n·ΔIm/2 over the inductor current: sizes Lm. Must stay below the freewheeling inductor current, or a rectifier diode drops out in the dead time.' }),
     kSplitRipple(), kSplitCap(),
-    kOutCap(100e-6), kMaxIsw(), kVderate()],
+    kOutCap(100e-6), kMaxIsw(), kLeakage(), kDutyLoss(), kVderate()],
   full_bridge: [kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('maxDutyCycle', 'Max duty cycle', 0.45, { tier: 1, sym: 'Dmax', min: 0.05, max: 0.49, step: 0.01, tip: 'Per diagonal at Vin,min (< 0.5): sets the turns ratio.' }),
     num('inductorRippleRatio', 'Output-inductor ripple', 0.3, { sym: 'ΔIL', min: 0.01, max: 1.5, step: 0.05, tip: 'At Vin,max, where it is largest.' }),
     num('magnetizingCurrentFraction', 'Magnetizing-current fraction', 0.2, { tier: 2, min: 0.01, max: 0.9, step: 0.01, tip: 'n·ΔIm/2 over the inductor current: sizes Lm. Must stay below the freewheeling inductor current, or a rectifier diode drops out in the dead time.' }),
-    kOutCap(100e-6), kMaxIsw(), kVderate()],
+    kOutCap(100e-6), kMaxIsw(), kLeakage(), kDutyLoss(), kVderate()],
   weinberg: [
     enm('variant', 'Primary variant', [{ id: 'classic', name: 'Classic' }, { id: 'bridge', name: 'Bridge' }], 'classic', 1),
     num('boostDutyTarget', 'Boost-duty target', 0.55, { tier: 1, sym: 'D', min: 0.05, max: 0.95, step: 0.01, tip: 'Sizes the transformer turns ratio.' }),
@@ -511,7 +519,7 @@ export const KNOBS = {
     num('cdOutputFactor', 'Current-doubler factor', 0.465, { min: 0, max: 1, step: 0.05 }),
     num('rippleRatio', 'Output ripple', 0.3, { sym: 'ΔVo', min: 0.001, max: 1, step: 0.02 }),
     num('transformerCoupling', 'Transformer coupling k', 0.999, { tier: 2, sym: 'k', min: 0, max: 1, step: 0.001 }),
-    num('busSplitCap', 'Bus split cap', 10e-6, { tier: 2, unit: 'F', min: 0 }), kVderate()],
+    num('busSplitCap', 'Bus split cap', 10e-6, { tier: 2, unit: 'F', min: 0 }), kLeakage('The chosen transformer\'s leakage inductance, at the primary: the separate resonant inductor is what it leaves of Lr. Give this or the coupling.'), kVderate()],
   src: [
     num('qualityFactor', 'Quality factor', 0.8, { tier: 1, sym: 'Q', min: 0.05, max: 3, step: 0.05 }),
     num('inductanceRatio', 'Inductance ratio', 10, { tier: 1, sym: 'Lm/Lr', min: 1, max: 40, step: 1 }),
@@ -521,7 +529,7 @@ export const KNOBS = {
     num('switchDutyFraction', 'Switch duty fraction', 0.45, { min: 0.05, max: 0.5, step: 0.01 }),
     num('rippleRatio', 'Output ripple', 0.3, { sym: 'ΔVo', min: 0.001, max: 1, step: 0.02 }),
     num('transformerCoupling', 'Transformer coupling k', 0.999, { tier: 2, sym: 'k', min: 0, max: 1, step: 0.001 }),
-    num('busSplitCap', 'Bus split cap', 10e-6, { tier: 2, unit: 'F', min: 0 }), kVderate()],
+    num('busSplitCap', 'Bus split cap', 10e-6, { tier: 2, unit: 'F', min: 0 }), kLeakage('The chosen transformer\'s leakage inductance, at the primary: the separate resonant inductor is what it leaves of Lr. Give this or the coupling.'), kVderate()],
   cllc: [
     num('qualityFactor', 'Quality factor', 0.3, { tier: 1, sym: 'Q', min: 0.05, max: 2, step: 0.05 }),
     num('inductanceRatio', 'Inductance ratio', 4.45, { tier: 1, sym: 'Lm/Lr1', min: 1, max: 20, step: 0.5 }),

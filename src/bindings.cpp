@@ -301,9 +301,7 @@ assembly/simulate steps (tas_to_ngspice / tas_to_ltspice) are topology-agnostic.
               json derived = json::array();
               for (const auto& d : report.derivedControllerValues) derived.push_back(Kirchhoff::to_json(d));
               json dropped = json::array();
-              for (const auto& d : report.droppedInitialConditions)
-                  dropped.push_back(json{{"node", d.node}, {"field", d.field}, {"voltage", d.voltage},
-                                         {"reason", Kirchhoff::to_string(d.reason)}});
+              for (const auto& d : report.droppedInitialConditions) dropped.push_back(Kirchhoff::to_json(d));
               json esr = json::array();
               for (const auto& c : report.capacitorEsr) esr.push_back(Kirchhoff::to_json(c));
               json beads = json::array();

@@ -17,7 +17,9 @@ struct CukDesign {
     double dutyCycle;            // D = (|Vo|+Vd)/(Vin*eff + |Vo| + Vd)
     double inductanceL1;         // input inductor (H)
     double inductanceL2;         // output inductor (H)
-    double couplingCapacitance;  // C1 (F), holds ~Vin+|Vo|
+    double couplingCapacitance;  // C1 (F), holds Vin+|Vo|; isolated: Vin
+    double couplingCapacitorPeakVoltage = 0;            // at the highest input, with its half ripple
+    double secondaryCouplingCapacitorPeakVoltage = 0;   // isolated: C1b, holds |Vo|
     double loadResistance;       // |Vo|^2 / Pout
     double outputCapacitance;
     CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage

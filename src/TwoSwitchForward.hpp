@@ -27,7 +27,9 @@ struct TwoSwitchForwardDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
     double outputVoltage, outputPower, switchingFrequency, efficiency, diodeDrop;
     double turnsRatio;             // n = primary:secondary (main output)
-    double dutyCycle;              // operating duty at nominal Vin
+    double dutyCycle;              // the duty the outputs see at nominal Vin
+    double drivenDutyCycle;        // the duty the switch is driven at: dutyCycle plus what the leakage costs
+    double leakageInductance;      // largest the transformer may have, at the primary (CommutationLeakage.hpp)
     double magnetizingInductance;
     double outputInductance;       // main output filter inductor
     double loadResistance;

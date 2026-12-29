@@ -41,7 +41,7 @@ struct SrcDesign {
     double resonantCapacitorPeakVoltage = 0.0;   // the tank capacitor's, at the worst input voltage
     double outputVoltage, outputPower, switchingFrequency, efficiency;
     double turnsRatio;                // n = (k_bridge·Vin_nom) / Vout (per CT half-winding)
-    double resonantInductance;        // Lr
+    double resonantInductance;        // Lr, the transformer's leakage included (the separate inductor is the rest)
     double resonantCapacitance;       // Cr
     double magnetizingInductance;     // Lm ≈ 10·Lr (large, non-resonant)
     double resonantFrequency;         // fr: the series-tank resonance (= switchingFrequency unless
