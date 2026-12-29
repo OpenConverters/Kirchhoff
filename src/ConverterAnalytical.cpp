@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <complex>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -16,6 +17,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "SasConverter.hpp"    // IDEAL_DIODE_VT
 #include "JsonUtil.hpp"        // strip_nulls — a captured operating point is a schema-valid MAS document
 #include "KirchhoffError.hpp"
 
@@ -658,8 +660,10 @@ IsolatedBuckDeadTimes isolated_buck_dead_times(double baseDuty, double inputVolt
     throw std::runtime_error("isolated_buck_dead_times: the freewheel of the dead times has no fixed point");
 }
 
-double isolated_buck_boost_duty_cycle(double inputVoltage, double primaryOutputVoltage, double efficiency) {
-    return primaryOutputVoltage / (inputVoltage + primaryOutputVoltage) * efficiency;
+double isolated_buck_boost_duty_cycle(double inputVoltage, double primaryOutputVoltage, double diodeVoltageDrop,
+                                      double efficiency) {
+    const double reset = primaryOutputVoltage + diodeVoltageDrop;
+    return reset / (inputVoltage * efficiency + reset);
 }
 
 double solve_output_voltage_for_duty(const std::function<double(double)>& dutyAt, double dutyCycle,
@@ -947,6 +951,32 @@ MAS::Waveform forward_secondary_voltage(double v, double vr, const LeakageTiming
     w.set_ancillary_label(MAS::WaveformLabel::CUSTOM);
     return w;
 }
+// A period of `w` (corners, jumps allowed) as 128 samples, each its average over the sample's interval: the way a simulated
+// period is recorded (ConverterExtract). For a commutation pulse about as short as one interval, whose single samples
+// would misstate its charge.
+MAS::Waveform interval_averaged(const MAS::Waveform& w, double period) {
+    constexpr int kSamples = 128;
+    const std::vector<double> y = w.get_data(), t = w.get_time().value();
+    const double step = period / kSamples;
+    std::vector<double> data(kSamples, 0.0), time(kSamples);
+    for (int k = 0; k < kSamples; ++k) time[k] = k * step;
+    const auto add = [&](int k, double from, double to) {   // the area of w over [from, to] into sample k
+        for (size_t p = 1; p < t.size(); ++p) {
+            const double a = std::max(from, t[p - 1]), b = std::min(to, t[p]);
+            if (!(b > a)) continue;
+            const double slope = (y[p] - y[p - 1]) / (t[p] - t[p - 1]);
+            data[k] += (y[p - 1] + slope * (0.5 * (a + b) - t[p - 1])) * (b - a) / step;
+        }
+    };
+    add(0, 0.0, 0.5 * step);
+    add(0, period - 0.5 * step, period);   // the first interval is centred on 0
+    for (int k = 1; k < kSamples; ++k) add(k, (k - 0.5) * step, (k + 0.5) * step);
+    MAS::Waveform out;
+    out.set_data(data);
+    out.set_time(time);
+    out.set_ancillary_label(MAS::WaveformLabel::CUSTOM);
+    return out;
+}
 // `held`: how long after turn-off the switching node still falls and the current keeps its peak (active clamp).
 MAS::Waveform forward_secondary_current(double low, double high, const LeakageTiming& lk, double frequency, double held = 0.0) {
     const double period = 1.0 / frequency;
@@ -1116,6 +1146,7 @@ MAS::OperatingPoint analytical_forward(double inputVoltage,
                                                          demagTurnsRatio * magnetizationCurrent, 0, 0});
             currentWaveform.set_time(std::vector<double>{0, lk.on(), lk.on(), lk.on() + lk.fall, lk.on() + lk.fall + td, period});
             currentWaveform.set_ancillary_label(Lbl::CUSTOM);
+            currentWaveform = interval_averaged(currentWaveform, period);
         }
         const MAS::Waveform voltageWaveform = forward_primary_voltage(inputVoltage / demagTurnsRatio, inputVoltage, lk, td, period);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
@@ -1816,7 +1847,113 @@ MAS::OperatingPoint analytical_fsbb(double inputVoltage, double outputVoltage,
     return with_model_duty(std::move(operatingPoint), dutyForWaveform);
 }
 
+IsolatedBuckRailCurrent::IsolatedBuckRailCurrent(const IsolatedBuckRailSwing& swing, size_t rail, double turnsRatio,
+                                                 double loadCurrent, double period, double conductionTime)
+    : load_(loadCurrent), deadTime_(swing.deadTime), blocksAt_(conductionTime) {
+    const double leakage = swing.leakageInductance / (turnsRatio * turnsRatio);   // seen from the secondary
+    damping_ = SAS::IDEAL_DIODE_VT / loadCurrent / (2.0 * leakage);
+    frequency_ = std::sqrt(std::complex<double>(
+        (1.0 / swing.secondaryCapacitances.at(rail) +
+         1.0 / (turnsRatio * turnsRatio * swing.primaryCapacitance)) / leakage - damping_ * damping_));
+    kick_ = deadTime_ > 0.0 ? swing.bodyDiodeVoltageDrop / turnsRatio / leakage : 0.0;
+    // The current is even + A*odd: both tabulated once, A then found on the tables.
+    constexpr int kSamples = 400;
+    const double step = conductionTime / kSamples;
+    std::vector<double> even(kSamples), odd(kSamples);
+    amplitude_ = 0.0;
+    for (int s = 0; s < kSamples; ++s) {
+        even[s] = unblocked((s + 0.5) * step);
+        odd[s] = free_swing((s + 0.5) * step);
+    }
+    int blocked = kSamples;
+    const auto charge = [&](double amplitude) {
+        double sum = 0.0;
+        for (blocked = 0; blocked < kSamples; ++blocked) {
+            const double i = even[blocked] + amplitude * odd[blocked];
+            if (i < 0.0) break;
+            sum += i;
+        }
+        return sum * step;
+    };
+    const double needed = loadCurrent * period;
+    double low = -kick_, high = std::max(kick_, loadCurrent / period);   // the current cannot start downwards
+    if (charge(low) < needed) {
+        for (int it = 0; charge(high) < needed; ++it, high *= 2.0)
+            if (it == 60)
+                throw std::runtime_error("isolated_buck: isolated output " + std::to_string(rail + 1) +
+                                         "'s current has no steady state in one off-time");
+        for (int it = 0; it < 40; ++it) {
+            const double middle = 0.5 * (low + high);
+            (charge(middle) < needed ? low : high) = middle;
+        }
+    } else {
+        high = low;   // the swing alone carries the charge
+    }
+    amplitude_ = high;
+    charge(high);
+    if (blocked < kSamples) blocksAt_ = (blocked + 0.5) * step;
+}
+
+double IsolatedBuckRailCurrent::free_swing(double t) const {   // cos and sin become cosh and i*sinh when overdamped
+    if (t <= 0.0) return 0.0;
+    return (frequency_ == 0.0 ? t : (std::sin(frequency_ * t) / frequency_).real()) * std::exp(-damping_ * t);
+}
+
+double IsolatedBuckRailCurrent::unblocked(double t) const {
+    return load_ * (1.0 - std::cos(frequency_ * t).real() * std::exp(-damping_ * t)) + amplitude_ * free_swing(t) +
+           kick_ * (free_swing(t) - free_swing(t - deadTime_));
+}
+
+double IsolatedBuckRailCurrent::at(double sinceTurnOff) const {
+    if (sinceTurnOff < 0.0 || sinceTurnOff > blocksAt_) return 0.0;
+    return std::max(0.0, unblocked(sinceTurnOff));
+}
+
 namespace {
+constexpr int kRailSwingSamples = 100;   // of the off-time; with the corners the record stays within its 128 samples
+
+// The winding currents of an isolated buck whose rails swing: `magnetizing` through its corner points (time, current),
+// the rails conducting from `start` to `end`. [0] the primary, then one per rail.
+std::vector<MAS::Waveform> swinging_currents(const std::vector<std::pair<double, double>>& magnetizing,
+                                             const std::vector<IsolatedBuckRailCurrent>& rails,
+                                             const std::vector<double>& turnsRatios, double start, double end) {
+    const auto magnetizing_at = [&](double t) {
+        for (size_t p = 1; p < magnetizing.size(); ++p) {
+            const auto& [t0, i0] = magnetizing[p - 1];
+            const auto& [t1, i1] = magnetizing[p];
+            if (t <= t1 && t1 > t0) return i0 + (i1 - i0) * (t - t0) / (t1 - t0);
+        }
+        return magnetizing.back().second;
+    };
+    std::vector<double> times;
+    for (const auto& point : magnetizing)
+        if (point.first < start || point.first > end) times.push_back(point.first);
+    times.push_back(end);   // twice: the rails stop there
+    for (int s = 0; s < kRailSwingSamples; ++s) times.push_back(start + (end - start) * s / kRailSwingSamples);
+    times.push_back(end);
+    std::sort(times.begin(), times.end());
+    std::vector<std::vector<double>> currents(1 + rails.size());
+    for (size_t p = 0; p < times.size(); ++p) {
+        const bool stopped = times[p] > end || (times[p] == end && p > 0 && times[p - 1] == end);
+        double primary = magnetizing_at(times[p]);
+        for (size_t k = 0; k < rails.size(); ++k) {
+            const double i = times[p] < start || stopped ? 0.0 : rails[k].at(times[p] - start);
+            currents[1 + k].push_back(i);
+            primary -= i / turnsRatios[k];
+        }
+        currents[0].push_back(primary);
+    }
+    std::vector<MAS::Waveform> out;
+    for (auto& data : currents) {
+        MAS::Waveform w;
+        w.set_data(data);
+        w.set_time(times);
+        w.set_ancillary_label(MAS::WaveformLabel::CUSTOM);
+        out.push_back(std::move(w));
+    }
+    return out;
+}
+
 // analytical_isolated_buck with the two dead times of the complementary pair (isolated_buck_dead_times). The
 // secondaries conduct while the winding voltage is negative: the low-side interval and every dead time the
 // magnetizing current enters positive. Over that window each delivers its rail current Iout_k on average, rising
@@ -1831,7 +1968,8 @@ MAS::OperatingPoint analytical_isolated_buck_with_dead_times(double inputVoltage
                                                              const std::vector<double>& turnsRatios, double period,
                                                              double inductance, double diodeVoltageDrop,
                                                              double baseDuty, double totalReflectedSecondaryCurrent,
-                                                             double deadTime, double vf) {
+                                                             double deadTime, double vf,
+                                                             const std::optional<IsolatedBuckRailSwing>& swing) {
     using Lbl = MAS::WaveformLabel;
     const double fs = 1.0 / period, td = deadTime, Vin = inputVoltage, Vpri = primaryOutputVoltage;
     const double ImAvg = primaryOutputCurrent + totalReflectedSecondaryCurrent;
@@ -1857,6 +1995,18 @@ MAS::OperatingPoint analytical_isolated_buck_with_dead_times(double inputVoltage
         reflE += secE[k] / turnsRatios[k];
     }
     const auto refl_at = [&](double t) { return reflS + (reflE - reflS) * (t - tcStart) / tc; };
+    std::vector<MAS::Waveform> swinging;
+    if (swing) {
+        IsolatedBuckRailSwing pushed = *swing;
+        if (neg1) pushed.deadTime = 0.0;   // the rails start after that dead time
+        std::vector<IsolatedBuckRailCurrent> rails;
+        for (size_t k = 0; k < turnsRatios.size(); ++k)
+            rails.emplace_back(pushed, k, turnsRatios[k], secondaryOutputCurrents[k], period, tc);
+        std::vector<std::pair<double, double>> corners{{0.0, im[0]}, {tOn, im[1]}, {tOn + td, im[2]},
+                                                       {period - td, im[3]}, {tIdle, im[4]}};
+        if (idle) corners.insert(corners.end(), {{tIdle, 0.0}, {period, 0.0}});
+        swinging = swinging_currents(corners, rails, turnsRatios, tcStart, tcEnd);
+    }
 
     MAS::OperatingPoint operatingPoint;
     {
@@ -1899,7 +2049,7 @@ MAS::OperatingPoint analytical_isolated_buck_with_dead_times(double inputVoltage
         voltageWaveform.set_time(vTime);
         voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
-            WP::complete_excitation(currentWaveform, voltageWaveform, fs, "Primary"));
+            WP::complete_excitation(swing ? swinging[0] : currentWaveform, voltageWaveform, fs, "Primary"));
     }
     for (size_t k = 0; k < turnsRatios.size(); ++k) {
         const double n = turnsRatios[k];
@@ -1925,7 +2075,7 @@ MAS::OperatingPoint analytical_isolated_buck_with_dead_times(double inputVoltage
         voltageWaveform.set_time(vTime);
         voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
-            WP::complete_excitation(currentWaveform, voltageWaveform, fs, "Secondary " + std::to_string(k)));
+            WP::complete_excitation(swing ? swinging[k + 1] : currentWaveform, voltageWaveform, fs, "Secondary " + std::to_string(k)));
     }
     return with_model_duty(std::move(operatingPoint), D);
 }
@@ -1940,7 +2090,8 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
                                              const std::vector<double>& turnsRatios,
                                              double switchingFrequency, double inductance,
                                              double diodeVoltageDrop, double efficiency, double deadTime,
-                                             std::optional<double> bodyDiodeVoltageDrop) {
+                                             std::optional<double> bodyDiodeVoltageDrop,
+                                             const std::optional<IsolatedBuckRailSwing>& swing) {
     using Lbl = MAS::WaveformLabel;
     const size_t nSec = secondaryOutputCurrents.size();
     if (nSec == 0)
@@ -1948,6 +2099,8 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
     if (secondaryOutputVoltages.size() != nSec || turnsRatios.size() != nSec)
         throw std::invalid_argument("analytical_isolated_buck: secondary voltage/current/turnsRatio vectors "
                                     "must be the same length");
+    if (swing && swing->secondaryCapacitances.size() != nSec)
+        throw std::invalid_argument("analytical_isolated_buck: the rail swing needs one capacitance per isolated secondary");
     (void)secondaryOutputVoltages;  // structural; the flyback secondary winding voltage is set by Vpri/n.
     double dutyCycle = isolated_buck_duty_cycle(inputVoltage, primaryOutputVoltage, efficiency);
     if (dutyCycle >= 1) throw std::invalid_argument("analytical_isolated_buck: duty cycle must be smaller than 1");
@@ -1965,7 +2118,7 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
         return analytical_isolated_buck_with_dead_times(inputVoltage, primaryOutputVoltage, primaryOutputCurrent,
                                                         secondaryOutputCurrents, turnsRatios, period, inductance,
                                                         diodeVoltageDrop, dutyCycle, totalReflectedSecondaryCurrent,
-                                                        deadTime, *bodyDiodeVoltageDrop);
+                                                        deadTime, *bodyDiodeVoltageDrop, swing);
     }
     double tOn = dutyCycle * period;
     double magnetizingCurrentRipple = (inputVoltage - primaryOutputVoltage) * tOn / inductance;
@@ -1989,6 +2142,23 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
         reflectedOffEnd += secondaryOffEnd[k] / turnsRatios[k];
     }
 
+    std::vector<MAS::Waveform> swinging;
+    if (swing) {
+        const std::vector<std::pair<double, double>> corners{
+            {0.0, magnetizingCurrentMin}, {tOn, magnetizingCurrentMax}, {period, magnetizingCurrentMin}};
+        const auto until = [&](double end) {
+            std::vector<IsolatedBuckRailCurrent> rails;
+            for (size_t k = 0; k < nSec; ++k)
+                rails.emplace_back(*swing, k, turnsRatios[k], secondaryOutputCurrents[k], period, end - tOn);
+            return swinging_currents(corners, rails, turnsRatios, tOn, end);
+        };
+        // In the dead time before the on-time a primary current flowing back turns the high-side body diode on, and the
+        // input voltage stops the rails at once. Flowing forward it keeps them conducting.
+        swinging = until(period - swing->deadTime);
+        if (swing->deadTime > 0.0 && swinging[0].get_data().at(swinging[0].get_data().size() - 3) > 0.0)
+            swinging = until(period);
+    }
+
     MAS::OperatingPoint operatingPoint;
     // Primary (= the buck inductor winding, PASSIVE): the magnetizing current during t_on (the secondaries
     // block), then the magnetizing current MINUS the ACTUAL reflected secondary current at each instant of
@@ -2003,7 +2173,7 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
         currentWaveform.set_ancillary_label(Lbl::CUSTOM);
         MAS::Waveform voltageWaveform = WP::create_waveform(Lbl::RECTANGULAR, primaryVoltagePeaktoPeak, switchingFrequency, dutyCycle, 0, 0);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
-            WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Primary"));
+            WP::complete_excitation(swing ? swinging[0] : currentWaveform, voltageWaveform, switchingFrequency, "Primary"));
     }
     // Secondaries (one coupled flyback winding per isolated output), in the MAS convention: DOT-reference
     // voltage (+(Vin-Vpri)/N_k while the flux rises during t_on, -(Vpri/N_k - Vd) while the rectifier
@@ -2023,7 +2193,7 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
         voltageWaveform.set_time(std::vector<double>{0, tOn, tOn, period});
         voltageWaveform.set_ancillary_label(Lbl::CUSTOM);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
-            WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency,
+            WP::complete_excitation(swing ? swinging[k + 1] : currentWaveform, voltageWaveform, switchingFrequency,
                                     "Secondary " + std::to_string(k)));
     }
     return with_model_duty(std::move(operatingPoint), dutyCycle);
@@ -2035,12 +2205,13 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
                                              double secondaryOutputCurrent, double switchingFrequency,
                                              double inductance, double turnsRatio,
                                              double diodeVoltageDrop, double efficiency, double deadTime,
-                                             std::optional<double> bodyDiodeVoltageDrop) {
+                                             std::optional<double> bodyDiodeVoltageDrop,
+                                             const std::optional<IsolatedBuckRailSwing>& swing) {
     return analytical_isolated_buck(inputVoltage, primaryOutputVoltage, primaryOutputCurrent,
                                     std::vector<double>{secondaryOutputVoltage},
                                     std::vector<double>{secondaryOutputCurrent},
                                     std::vector<double>{turnsRatio}, switchingFrequency, inductance,
-                                    diodeVoltageDrop, efficiency, deadTime, bodyDiodeVoltageDrop);
+                                    diodeVoltageDrop, efficiency, deadTime, bodyDiodeVoltageDrop, swing);
 }
 
 // Ported from MKF converter_models/IsolatedBuckBoost.cpp:47 (fly-buck-boost; D = Vpri/(Vin+Vpri)·η, calculate_duty_cycle:16).
@@ -2059,7 +2230,7 @@ MAS::OperatingPoint analytical_isolated_buck_boost(double inputVoltage, double p
         secondaryOutputVoltages.size() != turnsRatios.size())
         throw std::invalid_argument("analytical_isolated_buck_boost: need one current and one turnsRatio per isolated secondary");
     (void)secondaryOutputVoltages;  // structural (per-rail); the secondary winding voltage follows Vpri.
-    double dutyCycle = isolated_buck_boost_duty_cycle(inputVoltage, primaryOutputVoltage, efficiency);
+    double dutyCycle = isolated_buck_boost_duty_cycle(inputVoltage, primaryOutputVoltage, diodeVoltageDrop, efficiency);
     if (dutyCycle >= 1) throw std::invalid_argument("analytical_isolated_buck_boost: duty cycle must be smaller than 1");
     double tOn = dutyCycle / switchingFrequency;
 
@@ -2621,7 +2792,7 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
     double Vbus, double Vo, double Io, double Fs,
     double Lm, double Lr, double Lo, double D_cmd, double freewheelTau,
     const std::vector<double>& turnsRatios, const char* who,
-    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED) {
+    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED, double freewheelDrop = 0.0) {
     using Lbl = MAS::WaveformLabel;
     namespace PBS = OpenMagnetics::PwmBridgeSolver;
 
@@ -2679,6 +2850,16 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
     if (t_active < t_dcl) t_active = t_dcl;
     const double Vsec_pk = Vbus / n;
 
+    // What the primary carries beyond the magnetizing current after t of the freewheel. Through the switches alone the
+    // reflected load current decays with the path's resistance. A diode in the path (freewheelDrop, the three-level bridge's
+    // clamp diode) opposes the WHOLE primary current with a constant voltage and blocks at zero: the magnetizing current then
+    // flows in the secondary (ABT #4312).
+    const double dropCurrent = freewheelDrop * freewheelTau / Lr;
+    const auto freewheeling = [&](double t) {
+        const double decay = std::exp(-t / freewheelTau);
+        if (!(freewheelDrop > 0.0)) return ILo_max / n * decay;
+        return std::max(0.0, (ILo_max / n + Im_peak + dropCurrent) * decay - dropCurrent) - Im_peak; };
+
     const int N_samples = 256;
     const double dt = Thalf / N_samples;
     const int totalSamples = 2 * N_samples + 1;
@@ -2733,17 +2914,14 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
         if (s.is_commutation && (s.t_end - s.t_start) > 1e-15) {
             double cfrac = (t - s.t_start) / (s.t_end - s.t_start);
             // The reversal starts from what the freewheel left of the previous half cycle's current.
-            double ipri_start = -(ILo_max / n) * std::exp(-(Thalf - t_active) / freewheelTau);
+            double ipri_start = -freewheeling(Thalf - t_active);
             double ipri_end   =  ILo_min / n;
             Ipri_full[k] = ipri_start + (ipri_end - ipri_start) * cfrac + Im_full[k];
         } else if (s.is_active) {
             Ipri_full[k] = ILo_full[k] / n + Im_full[k];
         } else {
             double t_fw = t - t_active;
-            double ipri_start_fw = ILo_max / n + Im_peak;
-            double ipri_end_fw   = Im_peak;
-            double f = 1.0 - std::exp(-t_fw / freewheelTau);   // 0 at t=0, →1 as t→∞
-            Ipri_full[k] = ipri_start_fw + (ipri_end_fw - ipri_start_fw) * f;
+            Ipri_full[k] = Im_peak + freewheeling(t_fw);
         }
     }
 
@@ -2881,19 +3059,18 @@ MAS::OperatingPoint analytical_pshb(double inputVoltage,
                                     "must be non-empty and equal length");
     if (inputVoltage <= 0) throw std::invalid_argument("analytical_pshb: input voltage must be > 0");
     if (turnsRatios[0] <= 0) throw std::invalid_argument("analytical_pshb: primary turns ratio must be > 0");
-    (void)diodeVoltageDrop;  // not used in PSHB waveform generation (only in the design-side Vo/turns-ratio)
 
     constexpr double BRIDGE_VOLTAGE_FACTOR = 0.5;
     double Vhb = inputVoltage * BRIDGE_VOLTAGE_FACTOR;
     double D_cmd = std::abs(phaseShiftDegrees) / 180.0;
-    // PSHB freewheel: NPC inner+outer switch path shorts the primary, τ = Lr/(2·RON),
+    // PSHB freewheel: a clamp diode (diodeVoltageDrop) and the switches short the primary, τ = Lr/(2·RON),
     // RON = 0.01 Ω (matches MKF's SPICE SW1 model).
     constexpr double RON_PER_SWITCH = 0.01;
     double freewheelTau = (seriesInductance > 0) ? seriesInductance / (2.0 * RON_PER_SWITCH) : 1.0;
     return pwm_bridge_phase_shifted_core(Vhb, outputVoltages[0], outputCurrents[0],
                                          switchingFrequency, magnetizingInductance, seriesInductance,
                                          outputInductance, D_cmd, freewheelTau, turnsRatios, "analytical_pshb",
-                                         rectifier);
+                                         rectifier, diodeVoltageDrop);
 }
 
 // Ported from MKF converter_models/AsymmetricHalfBridge.cpp:460

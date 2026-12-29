@@ -3543,3 +3543,25 @@ TEST_CASE("LLC: every design in a wide grid is solved or refused with a reason, 
                         }
     CHECK(solved > refused);
 }
+
+// A three-level bridge at 440 V -> 12 V, 25 A with 0.1 uH in series: the clamp diode's drop stops the primary current well
+// inside the freewheel, and the magnetizing current goes on in the secondary. Without the drop it runs on (ABT #4312).
+TEST_CASE("analytical_pshb: the clamp diode stops the freewheeling primary current", "[analytical][solver][pshb][pshb-freewheel]") {
+    using Kirchhoff::analytical::analytical_pshb;
+    const double period = 1.0 / 150e3, n = 1.9;
+    const auto primary_and_secondary_late = [&](double drop) {
+        const MAS::OperatingPoint op = analytical_pshb(440, {12}, {25}, {n}, 150e3, 11.68e-6, 0.1025e-6, 4.96e-6, 23.0, drop,
+                                                       Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE);
+        std::vector<double> out;
+        for (size_t w = 0; w < 2; ++w) {
+            const auto wave = *op.get_excitations_per_winding().at(w).get_current()->get_waveform();
+            out.push_back(wave.get_data().at(static_cast<size_t>(0.45 * static_cast<double>(wave.get_data().size()))));
+        }
+        return out;
+    };
+    const double magnetizing = 220.0 * (23.0 / 180.0) * period / (4.0 * 11.68e-6);
+    const std::vector<double> stopped = primary_and_secondary_late(0.9), running = primary_and_secondary_late(0.0);
+    CHECK(stopped[0] == Catch::Approx(0.0).margin(0.01));
+    CHECK(stopped[1] == Catch::Approx(-n * magnetizing).epsilon(0.02));
+    CHECK(running[0] > magnetizing);
+}

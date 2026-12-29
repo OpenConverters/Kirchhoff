@@ -254,3 +254,42 @@ TEST_CASE("Active-clamp flyback: the steady state is found", "[design-magnetics]
     s["designRequirements"]["inputVoltage"] = {{"minimum", low}, {"nominal", vin}, {"maximum", high}};
     CHECK(call("active_clamp_flyback", s, "analytical").at("magnetics").size() >= 1);
 }
+
+// The two causes of a simulated current far from the model's in light converters (ABT #4312): a Cuk snubber that burned more
+// than the load, and an isolated buck-boost whose turns ratio and modelled duty left out the rectifier drops.
+TEST_CASE("Cuk and isolated buck-boost: a light converter simulates with its modelled currents", "[design-magnetics][light-load]") {
+    const json cuk = call("cuk", spec(5, 60, 1.2, 285e3), "ngspice");
+    CHECK(current(magnetic(cuk, "L1"), 0).at("rms").get<double>() ==
+          Approx(magnetic(cuk, "L1").at("analyticalCurrentRms").at(0).get<double>()).epsilon(0.10));
+    json s = spec(12, 4.8, 0.375, 440e3);
+    s["designRequirements"]["outputs"].push_back({{"name", "iso"}, {"voltage", {{"nominal", 15}}}, {"regulation", "voltage"}});
+    s["operatingPoints"][0]["outputs"].push_back({{"name", "iso"}, {"power", 3.75}});
+    const json t1 = magnetic(call("isolated_buck_boost", s, "ngspice"), "T1");
+    for (size_t w = 0; w < 2; ++w) {
+        CAPTURE(w);
+        CHECK(current(t1, w).at("rms").get<double>() == Approx(t1.at("analyticalCurrentRms").at(w).get<double>()).epsilon(0.15));
+    }
+}
+
+// A 15 V / 15 V fly-buck of 13.5 W, 348 kHz: the isolated rail's current starts near zero and swings up through the leakage,
+// pushed by the body diode in the dead time. Without the rectifier in the turns ratio the rail sat 0.8 V low (ABT #4312).
+TEST_CASE("Isolated buck: the rail's current swings through the leakage as simulated", "[design-magnetics][rail-swing]") {
+    json s = spec(53.59, 15, 1.231, 348e3);
+    s["designRequirements"]["outputs"].push_back({{"name", "iso"}, {"voltage", {{"nominal", 15}}}, {"regulation", "voltage"}});
+    s["operatingPoints"][0]["outputs"].push_back({{"name", "iso"}, {"power", 12.31}});
+    const json t1 = magnetic(call("isolated_buck", s, "ngspice"), "T1");
+    for (size_t w = 0; w < 2; ++w) {
+        CAPTURE(w);
+        CHECK(current(t1, w).at("rms").get<double>() == Approx(t1.at("analyticalCurrentRms").at(w).get<double>()).epsilon(0.10));
+    }
+    // The lossless deck runs at the duty for 95 % efficiency, so its rails settle at 1/0.95 of nominal.
+    CHECK(current(t1, 1).at("average").get<double>() == Approx(12.31 / 15.0 / 0.95).epsilon(0.02));
+}
+
+// A SEPIC whose L1 current repeats within the settling tolerance while its flux still gained 1 % of the peak voltage per period.
+TEST_CASE("SEPIC: the simulated inductor voltage averages to zero", "[design-magnetics][volt-second]") {
+    const json s = json::parse(R"({"designRequirements": {"efficiency": 0.95, "inputType": "dc", "inputVoltage": {"maximum": 48.02, "minimum": 36.82, "nominal": 42.42}, "outputs": [{"name": "out", "regulation": "voltage", "voltage": {"nominal": 24.0}}], "switchingFrequency": {"nominal": 261600.0}}, "operatingPoints": [{"ambientTemperature": 69.3, "inputVoltage": 42.42, "name": "nominal input, full load", "outputs": [{"name": "out", "power": 3.567}]}]})");
+    const json l1 = magnetic(call("sepic", s, "ngspice"), "L1");
+    const json v = l1.at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").at(0).at("voltage").at("processed");
+    CHECK(std::abs(v.at("average").get<double>()) < 0.005 * v.at("peak").get<double>());
+}

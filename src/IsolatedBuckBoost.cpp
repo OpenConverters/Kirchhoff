@@ -46,10 +46,11 @@ IsolatedBuckBoostDesign design_isolated_buck_boost(const json& tasInputs) {
     const json& opOut = tasInputs.at("operatingPoints").at(0).at("outputs");
     const size_t nOut = dr.at("outputs").size();
 
-    // Flyback duty D = V_pri / (Vin·η + V_pri).  N = V_pri/(V_sec + Vd), ideal Vd=0.
-const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode Vf at the primary rectifier current (ABT #3480)
+    // Flyback duty D = V_pri / (Vin·η + V_pri).  N = (V_pri + Vd)/(V_sec + Vd).
+    const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode Vf at the primary rectifier current (ABT #3480)
     d.dutyCycle  = (Vpri + Vd) / (Vin * d.efficiency + Vpri + Vd);
-    double N = Vpri / Vsec;  // measured output is the primary buck rail (no rectifier drop); secondary is internal
+    // Both windings conduct through their rectifier in the off-time; without the drops a 15 V rail sat at 17.6 V (ABT #4312).
+    const double N = (Vpri + Vd) / (Vsec + req::rectifier_drop(d.config, Isec));
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
     d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(std::round(N * 100.0) / 100.0);
@@ -109,15 +110,17 @@ const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode
 
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives the switch at exactly that duty, and
     // the rails it delivers into the requested loads (held) become the result. The primary rail follows the
-    // solver's own duty relation D = Vpri/(Vin+Vpri)·η (isolated_buck_boost_duty_cycle), i.e.
-    // Vpri = D·Vin/(η−D); each isolated rail clamps to its winding's flyback voltage (Vpri+Vd)/N_k − Vd, the
+    // solver's own duty relation D = (Vpri+Vd)/(Vin·η+Vpri+Vd) (isolated_buck_boost_duty_cycle), i.e.
+    // Vpri = D·Vin·η/(1−D) − Vd; each isolated rail clamps to its winding's flyback voltage (Vpri+Vd)/N_k − Vd, the
     // voltage analytical_isolated_buck_boost puts across it. The stage above stays sized from the requested rails.
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config)) {
         const double Dp = *forcedDuty, eta = d.efficiency;
-        if (!(Dp < eta))
-            throw std::invalid_argument("Duty Cycle: with an efficiency of " + duty_pin::num(eta) + " the isolated "
-                                        "buck-boost model reaches a duty of " + duty_pin::num(Dp) + " only at an "
-                                        "infinite output voltage. Lower the Duty Cycle.");
+        // The drop is the one at the current the rail delivers, which follows its voltage: solved together.
+        const auto dropAt = [&](double v) { return req::rectifier_drop(d.config, v / d.loadResistance); };
+        const double vPri = Kirchhoff::analytical::solve_output_voltage_for_duty(
+            [&](double v) { return Kirchhoff::analytical::isolated_buck_boost_duty_cycle(Vin, v, dropAt(v), eta); },
+            Dp, 2.0 * Dp * Vin * eta / (1.0 - Dp), "Isolated buck-boost");
+        const double vdRect = dropAt(vPri);
         d.dutyPinned = true;
         d.requestedVoltages = {d.primaryVoltage};
         d.requestedPowers = {d.primaryPower};
@@ -125,8 +128,6 @@ const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode
             d.requestedVoltages.push_back(leg.voltage);
             d.requestedPowers.push_back(leg.power);
         }
-        const double vPri = Dp * Vin / (eta - Dp);
-        const double vdRect = req::analytical_rectifier_drop(d.config);
         d.primaryVoltage = vPri;
         d.primaryPower = vPri * vPri / d.loadResistance;
         for (size_t k = 0; k < d.secondaries.size(); ++k) {
@@ -152,7 +153,7 @@ const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode
 static CapacitorCurrent primary_capacitor_current(const MAS::OperatingPoint& op, const IsolatedBuckBoostDesign& d,
                                                   double vin, double vPri, double load) {
     const double period = 1.0 / d.switchingFrequency;
-    const double Vd = req::analytical_rectifier_drop(d.config);
+    const double Vd = req::rectifier_drop(d.config, d.primaryPower / d.primaryVoltage);
     const double onTime = (vPri + Vd) / (vin * d.efficiency + vPri + Vd) * period;
     const auto [time, current] = Kirchhoff::analytical::winding_current_samples(op, 0, period);
     double square = 0.0, peak = 0.0;
@@ -209,9 +210,9 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
     const double worstVsec = d.dutyPinned ? d.requestedVoltages.at(1) : d.secondaryVoltage;
     const double worstIsec = d.dutyPinned ? d.requestedPowers.at(1) / d.requestedVoltages.at(1) : IsecLoad;
     const MAS::OperatingPoint aopWorst = AN::analytical_isolated_buck_boost(d.inputVoltageMin, worstVpri,
-                                            worstIpri, worstVsec, worstIsec, fsw, Lm, N, req::analytical_rectifier_drop(d.config), d.efficiency);
+                                            worstIpri, worstVsec, worstIsec, fsw, Lm, N, req::rectifier_drop(d.config, d.primaryPower / d.primaryVoltage), d.efficiency);
     const MAS::OperatingPoint aopNom   = AN::analytical_isolated_buck_boost(d.inputVoltage,    d.primaryVoltage,
-                                            IpriLoad, d.secondaryVoltage, IsecLoad, fsw, Lm, N, req::analytical_rectifier_drop(d.config), d.efficiency);
+                                            IpriLoad, d.secondaryVoltage, IsecLoad, fsw, Lm, N, req::rectifier_drop(d.config, d.primaryPower / d.primaryVoltage), d.efficiency);
     auto rating = [&](size_t winding, const char* what) {
         const double worst = AN::winding_current(aopWorst, winding, what);
         return d.dutyPinned ? std::max(worst, AN::winding_current(aopNom, winding, what)) : worst;
@@ -383,9 +384,9 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
         }
     }
     const MAS::OperatingPoint aopWorst = AN::analytical_isolated_buck_boost(d.inputVoltageMin, worstVpri,
-                                            worstIpri, worstVsecs, worstIsecs, fsw, Lm, Ns, req::analytical_rectifier_drop(d.config), d.efficiency);
+                                            worstIpri, worstVsecs, worstIsecs, fsw, Lm, Ns, req::rectifier_drop(d.config, d.primaryPower / d.primaryVoltage), d.efficiency);
     const MAS::OperatingPoint aopNom   = AN::analytical_isolated_buck_boost(d.inputVoltage,    d.primaryVoltage,
-                                            IpriLoad, Vsecs, Isecs, fsw, Lm, Ns, req::analytical_rectifier_drop(d.config), d.efficiency);
+                                            IpriLoad, Vsecs, Isecs, fsw, Lm, Ns, req::rectifier_drop(d.config, d.primaryPower / d.primaryVoltage), d.efficiency);
     auto rating = [&](size_t winding, const char* what) {
         const double worst = AN::winding_current(aopWorst, winding, what);
         return d.dutyPinned ? std::max(worst, AN::winding_current(aopNom, winding, what)) : worst;

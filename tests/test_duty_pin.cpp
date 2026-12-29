@@ -235,9 +235,23 @@ TEST_CASE("Duty and dead-time pins are refused where they cannot be honoured", "
     // 0.95 leaves the clamp switch 0.05 of the period minus two 200 ns dead times at 140 kHz (0.056): none.
     CHECK_THAT(refusal("acf", customer_acf(24.0, json{{"forcedDutyCycle", 0.95}, {"forcedDeadTime", 200e-9}})),
                ContainsSubstring("clamp switch"));
-    const json ibb = spec(36.0, 48.0, 72.0, 48.0, {{12.0, 20.0}, {12.0, 10.0}}, 100e3, json::object(),
-                          json{{"forcedDutyCycle", 0.95}});
-    CHECK_THAT(refusal("isolated_buck_boost", ibb), ContainsSubstring("Duty Cycle"));
+}
+
+TEST_CASE("Isolated buck-boost: a duty above the efficiency runs and reports the rail it gives",
+          "[duty-pin][isolated-buck-boost]") {
+    // D = (V + Vd)/(Vin·η + V + Vd) has no limit at η (ABT #4312): 12 V asked for, about 820 V given at 0.95.
+    const double D = 0.95, vin = 48.0, eta = 0.9;
+    json s = spec(36.0, vin, 72.0, vin, {{12.0, 20.0}, {12.0, 10.0}}, 100e3, json::object(), json{{"forcedDutyCycle", D}});
+    const json r = process("isolated_buck_boost", s);
+    CHECK(stimulus_duty(r, "QS1") == D);
+    CHECK_THAT(analytical_primary_duty(r), WithinAbs(D, 1e-9));
+    const json& o = r.at("diagnostics").at("outputs").at(0);
+    CHECK(o.at("requestedVoltage").get<double>() == 12.0);
+    const double drop = D * vin * eta / (1.0 - D) - o.at("voltage").get<double>();   // the rectifier's
+    CHECK(drop > 0.0);
+    CHECK(drop < 1.5);
+    s["config"]["forcedDutyCycle"] = 1.0;
+    CHECK_THAT(refusal("isolated_buck_boost", s), ContainsSubstring("Duty Cycle"));
 }
 
 TEST_CASE("Isolated buck runs its deck and its model at the pinned duty, the rails it delivers are results",
@@ -348,7 +362,7 @@ TEST_CASE("Isolated buck with a dead time: the deck and the model agree, and the
         CHECK_THAT(analytical_primary_duty(an), WithinAbs(D, 1e-12));
         const Kirchhoff::IsolatedBuckDesign design = Kirchhoff::design_isolated_buck(s);
         const Kirchhoff::analytical::IsolatedBuckDeadTimes regime = Kirchhoff::analytical::isolated_buck_dead_times(
-            0.25, 48.0, 12.0, 2.0 + 1.0, 200e3, design.magnetizingInductance, 250e-9, 0.8);
+            0.25, 48.0, 12.0, 2.0 + 1.0 / design.secondaries.at(0).turnsRatio, 200e3, design.magnetizingInductance, 250e-9, 0.8);
         CHECK(regime.negative[1] == (ripple > 1.0));
         CHECK((regime.conduction[1] < 250e-9) == (ripple > 1.0));
         const double x = regime.conduction[1];

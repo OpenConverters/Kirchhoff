@@ -375,7 +375,7 @@ output, not input.
 | **buck** | 0.9 | inductance | `rectifier`("diode"), `deadTimeFraction`(0.01), `rippleRatio`(0.4) | L sized at Vin_MAX; `rectifier:"synchronous"` adds a low-side FET; step-down only |
 | **boost** | 0.9 | inductance | `rectifier`("diode"), `rippleRatio`(0.4) | **THROWS if dutyCycle ≤ 0** (needs Vout > Vin/η); L at Vin_MAX |
 | **sepic** | 0.9 | — | `l1RippleRatio`(0.4), `l2RippleRatio`(0.30), `couplingCapRipple`(0.05), `rectifier`("diode"), `coupledInductor`(false), `couplingCoefficient`(0.999) | non-inverting up/down; no pinning |
-| **cuk** | 0.9 | turnsRatios[0] (isolated) | `l1RippleRatio`(0.4), `l2RippleRatio`(0.30), `diodeSnubberCap`(1e-9), `snubberRes`(100), `rectifier`("diode"), `coupledInductor`(false), `couplingCoefficient`(0.999), `isolated`(false), `turnsRatio`(1.0) | **INVERTING** — emits `outputs[0].voltage.nominal` negative; send positive magnitude. `isolated:true` inserts a transformer across the coupling cap (see below) |
+| **cuk** | 0.9 | turnsRatios[0] (isolated) | `l1RippleRatio`(0.4), `l2RippleRatio`(0.30), `diodeSnubberCap`(1 nF, less where that would burn more than the snubber's share of the output power), `snubberRes`(100), `rectifier`("diode"), `coupledInductor`(false), `couplingCoefficient`(0.999), `isolated`(false), `turnsRatio`(1.0) | **INVERTING** — emits `outputs[0].voltage.nominal` negative; send positive magnitude. `isolated:true` inserts a transformer across the coupling cap (see below) |
 | **zeta** | 0.9 | — | `l1RippleRatio`(0.4), `l2RippleRatio`(0.30), `couplingCapRipple`(0.05), `rectifier`("diode"), `coupledInductor`(false), `couplingCoefficient`(0.999) | non-inverting up/down |
 
 **Isolated Ćuk (`config.isolated`, ABT #90).** `isolated: true` inserts a 2-winding transformer across the
@@ -433,8 +433,8 @@ out-of-range `phaseCount` throws. `phaseCount=1` (default) is byte-identical to 
 | topology | efficiency default | pinning | key config (default) | quirks |
 |---|---|---|---|---|
 | **flyback** | **0.88** | inductance, turnsRatios[0] | `tranStopTime`(**0.006**) | multi-output; `isolationVoltage` > 0 gives the magnetic an insulation requirement (`insulation*` settings); Lm gapped (nominal+0.1 tol); **per-rail polarity** — a negative `outputs[i].voltage.nominal` puts that rail below ground (rail / secondary-ground terminals relabelled), magnetics unchanged |
-| **isolated_buck** (Fly-Buck) | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs** (primary + isolated); **operatingPoints[0] mandatory**; no isolationVoltage threading |
-| **isolated_buck_boost** | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs**; **operatingPoints[0] mandatory**; inverting primary rail (send magnitude) |
+| **isolated_buck** (Fly-Buck) | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs** (primary + isolated); **operatingPoints[0] mandatory**; no isolationVoltage threading; every rail's turns ratio includes its rectifier's drop; the modelled rail current swings through the leakage (`couplingCoefficient`(0.999)) between the primary and the rail's capacitors, from zero after turn-off, pushed by the body diode in the dead time |
+| **isolated_buck_boost** | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs**; **operatingPoints[0] mandatory**; inverting primary rail (send magnitude); every rail's turns ratio is (Vpri+Vd)/(Viso+Vd), the duty (Vpri+Vd)/(Vin·η+Vpri+Vd) |
 
 ### Forward family
 
@@ -452,7 +452,7 @@ out-of-range `phaseCount` throws. `phaseCount=1` (default) is byte-identical to 
 |---|---|---|---|---|
 | **ahb** (asymmetric half-bridge) | 0.9 | inductance, turnsRatios[0] | `operatingDutyCycle`(0.30), `deadTimeFraction`(0.01), `rectifierType`("fullBridge") | Lm emitted as **{minimum}** (ungapped); `voltageDoubler` throws |
 | **psfb** (phase-shifted full bridge) | 0.9 | inductance, turnsRatios[0] | `commandedDuty`(0.7), `commutationDutyLoss`(0.02), `switchDutyFraction`(0.48), `rectifierType`("fullBridge") | Lr = what `commutationDutyLoss` allows at rated load (pin with `seriesInductance`); Lm {minimum}; `voltageDoubler` throws |
-| **pshb** (phase-shifted half bridge) | 0.9 | inductance, turnsRatios[0] | `commandedDuty`(0.7), `commutationDutyLoss`(0.02), `magnetizingCurrentFraction`(0.3), `rectifierType`("fullBridge") | 3-level NPC; ratings on **half** bus Vin/2 |
+| **pshb** (phase-shifted half bridge) | 0.9 | inductance, turnsRatios[0] | `commandedDuty`(0.7), `commutationDutyLoss`(0.02), `magnetizingCurrentFraction`(0.3), `rectifierType`("fullBridge") | 3-level NPC; ratings on **half** bus Vin/2; the clamp diode's drop (`diodeVoltageDrop` if stated) takes the modelled freewheeling primary current down through the series inductance |
 | **dab** (dual active bridge) | 0.9 | inductance, turnsRatios[0] | `dabPhaseShiftDeg`(25.0), `switchDutyFraction`(0.499) | **SPS only** (see below); Lr from phase shift; 8 driven switches ; negative rails NOT supported (active bridge — throws) |
 
 **DAB modulation — SPS / EPS / DPS / TPS.** The DAB accepts all three phase shifts (degrees):

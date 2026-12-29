@@ -14,6 +14,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <complex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -327,6 +328,34 @@ MAS::OperatingPoint analytical_fsbb(double inputVoltage, double outputVoltage,
                                     FsbbMode mode = FsbbMode::BUCK_BOOST_AUTO,
                                     double splitRatio = 0.5, double maximumDutyCycle = 0.95);
 
+// What makes an isolated buck's rail current swing: the winding's leakage (seen from the primary) between the primary
+// output capacitor and the rail's. `deadTime` is the one after the main switch turns off, `bodyDiodeVoltageDrop` what the
+// low-side body diode adds to the winding's voltage during it.
+struct IsolatedBuckRailSwing {
+    double leakageInductance;                    // per secondary [H]
+    double primaryCapacitance;                   // [F]
+    std::vector<double> secondaryCapacitances;   // [F], one per isolated rail
+    double deadTime;                             // [s]
+    double bodyDiodeVoltageDrop;                 // [V]
+};
+// One rail's current from the moment the main switch turns off. The two capacitors even out through the leakage, so it
+// swings about the load current Io: i(t) = Io + (A*S(t) - Io*cos(wt))*exp(-at) with S = sin(wt)/w, from zero until its
+// rectifier blocks or `conductionTime` ends. The rectifier damps it with its own slope, kT/q over the load current, the
+// least any junction has. The body diode's drop pushes it up through the leakage during the dead time. A follows from
+// the charge balance: over the period the winding delivers the load's charge.
+class IsolatedBuckRailCurrent {
+  public:
+    // THROWS std::runtime_error when no swing carries the load's charge in the time given.
+    IsolatedBuckRailCurrent(const IsolatedBuckRailSwing& swing, size_t rail, double turnsRatio, double loadCurrent,
+                            double period, double conductionTime);
+    double at(double sinceTurnOff) const;   // [A]; 0 outside the conduction
+  private:
+    double free_swing(double t) const;      // S(t)*exp(-at)
+    double unblocked(double t) const;
+    double load_, damping_, deadTime_, kick_, amplitude_, blocksAt_;
+    std::complex<double> frequency_;        // imaginary when overdamped
+};
+
 // Isolated buck (fly-buck). Two outputs: the primary buck rail (Vpri, Ipri) and one isolated
 // secondary (Vsec, Isec). `inductance` is the primary/magnetizing inductance, `turnsRatio` the
 // Np/Ns ratio. Pushes Primary (piecewise CUSTOM current) + Secondary. Note: as in MKF the
@@ -334,14 +363,16 @@ MAS::OperatingPoint analytical_fsbb(double inputVoltage, double outputVoltage,
 // only defines the second output's presence. Ported from MKF IsolatedBuck.cpp:41. Throws if the
 // duty ≥ 1. `deadTime` > 0 models the two dead times of the complementary pair (isolated_buck_dead_times) with
 // the body diodes at `bodyDiodeVoltageDrop`, which must then be given (THROWS without it); 0 is the model without
-// dead times, unchanged.
+// dead times, unchanged. With `swing` the isolated rails' currents swing through the leakage (IsolatedBuckRailCurrent);
+// without it they rise linearly from the load current, the shape of a transformer without leakage.
 MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primaryOutputVoltage,
                                              double primaryOutputCurrent, double secondaryOutputVoltage,
                                              double secondaryOutputCurrent, double switchingFrequency,
                                              double inductance, double turnsRatio,
                                              double diodeVoltageDrop = 0.0, double efficiency = 1.0,
                                              double deadTime = 0.0,
-                                             std::optional<double> bodyDiodeVoltageDrop = std::nullopt);
+                                             std::optional<double> bodyDiodeVoltageDrop = std::nullopt,
+                                             const std::optional<IsolatedBuckRailSwing>& swing = std::nullopt);
 
 // Multi-output isolated buck (N isolated secondaries, ABT #86). Same fly-buck model as the scalar overload
 // but every declared isolated secondary is coupled into the primary/magnetizing winding: the primary
@@ -358,7 +389,8 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
                                              double switchingFrequency, double inductance,
                                              double diodeVoltageDrop = 0.0, double efficiency = 1.0,
                                              double deadTime = 0.0,
-                                             std::optional<double> bodyDiodeVoltageDrop = std::nullopt);
+                                             std::optional<double> bodyDiodeVoltageDrop = std::nullopt,
+                                             const std::optional<IsolatedBuckRailSwing>& swing = std::nullopt);
 
 // Isolated buck-boost (fly-buck-boost). Non-isolated inverting primary rail + N isolated secondaries.
 // `inductance` is primary/magnetizing, `turnsRatios[i]` = Np/Ns_i. Pushes Primary (TRIANGULAR current
@@ -520,8 +552,9 @@ FlybackTiming flyback_timing(double inputVoltage, const std::vector<double>& out
                              double switchingFrequency, double inductance, double diodeVoltageDrop,
                              double efficiency);
 
-// Isolated buck-boost (fly-buck-boost) duty D = Vpri/(Vin+Vpri)·η.
-double isolated_buck_boost_duty_cycle(double inputVoltage, double primaryOutputVoltage, double efficiency);
+// Isolated buck-boost (fly-buck-boost) duty D = (Vpri+Vd)/(Vin·η+Vpri+Vd): the design's, losses lengthen the on-time.
+double isolated_buck_boost_duty_cycle(double inputVoltage, double primaryOutputVoltage, double diodeVoltageDrop,
+                                      double efficiency);
 
 // Isolated buck (fly-buck) duty D = Vpri/Vin·η — the law analytical_isolated_buck runs the switch at.
 double isolated_buck_duty_cycle(double inputVoltage, double primaryOutputVoltage, double efficiency);

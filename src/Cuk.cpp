@@ -337,20 +337,22 @@ json build_cuk_tas(const CukDesign& d) {
 
     // RC snubber across the freewheel diode / sync-FET node — a REAL, sourced + rendered component. The Cuk
     // is HARD-switched, so this series R–C is a genuine board damper (it also lets the resonant coupling loop
-    // converge in ngspice — otherwise "timestep too small" at startup). 100 Ω · 1 nF is negligible at the
-    // power-stage scale (RC = 100 ns « the switching period; bleed « the amperes of inductor current), so it
-    // does not shift the operating point. REAL refdes Crc_sw/Rrc_sw (role "snubber") — deliberately NOT the
+    // converge in ngspice — otherwise "timestep too small" at startup). 100 Ω and at most 1 nF, less where 1 nF would
+    // not be small against the power: at 70 V and 285 kHz it burned 1.4 W of a 1.2 W converter (ABT #4312). REAL
+    // refdes Crc_sw/Rrc_sw (role "snubber") — deliberately NOT the
     // Csn*/Rsn*/Csw* numerical-aid prefixes, so the fidelity snubber-strip keeps it in the REAL deck too
     // (the earlier "Csnub"/"Rsnub" names collided with that prefix and were wrongly stripped).
+    const double csnubValue = cfg::has(d.config, "diodeSnubberCap") ? cfg::diode_snubber_cap(d.config)
+        : std::min(cfg::kDiodeSnubberCap, cfg::snubber_cap(d.config, d.outputPower, vSwing, d.switchingFrequency));
     json rsnub; rsnub["resistor"] = json::object();
     rsnub["inputs"]["designRequirements"]["deviceType"] = "resistor";
     rsnub["inputs"]["designRequirements"]["resistance"]["nominal"] = cfg::snubber_res(d.config);
     // RC-snubber R: P = C*V^2*f (cap energy dumped through R each cycle; V = switch-node swing).
     rsnub["inputs"]["designRequirements"]["powerRating"] =
-        cfg::diode_snubber_cap(d.config) * vSwing * vSwing * d.switchingFrequency;
+        csnubValue * vSwing * vSwing * d.switchingFrequency;
     rsnub["inputs"]["designRequirements"]["role"] = "snubber";
     json csnub; csnub["capacitor"] = json::object();
-    csnub["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::diode_snubber_cap(d.config);
+    csnub["inputs"]["designRequirements"]["capacitance"]["nominal"] = csnubValue;
     csnub["inputs"]["designRequirements"]["ratedVoltage"] = vSwing / cfg::v_derate_capacitor(d.config);
 
     // Q2, the output side's MOSFET (channel nodeB->gnd) + body diode D2: the rectifier forward, the main switch reverse.

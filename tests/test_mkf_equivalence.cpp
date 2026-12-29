@@ -143,11 +143,14 @@ double rerun_mkf_vout(const json& fx, const std::string& tag) {
 }
 
 // ── Kirchhoff pipeline: design → TAS → deck → run → {Vout, Iout, eff} ──────────
-struct KirchhoffResult { double vout, iout, eff; };
+// isolatedVout: the rail of IsolatedOutput, whose power then counts in eff.
+struct KirchhoffResult { double vout, iout, eff, isolatedVout; };
+struct IsolatedOutput { std::string node; double loadResistance; };
 
 KirchhoffResult run_kirchhoff(const json& tasInputs, const json& tas, double loadResistance,
                     double outputCapacitance, double vin, const std::string& tag, int measPeriods = 1,
-                    bool measureDeckPeriods = false) {
+                    bool measureDeckPeriods = false,
+                    const std::optional<IsolatedOutput>& isolated = std::nullopt) {
     PEAS::Fidelity ideal(PEAS::Fidelity::Origin::REQUIREMENTS);
     std::string deck = Kirchhoff::tas_to_ngspice(tas, ideal);
     // fsw from the stimulus (period sets the timestep + measurement window).
@@ -183,7 +186,8 @@ KirchhoffResult run_kirchhoff(const json& tasInputs, const json& tas, double loa
     if (cpos != std::string::npos) deck = deck.substr(0, cpos);
     deck += "\n.control\nrun\n"
             "meas tran vout AVG v(Vout) from=" + fmt(from) + " to=" + fmt(tstop) + "\n"
-            "meas tran iin AVG i(VVin) from=" + fmt(from) + " to=" + fmt(tstop) + "\n"
+            "meas tran iin AVG i(VVin) from=" + fmt(from) + " to=" + fmt(tstop) + "\n" +
+            (isolated ? "meas tran visolated AVG v(" + isolated->node + ") from=" + fmt(from) + " to=" + fmt(tstop) + "\n" : "") +
             "print vout iin\n.endc\n.end\n";
 
     std::string out = run_ngspice(deck, "kirchhoff_" + tag);
@@ -193,10 +197,14 @@ KirchhoffResult run_kirchhoff(const json& tasInputs, const json& tas, double loa
         throw std::runtime_error("could not parse Kirchhoff Vout for " + tag);
     }
     parse_meas(out, "iin", iin);
-    KirchhoffResult r;
+    KirchhoffResult r{};
     r.vout = vout;
     r.iout = vout / loadResistance;
-    const double pout = vout * vout / loadResistance;
+    double pout = vout * vout / loadResistance;
+    if (isolated) {
+        REQUIRE(parse_meas(out, "visolated", r.isolatedVout));
+        pout += r.isolatedVout * r.isolatedVout / isolated->loadResistance;
+    }
     const double pin = std::fabs(iin) * vin;
     r.eff = pin > 1e-12 ? pout / pin : 0.0;
     return r;
@@ -782,16 +790,17 @@ TEST_CASE("IsolatedBuck: Kirchhoff design+simulation matches MKF ideal reference
 
     Kirchhoff::IsolatedBuckDesign d = Kirchhoff::design_isolated_buck(di);
     json tas = Kirchhoff::build_isolated_buck_tas(d);
-    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "isolated_buck");
+    const double vsec = des.at("secondaryVoltage").get<double>();
+    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "isolated_buck", 1, false,
+                                       IsolatedOutput{"xflybuckcell.vout_sec", vsec * vsec / des.at("secondaryPower").get<double>()});
 
     check_close("Vpri", r.vout, sim.at("voutMean").get<double>(), kVoutTol);
     check_close("Ipri", r.iout, sim.at("ioutMean").get<double>(), kIoutTol);
-    // Efficiency directional: MKF senses input current at S1's channel and the secondary rectifier is a
-    // lossy real-ish diode; Kirchhoff's net-source efficiency is the cleaner figure -> >= MKF's. The
-    // sub-unity ceiling still catches a gross energy-balance bug.
-    const double mkfEff = sim.at("efficiency").get<double>();
-    INFO("isolated_buck efficiency: Kirchhoff=" << r.eff << " vs MKF=" << mkfEff);
-    CHECK(r.eff >= mkfEff);
+    check_close("Isolated rail", r.isolatedVout, vsec, kVoutTol);
+    // Both outputs' power over the input's. Not compared with MKF's figure, which counts the primary rail only and falls
+    // as the isolated rail takes its full power (ABT #4312).
+    INFO("isolated_buck efficiency, both outputs: " << r.eff);
+    CHECK(r.eff > 0.90);
     CHECK(r.eff <= 1.05);
 }
 
@@ -828,15 +837,17 @@ TEST_CASE("IsolatedBuckBoost: Kirchhoff design+simulation matches MKF ideal refe
 
     Kirchhoff::IsolatedBuckBoostDesign d = Kirchhoff::design_isolated_buck_boost(di);
     json tas = Kirchhoff::build_isolated_buck_boost_tas(d);
-    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "isolated_buck_boost");
+    const double vsec = des.at("secondaryVoltage").get<double>();
+    KirchhoffResult r = run_kirchhoff(di, tas, d.loadResistance, d.outputCapacitance, d.inputVoltage, "isolated_buck_boost", 1, false,
+                                       IsolatedOutput{"xflybuckboostcell.vout_sec", vsec * vsec / des.at("secondaryPower").get<double>()});
 
     check_close("Vpri (inverting)", r.vout, -in.at("outputVoltage").get<double>(), kSpecTol);
     check_close("Ipri (inverting)", r.iout, -in.at("outputPower").get<double>()/in.at("outputVoltage").get<double>(), kSpecTol);
-    // Efficiency directional: MKF senses input current at S1's channel and the rectifiers are real-ish
-    // diodes; Kirchhoff's net-source efficiency is the cleaner figure -> >= MKF's.
-    const double mkfEff = sim.at("efficiency").get<double>();
-    INFO("isolated_buck_boost efficiency: Kirchhoff=" << r.eff << " vs MKF=" << mkfEff);
-    CHECK(r.eff >= mkfEff);
+    check_close("Isolated rail", r.isolatedVout, vsec, kVoutTol);
+    // Both outputs' power over the input's. Not compared with MKF's figure, which counts the primary rail only and falls
+    // as the isolated rail takes its full power (ABT #4312).
+    INFO("isolated_buck_boost efficiency, both outputs: " << r.eff);
+    CHECK(r.eff > 0.90);
     CHECK(r.eff <= 1.05);
 }
 

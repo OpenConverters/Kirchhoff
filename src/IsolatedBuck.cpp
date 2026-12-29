@@ -7,8 +7,6 @@
 #include "DutyPin.hpp"
 #include "SasConverter.hpp"
 #include <cmath>
-#include <complex>
-#include <numeric>
 #include <algorithm>
 #include <vector>
 #include "IdealGateDrive.hpp"
@@ -56,15 +54,28 @@ json leakage_requirement(const IsolatedBuckDesign& d, std::size_t secondaries) {
     return json(std::vector<json>(secondaries, json{{"nominal", leakage_inductance(d)}}));
 }
 
-// What the capacitors carry: [0] the primary one, then one per isolated rail. While the main switch is off a rail's
-// capacitor and the primary one even out through the winding's leakage, so the rail's current swings about its load
-// current Io: i(t) = Io + (A*sin(wt)/w - Io*cos(wt))*exp(-at), until its rectifier blocks. The rectifier damps
-// it with its own slope, kT/q over the load current, the least any junction has. A follows from the charge balance: over the
-// period the winding delivers the load's charge. The primary capacitor takes the magnetizing ripple less every rail's
-// capacitor current through the ratio (its mean is zero too). Taken at both ends of the input range.
+// The leakage swing of the rails' currents (analytical::IsolatedBuckRailCurrent), one description for the model and for the
+// capacitors. The body diode is the spec's stated drop, else the ideal card's at the current it takes over.
+analytical::IsolatedBuckRailSwing rail_swing(const IsolatedBuckDesign& d) {
+    analytical::IsolatedBuckRailSwing swing{leakage_inductance(d), d.outputCapacitance, {},
+                                            d.deadFraction / d.switchingFrequency, 0.0};
+    double current = d.primaryPower / d.primaryVoltage;
+    for (const auto& leg : d.secondaries) {
+        swing.secondaryCapacitances.push_back(leg.capacitance);
+        current += leg.power / leg.voltage / leg.turnsRatio;
+    }
+    const auto stated = req::fixed_diode_drop(d.config);
+    swing.bodyDiodeVoltageDrop = stated ? *stated : req::rectifier_drop(json::object(), current);
+    return swing;
+}
+
+// What the capacitors carry: [0] the primary one, then one per isolated rail: its winding's current less its load's. The
+// primary one takes the magnetizing ripple less every rail's capacitor current through the ratio (its mean is zero too).
+// Taken at both ends of the input range.
 std::vector<CapacitorCurrent> capacitor_currents(const IsolatedBuckDesign& d) {
     static constexpr int kSamples = 400;   // per period; static: MSVC does not read a local constant in the capture-less lambda below
-    const double period = 1.0 / d.switchingFrequency, leakage = leakage_inductance(d);
+    const double period = 1.0 / d.switchingFrequency;
+    const analytical::IsolatedBuckRailSwing swing = rail_swing(d);
     std::vector<CapacitorCurrent> worst(1 + d.secondaries.size());
     for (double vin : {d.inputVoltageMin, d.inputVoltageMax}) {
         const double duty = d.dutyPinned ? d.dutyCycle : d.primaryVoltage / (vin * d.efficiency);
@@ -78,41 +89,9 @@ std::vector<CapacitorCurrent> capacitor_currents(const IsolatedBuckDesign& d) {
         for (std::size_t k = 0; k < d.secondaries.size(); ++k) {
             const auto& leg = d.secondaries[k];
             const double n = leg.turnsRatio, load = leg.power / leg.voltage;
-            const double damping = SAS::IDEAL_DIODE_VT / load * n * n / (2.0 * leakage);
-            // Imaginary when overdamped: cos and sin become cosh and i*sinh, and sin(wt)/w stays real.
-            const std::complex<double> w = std::sqrt(std::complex<double>(
-                (1.0 / leg.capacitance + 1.0 / (n * n * d.outputCapacitance)) * n * n / leakage - damping * damping));
-            // The current over the off-time is even + A*odd: both tabulated once, A then found on the tables.
-            std::vector<double> even(kSamples, 0.0), odd(kSamples, 0.0);
+            const analytical::IsolatedBuckRailCurrent rail(swing, k, n, load, period, offTime);
             for (int s = 0; s < kSamples; ++s) {
-                const double t = (s + 0.5) / kSamples * period - duty * period;
-                if (t < 0.0) continue;
-                const double decay = std::exp(-damping * t);
-                even[s] = load * (1.0 - std::cos(w * t).real() * decay);
-                odd[s] = (w == 0.0 ? t : (std::sin(w * t) / w).real()) / period * decay;
-            }
-            auto wave = [&](double amplitude) {   // the winding's current over the period, until its rectifier blocks
-                std::vector<double> i(kSamples, 0.0);
-                for (int s = 0; s < kSamples; ++s) {
-                    i[s] = even[s] + amplitude * odd[s];
-                    if (i[s] < 0.0) { i[s] = 0.0; break; }
-                }
-                return i;
-            };
-            auto mean = [](const std::vector<double>& i) { return std::accumulate(i.begin(), i.end(), 0.0) / kSamples; };
-            double low = 0.0, high = load;
-            if (mean(wave(low)) < load) {
-                for (int it = 0; mean(wave(high)) < load; ++it, high *= 2.0)
-                    if (it == 60) throw std::runtime_error("isolated_buck: isolated output " + std::to_string(k + 1) +
-                                                           "'s capacitor current has no steady state in one off-time");
-                for (int it = 0; it < 30; ++it) {
-                    const double middle = 0.5 * (low + high);
-                    (mean(wave(middle)) < load ? low : high) = middle;
-                }
-            } else high = 0.0;   // the swing alone carries the charge
-            const auto winding = wave(high);
-            for (int s = 0; s < kSamples; ++s) {
-                current[k + 1][s] = winding[s] - load;
+                current[k + 1][s] = rail.at((s + 0.5) / kSamples * period - duty * period) - load;
                 current[0][s] -= current[k + 1][s] / n;
             }
         }
@@ -151,19 +130,16 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
     const double Vin = d.inputVoltage, Vpri = d.primaryVoltage, Vsec = d.secondaryVoltage, Fs = d.switchingFrequency;
     const double Ipri = d.primaryPower / Vpri;
 
-    // D = V_pri / (Vin·η).  N = V_pri / V_sec, ideal Vd=0.  (MKF IsolatedBuck.)
+    // D = V_pri / (Vin·η).  N = V_pri / (V_sec + Vd): without the rectifier's drop a 5 V rail sat at 4.2 V (ABT #4312).
     d.dutyCycle  = Vpri / (Vin * d.efficiency);
-    double N = Vpri / Vsec;  // measured output is the primary buck rail (no rectifier drop); secondary is internal
+    const double N = Vpri / (Vsec + req::rectifier_drop(d.config, d.secondaryPower / Vsec));
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
     d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(std::round(N * 100.0) / 100.0);
 
-    // Per-secondary legs (multi-output: N isolated coupled secondaries, ABT #86). Each rail scales its own
-    // turns ratio and reflects Iout_sec_k/N_k into the primary. With a SINGLE isolated secondary the rail is
-    // internal (measured output is the primary buck rail) and keeps MKF's ideal-Vd ratio (== d.turnsRatio,
-    // byte-identical deck). With >1 secondary every rail is EXPOSED on its own port through a real flyback
-    // rectifier, so — like the forward family — the turns ratio compensates the diode drop:
-    // N_k = V_pri/(V_sec_k + Vd_k); otherwise the low-voltage rails droop by ~Vd under load.
+    // Per-secondary legs (multi-output: N isolated coupled secondaries, ABT #86). Each rail scales its own turns ratio,
+    // rectifier drop included, and reflects Iout_sec_k/N_k into the primary. With a SINGLE isolated secondary the rail is
+    // internal (the measured output is the primary buck rail); with more, each is exposed on its own port.
     const bool multiSecondary = (nOut > 2);
     for (size_t k = 0; k + 1 < nOut; ++k) {
         IsolatedBuckSecondaryLeg leg{};
@@ -173,7 +149,7 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
             throw std::invalid_argument("isolated_buck design: secondary output " + std::to_string(k + 1) +
                                         " needs a positive voltage and power");
         if (!multiSecondary && k == 0) {
-            leg.turnsRatio = d.turnsRatio;   // single internal secondary: byte-identical scalar ratio
+            leg.turnsRatio = d.turnsRatio;   // single internal secondary: the scalar ratio
         } else {
             const double Vd = req::rectifier_drop(d.config, leg.power / leg.voltage);   // exposed rectifier drop
             double Nk = Vpri / (leg.voltage + Vd);
@@ -270,14 +246,14 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
             d.requestedVoltages.push_back(leg.voltage);
             d.requestedPowers.push_back(leg.power);
         }
-        const double vdRect = req::analytical_rectifier_drop(d.config);
         // The rails at the primary voltage vPri, the loads held.
         auto deliver = [&](double vPri) {
             d.primaryVoltage = vPri;
             d.primaryPower = vPri * vPri / d.loadResistance;
             for (size_t k = 0; k < d.secondaries.size(); ++k) {
                 auto& leg = d.secondaries[k];
-                const double vSec = vPri / leg.turnsRatio - vdRect;
+                const double vSec = vPri / leg.turnsRatio -
+                                    req::rectifier_drop(d.config, leg.power / leg.voltage);
                 if (!(vSec > 0.0))
                     throw std::invalid_argument("Isolated buck: at a Duty Cycle of " + duty_pin::num(Dp) +
                                                 " isolated output " + std::to_string(k + 1) + " (turns ratio " +
@@ -356,7 +332,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
         }
         // Coupled-inductor stresses from the SINGLE FHA source (SPICE-validated analytical solver).
         // Worst-case corner (Vin_min → higher duty → higher magnetizing current) drives ratings; the
-        // declared nominal operating point is what the TAS embeds. (Design uses ideal Vd=0.)
+        // declared nominal operating point is what the TAS embeds.
         // Pinned duty (ABT #2134): the Vin_min corner still sees the REQUESTED rails (what the regulated
         // converter carries there); each rating takes the larger of the two corners.
         double worstVpri = d.primaryVoltage, worstIpri = IpriLoad;
@@ -370,11 +346,11 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
             }
         }
         const MAS::OperatingPoint aopWorst = AN::analytical_isolated_buck(d.inputVoltageMin, worstVpri,
-                                                worstIpri, worstSecV, worstSecI, secN, fsw, Lm, req::analytical_rectifier_drop(d.config), d.efficiency,
-                                                d.forcedDeadTime.value_or(0.0), req::fixed_diode_drop(d.config));
+                                                worstIpri, worstSecV, worstSecI, secN, fsw, Lm, req::rectifier_drop(d.config, d.secondaryPower / d.secondaryVoltage), d.efficiency,
+                                                d.forcedDeadTime.value_or(0.0), req::fixed_diode_drop(d.config), rail_swing(d));
         const MAS::OperatingPoint aopNom   = AN::analytical_isolated_buck(d.inputVoltage,    d.primaryVoltage,
-                                                IpriLoad, secV, secI, secN, fsw, Lm, req::analytical_rectifier_drop(d.config), d.efficiency,
-                                                d.forcedDeadTime.value_or(0.0), req::fixed_diode_drop(d.config));
+                                                IpriLoad, secV, secI, secN, fsw, Lm, req::rectifier_drop(d.config, d.secondaryPower / d.secondaryVoltage), d.efficiency,
+                                                d.forcedDeadTime.value_or(0.0), req::fixed_diode_drop(d.config), rail_swing(d));
         auto rating = [&](size_t winding, const char* what) {
             const double worst = AN::winding_current(aopWorst, winding, what);
             return d.dutyPinned ? std::max(worst, AN::winding_current(aopNom, winding, what)) : worst;
@@ -529,7 +505,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     // --- coupled-inductor (2-winding) stresses from the SINGLE FHA source (the SPICE-validated analytical
     // solver). analytical_isolated_buck returns the transformer's Primary + Secondary 0 excitations. The
     // WORST-CASE corner (Vin_min → higher duty D=Vpri/(Vin·η) → higher magnetizing current) drives the
-    // component RATINGS; the DECLARED nominal operating point is what the TAS embeds. (Design uses ideal Vd=0.)
+    // component RATINGS; the DECLARED nominal operating point is what the TAS embeds.
     namespace AN = Kirchhoff::analytical;
     const double IpriLoad = d.primaryPower / d.primaryVoltage;
     const double IsecLoad = d.secondaryPower / d.secondaryVoltage;
@@ -539,11 +515,11 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     const double worstVsec = d.dutyPinned ? d.requestedVoltages.at(1) : d.secondaryVoltage;
     const double worstIsec = d.dutyPinned ? d.requestedPowers.at(1) / d.requestedVoltages.at(1) : IsecLoad;
     const MAS::OperatingPoint aopWorst = AN::analytical_isolated_buck(d.inputVoltageMin, worstVpri,
-                                            worstIpri, worstVsec, worstIsec, fsw, Lm, N, req::analytical_rectifier_drop(d.config), d.efficiency,
-                                            d.forcedDeadTime.value_or(0.0), req::fixed_diode_drop(d.config));
+                                            worstIpri, worstVsec, worstIsec, fsw, Lm, N, req::rectifier_drop(d.config, d.secondaryPower / d.secondaryVoltage), d.efficiency,
+                                            d.forcedDeadTime.value_or(0.0), req::fixed_diode_drop(d.config), rail_swing(d));
     const MAS::OperatingPoint aopNom   = AN::analytical_isolated_buck(d.inputVoltage,    d.primaryVoltage,
-                                            IpriLoad, d.secondaryVoltage, IsecLoad, fsw, Lm, N, req::analytical_rectifier_drop(d.config), d.efficiency,
-                                            d.forcedDeadTime.value_or(0.0), req::fixed_diode_drop(d.config));
+                                            IpriLoad, d.secondaryVoltage, IsecLoad, fsw, Lm, N, req::rectifier_drop(d.config, d.secondaryPower / d.secondaryVoltage), d.efficiency,
+                                            d.forcedDeadTime.value_or(0.0), req::fixed_diode_drop(d.config), rail_swing(d));
     auto rating = [&](size_t winding, const char* what) {
         const double worst = AN::winding_current(aopWorst, winding, what);
         return d.dutyPinned ? std::max(worst, AN::winding_current(aopNom, winding, what)) : worst;
