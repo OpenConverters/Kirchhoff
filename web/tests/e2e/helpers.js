@@ -42,7 +42,21 @@ export async function selectTopology(page, id) {
   await page.waitForFunction(() =>
     window.__bench.form?.knobs && Object.values(window.__bench.form.knobs).every((k) => !k.on), null, { timeout: 15_000 })
   // A topology with a variant lands on the variant stage; open the spec stage where knobs + solve live.
-  await page.getByTestId('stage-spec').click({ force: true })
+  // force:true again skips the actionability check, and the header moves while the accordion slides
+  // (0.34 s), so a click can miss it. The stage then stayed shut and every knob in it timed out as
+  // "acc-fold intercepts pointer events" (ABT #4282). Click until the stage is open, then until its fold
+  // has stopped growing.
+  let open = false
+  for (let attempt = 1; attempt <= 3 && !open; attempt++) {
+    await page.getByTestId('stage-spec').click({ force: true })
+    open = await page.waitForFunction(() =>
+      document.querySelector('[data-testid=stage-spec]').closest('.acc-stage').classList.contains('open'),
+      null, { timeout: 5_000 }).then(() => true, () => false)
+  }
+  if (!open) throw new Error("the specification stage's header clicked 3× and the stage never opened")
+  await page.waitForFunction(() => document.querySelector('[data-testid=stage-spec]')
+    .closest('.acc-stage').querySelector('.acc-fold').getAnimations().every((x) => x.playState === 'finished'),
+    null, { timeout: 5_000 })
 }
 
 // Open the "Topology knobs" fold (native <details>) so its inputs become visible/interactive.
