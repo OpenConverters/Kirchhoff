@@ -247,6 +247,10 @@ endif()
 # shared lib below without a duplicate symbol).
 if (EMSCRIPTEN)
     add_executable(libKirchhoff src/libKirchhoff.cpp src/KirchhoffApi.cpp)
+    # tas_to_spice is one function of about 3,800 lines, and a browser compiles it whole on the first simulation: at -O3
+    # that costs V8 0.3 s and 0.26 GB (emscripten 3.1.51), 1.1 s and 1.05 GB (7.0.5); at -Os 0.1 s and 0.06 GB, with the
+    # same results to the last bit.
+    set_source_files_properties(src/TasAssembler.cpp PROPERTIES COMPILE_OPTIONS "-Os")
     target_link_libraries(libKirchhoff PRIVATE kirchhoff)
     set_target_properties(libKirchhoff PROPERTIES OUTPUT_NAME "kirchhoff")
     target_link_options(libKirchhoff PRIVATE

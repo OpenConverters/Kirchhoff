@@ -1,0 +1,30 @@
+WASM build only: seconds() reads the browser's clock directly
+
+ngspice times itself on every solver step (NIiter, CKTload, CKTtrunc call seconds() several times each). Through
+clock_gettime() each read crosses into JavaScript with 64-bit integers, which Emscripten passes as BigInt since
+4.0: 1.5 s of a 9 s profile of a small buck. emscripten_get_now() is the clock behind CLOCK_MONOTONIC and returns a double. The
+patches of this folder are applied on Windows too, where this one changes nothing.
+
+--- a/src/misc/misc_time.c
++++ b/src/misc/misc_time.c
+@@ -49,6 +49,10 @@
+ 
+ #include "misc_time.h"
+ 
++#ifdef __EMSCRIPTEN__
++#include <emscripten/emscripten.h>
++#endif
++
+ #ifdef USE_OMP
+ #include <omp.h>
+ #endif
+@@ -110,6 +114,9 @@
+ #ifdef USE_OMP
+     // Usage of OpenMP time function
+     return(omp_get_wtime() - timebegin.secs);
++#elif defined(__EMSCRIPTEN__)
++    // The clock CLOCK_MONOTONIC reads, without the 64-bit conversions of clock_gettime
++    return (emscripten_get_now() / 1000.0 - timebegin.secs);
+ #elif defined(HAVE_QUERYPERFORMANCECOUNTER)
+     // Windows (MSC and mingw) specific implementation
+     LARGE_INTEGER frequency, counter;

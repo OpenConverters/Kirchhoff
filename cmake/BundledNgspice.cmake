@@ -129,7 +129,13 @@ if (EMSCRIPTEN)
     set(_kh_ng_configure ${EMSCRIPTEN_ROOT_PATH}/emconfigure <SOURCE_DIR>/configure ${_kh_ng_configure_args}
                          "CFLAGS=${_kh_ng_wasm_flags}" "CXXFLAGS=${_kh_ng_wasm_flags}"
                          "LDFLAGS=-fwasm-exceptions -sSUPPORT_LONGJMP=wasm")
-    set(_kh_ng_make ${EMSCRIPTEN_ROOT_PATH}/emmake ${_kh_ng_make})
+    set(_kh_ng_emcc_env "")
+    if (EMSCRIPTEN_VERSION VERSION_GREATER_EQUAL 4.0.21)
+        # -shared makes a relocatable object, as before 6.0.0, and not a side module, which the single-file engine cannot
+        # load. Through the environment: libtool drops the flag from the library's link line.
+        set(_kh_ng_emcc_env ${CMAKE_COMMAND} -E env "EMCC_CFLAGS=-sFAKE_DYLIBS")
+    endif()
+    set(_kh_ng_make ${_kh_ng_emcc_env} ${EMSCRIPTEN_ROOT_PATH}/emmake ${_kh_ng_make})
 else()
     set(_kh_ng_configure <SOURCE_DIR>/configure ${_kh_ng_configure_args})
 endif()
