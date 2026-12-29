@@ -34,6 +34,8 @@ def write(samples, rows, manifest):
         out += ["## Records that are not OK\n",
                 _table(["Record", "Status", "Code", "Detail"],
                        [[r["id"], r["status"], r.get("code", ""), str(r.get("message") or r.get("mkfError") or
+                         (f"simulated and analytical RMS current differ by {r['rmsDifference']:.0%}"
+                          if r["status"] == Status.ENGINES_DISAGREE.value else None) or
                          f"volt-second error {r['voltSecondError']:.2%}, mean current error {r['meanCurrentError']}, "
                          f"power balance error {r['powerBalanceError']}")
                          .replace("|", "/").replace("\n", " ")[:220]] for r in failures])]

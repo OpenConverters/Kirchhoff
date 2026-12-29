@@ -13,6 +13,7 @@ class Status(str, Enum):
     WAVEFORM_MISSING = "WAVEFORM_MISSING"
     TOPOLOGY_MISSING = "TOPOLOGY_MISSING"
     PHYSICS_SUSPECT = "PHYSICS_SUSPECT"
+    ENGINES_DISAGREE = "ENGINES_DISAGREE"
     MKF_REFUSED = "MKF_REFUSED"
 
 
@@ -20,6 +21,7 @@ VOLT_SECOND_LIMIT = 0.01        # |mean winding voltage| over its peak
 MEAN_CURRENT_LIMIT = 0.10       # mean inductor current against the load's share
 POWER_BALANCE_LIMIT = 0.02      # power into the primary against the power out of the other windings
 RMS_DIFFERENCE_FLAG = 0.10      # information only: engines disagree on a winding's RMS current
+RMS_DIFFERENCE_LIMIT = 0.20     # beyond it one of the two is wrong: ENGINES_DISAGREE, not for the FEM comparison
 # Their outputs draw from the core's field, so MAS counts the current into the dot (MAS docs/inputs.md, "Flyback outputs").
 FIELD_FED_OUTPUTS = {"flyback", "active_clamp_flyback", "two_switch_flyback", "isolated_buck", "isolated_buck_boost"}
 
@@ -140,3 +142,9 @@ def check(inputs, context):
         if not passes(inputs, context):
             return status
     return Status.OK
+
+
+def with_engine_difference(status, difference):
+    """The record's status once the simulated and the analytical RMS currents are compared (None: one source only)."""
+    disagree = status is Status.OK and difference is not None and difference > RMS_DIFFERENCE_LIMIT
+    return Status.ENGINES_DISAGREE if disagree else status

@@ -35,6 +35,7 @@ def process(sample, validator):
         difference = None
         if w.engine != "analytical" and analytical is not None:
             difference = max(abs(a / b - 1) for a, b in zip(analytical, rms, strict=True))
+        status = checks.with_engine_difference(status, difference)
         rows.append(({**row, "id": sample["id"] if wizard == "cmc" else f"{sample['id']}-{name}", "magnetic": name,
                       "isMain": m["isMain"], "status": status.value, "waveformSamples": m["waveformSamples"],
                       "frequency": inputs["operatingPoints"][0]["excitationsPerWinding"][0]["frequency"],

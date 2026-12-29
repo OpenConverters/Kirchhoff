@@ -226,3 +226,10 @@ def test_a_setting_kirchhoff_does_not_use_stops_the_run(validator):
     spec["config"] = {"rectifierType": "fullBridge"}
     with pytest.raises(ValueError):
         pipeline.process({"id": "buck-003", "wizard": "buck", "spec": spec}, validator)
+
+
+def test_a_large_difference_between_the_engines_is_a_status():
+    assert checks.with_engine_difference(Status.OK, 0.21) is Status.ENGINES_DISAGREE
+    assert checks.with_engine_difference(Status.OK, 0.19) is Status.OK
+    assert checks.with_engine_difference(Status.OK, None) is Status.OK
+    assert checks.with_engine_difference(Status.PHYSICS_SUSPECT, 0.9) is Status.PHYSICS_SUSPECT
