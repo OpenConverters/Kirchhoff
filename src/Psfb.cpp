@@ -205,6 +205,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     const double IloAvg = currentDoubler ? 0.5 * Io : Io;
     const double dILo = currentDoubler ? Vo * (1.0 - 0.5 * Deff) / (d.outputInductance * fsw)
                                        : Vo * (1.0 - Deff) / (d.outputInductance * 2.0 * fsw);   // pk-pk (= ripple sizing)
+    const double inductorFrequency = currentDoubler ? fsw : 2.0 * fsw;   // how often its ripple repeats
     const double IloPk  = IloAvg + dILo / 2.0;
     const double IloRms = std::sqrt(IloAvg * IloAvg + dILo * dILo / 12.0);
     const double vLoPk = std::max(std::abs(Vin / N - Vo), Vo), vLoPkPk = Vin / N;
@@ -241,15 +242,6 @@ json build_psfb_tas(const PsfbDesign& d) {
     json diodeReq; diodeReq["semiconductor"]["diode"] = json::object();
     diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, Io));
 
-    // Series resonant/leakage inductor Lr (single-winding magnetic). Carries the full primary current;
-    // the tank is AC (no DC bias). Voltage is the leg-to-leg commutation drop ~Vin during commutation.
-    const double IlrPk = IpriPk, IlrRms = IpriRms;
-    json lr; lr["magnetic"] = json::object();
-    lr["inputs"] = req::magnetic_inputs(d.seriesInductance, 0.2, {}, {"primary"},
-        std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IlrPk, IlrRms, 0.0, 2.0 * IpriCtr, std::nullopt,
-                                    Vin, std::sqrt(Deff) * Vin, 0.0, 2.0 * Vin)});
-
     // Transformer windings: FULL_BRIDGE has ONE full secondary (turnsRatios=[N]); CENTER_TAPPED and
     // CURRENT_DOUBLER have TWO secondary half-windings (turnsRatios=[N,N]). primary + wpo secondaries.
     const int wpo = rectifier_windings_per_output(d.rectifierType);
@@ -261,7 +253,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     // FULL_BRIDGE (default) emits Primary + ONE bipolar secondary (2 windings); CENTER_TAPPED emits
     // Primary + two half-windings (3 windings); both line up with the wpo-built winding structure.
     // CURRENT_DOUBLER: Primary + ONE bipolar secondary, centred at Io/2 (the winding feeds one of the two output
-    // inductors at a time). Lr + the switch/diode ratings stay inline (Lr is not a transformer winding).
+    // inductors at a time). The switch/diode ratings stay inline.
     namespace AN = Kirchhoff::analytical;
     const AN::SrcRectifier rect = currentDoubler ? AN::SrcRectifier::CURRENT_DOUBLER
         : d.rectifierType == RectifierType::CenterTapped ? AN::SrcRectifier::CENTER_TAPPED : AN::SrcRectifier::FULL_BRIDGE;
@@ -269,6 +261,10 @@ json build_psfb_tas(const PsfbDesign& d) {
                                                           d.outputInductance, d.phaseDeg,
                                                           req::analytical_rectifier_drop(d.config), rect);
     const std::vector<json> xwindings = AN::excitations_processed(aopT1, "T1");
+    // Series resonant/leakage inductor Lr: in series with the primary, so it carries that same current.
+    json lr; lr["magnetic"] = json::object();
+    lr["inputs"] = req::magnetic_inputs(d.seriesInductance, 0.2, {}, {"primary"}, std::nullopt, 25.0,
+        AN::excitations_processed(AN::analytical_series_inductor(aopT1, d.seriesInductance), "Lr"));
     json xfmr; xfmr["magnetic"] = json::object();
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, turnsRatios, isoSides, std::nullopt, 25.0, xwindings,
         /*turnsRatioIsCeiling=*/{}, /*lmIsMinimum (PSFB transformer: maximise Lm ungapped -> K~0.999,
@@ -283,7 +279,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     json lout; lout["magnetic"] = json::object();
     lout["inputs"] = req::magnetic_inputs(d.outputInductance, 0.2, {}, {"primary"},
         std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IloPk, IloRms, IloAvg, dILo, std::nullopt,
+            req::winding_excitation("triangular", inductorFrequency, IloPk, IloRms, IloAvg, dILo, std::nullopt,
                                     vLoPk, vLoRms, 0.0, vLoPkPk)});
 
     json capd; capd["capacitor"] = json::object();

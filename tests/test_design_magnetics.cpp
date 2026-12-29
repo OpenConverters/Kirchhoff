@@ -7,7 +7,9 @@
 #include "KirchhoffApi.hpp"
 
 #include <nlohmann/json.hpp>
+#include <cmath>
 #include <string>
+#include <vector>
 
 using nlohmann::json;
 using Catch::Approx;
@@ -113,4 +115,40 @@ TEST_CASE("current doubler: the modelled inductor and winding currents are the s
     CHECK(model.at("analyticalWaveforms").contains("T1"));
     for (size_t w = 0; w < 2; ++w)
         CHECK(t1.at("analyticalCurrentRms").at(w).get<double>() == Approx(current(t1, w).at("rms").get<double>()).epsilon(0.15));
+}
+
+// Lr is in series with the transformer's primary. Its own shortcut formula left out the freewheel current and gave an RMS
+// 16 to 34 % below the simulation (ABT #4268).
+TEST_CASE("phase-shifted bridges: the series inductor carries the primary current", "[design-magnetics][series-inductor]") {
+    const auto [topology, rectifier] = GENERATE(table<const char*, const char*>(
+        {{"psfb", "fullBridge"}, {"psfb", "centerTapped"}, {"psfb", "currentDoubler"}, {"pshb", "fullBridge"}}));
+    CAPTURE(topology, rectifier);
+    const json sim = call(topology, spec(400, 12, 1000, 100e3, rectifier), "ngspice");
+    const json &lr = magnetic(sim, "Lr"), &t1 = magnetic(sim, "T1");
+    CHECK(current(lr, 0).at("rms").get<double>() == Approx(current(t1, 0).at("rms").get<double>()).epsilon(0.02));   // premise
+    const double modelled = lr.at("analyticalCurrentRms").at(0).get<double>();
+    CHECK(modelled == Approx(t1.at("analyticalCurrentRms").at(0).get<double>()).epsilon(0.002));   // resampled
+    CHECK(modelled == Approx(current(lr, 0).at("rms").get<double>()).epsilon(0.15));
+    // its analytical waveform is one balanced period
+    const json model = json::parse(Kirchhoff::api::design_tas_full(topology, spec(400, 12, 1000, 100e3, rectifier).dump()));
+    const json& voltage = model.at("analyticalWaveforms").at("Lr").at("excitationsPerWinding").at(0).at("voltage").at("processed");
+    CHECK(voltage.at("offset").get<double>() == Approx(0.0).margin(0.01 * voltage.at("peakToPeak").get<double>()));
+}
+
+// A full-wave rectifier feeds the output inductor twice per switching period, a current doubler feeds each once (ABT #4264).
+TEST_CASE("phase-shifted bridges: the output inductor's frequency is that of its ripple", "[design-magnetics][output-inductor]") {
+    const auto topology = GENERATE("psfb", "pshb");
+    const auto [rectifier, factor] = GENERATE(table<const char*, double>(
+        {{"fullBridge", 2.0}, {"centerTapped", 2.0}, {"currentDoubler", 1.0}}));
+    CAPTURE(topology, rectifier);
+    const json lout = magnetic(call(topology, spec(400, 12, 1000, 100e3, rectifier), "ngspice"), "Lout");
+    const json& excitation = lout.at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").at(0);
+    CHECK(excitation.at("frequency").get<double>() == Approx(factor * 100e3));
+    // one ripple cycle in the simulated window: the current crosses its mean once up and once down
+    const auto data = excitation.at("current").at("waveform").at("data").get<std::vector<double>>();
+    double mean = 0.0;
+    for (double x : data) mean += x / data.size();
+    int crossings = 0;
+    for (size_t k = 0; k < data.size(); ++k) crossings += (data[k] > mean) != (data[(k + 1) % data.size()] > mean);
+    CHECK(crossings == 2);
 }

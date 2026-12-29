@@ -591,6 +591,10 @@ MAS::OperatingPoint analytical_psfb(double inputVoltage,
                                     double phaseShiftDegrees, double diodeVoltageDrop = 0.0,
                                     SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED);
 
+// The series inductor of a bridge whose transformer model is `transformer` (first winding = primary): it carries the
+// primary current, and its voltage is L·di/dt of that current over each sample step.
+MAS::OperatingPoint analytical_series_inductor(const MAS::OperatingPoint& transformer, double inductance);
+
 // Phase-shifted half bridge (3-level NPC, CCM). Identical sub-interval model to the PSFB
 // but the primary swings ±Vin/2 (BRIDGE_VOLTAGE_FACTOR = 0.5) and the freewheel decay is
 // MOSFET-RON-limited rather than diode-limited. `rectifier` selects the secondary winding

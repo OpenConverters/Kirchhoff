@@ -2732,7 +2732,8 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
         // magnetizing; freewheel uses the exponential decay (freewheelTau).
         if (s.is_commutation && (s.t_end - s.t_start) > 1e-15) {
             double cfrac = (t - s.t_start) / (s.t_end - s.t_start);
-            double ipri_start = -ILo_max / n;
+            // The reversal starts from what the freewheel left of the previous half cycle's current.
+            double ipri_start = -(ILo_max / n) * std::exp(-(Thalf - t_active) / freewheelTau);
             double ipri_end   =  ILo_min / n;
             Ipri_full[k] = ipri_start + (ipri_end - ipri_start) * cfrac + Im_full[k];
         } else if (s.is_active) {
@@ -2803,6 +2804,34 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
     operatingPoint.get_mutable_excitations_per_winding().push_back(
         WP::complete_excitation(wfm(iB), wfm(vSec), Fs, "Secondary 0b"));
     return with_model_duty(std::move(operatingPoint), Deff);
+}
+
+MAS::OperatingPoint analytical_series_inductor(const MAS::OperatingPoint& transformer, double inductance) {
+    if (!(inductance > 0)) throw std::invalid_argument("analytical_series_inductor: inductance must be > 0");
+    if (transformer.get_excitations_per_winding().empty())
+        throw std::invalid_argument("analytical_series_inductor: the transformer has no windings");
+    const MAS::OperatingPointExcitation primary = transformer.get_excitations_per_winding().front();
+    const auto signal = primary.get_current();
+    if (!signal || !signal->get_waveform() || !signal->get_waveform()->get_time())
+        throw std::invalid_argument("analytical_series_inductor: the primary current has no timed waveform");
+    const MAS::Waveform source = *signal->get_waveform();
+    const std::vector<double> time = *source.get_time(), current = source.get_data();
+    const size_t n = current.size();
+    if (n < 3 || time.size() != n)
+        throw std::invalid_argument("analytical_series_inductor: the primary current needs one time per sample, three or more");
+    // The grid either repeats the period's first instant at the end or stops one step before it.
+    const double period = 1.0 / primary.get_frequency();
+    const bool closed = std::abs(time.back() - time.front() - period) < 0.5 * (time[1] - time[0]);
+    std::vector<double> voltage(n);
+    for (size_t k = 0; k + 1 < n; ++k) voltage[k] = inductance * (current[k + 1] - current[k]) / (time[k + 1] - time[k]);
+    voltage[n - 1] = closed ? voltage[0]
+                            : inductance * (current[0] - current[n - 1]) / (time.front() + period - time[n - 1]);
+    auto waveform = [&](const std::vector<double>& data) {
+        MAS::Waveform w; w.set_ancillary_label(MAS::WaveformLabel::CUSTOM); w.set_data(data); w.set_time(time); return w; };
+    MAS::OperatingPoint operatingPoint;
+    operatingPoint.get_mutable_excitations_per_winding().push_back(
+        WP::complete_excitation(waveform(current), waveform(voltage), primary.get_frequency(), "Series inductor"));
+    return operatingPoint;
 }
 
 // Ported from MKF converter_models/PhaseShiftedFullBridge.cpp:359

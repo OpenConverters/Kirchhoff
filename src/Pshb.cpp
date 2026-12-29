@@ -201,6 +201,7 @@ json build_pshb_tas(const PshbDesign& d) {
     const double IloAvg = currentDoubler ? 0.5 * Io : Io;
     const double dILo = currentDoubler ? Vo * (1.0 - 0.5 * Deff) / (d.outputInductance * fsw)
                                        : Vo * (1.0 - Deff) / (d.outputInductance * 2.0 * fsw);   // pk-pk (= ripple sizing)
+    const double inductorFrequency = currentDoubler ? fsw : 2.0 * fsw;   // how often its ripple repeats
     const double IloPk  = IloAvg + dILo / 2.0;
     const double IloRms = std::sqrt(IloAvg * IloAvg + dILo * dILo / 12.0);
     const double vLoPk = std::max(std::abs(Vhb / N - Vo), Vo), vLoPkPk = Vhb / N;
@@ -242,13 +243,6 @@ json build_pshb_tas(const PshbDesign& d) {
     json diodeReq; diodeReq["semiconductor"]["diode"] = json::object();
     diodeReq["inputs"]["designRequirements"] = req::diode(ratedVr, Io / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, Io));
 
-    // Series resonant/leakage inductor Lr (single-winding magnetic): full primary current, AC (no DC).
-    json lr; lr["magnetic"]=json::object();
-    lr["inputs"] = req::magnetic_inputs(d.seriesInductance, 0.2, {}, {"primary"},
-        std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IpriPk, IpriRms, 0.0, 2.0 * IpriCtr, std::nullopt,
-                                    Vhb, std::sqrt(Deff) * Vhb, 0.0, 2.0 * Vhb)});
-
     // Transformer windings: FB has ONE full secondary (turnsRatios=[N]); CT has TWO half-windings
     // (turnsRatios=[N,N]); CD uses ONE (wpo=1).
     const int wpo = rectifier_windings_per_output(d.rectifierType);
@@ -277,6 +271,10 @@ json build_pshb_tas(const PshbDesign& d) {
                                                           d.seriesInductance, d.outputInductance,
                                                           d.phaseDeg, req::analytical_rectifier_drop(d.config), rect);
     xwindings = AN::excitations_processed(aopT1, "T1");
+    // Series resonant/leakage inductor Lr: in series with the primary, so it carries that same current.
+    json lr; lr["magnetic"] = json::object();
+    lr["inputs"] = req::magnetic_inputs(d.seriesInductance, 0.2, {}, {"primary"}, std::nullopt, 25.0,
+        AN::excitations_processed(AN::analytical_series_inductor(aopT1, d.seriesInductance), "Lr"));
     json xfmr; xfmr["magnetic"]=json::object();
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, turnsRatios, isoSides, std::nullopt, 25.0, xwindings,
         /*turnsRatioIsCeiling=*/{},
@@ -296,7 +294,7 @@ json build_pshb_tas(const PshbDesign& d) {
     json lout; lout["magnetic"]=json::object();
     lout["inputs"] = req::magnetic_inputs(d.outputInductance, 0.2, {}, {"primary"},
         std::nullopt, 25.0, {
-            req::winding_excitation("triangular", fsw, IloPk, IloRms, IloAvg, dILo, std::nullopt,
+            req::winding_excitation("triangular", inductorFrequency, IloPk, IloRms, IloAvg, dILo, std::nullopt,
                                     vLoPk, vLoRms, 0.0, vLoPkPk)});
     auto cap = [](double c, double v){ json j; j["capacitor"]=json::object();
         j["inputs"]["designRequirements"]["capacitance"]["nominal"]=c;
