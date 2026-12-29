@@ -1,0 +1,77 @@
+From: Kirchhoff (OpenConverters) <noreply@openconverters.com>
+Subject: [PATCH] diode: @d[id] and @d[p] are the current of the accepted transient solution
+
+Applies to: ngspice-47 (release tarball) after Kirchhoff's patches 0001-0004;
+src/spicelib/devices/dio/dioask.c. Kirchhoff applies it at build time
+(cmake/BundledNgspice.cmake, patch -p1 --fuzz=0). Not sent upstream.
+
+Problem
+-------
+DIOload() stores the diode current at the voltage its last pass was evaluated at. The matrix is then solved
+once more, and NIiter() accepts that solution when no node moved by more than reltol times its voltage
+(NEWCONV, which would test the device currents too, is not defined). At reltol 1e-3 a 400 V node may move by
+0.4 V, sixteen thermal voltages of a diode. DIOask() reported the stored current: on an LLC half bridge the
+high-side body diode read 55 kA at one accepted point (true value: 2 A) and its mean power 40 W instead of
+0.05 W; a boost diode read 1.4e8 A and the power balance missed by 35 times the input power (ABT #4285).
+Voltages and the currents of linear devices were right, so nothing else showed it.
+
+Fix
+---
+At an accepted transient point the diode current is the one the matrix was solved with: stored current +
+conductance * (solved voltage - stored voltage), as DIOconvTest() computes it. Only what is reported changes:
+no solution, step or iteration does. Every other analysis reports the stored current as before.
+
+--- a/src/spicelib/devices/dio/dioask.c
++++ b/src/spicelib/devices/dio/dioask.c
+@@ -13,6 +13,29 @@
+ #include "ngspice/sperror.h"
+ #include "ngspice/suffix.h"
+ 
++/* The diode current of the solution a transient point was accepted with. DIOload() stores in state 0 the
++ * current at the voltage its last pass was evaluated at (CKTrhsOld); the matrix solved with that point's
++ * tangent gives the accepted solution (CKTrhs). NIiter() accepts it once each node moved by less than
++ * reltol times its voltage - 0.4 V on a 400 V node, sixteen thermal voltages of a diode - so the stored
++ * current can be amperes to mega-amperes away from the branch current that satisfies KCL there, which is
++ * stored current + conductance * (solved voltage - stored voltage), as in DIOconvTest().
++ * DCtran() sets MODEINITPRED when NIiter() has accepted a point; in any other mode CKTrhs need not hold a
++ * solution and the stored current is returned. */
++static double
++dio_solved_current(CKTcircuit *ckt, DIOinstance *here)
++{
++    double cd = *(ckt->CKTstate0 + here->DIOcurrent);
++    if (!(ckt->CKTmode & MODETRAN) || !(ckt->CKTmode & MODEINITPRED))
++        return cd;
++    cd += *(ckt->CKTstate0 + here->DIOconduct) *
++        (*(ckt->CKTrhs + here->DIOposPrimeNode) - *(ckt->CKTrhs + here->DIOnegNode) -
++         *(ckt->CKTstate0 + here->DIOvoltage));
++    if ((here->DIOtempNode > 0) && here->DIOthermal && DIOmodPtr(here)->DIOrth0Given)
++        cd += *(ckt->CKTstate0 + here->DIOdIdio_dT) *
++            (*(ckt->CKTrhs + here->DIOtempNode) - *(ckt->CKTstate0 + here->DIOdeltemp));
++    return cd;
++}
++
+ /* ARGSUSED */
+ int
+ DIOask (CKTcircuit *ckt, GENinstance *inst, int which, IFvalue *value, 
+@@ -74,7 +97,7 @@
+             value->rValue = *(ckt->CKTstate0+here->DIOvoltage);
+             return(OK);
+         case DIO_CURRENT:
+-            value->rValue = *(ckt->CKTstate0+here->DIOcurrent);
++            value->rValue = dio_solved_current(ckt, here);
+             if ((here->DIOqpNode > 0) && (here->DIOtTransitTime!=0))
+                 value->rValue += here->DIOqpGain * *(ckt->CKTstate0 + here->DIOcqcsr);
+             return(OK);
+@@ -101,10 +124,8 @@
+                 strcpy(errMsg,msg);
+                 return(E_ASKPOWER);
+             } else {
+-                value->rValue = *(ckt->CKTstate0 + here->DIOcurrent) *
+-                        *(ckt->CKTstate0 + here->DIOvoltage) +
+-                        *(ckt->CKTstate0 + here->DIOcurrent) *
+-                        *(ckt->CKTstate0 + here->DIOcurrent) / here->DIOtConductance;
++                double cd = dio_solved_current(ckt, here);
++                value->rValue = cd * *(ckt->CKTstate0 + here->DIOvoltage) + cd * cd / here->DIOtConductance;
+             }
+             return(OK);
+         case DIO_QUEST_SENS_DC:

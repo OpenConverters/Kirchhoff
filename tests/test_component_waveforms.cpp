@@ -566,3 +566,39 @@ TEST_CASE("component period statistics come from the raw run, not the 128-point 
     CHECK(pStats == Catch::Approx(pRef).epsilon(0.02));
     CHECK(pStats < rating);
 }
+
+// ABT #4285. ngspice accepts a node voltage once it moves by less than reltol times it, 0.4 V on a 400 V node, and
+// @d[id] was the diode current one solve earlier: the web's default LLC booked 40 W to a body diode that takes 0.05 W
+// (55 kA at one point), its default boost 35 times the input power to the rectifier. patches/ngspice/0005 reports the
+// current of the accepted solution, so what goes in equals what comes out plus what every part takes.
+TEST_CASE("the parts' mean powers close the power balance, diodes included", "[components][stats][balance]") {
+    if (!Kirchhoff::ngspice_in_process_available()) SKIP("Kirchhoff built without libngspice");
+    struct Case { const char* topology; double vin, vout, power, isolation; };
+    for (const Case c : {Case{"llc", 400, 12, 240, 3000}, Case{"boost", 12, 48, 60, 0}}) {
+        DYNAMIC_SECTION(c.topology) {
+            json s;
+            s["designRequirements"] = {{"efficiency", 0.9}, {"inputType", "dc"}, {"inputVoltage", {{"nominal", c.vin}}},
+                                       {"switchingFrequency", {{"nominal", 100e3}}},
+                                       {"outputs", json::array({{{"name", "out"}, {"voltage", {{"nominal", c.vout}}},
+                                                                 {"regulation", "voltage"}}})}};
+            if (c.isolation > 0) s["designRequirements"]["isolationVoltage"] = c.isolation;
+            s["operatingPoints"] = json::array({{{"name", "full_load"}, {"inputVoltage", c.vin}, {"ambientTemperature", 25},
+                                                 {"outputs", json::array({{{"name", "out"}, {"power", c.power}}})}}});
+            const json tas = json::parse(Kirchhoff::api::process_converter(c.topology, s.dump(), "analytical")).at("tas");
+            const json w = json::parse(Kirchhoff::api::component_waveforms(tas.dump(), R"({"origin":"REQUIREMENTS"})"));
+            const double pin = w.at("railStats").at("input").at("powerMean").get<double>();
+            double pout = 0.0, parts = 0.0, diodes = 0.0;
+            for (const auto& o : w.at("railStats").at("outputs")) pout += o.at("powerMean").get<double>();
+            for (const auto& p : w.at("components")) {
+                const double x = p.at("periodStats").at("powerMean").get<double>();
+                parts += x;
+                if (p.at("kind") == "diode") diodes += x;
+            }
+            for (const auto& x : w.at("schematic").at("windings")) parts += x.at("periodStats").at("powerMean").get<double>();
+            INFO("Pin " << pin << " W, Pout " << pout << " W, parts " << parts << " W, of which diodes " << diodes << " W");
+            REQUIRE(pin > pout);
+            CHECK(diodes > 0.0);
+            CHECK(std::abs(pin - pout - parts) < 1e-3 * pin);
+        }
+    }
+}

@@ -523,12 +523,20 @@ TEST_CASE("PFC deck: each conduction mode's controller reproduces its closed-for
         INFO("ngspice pk/mean/rms " << st.peak << "/" << st.mean << "/" << st.rms
              << "  closed form " << cf.peak << "/" << cf.mean << "/" << cf.rms);
 
-        // A boost's diode blocks reverse current: D5's anode-to-cathode current never goes negative. (Not the
-        // inductor's: near a line zero crossing the inductor rings with the bridge diodes' junction capacitance
-        // and swings below zero by tens of mA while D5 is blocking.)
+        // A boost's diode blocks reverse current and carries the load current. The solver places its turn-off
+        // only to its tolerance, so D5 goes negative for a few steps there, with the inductor in series: at most
+        // 3.4e-5 of its forward charge, measured. Its mean is Pout/Vout. (Until ABT #4285 this read D5.min >
+        // -1e-6 on a current ngspice reported from an unfinished iteration, whose mean was 721 A in the dcm case;
+        // expectation changed with the owner's approval, 2026-12-29.)
         const Stats stD5 = stats_of(sim.t, sim.iD5);
-        INFO("D5 current min " << stD5.min << " A, inductor current min " << st.min << " A");
-        CHECK(stD5.min > -1e-6);
+        std::vector<double> forward(sim.iD5), reverse(sim.iD5);
+        for (double& i : forward) i = std::max(i, 0.0);
+        for (double& i : reverse) i = std::max(-i, 0.0);
+        const double forwardMean = stats_of(sim.t, forward).mean, reverseMean = stats_of(sim.t, reverse).mean;
+        INFO("D5 current min " << stD5.min << " A, mean " << stD5.mean << " A; mean forward " << forwardMean
+             << " A, mean reverse " << reverseMean << " A; inductor current min " << st.min << " A");
+        CHECK(reverseMean < 1e-4 * forwardMean);
+        CHECK(stD5.mean == Catch::Approx(d.outputPower / d.outputVoltage).epsilon(0.03));
         CHECK(st.peak <= cf.peak * (1.0 + binTol));
         CHECK(st.peak >= cf.peak * (1.0 - binTol));
         CHECK(st.mean == Catch::Approx(cf.mean).epsilon(0.03));
