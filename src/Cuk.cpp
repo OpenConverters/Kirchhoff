@@ -103,67 +103,83 @@ CukDesign design_cuk(const json& tasInputs) {
     // Sync MOSFET has no forward drop → size duty with Vd=0 so the open-loop deck lands on target.
     d.diodeDrop = req::fixed_diode_drop(d.config) ? *req::fixed_diode_drop(d.config)
                                          : (d.synchronousRectifier ? 0.0 : req::rectifier_drop(d.config, iout));
-    // Direction-aware D/(1-D) sizing. Forward: Vin drives, delivers the primary-referred output |Vo|·n (the
-    // transformer, if isolated, restores |Vo|). Reverse (V5): the |Vo| rail drives and delivers Vin, so the
-    // driving/driven voltages swap — sizing the duty here makes the OPEN-LOOP reverse deck land on the Vin
-    // target (a closed loop trims the residual), instead of running the forward duty backwards.
-    const double dutyDriveNom = d.reverse ? d.outputVoltageMag : d.inputVoltage;
-    const double dutyDriveMax = d.reverse ? d.outputVoltageMag : vinMax;   // reverse source has no tolerance
-    const double dutyDeliver  = d.reverse ? d.inputVoltage : (d.outputVoltageMag * n);
+    // The cell seen from its source, at one voltage of the Vin rail. Forward: Vin drives and the primary-referred output
+    // |Vo|·n is delivered (the transformer, if isolated, restores |Vo|). Reverse (V5): the |Vo| rail drives and Vin is
+    // delivered, so every part is sized for the side it is on then (ABT #4240): L2 is the source's inductor, L1 the
+    // delivered side's.
+    struct Cell { double source, delivered, duty, sourceCurrent, deliveredCurrent; };
     const double dutyDrop = d.diodeDrop * n;   // the rectifier is on the secondary: its drop is reflected like |Vo|
-    d.dutyCycle = duty(dutyDriveNom, dutyDeliver, dutyDrop, d.efficiency);
-
-    // L1 sized at the worst corner for its current-ripple target (MKF).
-    const double dMax = duty(dutyDriveMax, dutyDeliver, dutyDrop, d.efficiency);
-    const double iL1avg = (iout / n) * dMax / (1.0 - dMax);
-    const double dIL1 = cfg::get(d.config, "l1RippleRatio", kRippleRatioL1) * iL1avg;
-    // A pinned magnetizing inductance (the chosen L1 — design around the magnetic) overrides the sizing.
-    d.inductanceL1 = req::provided_inductance(dr).value_or(vinMax * dMax / (dIL1 * fsw));
-    // L2, C1, Cout from their ripple targets. One design over the whole input range (ABT #2160): each part takes
-    // the larger of its two range corners (the operating-point formula at Vin_min and at Vin_max); a spec without
-    // a range (both corners = the operating Vin) is unchanged.
-    const double dIL2 = cfg::get(d.config, "l2RippleRatio", kL2RipplePct) * iout;
-    auto dutyAt = [&](double vin) {
-        return duty(d.reverse ? d.outputVoltageMag : vin, d.reverse ? vin : (d.outputVoltageMag * n),
-                    dutyDrop, d.efficiency); };
-    auto l2At = [&](double vin) { return d.outputVoltageMag * (1.0 - dutyAt(vin)) / (dIL2 * fsw); };
-    // C1 holds Vin + |Vo|. Isolated, no winding carries a mean voltage, so C1 holds Vin alone (C1b holds |Vo|). Its
-    // charge is what the output current takes from it while the switch is on, Iout/n seen from the primary (ABT #3979).
-    auto vc1At = [&](double vin) { return d.isolated ? vin : vin / (1.0 - dutyAt(vin)); };
-    auto c1At = [&](double vin) {
-        const double dVC1 = cfg::get(d.config, "couplingCapRipple", kC1RipplePct) * vc1At(vin);
-        return iout / n * dutyAt(vin) / (dVC1 * fsw); };
+    auto cellAt = [&](double vin) {
+        Cell c{};
+        c.source = d.reverse ? d.outputVoltageMag : vin;
+        c.delivered = d.reverse ? vin : d.outputVoltageMag * n;
+        c.deliveredCurrent = d.reverse ? d.outputPower / vin : iout / n;
+        c.duty = duty(c.source, c.delivered, dutyDrop, d.efficiency);
+        c.sourceCurrent = c.deliveredCurrent * c.duty / (1.0 - c.duty);   // C1's charge balance
+        return c; };
     auto worst = [&](auto&& f) { return std::max(f(vinMin), f(vinMax)); };
+    d.dutyCycle = cellAt(d.inputVoltage).duty;
+
+    const double ripple1 = cfg::get(d.config, "l1RippleRatio", kRippleRatioL1);   // of each inductor's own mean current
+    const double ripple2 = cfg::get(d.config, "l2RippleRatio", kL2RipplePct);
+    // One design over the whole input range (ABT #2160): each part takes the larger of its two range corners; a spec
+    // without a range (both corners = the operating Vin) is unchanged. Forward, L1's worst corner is Vin_max (MKF).
+    auto l1At = [&](double vin) {
+        const Cell c = cellAt(vin);
+        return d.reverse ? c.delivered * (1.0 - c.duty) / (ripple1 * c.deliveredCurrent * fsw)
+                         : c.source * c.duty / (ripple1 * c.sourceCurrent * fsw); };
+    auto l2At = [&](double vin) {
+        const Cell c = cellAt(vin);
+        return d.reverse ? c.source * c.duty / (ripple2 * c.sourceCurrent * fsw)
+                         : d.outputVoltageMag * (1.0 - c.duty) / (ripple2 * iout * fsw); };
+    // A pinned magnetizing inductance (the chosen L1 — design around the magnetic) overrides the sizing.
+    d.inductanceL1 = req::provided_inductance(dr).value_or(d.reverse ? worst(l1At) : l1At(vinMax));
     d.inductanceL2 = worst(l2At);
+    // C1 holds Vin + |Vo|. Isolated, no winding carries a mean voltage, so C1 holds Vin alone (C1b holds |Vo|). Its
+    // charge is what the delivered current takes from it while the switch is on, Iout/n seen from the primary (ABT #3979).
+    auto vc1At = [&](double vin) { const Cell c = cellAt(vin); return d.isolated ? vin : c.source / (1.0 - c.duty); };
+    auto c1At = [&](double vin) {
+        const Cell c = cellAt(vin);
+        const double dVC1 = cfg::get(d.config, "couplingCapRipple", kC1RipplePct) * vc1At(vin);
+        return c.deliveredCurrent * c.duty / (dVC1 * fsw); };
     d.couplingCapacitance = worst(c1At);
     // Pins: the design call's L2 and C1 (config.inductanceL2 / config.couplingCapacitance), so an evaluation at
     // another input voltage keeps them.
     if (const auto pinned = cfg::pinned_part(d.config, "inductanceL2", "Cuk")) d.inductanceL2 = *pinned;
     if (const auto pinned = cfg::pinned_part(d.config, "couplingCapacitance", "Cuk")) d.couplingCapacitance = *pinned;
-    const double dVo = cfg::get(d.config, "outputCapRipple", kCoRipplePct) * d.outputVoltageMag;
-    d.outputCapacitance = dIL2 / (8.0 * fsw * dVo);
-    // What the capacitors carry, with the inductors as they are: L2 feeds the output, C1 carries L2's current while the
-    // switch is on and L1's while it is off (through the transformer, if isolated, C1b carries the same n times larger).
+    // The delivered side's inductor ripple, in its own winding: L2 forward (the output's), L1 reverse.
+    auto deliveredRipple = [&](double vin) {
+        const Cell c = cellAt(vin);
+        return d.reverse ? c.delivered * (1.0 - c.duty) / (d.inductanceL1 * fsw)
+                         : d.outputVoltageMag * (1.0 - c.duty) / (d.inductanceL2 * fsw); };
+    // The output capacitor is on the delivered rail: |Vo| forward, Vin reverse.
+    const double outputRipple = cfg::get(d.config, "outputCapRipple", kCoRipplePct);
+    d.outputCapacitance = d.reverse
+        ? worst([&](double vin) { return deliveredRipple(vin) / (8.0 * fsw * outputRipple * vin); })
+        : ripple2 * iout / (8.0 * fsw * outputRipple * d.outputVoltageMag);
+    // What the capacitors carry, with the inductors as they are: C1 carries the delivered side's current while the main
+    // switch is on and the source's while it is off (through the transformer, if isolated, C1b carries the same n times larger).
     for (double vin : {vinMin, vinMax}) {
-        const double D = dutyAt(vin);
-        const double drive = d.reverse ? d.outputVoltageMag : vin;
-        const double ripple1 = drive * D / (d.inductanceL1 * fsw);
-        const double ripple2 = d.outputVoltageMag * (1.0 - D) / (d.inductanceL2 * fsw);
-        const CapacitorCurrent coupling = between_inductors(D, iout / n, ripple2 / n, iout / n * D / (1.0 - D), ripple1);
-        d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, inductor_fed(ripple2));
+        const Cell c = cellAt(vin);
+        const double sourceRipple = c.source * c.duty / ((d.reverse ? d.inductanceL2 : d.inductanceL1) * fsw);
+        const CapacitorCurrent coupling = between_inductors(c.duty, c.deliveredCurrent, deliveredRipple(vin) / n,
+                                                            c.sourceCurrent, sourceRipple);
+        d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, inductor_fed(deliveredRipple(vin)));
         d.couplingCapacitorCurrent = worst_of(d.couplingCapacitorCurrent, coupling);
         if (d.isolated) d.secondaryCouplingCapacitorCurrent = worst_of(d.secondaryCouplingCapacitorCurrent,
                                                                        {n * coupling.rms, n * coupling.peakToPeak});
     }
     // The charge per cycle over the capacitance is its ripple: the rating's half of it, at the voltage it is rated at.
+    const Cell highest = cellAt(vinMax);
     d.couplingCapacitorPeakVoltage = (d.isolated ? vinMax : vinMax + d.outputVoltageMag * n)
-        + 0.5 * iout / n * dutyAt(vinMax) / (d.couplingCapacitance * fsw);
-    d.loadResistance = d.outputVoltageMag * d.outputVoltageMag / d.outputPower;
+        + 0.5 * highest.deliveredCurrent * highest.duty / (d.couplingCapacitance * fsw);
+    const double deliveredVoltage = d.reverse ? d.inputVoltage : d.outputVoltageMag;
+    d.loadResistance = deliveredVoltage * deliveredVoltage / d.outputPower;
     if (d.isolated) {
         // Secondary coupling cap C1b: holds |Vo| and gives Iout while the switch is on; same ripple fraction as C1.
         auto c1bAt = [&](double vin) {
             const double dVC1b = cfg::get(d.config, "couplingCapRipple", kC1RipplePct) * d.outputVoltageMag;
-            return iout * dutyAt(vin) / (dVC1b * fsw); };
+            return iout * cellAt(vin).duty / (dVC1b * fsw); };
         d.secondaryCouplingCapacitance = worst(c1bAt);
         // An explicit secondary coupling capacitance (MAS cuk.couplingCapacitanceSecondary) is used as given.
         if (cfg::has(d.config, "couplingCapacitanceSecondary")) {
@@ -173,14 +189,14 @@ CukDesign design_cuk(const json& tasInputs) {
             d.secondaryCouplingCapacitance = cb;
         }
         d.secondaryCouplingCapacitorPeakVoltage = d.outputVoltageMag
-            + 0.5 * iout * dutyAt(vinMin) / (d.secondaryCouplingCapacitance * fsw);
+            + 0.5 * iout * cellAt(vinMin).duty / (d.secondaryCouplingCapacitance * fsw);
         // Transformer magnetizing inductance: large enough that the magnetizing current is a small fraction
         // of the reflected load current (the transformer stores no net power — the Ćuk moves energy through
         // the coupling caps). C1 puts Vin across it while the switch is on: ΔIm = Vin·D·T/Lm ≤ ImagFrac·(iout/n).
         const double ImagFrac = cfg::get(d.config, "magnetizingCurrentFraction", 0.10);
         const double IrefLoad = iout / n;
         d.magnetizingInductance = worst([&](double vin) {
-            return vc1At(vin) * dutyAt(vin) / (std::max(ImagFrac * IrefLoad, 1e-3) * fsw); });
+            return vc1At(vin) * cellAt(vin).duty / (std::max(ImagFrac * IrefLoad, 1e-3) * fsw); });
     }
     return d;
 }
@@ -222,13 +238,25 @@ json build_cuk_tas(const CukDesign& d) {
     const double vRectifierRating = d.inputVoltageMax / N + d.outputVoltageMag;
     // maximumDutyCycle gate (ABT #95): default 0.95 matches the analytical solver's historical cap.
     const double maxDuty = cfg::get(d.config, "maximumDutyCycle", 0.95);
-    const MAS::OperatingPoint aopWorst = AN::analytical_cuk(d.inputVoltageMin, voReflected, ioReflected, fsw,
-                                                           d.inductanceL1, vdReflected, d.efficiency, maxDuty);
-    const MAS::OperatingPoint aopNom   = AN::analytical_cuk(d.inputVoltage,    voReflected, ioReflected, fsw,
-                                                           d.inductanceL1, vdReflected, d.efficiency, maxDuty);
-    const double IL1avg = AN::winding_current(aopWorst, 0, "offset");   // L1 average (input current) at the worst corner
-    // The switch carries i_L1 + i_L2 while on: its peak is L1's worst-corner peak plus L2's (Iout + ΔI_L2/2).
-    cfg::check_maximum_switch_current(d.config, AN::winding_current(aopWorst, 0, "peak") + (iout + dIL2 / 2.0) / N, "build_cuk_tas");
+    // Reverse, |Vo| is the source and L2 its inductor; L1 is the delivered side's (ABT #4240). The solver gives both.
+    auto deliveredCurrentAt = [&](double vin) { return d.reverse ? d.outputPower / vin : ioReflected; };
+    auto sourceInductorAt = [&](double vin) {
+        return d.reverse ? AN::analytical_cuk(d.outputVoltageMag, vin, deliveredCurrentAt(vin), fsw, d.inductanceL2,
+                                              vdReflected, d.efficiency, maxDuty)
+                         : AN::analytical_cuk(vin, voReflected, ioReflected, fsw, d.inductanceL1, vdReflected,
+                                              d.efficiency, maxDuty); };
+    auto reverseL1At = [&](double vin) {
+        return AN::analytical_cuk_delivered_inductor(d.outputVoltageMag, vin, deliveredCurrentAt(vin), fsw, d.inductanceL1,
+                                                     vdReflected, d.efficiency, maxDuty); };
+    // The lowest Vin is the worst corner for the currents either way: the source's forward, the delivered one reverse.
+    const MAS::OperatingPoint aopWorst = sourceInductorAt(d.inputVoltageMin), aopNom = sourceInductorAt(d.inputVoltage);
+    const MAS::OperatingPoint aopL1 = d.reverse ? reverseL1At(d.inputVoltage) : aopNom;
+    const double sourceAvg = AN::winding_current(aopWorst, 0, "offset");
+    const double deliveredAvg = deliveredCurrentAt(d.inputVoltageMin);
+    const double deliveredPeak = d.reverse ? AN::winding_current(reverseL1At(d.inputVoltageMin), 0, "peak")
+                                           : (iout + dIL2 / 2.0) / N;
+    // The main switch carries both inductor currents while on, the rectifier while it is off.
+    cfg::check_maximum_switch_current(d.config, AN::winding_current(aopWorst, 0, "peak") + deliveredPeak, "build_cuk_tas");
 
     // L2 (secondary coupled inductor) — inline single-winding excitation (not one of the solver's windings).
     auto inductor = [&](double L, double iAvg, double iPkPk) {
@@ -241,17 +269,23 @@ json build_cuk_tas(const CukDesign& d) {
     };
     json L1; L1["magnetic"] = json::object();
     L1["inputs"] = req::magnetic_inputs(d.inductanceL1, 0.2, {}, {"primary"}, std::nullopt, 25.0,
-        AN::excitations_processed(aopNom, "L1"));
-    json L2 = inductor(d.inductanceL2, iout, dIL2);
+        AN::excitations_processed(aopL1, "L1"));
+    json L2;
+    if (d.reverse) {
+        L2["magnetic"] = json::object();
+        L2["inputs"] = req::magnetic_inputs(d.inductanceL2, 0.2, {}, {"primary"}, std::nullopt, 25.0,
+            AN::excitations_processed(aopNom));
+    } else L2 = inductor(d.inductanceL2, iout, dIL2);
 
     // Coupled-inductor variant (ABT #89): L1 and L2 share ONE core as a single 2-winding magnetic (1:1)
     // with mutual coupling k. Winding 0 (primary) = L1 (solver excitation); winding 1 (secondary1) = L2
     // (inline). leakageInductance = Lp·(1-k²) sets the coupling K from the coefficient in both decks.
     json L12;
     if (d.coupledInductor) {
-        std::vector<json> w12 = AN::excitations_processed(aopNom);   // winding 0 = L1 (non-capturing)
+        std::vector<json> w12 = AN::excitations_processed(aopL1);   // winding 0 = L1 (non-capturing)
         const double iL2Pk = iout + dIL2 / 2.0, iL2Rms = std::sqrt(iout * iout + dIL2 * dIL2 / 12.0);
-        w12.push_back(req::winding_excitation("triangular", fsw, iL2Pk, iL2Rms, iout, dIL2, d.dutyCycle,
+        if (d.reverse) w12.push_back(AN::excitations_processed(aopNom).at(0));   // winding 1 = L2, the source's
+        else w12.push_back(req::winding_excitation("triangular", fsw, iL2Pk, iL2Rms, iout, dIL2, d.dutyCycle,
                                               vSwing, vSwing / std::sqrt(3.0), 0.0, vSwing));   // winding 1 = L2
         AN::declare_model_duty("L12", AN::ModelDuty{d.dutyCycle, std::nullopt});   // written inline: no captured point
         L12["magnetic"] = json::object();
@@ -283,16 +317,20 @@ json build_cuk_tas(const CukDesign& d) {
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
-    capd["inputs"]["designRequirements"]["ratedVoltage"] = d.outputVoltageMag / cfg::v_derate_capacitor(d.config);
-    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltageMag,
+    capd["inputs"]["designRequirements"]["ratedVoltage"] = (d.reverse ? d.inputVoltageMax : d.outputVoltageMag) / cfg::v_derate_capacitor(d.config);
+    req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.reverse ? d.inputVoltageMin : d.outputVoltageMag,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
-    // Switch RMS: during the on-time (duty D) the main switch carries IL1 + IL2 (≈ IL1avg + iout);
-    // maxRdsOn = loss_fraction·Pout / Isw_rms² (OHMS — sibling topologies all divide by Isw_rms²).
-    const double IswRms = std::sqrt(d.dutyCycle) * (IL1avg + ioReflected);
+    // On-resistance from the rms current: maxRdsOn = loss_fraction·Pout / rms² (OHMS). Both switches carry the sum of the
+    // inductor currents, the main one for D, the rectifier for the rest (forward it is still given the main one's
+    // share, as in the sibling converters: ABT #4257). Reverse, Q1 is the rectifier and Q2 the main switch.
+    const double sumAvg = sourceAvg + deliveredAvg;
+    const double mainRms = std::sqrt(d.dutyCycle) * sumAvg;
+    const double rectifierRms = d.reverse ? std::sqrt(1.0 - d.dutyCycle) * sumAvg : mainRms;
+    const double q1Rms = d.reverse ? rectifierRms : mainRms, q2Rms = d.reverse ? mainRms : rectifierRms;
     json mq = mosfet();
-    mq["inputs"]["designRequirements"] = req::mosfet("mainSwitch", vSwitchRating / cfg::v_derate_mosfet(d.config),
-                                                     ioReflected + IL1avg,
-                                                     cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms));
+    mq["inputs"]["designRequirements"] = req::mosfet(d.reverse ? "synchronousRectifier" : "mainSwitch",
+                                                     vSwitchRating / cfg::v_derate_mosfet(d.config), sumAvg,
+                                                     cfg::rds_on_loss_fraction(d.config) * d.outputPower / (q1Rms * q1Rms));
     json md = diode();
     md["inputs"]["designRequirements"] = req::diode(vRectifierRating / cfg::v_derate_diode(d.config), iout / cfg::i_derate_diode(d.config),
                                                     req::rectifier_drop(d.config, iout));
@@ -315,13 +353,17 @@ json build_cuk_tas(const CukDesign& d) {
     csnub["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::diode_snubber_cap(d.config);
     csnub["inputs"]["designRequirements"]["ratedVoltage"] = vSwing / cfg::v_derate_capacitor(d.config);
 
-    // Synchronous rectifier: a MOSFET Q2 (channel nodeB->gnd, mirroring the catch diode) + body diode D2.
+    // Q2, the output side's MOSFET (channel nodeB->gnd) + body diode D2: the rectifier forward, the main switch reverse.
     json syncFet = mosfet();
-    syncFet["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier",
-        vRectifierRating / cfg::v_derate_mosfet(d.config), iout + IL1avg * N,
-        cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IswRms * IswRms * N * N));
+    syncFet["inputs"]["designRequirements"] = req::mosfet(d.reverse ? "mainSwitch" : "synchronousRectifier",
+        vRectifierRating / cfg::v_derate_mosfet(d.config), sumAvg * N,
+        cfg::rds_on_loss_fraction(d.config) * d.outputPower / (q2Rms * q2Rms * N * N));
     json bodyD = diode();
     bodyD["inputs"]["designRequirements"] = req::body_diode(vRectifierRating / cfg::v_derate_diode(d.config), iout / cfg::i_derate_diode(d.config));
+    // Reverse, Q1 is the rectifier: its body diode carries the inductors' current through the dead time.
+    json rectifierBody = diode();
+    rectifierBody["inputs"]["designRequirements"] = req::body_diode(vSwitchRating / cfg::v_derate_diode(d.config),
+                                                                    deliveredAvg / cfg::i_derate_diode(d.config));
 
     // Isolated Ćuk (V3, ABT #90): a 2-winding transformer bridges the two coupling caps. C1 (primary) sits
     // between nodeA and the transformer primary; C1b (secondary) between the transformer secondary and nodeB;
@@ -401,16 +443,24 @@ json build_cuk_tas(const CukDesign& d) {
         if (sync) conns.push_back(conn("gate2_net", {pin("Q2", "gate"), prt("gate2")}));
         cell["connections"] = conns;
     } else if (d.synchronousRectifier) {
+        std::vector<json> parts = {comp("Q1", mq), comp("C1", c1), comp("Q2", syncFet), comp("D2", bodyD),
+                                   comp("Rrc_sw", rsnub), comp("Crc_sw", csnub)};
+        std::vector<json> nodeA = {l1e(), pin("Q1", "drain"), pin("C1", "1")};
+        std::vector<json> gnd = {pin("Q1", "source"), pin("Q2", "source"), pin("D2", "cathode"), pin("Crc_sw", "2"), prt("gnd")};
+        if (d.reverse) {
+            parts.push_back(comp("DQ1", rectifierBody));
+            nodeA.push_back(pin("DQ1", "cathode"));
+            gnd.push_back(pin("DQ1", "anode"));
+        }
         cell["ports"] = json::array({port("vin"), port("gnd"), port("vout"), port("gate"), port("gate2")});
-        cell["components"] = magComps({comp("Q1", mq), comp("C1", c1), comp("Q2", syncFet), comp("D2", bodyD),
-                                       comp("Rrc_sw", rsnub), comp("Crc_sw", csnub)});
+        cell["components"] = magComps(parts);
         cell["connections"] = json::array({
             conn("vin_net", {l1s(), prt("vin")}),
-            conn("nodeA",   {l1e(), pin("Q1", "drain"), pin("C1", "1")}),
+            conn("nodeA",   nodeA),
             // node B: coupling cap -> sync MOSFET drain (+ body-diode anode) + output inductor + RC snubber
             conn("nodeB",   {pin("C1", "2"), pin("Q2", "drain"), pin("D2", "anode"), l2s(), pin("Rrc_sw", "1")}),
             conn("snub",    {pin("Rrc_sw", "2"), pin("Crc_sw", "1")}),
-            conn("gnd_net", {pin("Q1", "source"), pin("Q2", "source"), pin("D2", "cathode"), pin("Crc_sw", "2"), prt("gnd")}),
+            conn("gnd_net", gnd),
             conn("vout_net",{l2e(), prt("vout")}),
             conn("gate_net",{pin("Q1", "gate"), prt("gate")}),
             conn("gate2_net",{pin("Q2", "gate"), prt("gate2")})});
@@ -440,7 +490,7 @@ json build_cuk_tas(const CukDesign& d) {
     // Reverse: the −|Vo| rail sources and the Vin rail receives — the assembler drives a DC source on the
     // "input" external port and sizes the load on the "output" port, so flipping the external-port directions
     // (and the source/delivered voltages) realises reverse power flow (same mechanism as CLLC). The output
-    // filter cap (Cout) stays on the −|Vo| rail either way.
+    // filter cap (Cout) sits on the delivered rail.
     const double voNom = -d.outputVoltageMag;                 // the inverting output rail
     const double srcV     = d.reverse ? voNom : d.inputVoltage;
     const double srcVmin  = d.reverse ? voNom : d.inputVoltageMin;
@@ -466,9 +516,9 @@ json build_cuk_tas(const CukDesign& d) {
     // Node names stay tied to the physical rails (Vin, Vout); only the source/load DIRECTION flips (ABT #90).
     tas["topology"]["interStageConnections"] = d.reverse
         ? json::array({
-            isc("Vout", "externalPort", "input",  {sp("cukCell", "vout"), sp("filter", "in")}),   // −|Vo| sources
+            isc("Vout", "externalPort", "input",  {sp("cukCell", "vout")}),   // −|Vo| sources
             isc("GND",  "externalPort", "input",  {sp("cukCell", "gnd"), sp("filter", "rtn")}),
-            isc("Vin",  "externalPort", "output", {sp("cukCell", "vin")})})                        // Vin delivered
+            isc("Vin",  "externalPort", "output", {sp("cukCell", "vin"), sp("filter", "in")})})   // Vin delivered
         : json::array({
             isc("Vin",  "externalPort", "input",  {sp("cukCell", "vin")}),
             isc("GND",  "externalPort", "input",  {sp("cukCell", "gnd"), sp("filter", "rtn")}),

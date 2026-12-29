@@ -262,6 +262,13 @@ MAS::OperatingPoint analytical_cuk(double inputVoltage, double outputVoltage,
                                    double inductanceL1, double diodeVoltageDrop = 0.0,
                                    double efficiency = 1.0, double maximumDutyCycle = 0.95);
 
+// Cuk, the inductor on the delivered side: the same voltage as the source's inductor (both see VC1 swing between on
+// and off) around the delivered current. Reversed power flow makes L1 this one (ABT #4240).
+MAS::OperatingPoint analytical_cuk_delivered_inductor(double sourceVoltage, double deliveredVoltage,
+                                                      double deliveredCurrent, double switchingFrequency,
+                                                      double inductance, double diodeVoltageDrop = 0.0,
+                                                      double efficiency = 1.0, double maximumDutyCycle = 0.95);
+
 // Zeta (single L1 winding). Same primary excitation form as SEPIC. Ported from MKF Zeta.cpp:100.
 // Throws if the duty exceeds the maximum.
 MAS::OperatingPoint analytical_zeta(double inputVoltage, double outputVoltage,

@@ -11,6 +11,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include "Kirchhoff.hpp"
@@ -24,6 +25,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -848,12 +850,12 @@ TEST_CASE("SEPIC: the simulation reaches steady state at every input voltage", "
 
 // ABT #3988: a run started in the converter's own steady state stays there. Every inductor winding's average over a cycle
 // stays within the extractor's own steady-state tolerance (5 % of the largest current) of its middle; from rest it swings
-// by over 100 %. Not here: the coupled inductors, whose windings trade a resonant current through their leakage, and the
-// reverse Cuk, whose simulation does not reach its output (ABT #4240).
+// by over 100 %. Not here: the coupled inductors, whose windings trade a resonant current through their leakage.
 TEST_CASE("SEPIC, Cuk and Zeta start in their steady state", "[extract][start-state]") {
     const std::vector<std::pair<std::string, json>> cases = {
         {"cuk", json::object()}, {"cuk", {{"rectifier", "synchronous"}}},
         {"cuk", {{"isolated", true}, {"turnsRatio", 2.0}}}, {"cuk", {{"isolated", true}, {"turnsRatio", 0.5}}},
+        {"cuk", {{"rectifier", "synchronous"}, {"powerFlowDirection", "reverse"}}},
         {"zeta", json::object()}, {"zeta", {{"rectifier", "synchronous"}}},
         {"sepic", json::object()}, {"sepic", {{"rectifier", "synchronous"}}}};
     const double period = 1.0 / 250e3;
@@ -890,6 +892,60 @@ TEST_CASE("SEPIC, Cuk and Zeta start in their steady state", "[extract][start-st
             CHECK(windings >= 2);
             CHECK(moved <= 0.05 * largest);
         }
+}
+
+// ABT #4240: with the power reversed, |Vo| is the source and the Vin rail is delivered. Each part is sized for the side it
+// is on then: L1 carries the delivered current, L2 the source's, and the output capacitor holds the Vin rail.
+TEST_CASE("Reverse Cuk: delivers the Vin rail, every part sized for its side", "[extract][cuk-reverse]") {
+    const double vo = 12.0, power = 12.0, period = 1.0 / 250e3;
+    constexpr int kCycles = 100;
+    for (double vin : {9.0, 12.5, 16.0}) {
+        INFO("Vin " << vin);
+        json s = dc_dc_spec(vin);
+        s["config"].update({{"rectifier", "synchronous"}, {"powerFlowDirection", "reverse"},
+                            {"tranStopTime", kCycles * period}, {"tranMaxTimeStep", period / 400.0}});
+        const auto d = Kirchhoff::design_cuk(s);
+        const json tas = Kirchhoff::build_cuk_tas(d);
+        const auto run = Kirchhoff::run_ngspice_in_process(
+            Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS)), 300.0);
+        INFO(run.error);
+        REQUIRE(run.success);
+        // The duty makes up for the losses the efficiency states; this lossless circuit settles above the nominal by them.
+        const auto delivered = run.average("vin", (kCycles - 10) * period, kCycles * period);
+        REQUIRE(delivered.has_value());
+        CHECK_THAT(*delivered, Catch::Matchers::WithinRel(vin / 0.9, 0.01));
+        // The rail stays within its 1 % ripple.
+        const auto& rail = run.vectors.at("vin");
+        double low = std::numeric_limits<double>::max(), high = std::numeric_limits<double>::lowest();
+        for (size_t i = 0; i < rail.size(); ++i)
+            if (run.time[i] > (kCycles - 1) * period) { low = std::min(low, rail[i]); high = std::max(high, rail[i]); }
+        CHECK(high - low < 0.011 * *delivered);
+
+        // The largest ripple over the input range is the one asked for: 0.4 of L1's own mean current, 0.3 of L2's.
+        const auto ripple = [&](double v, double inductance, double current) {
+            const double D = v / (vo * 0.9 + v);
+            return std::pair{vo * D * period / inductance / current, v * (1.0 - D) * period / inductance / current}; };
+        const double D16 = 16.0 / (vo * 0.9 + 16.0);
+        CHECK_THAT(ripple(16.0, d.inductanceL1, power / 16.0).second, Catch::Matchers::WithinRel(0.4, 1e-6));
+        CHECK_THAT(ripple(16.0, d.inductanceL2, power / 16.0 * D16 / (1.0 - D16)).first, Catch::Matchers::WithinRel(0.3, 1e-6));
+
+        const json* cell = nullptr;
+        for (const auto& stage : tas.at("topology").at("stages"))
+            if (stage.at("name") == "cukCell") cell = &stage.at("circuit");
+        REQUIRE(cell);
+        std::map<std::string, json> parts;
+        for (const auto& c : cell->at("components")) parts[c.at("name")] = c.at("data");
+        // Q1 is the rectifier here and has the body diode that carries the current through the dead time.
+        REQUIRE(parts.count("DQ1") == 1);
+        const auto& current = parts.at("L1").at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").at(0)
+                                  .at("current").at("processed");
+        CHECK_THAT(current.at("offset").get<double>(), Catch::Matchers::WithinRel(power / vin, 0.01));
+        bool filterOnVin = false;
+        for (const auto& c : tas.at("topology").at("interStageConnections"))
+            if (c.at("name") == "Vin")
+                for (const auto& e : c.at("endpoints")) filterOnVin |= e.at("stage") == "filter";
+        CHECK(filterOnVin);
+    }
 }
 
 TEST_CASE("SEPIC, Cuk, Zeta: the coupled inductor is designed and simulated", "[extract][coupled]") {

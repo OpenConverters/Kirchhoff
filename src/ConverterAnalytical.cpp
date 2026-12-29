@@ -1568,24 +1568,39 @@ MAS::OperatingPoint analytical_sepic(double inputVoltage, double outputVoltage,
 }
 
 // Ported from MKF converter_models/Cuk.cpp:174 (V1/V2 non-isolated path).
-MAS::OperatingPoint analytical_cuk(double inputVoltage, double outputVoltage,
-                                   double outputCurrent, double switchingFrequency,
-                                   double inductanceL1, double diodeVoltageDrop, double efficiency,
-                                   double maximumDutyCycle) {
+namespace {
+// An inductor of the Cuk cell, carrying `averageCurrent`: the source's and the delivered side's see the same voltage.
+MAS::OperatingPoint cuk_inductor(double inputVoltage, double dutyCycle, double averageCurrent, double switchingFrequency,
+                                 double inductance) {
     using Lbl = MAS::WaveformLabel;
-    double outputVoltageMag = std::abs(outputVoltage);
-    double dutyCycle = single_inductor_duty_cycle(inputVoltage, outputVoltageMag, diodeVoltageDrop, efficiency, 1.0, maximumDutyCycle, "analytical_cuk");
-    double IL1avg = outputCurrent * dutyCycle / ((1.0 - dutyCycle) * 1.0 * efficiency);
     double VC1 = inputVoltage / (1.0 - dutyCycle);
-    double deltaIL1 = inductanceL1 > 0 ? (inputVoltage * dutyCycle) / (inductanceL1 * switchingFrequency) : 0.0;
-    double primaryVoltagePeakToPeak = VC1;  // L1 sees +Vin (ON) / Vin−VC1 (OFF), pp = VC1
+    double deltaIL = inductance > 0 ? (inputVoltage * dutyCycle) / (inductance * switchingFrequency) : 0.0;
+    double primaryVoltagePeakToPeak = VC1;  // it sees +Vin (ON) / Vin−VC1 (OFF), pp = VC1
 
     MAS::OperatingPoint operatingPoint;
-    MAS::Waveform currentWaveform = WP::create_waveform(Lbl::TRIANGULAR, deltaIL1, switchingFrequency, dutyCycle, IL1avg, 0);
+    MAS::Waveform currentWaveform = WP::create_waveform(Lbl::TRIANGULAR, deltaIL, switchingFrequency, dutyCycle, averageCurrent, 0);
     MAS::Waveform voltageWaveform = WP::create_waveform(Lbl::RECTANGULAR, primaryVoltagePeakToPeak, switchingFrequency, dutyCycle, 0, 0);
     operatingPoint.get_mutable_excitations_per_winding().push_back(
         WP::complete_excitation(currentWaveform, voltageWaveform, switchingFrequency, "Primary"));
     return with_model_duty(std::move(operatingPoint), dutyCycle);
+}
+}  // namespace
+
+MAS::OperatingPoint analytical_cuk(double inputVoltage, double outputVoltage,
+                                   double outputCurrent, double switchingFrequency,
+                                   double inductanceL1, double diodeVoltageDrop, double efficiency,
+                                   double maximumDutyCycle) {
+    const double dutyCycle = single_inductor_duty_cycle(inputVoltage, std::abs(outputVoltage), diodeVoltageDrop, efficiency, 1.0, maximumDutyCycle, "analytical_cuk");
+    const double IL1avg = outputCurrent * dutyCycle / ((1.0 - dutyCycle) * 1.0 * efficiency);
+    return cuk_inductor(inputVoltage, dutyCycle, IL1avg, switchingFrequency, inductanceL1);
+}
+
+MAS::OperatingPoint analytical_cuk_delivered_inductor(double sourceVoltage, double deliveredVoltage,
+                                                      double deliveredCurrent, double switchingFrequency,
+                                                      double inductance, double diodeVoltageDrop, double efficiency,
+                                                      double maximumDutyCycle) {
+    const double dutyCycle = single_inductor_duty_cycle(sourceVoltage, std::abs(deliveredVoltage), diodeVoltageDrop, efficiency, 1.0, maximumDutyCycle, "analytical_cuk_delivered_inductor");
+    return cuk_inductor(sourceVoltage, dutyCycle, deliveredCurrent, switchingFrequency, inductance);
 }
 
 // Ported from MKF converter_models/Zeta.cpp:100.
