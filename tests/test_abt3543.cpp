@@ -130,6 +130,7 @@ struct Fsbb {
     json extraComps = json::array();
     std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> extraNets;
     std::vector<std::pair<std::string, std::string>> extraOnGnd;   // more (component, pin) on GND
+    std::vector<std::pair<std::string, std::string>> extraOnVsup;  // more (component, pin) on VSUP
 };
 json fsbb_deck(const Fsbb& s) {
     const double ri1 = s.boost ? 38e3 : 10e3, ri2 = 10e3;   // VISNS = 24 ri2/(ri1+ri2): 5 V boost, 12 V buck
@@ -148,7 +149,9 @@ json fsbb_deck(const Fsbb& s) {
         {"U1", "ISNS(–)"}, {"U1", "BIAS"}, {"U1", "DITH"}, {"RT", "2"}, {"CSL", "2"}, {"CSS", "2"}, {"CVCC", "2"},
         {"Cc", "2"}, {"Rb", "2"}, {"Ri2", "2"}, {"Ro2", "2"}, {"Cg1", "2"}, {"Cg2", "2"}, {"Cg3", "2"}, {"Cg4", "2"}};
     for (const auto& e : s.extraOnGnd) gnd.push_back(e);
-    json cn = json::array({net("vsup", {{"U1", "VIN"}, {"Ra", "1"}, {"Ri1", "1"}, {"Ro1", "1"}}, "VSUP"),
+    std::vector<std::pair<std::string, std::string>> vsup{{"U1", "VIN"}, {"Ra", "1"}, {"Ri1", "1"}, {"Ro1", "1"}};
+    for (const auto& e : s.extraOnVsup) vsup.push_back(e);
+    json cn = json::array({net("vsup", vsup, "VSUP"),
                            net("gnd", gnd, "GND"),
                            net("vcc", {{"U1", "VCC"}, {"U1", "BOOT1"}, {"U1", "BOOT2"}, {"U1", "MODE"}, {"CVCC", "1"}}),
                            net("rt", {{"U1", "RT/SYNC"}, {"RT", "1"}}), net("slope", {{"U1", "SLOPE"}, {"CSL", "1"}}),
@@ -531,6 +534,85 @@ TEST_CASE("LM5175 simulated: buck mode switches HDRV1 with HDRV2 held, boost mod
             CHECK(l2.highFraction == Approx(1.4 * f * 22e-12 / 19e-6 - 55e-9 * f).margin(0.02));
             CHECK(h1.lo > 7.0);   // buck high side held on
             CHECK(l1.hi < 0.5);   // buck low side held off
+        }
+    }
+}
+
+// ABT #3049 (census 2026-12-29, PMP10726: LM5175 EN/UVLO on a divider from VIN). The leaf takes the enable input the record
+// states, as the other leaves do: a latch on V(EN/UVLO, AGND) that holds the four gates off below its threshold, the
+// printed hysteresis current out of the pin while it is set, and the bias regulator off below standbyThreshold. The enable
+// block is the catalogue row's (TAS/data/controllers.ndjson at c7e5c3d, LM5175, verbatim; SNVSA37 EN/UVLO: 1.17 / 1.23 /
+// 1.29 V, 1.5 / 3.5 / 5.5 uA, standby 0.55 / 0.79 / 0.97 V), added to the CTAS example record, which has none.
+namespace {
+json lm5175_enabled() {
+    json d = lm5175();
+    el(d)["enable"] = json::parse(R"({"pin": "EN/UVLO", "startThreshold": {"minimum": 1.17, "nominal": 1.23, "maximum": 1.29},
+        "hysteresisCurrent": {"minimum": 1.5e-06, "nominal": 3.5e-06, "maximum": 5.5e-06},
+        "standbyThreshold": {"minimum": 0.55, "nominal": 0.79, "maximum": 0.97}})");
+    return d;
+}
+// TEST INPUT: EN/UVLO on a divider Ren1 (VSUP -> EN) / Ren2 (EN -> GND) from the 24 V supply.
+Fsbb with_enable(double top, double bottom) {
+    Fsbb s{lm5175_enabled()};
+    s.extraComps.push_back(comp("Ren1", resistor_seed(top)));
+    s.extraComps.push_back(comp("Ren2", resistor_seed(bottom)));
+    s.extraNets.push_back({"en", {{"U1", "EN/UVLO"}, {"Ren1", "2"}, {"Ren2", "1"}}});
+    s.extraOnGnd.push_back({"Ren2", "2"});
+    s.extraOnVsup.push_back({"Ren1", "1"});
+    return s;
+}
+}  // namespace
+
+TEST_CASE("LM5175 EN/UVLO: the four-switch leaf takes the enable input the record states", "[abt3543][abt3049][enable]") {
+    // The leaf: ports en / enRef, the enable latch, its hysteresis current, the run gate, the regulator held in standby.
+    CTAS::CtasContext c = base_ctx();
+    c.enableInput = true;
+    const json leaf = CTAS::ctas_to_cias(lm5175_enabled(), kReq, "U1", c);
+    std::vector<std::string> ports, comps;
+    for (const auto& p : leaf.at("ports")) ports.push_back(p.at("name"));
+    for (const auto& x : leaf.at("components")) comps.push_back(x.at("name"));
+    for (const char* p : {"en", "enRef"}) CHECK(std::count(ports.begin(), ports.end(), p) == 1);
+    for (const char* x : {"Enable", "Ihys", "RunOk", "Uvlo"}) CHECK(std::count(comps.begin(), comps.end(), x) == 1);
+    for (const auto& x : leaf.at("components"))
+        if (x.at("name") == "VinReg") CHECK(x.dump().find("v(en,enr)-(0.79)") != std::string::npos);
+    // Without the enable input the leaf is as before: no en port, no Enable latch.
+    const json plain = CTAS::ctas_to_cias(lm5175_enabled(), kReq, "U1", base_ctx());
+    for (const auto& p : plain.at("ports")) CHECK(p.at("name") != "en");
+    for (const auto& x : plain.at("components")) CHECK(x.at("name") != "Enable");
+    // A record without the enable block, with the input wired: typed refusal naming it.
+    CHECK(names(ctas_error(lm5175(), c), kEl + "enable"));
+    // A record whose enable block prints no standby threshold: the regulator cannot be held off, typed refusal.
+    json noStandby = lm5175_enabled();
+    el(noStandby)["enable"].erase("standbyThreshold");
+    CHECK(names(ctas_error(noStandby, c), kEl + "enable.standbyThreshold"));
+
+    // The assembler and the simulation: 24 V x 10k / 110k = 2.18 V on EN runs the part; 24 V x 10k / 270k = 0.89 V is
+    // above standby (VCC up) and below the 1.23 V threshold, so every gate stays low.
+    for (const auto& [top, run] : std::vector<std::pair<double, bool>>{{100e3, true}, {260e3, false}}) {
+        INFO("Ren1 " << top << (run ? " (enabled)" : " (held off)"));
+        std::string d;
+        const auto rep = assemble(fsbb_deck(with_enable(top, 10e3)), &d);
+        REQUIRE(rep.derivedControllerValues.size() == 1);
+        const auto& v = rep.derivedControllerValues.front();
+        REQUIRE(v.enableInput);
+        CHECK(v.enableInput->pin == "EN/UVLO");
+        CHECK(v.enableInput->startThreshold == Approx(1.23));
+        CHECK(v.enableInput->stopThreshold == Approx(1.23));   // the sheet sets the hysteresis by its current only
+        const auto r = Kirchhoff::run_ngspice_in_process(d);
+        INFO("ngspice status " << static_cast<int>(r.status) << ": " << r.error);
+        REQUIRE(r.success);
+        const double t0 = 0.25e-3, t1 = 0.4e-3;
+        CHECK(*r.average("v(ctl.vcc)", t0, t1) == Approx(7.35).epsilon(0.01));
+        const Stats h1 = stats(r, "ctl.hdrv1", t0, t1, 3.6), l1 = stats(r, "ctl.ldrv1", t0, t1, 3.6);
+        const Stats h2 = stats(r, "ctl.hdrv2", t0, t1, 3.6), l2 = stats(r, "ctl.ldrv2", t0, t1, 3.6);
+        INFO("HDRV1 " << h1.lo << ".." << h1.hi << " rises " << h1.rises << "; LDRV1 " << l1.hi << "; HDRV2 " << h2.lo
+             << ".." << h2.hi << "; LDRV2 " << l2.hi);
+        if (run) {   // buck mode, as the [sim] case without EN
+            CHECK(h1.hi > 7.0);
+            CHECK(h1.rises > 10);
+            CHECK(h2.lo > 7.0);
+        } else {
+            for (const Stats* g : {&h1, &l1, &h2, &l2}) CHECK(g->hi < 0.5);
         }
     }
 }

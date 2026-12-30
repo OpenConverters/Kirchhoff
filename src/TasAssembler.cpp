@@ -3302,13 +3302,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             if (fourSwitch) {
                 const CTAS::FourSwitchBuckBoostPins fp = CTAS::four_switch_buck_boost_pins(data);
                 const std::string el = "manufacturerInfo.datasheetInfo.electrical.";
-                // EN/UVLO: the four-switch leaf has no enable input (CTAS enableInput covers the one-gate and gate-pair
-                // leaves), so a wired enable pin is refused rather than ignored.
-                for (const auto& p : controller_pins_of(data, "enable"))
-                    if (ctlPins.count(p))
-                        throw AssemblerError(AssemblerErrorReason::MissingField, {sname + "." + cname + "." + p, el + "enable"},
-                                             "TasAssembler: controller '" + cname + "' wires its enable pin '" + p +
-                                             "', and the four-switch leaf does not model the enable threshold");
+                // EN/UVLO: read by the enable block below, as for the other leaves (CTAS enableInput; ABT #3049, LM5175).
                 for (const auto& [pin, port] : fp.pinPorts) {
                     if (!ctlPins.count(pin))
                         throw AssemblerError(AssemblerErrorReason::MissingField, {cname + "." + pin},
@@ -4246,7 +4240,7 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
             }
             // The enable / line-UVLO pin (CTAS enable_input, ABT #2730): the circuit's divider on it holds the gates off.
             // consumedPins: an enable pin the record also names as its mode pin was read above.
-            if (catalogueController && !fourSwitch)
+            if (catalogueController)
                 for (const auto& p : controller_pins_of(data, "enable")) {
                     if (!ctlPins.count(p) || consumedPins.count({cname, p})) continue;
                     const auto enable = lowering_of(sname, cname, [&] { return CTAS::enable_input(data); });
