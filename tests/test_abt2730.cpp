@@ -3049,6 +3049,43 @@ TEST_CASE("A fixed-only pin selection: the tie of its pin picks the printed freq
     CHECK(u.fields() == std::vector<std::string>{"U1.FA/SD"});
 }
 
+// ABT #3049 (census 2026-12-29, PMP20818: LM5141 OSC on net OSC = {R7.1, U1.OSC}, R7.2 on GND; R7 = Vishay
+// CRCW06030000Z0EA, BOM value "0"). A 0 ohm resistor is a direct tie, as for the mode pin (Alf ruling 224): the selection
+// pin reads the level at its far end. The value is the resistor's own, never its name. R7's data is the catalogue row
+// (TAS/data/resistors.ndjson at c7e5c3d, partNumber CRCW06030000Z0EA; trimmed to manufacturerInfo name / reference and
+// datasheetInfo part / electrical, verbatim).
+TEST_CASE("A selection pin strapped through a 0 ohm resistor reads the level at its far end",
+          "[abt3049][ruling216][pinselection][zeroohm]") {
+    using Tie = CTAS::CtasContext::StrapTie;
+    const json crcw0 = json::parse(R"j({"resistor": {"manufacturerInfo": {"name": "Vishay", "reference": "CRCW06030000Z0EA",
+        "datasheetInfo": {"part": {"partNumber": "CRCW06030000Z0EA", "technology": "thickFilm", "case": "0603",
+        "qualification": "Automotive (AEC-Q200)", "terminalFinish": "matteTin"},
+        "electrical": {"resistance": {"nominal": 0}, "maximumResistance": 0.02, "ratedCurrent": 2.0}}}}})j");
+    auto strapped = [](const std::string& farNet, const json& r7) {
+        json t = fixed_select_deck("");
+        json& c = stage_of(t, "ctl")["circuit"];
+        c["components"].push_back(comp("R7", r7));
+        c["connections"].push_back(net("OSC", {{"R7", "1"}, {"U1", "FA/SD"}}));
+        net_of(c, farNet)["endpoints"].push_back({{"component", "R7"}, {"pin", "2"}});
+        return t;
+    };
+    for (const auto& [farNet, tie, f] : std::vector<std::tuple<std::string, Tie, double>>{
+             {"gnd", Tie::AnalogGround, 440e3}, {"vsup", Tie::BiasSupply, 2.2e6}}) {
+        INFO("R7 to " << farNet);
+        for (const json& r7 : {crcw0, resistor_seed(0.0)}) {   // the record's value, and a BOM value of 0
+            const auto v = only_derived(assemble(strapped(farNet, r7)));
+            REQUIRE(v.oscillatorSelectTie);
+            CHECK(*v.oscillatorSelectTie == tie);
+            REQUIRE(v.switchingFrequency);
+            CHECK(*v.switchingFrequency == Approx(f).epsilon(1e-12));
+        }
+    }
+    // TEST INPUT: the same strap at 10 ohm is not a tie; the pin's own net is neither ground nor supply.
+    const auto e = assembler_error(strapped("gnd", resistor_seed(10.0)));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::ModeSelectLevelUnknown);
+    CHECK(e.fields() == std::vector<std::string>{"ctl.U1.FA/SD"});
+}
+
 // TEST INPUT: LM3478 with TPS23730's kind of printed equation and no range (SLVSE09 p25 prints f = k / R with no valid
 // range: validRange {notPrinted: true}); here inverseROffset k 2.2e10, r0 5740 at R_T 40 kohm = 481 kHz.
 TEST_CASE("An oscillator equation printed with no range is computed and labelled FrequencyRangeNotPrinted",

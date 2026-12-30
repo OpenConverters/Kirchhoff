@@ -1607,11 +1607,36 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         for (const char* fn : {"ground", "agnd", "pgnd"})
             for (const auto& p : controller_pins_of(data, fn))
                 if (const std::string n = deckNets.net_of(sname, cname, p); !n.empty()) grounds.insert(n);
-        const bool low = grounds.count(snet) > 0;
-        bool high = false;
+        std::set<std::string> supplies;
         for (const char* fn : {"vin", "vcc"})
             for (const auto& p : controller_pins_of(data, fn))
-                if (deckNets.net_of(sname, cname, p) == snet) high = true;
+                if (const std::string n = deckNets.net_of(sname, cname, p); !n.empty()) supplies.insert(n);
+        // A 0 ohm resistor is a direct tie, as for the mode pin (Alf ruling 224; PMP20818: LM5141 OSC to GND through R7,
+        // Vishay CRCW06030000Z0EA, resistance 0): the pin's net and every net 0 ohm resistors join to it, as far as the
+        // first ground or supply. The value is the resistor's own (record, else BOM), never its name.
+        bool low = false, high = false;
+        std::set<std::string> seen{snet};
+        std::vector<std::string> queue{snet};
+        for (size_t qi = 0; qi < queue.size(); ++qi) {
+            const std::string n = queue[qi];
+            if (grounds.count(n)) low = true;
+            if (supplies.count(n)) high = true;
+            if (grounds.count(n) || supplies.count(n)) continue;
+            for (const auto& t : deckNets.terminals_on(n)) {
+                const json& d = *deckData.at({t.stage, t.component});
+                if (!d.is_object() || !d.contains("resistor")) continue;
+                const PEAS::Fidelity rf = infer_fidelity(t.component, d, fidelity);
+                const std::optional<double> r = lowering_of(t.stage, t.component, [&] {
+                    return passive_atom_value(RAS::ras_to_cias(d, rf), "resistor", "resistance"); });
+                if (!r)
+                    throw AssemblerError(AssemblerErrorReason::MissingField, {t.stage + "." + t.component + ".resistance"},
+                                         "TasAssembler: resistor '" + t.stage + "." + t.component + "' on the oscillator "
+                                         "selection pin of controller '" + cname + "' has no single resistance");
+                if (*r != 0.0) continue;
+                for (const auto& [rp, rn] : deckNets.pins_of(t.stage, t.component))
+                    if (seen.insert(rn).second) queue.push_back(rn);
+            }
+        }
         if (low == high)
             throw AssemblerError(AssemblerErrorReason::ModeSelectLevelUnknown, {sname + "." + cname + "." + *sp},
                                  "TasAssembler: the oscillator selection pin '" + *sp + "' of controller '" + cname +
