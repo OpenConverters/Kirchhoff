@@ -2,6 +2,7 @@
 
 #include "TasAssembler.hpp"          // tas_to_ngspice
 #include "ConverterExtract.hpp"      // topology_waveforms (magnetic names + the main one)
+#include "PeriodicState.hpp"         // solve_periodic_state
 #include "NgspiceRunner.hpp"         // run_ngspice_in_process, ngspice_in_process_available
 #include "NgspiceNodes.hpp"          // shared TAS->ngspice node/name reconstruction (sanitize/node_of_pin/...)
 #include "DimensionJson.hpp"         // PEAS::resolve_dimensional_values (nlohmann::json overload)
@@ -178,6 +179,8 @@ constexpr int kDriftMinPeriods = 10;
 // kCheckPeriods from kMinSettlePeriods on; it ends at the first check that finds the period steady. The default
 // cap covers the slowest web default (the synchronous boost swings for ~4000 periods and settles by 5000).
 constexpr double kDefaultMaxPeriods = 6000.0;
+// A deck that declares its state and has not settled after this many periods is solved for the periodic state instead.
+constexpr double kSolvePeriods = 1000.0;
 constexpr double kCheckPeriods = 25.0;
 constexpr double kMinSettlePeriods = 100.0;
 
@@ -592,25 +595,45 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
             maxPeriods = m.get<double>();
         }
         json capped = tas;
-        bool hasTran = false;
-        for (auto& an : capped.at("simulation").at("analyses"))
-            if (an.value("type", "") == "transient") { an["stopTime"] = maxPeriods * period; hasTran = true; }
-        if (!hasTran) throw std::runtime_error("component_waveforms: the TAS has no transient analysis");
-        const std::string deck = tas_to_ngspice(capped, fidelity, options);
-        std::smatch m;
-        if (!std::regex_search(deck, m, std::regex(R"(\n\.tran\s+\S+\s+(\S+))")))
-            throw std::runtime_error("component_waveforms: the assembled deck has no .tran line");
-        const double stop = std::stod(m[1].str());
-        const double offset = stop - std::round(stop / period) * period;
-        r = run_ngspice_in_process_chunked(deck, kCheckPeriods * period, offset, [&](NgspiceRunResult& part) {
-            if (part.time.size() < 2 || part.time.back() < kMinSettlePeriods * period) return true;
-            if (!probes) probes = steady_probes(tas, part);
-            const auto f = steady_measure(*probes, part, period);
-            if (is_steady(f)) return false;
-            // keep what the next checks read (the drift span grows with the run) and the last period
-            part.drop_samples_before(part.time.back() - (f.at("driftPeriods") + 2.0) * period);
-            return true;
-        });
+        auto set_cap = [&](double periods) {
+            bool hasTran = false;
+            for (auto& an : capped.at("simulation").at("analyses"))
+                if (an.value("type", "") == "transient") { an["stopTime"] = periods * period; hasTran = true; }
+            if (!hasTran) throw std::runtime_error("component_waveforms: the TAS has no transient analysis");
+        };
+        auto settle = [&](const json& from) {
+            const std::string deck = tas_to_ngspice(from, fidelity, options);
+            std::smatch m;
+            if (!std::regex_search(deck, m, std::regex(R"(\n\.tran\s+\S+\s+(\S+))")))
+                throw std::runtime_error("component_waveforms: the assembled deck has no .tran line");
+            const double stop = std::stod(m[1].str());
+            const double offset = stop - std::round(stop / period) * period;
+            return run_ngspice_in_process_chunked(deck, kCheckPeriods * period, offset, [&](NgspiceRunResult& part) {
+                if (part.time.size() < 2 || part.time.back() < kMinSettlePeriods * period) return true;
+                if (!probes) probes = steady_probes(tas, part);
+                const auto f = steady_measure(*probes, part, period);
+                if (is_steady(f)) return false;
+                // keep what the next checks read (the drift span grows with the run) and the last period
+                part.drop_samples_before(part.time.back() - (f.at("driftPeriods") + 2.0) * period);
+                return true;
+            });
+        };
+        // A nearly lossless filter rings on past any affordable cap (the SEPIC's L1 + L2 with its coupling capacitor, ABT
+        // #4335). Where the deck declares its state, it is solved for the periodic one and run again from it; a solve that
+        // does not converge leaves the deck to run to the cap from the state it declared.
+        const bool solvable = declares_current_state(tas);
+        set_cap(solvable ? std::min(maxPeriods, kSolvePeriods) : maxPeriods);
+        r = settle(capped);
+        if (solvable && r.success && r.time.size() >= 2 && r.time.back() >= 2.0 * period) {
+            if (!probes) probes = steady_probes(tas, r);
+            if (!is_steady(steady_measure(*probes, r, period))) {
+                json solved = capped;
+                if (solve_periodic_state(solved, fidelity, period, junctionTemperature) <= kPeriodicStateTolerance)
+                    capped = std::move(solved);
+                set_cap(maxPeriods);
+                r = settle(capped);
+            }
+        }
     }
     if (!r.success)
         throw std::runtime_error("component_waveforms: ngspice run failed: " + r.error);

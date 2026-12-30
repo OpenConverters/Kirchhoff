@@ -1,8 +1,8 @@
-#include <chrono>
 #include "ConverterExtract.hpp"
 
 #include "TasAssembler.hpp"          // tas_to_ngspice
 #include "KirchhoffError.hpp"        // STEADY_STATE_NOT_REACHED
+#include "PeriodicState.hpp"         // solve_periodic_state
 #include "NgspiceRunner.hpp"         // run_ngspice_in_process, ngspice_in_process_available
 #include "NgspiceNodes.hpp"          // shared TAS->ngspice node reconstruction (node_of_pin/node_voltage)
 #include "DimensionJson.hpp"         // PEAS::resolve_dimensional_values (nlohmann::json overload)
@@ -318,7 +318,6 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
                                               // blindly reached tens of GB and exhausted the host / WASM heap.
     constexpr double kSteadyTolerance = 0.05; // steady_state_mismatch: change between the windows, per winding current
     constexpr double kVoltSecondTolerance = 0.005; // volt_second_error above which a repeating run still gets the solve
-    constexpr double kShootTolerance = 1e-5;  // |Φ(x) − x| per declared state, relative to its group's scale
     constexpr double kShotRunPeriods = 8.0;   // a converged shot is re-run for this many periods and read at
                                               // the end (undeclared fast states settle in the first one)
     constexpr double kVerifyPeriods = 1024.0; // an unconverged shot is verified over this many periods: long
@@ -348,182 +347,6 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         for (const auto& an : t.at("simulation").at("analyses"))
             if (an.value("type", "") == "transient") return an.at("stopTime").get<double>();
         throw std::runtime_error("extract_operating_point(NGSPICE): the TAS has no transient analysis");
-    };
-    // The simulated vector of one declared initial condition: a winding's branch current, or a node voltage
-    // (a "<stage>.<net>" node matched exactly, so it cannot land on another stage's net of the same name).
-    auto ic_vector = [&](const NgspiceRunResult& rr, const json& ic) -> const std::vector<double>& {
-        if (ic.contains("current")) {
-            const int w = ic.value("winding", 0);
-            const std::string tok = lower("l" + ic.at("component").get<std::string>() + "_"
-                                          + (w == 0 ? std::string("pri") : "sec" + std::to_string(w)));
-            const std::string stagePrefix = lower("x" + ngnodes::sanitize(ic.at("stage").get<std::string>()) + ".");
-            for (const auto& kv : rr.vectors) {
-                const std::string k = lower(kv.first);
-                if (k.find("#branch") != std::string::npos && k.find(tok) != std::string::npos
-                    && k.find(stagePrefix) != std::string::npos)
-                    return kv.second;
-            }
-            throw std::runtime_error("extract_operating_point(NGSPICE): initial current " + ic.dump()
-                                     + " names no winding branch in the simulated deck");
-        }
-        const std::string node = ic.at("node").get<std::string>();
-        const auto dot = node.find('.');
-        const std::string deckNode = (dot == std::string::npos)
-            ? lower(node)
-            : lower("x" + ngnodes::sanitize(node.substr(0, dot)) + "." + node.substr(dot + 1));
-        for (const auto& kv : rr.vectors) {
-            const std::string k = lower(kv.first);
-            if (k == deckNode || k == "v(" + deckNode + ")") return kv.second;
-        }
-        throw std::runtime_error("extract_operating_point(NGSPICE): initial condition node '" + node
-                                 + "' has no voltage in the simulated deck");
-    };
-    auto value_at = [](const NgspiceRunResult& rr, const std::vector<double>& v, double t) {
-        size_t j = static_cast<size_t>(std::upper_bound(rr.time.begin(), rr.time.end(), t) - rr.time.begin());
-        if (j == 0) return v.front();
-        if (j >= rr.time.size()) return v.back();
-        const double f = (t - rr.time[j - 1]) / (rr.time[j] - rr.time[j - 1]);
-        return v[j - 1] + f * (v[j] - v[j - 1]);
-    };
-
-    // PERIODIC STEADY STATE BY SHOOTING (Aprille & Trick). The declared initial conditions x are the deck's
-    // slow states (output rails, blocking caps, inductor and winding currents). Φ(x) is their value after
-    // kShootPeriods switching periods started from x; the steady state is the fixed point Φ(x) = x, found
-    // by Newton with a finite-difference Jacobian — a few dozen runs of a few periods each. This is what a
-    // lossless deck needs: its output filters (Q in the hundreds) ring for longer than any affordable run,
-    // and the isolated buck's secondary current is set by a millivolt difference between its two rails, so
-    // no average of a ringing run pins the state closely enough. States the TAS does not declare (snubbers,
-    // switch capacitances) are fast and restart from zero inside the first of the kShootPeriods periods.
-    //   The fixed point, not a long run, IS the periodic steady state (it is what a PSS analysis computes). A
-    // long run of a lossless deck does not stay on it: ngspice's per-step truncation error (reltol 1e-3)
-    // keeps re-exciting modes that decay over thousands of periods (the isolated buck's 4-period Floquet
-    // multiplier is 0.9991) or grow slowly (the AHB's is 1.0097 — no loss damps it), so a run's last period
-    // wanders around the orbit and a mid-run comparison passes or fails by where the wander happens to be.
-    // Returns the residual reached; the run that follows re-applies the steady-state comparison.
-    auto shoot = [&](json& t) -> double {
-        constexpr int    kShootPeriods = 4;
-        constexpr int    kMaxNewton = 16;
-        json& ics = t.at("simulation").at("initialConditions");
-        const size_t n = ics.size();
-        std::vector<double> x(n);
-        std::vector<bool> isCurrent(n);
-        for (size_t i = 0; i < n; ++i) {
-            isCurrent[i] = ics[i].contains("current");
-            x[i] = ics[i].at(isCurrent[i] ? "current" : "voltage").get<double>();
-        }
-        json ts = t;
-        const double tShoot = kShootPeriods * period;
-        set_stop_time(ts, tShoot);
-        // A trial state Newton proposes can be one the circuit cannot be in: the step is a linear extrapolation,
-        // and a declared node a conducting diode clamps (a rectifier leg, the forward CLLLC's senseM / node_d)
-        // extrapolates straight past its clamp. Started 77 V into forward conduction, ngspice's first Newton
-        // solve at t = 0 never converges and never aborts either: it stalls, and the run hit the full 300 s limit
-        // (ABT #3535, the web CLLLC at 420 V). So a shooting run gets a time limit scaled to the first run of the
-        // solve (from the declared state, which ran), and a trial whose run does not complete -- stalled, aborted,
-        // timestep collapsed, as the runner's status says -- is a rejected step, like one that raises the residual.
-        double shotTimeout = 300.0;
-        auto phi = [&](const std::vector<double>& xx) -> std::optional<std::vector<double>> {
-            for (size_t i = 0; i < n; ++i) ts.at("simulation").at("initialConditions")[i][isCurrent[i] ? "current" : "voltage"] = xx[i];
-            const NgspiceRunResult rr = run_deck_status(ts, shotTimeout);
-            if (rr.status != NgspiceRunStatus::COMPLETED || rr.time.size() < 2) return std::nullopt;
-            // The state just before the edge that starts the next cycle — where the initial conditions sit.
-            const double tSample = std::min(tShoot, rr.time.back()) - 1e-6 * period;
-            std::vector<double> out(n);
-            for (size_t i = 0; i < n; ++i) out[i] = value_at(rr, ic_vector(rr, ts.at("simulation").at("initialConditions")[i]), tSample);
-            return out;
-        };
-        // Scales: voltages against the largest declared voltage, currents against the largest current seen.
-        auto scales = [&](const std::vector<double>& a, const std::vector<double>& b) {
-            double vs = 0.0, cs = 0.0;
-            for (size_t i = 0; i < n; ++i) {
-                double& g = isCurrent[i] ? cs : vs;
-                g = std::max(g, std::max(std::abs(a[i]), std::abs(b[i])));
-            }
-            std::vector<double> sc(n);
-            for (size_t i = 0; i < n; ++i) sc[i] = isCurrent[i] ? cs : vs;
-            return sc;
-        };
-        std::vector<double> pxNext;
-        double residual = std::numeric_limits<double>::infinity();
-        for (int it = 0; it < kMaxNewton; ++it) {
-            std::vector<double> px = pxNext;
-            if (px.empty()) {
-                const auto t0 = std::chrono::steady_clock::now();
-                const auto first = phi(x);
-                if (!first) break;   // the declared state itself does not run: nothing to solve from
-                px = *first;
-                // A trial run is allowed kShotTimeoutFactor times as long as this one, never less than
-                // kShotTimeoutFloor (the run time of a few-period deck is milliseconds and jitters).
-                constexpr double kShotTimeoutFactor = 50.0, kShotTimeoutFloor = 2.0;
-                shotTimeout = std::max(kShotTimeoutFloor, kShotTimeoutFactor
-                    * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-            }
-            std::vector<double> sc = scales(x, px);
-            double worst = 0.0;
-            for (size_t i = 0; i < n; ++i) if (sc[i] > 0) worst = std::max(worst, std::abs(px[i] - x[i]) / sc[i]);
-            residual = worst;
-            if (worst <= kShootTolerance) break;
-            // J = dΦ/dx − I, column by column.
-            std::vector<std::vector<double>> J(n, std::vector<double>(n + 1));
-            bool jacobianFailed = false;
-            for (size_t j = 0; j < n; ++j) {
-                const double h = 1e-4 * (sc[j] > 0 ? sc[j] : 1.0);
-                std::vector<double> xp = x; xp[j] += h;
-                const auto pp = phi(xp);
-                if (!pp) { jacobianFailed = true; break; }
-                for (size_t i = 0; i < n; ++i) J[i][j] = ((*pp)[i] - px[i]) / h - (i == j ? 1.0 : 0.0);
-            }
-            // A perturbation of 1e-4 of the scale that does not run: no Jacobian, Newton has done what it can.
-            if (jacobianFailed) break;
-            for (size_t i = 0; i < n; ++i) J[i][n] = -(px[i] - x[i]);
-            // Gaussian elimination with partial pivoting.
-            bool singular = false;
-            for (size_t c = 0; c < n && !singular; ++c) {
-                size_t piv = c;
-                for (size_t rI = c + 1; rI < n; ++rI) if (std::abs(J[rI][c]) > std::abs(J[piv][c])) piv = rI;
-                if (!(std::abs(J[piv][c]) > 1e-12)) { singular = true; break; }
-                std::swap(J[c], J[piv]);
-                for (size_t rI = c + 1; rI < n; ++rI) {
-                    const double f = J[rI][c] / J[c][c];
-                    for (size_t k = c; k <= n; ++k) J[rI][k] -= f * J[c][k];
-                }
-            }
-            // A neutral state (a floating node with nothing setting its level) has no fixed point to find;
-            // stop and let the verification run judge the state we have.
-            if (singular) break;
-            std::vector<double> dx(n);
-            for (size_t c = n; c-- > 0; ) {
-                double acc = J[c][n];
-                for (size_t k = c + 1; k < n; ++k) acc -= J[c][k] * dx[k];
-                dx[c] = acc / J[c][c];
-            }
-            // Limit the step to half of each group's scale: a diode that starts or stops conducting makes Φ
-            // piecewise, and a full Newton step across such a kink can overshoot far.
-            double lim = 1.0;
-            for (size_t i = 0; i < n; ++i)
-                if (sc[i] > 0 && std::abs(dx[i]) > 0.5 * sc[i]) lim = std::min(lim, 0.5 * sc[i] / std::abs(dx[i]));
-            // Backtrack: accept the (limited) step only if it lowers the residual, else halve it. The residual
-            // of the accepted point is the next iteration's, so no run is wasted.
-            double step = lim;
-            std::vector<double> xn(n), pn;
-            double worstN = 0.0;
-            for (int bt = 0; bt < 6; ++bt, step *= 0.5) {
-                for (size_t i = 0; i < n; ++i) xn[i] = x[i] + step * dx[i];
-                const auto trial = phi(xn);
-                if (!trial) { worstN = std::numeric_limits<double>::infinity(); continue; }   // rejected step
-                pn = *trial;
-                const std::vector<double> scn = scales(xn, pn);
-                worstN = 0.0;
-                for (size_t i = 0; i < n; ++i) if (scn[i] > 0) worstN = std::max(worstN, std::abs(pn[i] - xn[i]) / scn[i]);
-                if (worstN < worst) break;
-            }
-            if (!(worstN < worst)) break;   // no step lowers the residual: Newton has done what it can
-            x = xn;
-            pxNext = pn;
-            residual = worstN;
-        }
-        for (size_t i = 0; i < n; ++i) ics[i][isCurrent[i] ? "current" : "voltage"] = x[i];
-        return residual;
     };
 
     json tasRun = tas;
@@ -566,11 +389,7 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         // precharge (CLLC, a reverse CLLLC: a start-up aid for the rectifier) leaves its resonant tank
         // undeclared, so Newton cannot converge -- and perturbing that lone rail stranded the SR at t = 0, a run
         // the browser's ngspice never returns from. Such a deck takes the doubling path.
-        bool declaresIc = false;
-        if (tasRun.contains("simulation") && tasRun.at("simulation").contains("initialConditions")) {
-            for (const auto& ic : tasRun.at("simulation").at("initialConditions"))
-                if (ic.contains("current")) { declaresIc = true; break; }
-        }
+        const bool declaresIc = declares_current_state(tasRun);
         // A ring slower than the windows can change the currents by less than the tolerance while a winding's flux still
         // gains over a period (the SEPIC's L1, ABT #4312). Where the deck declares its state, the solve below settles
         // it; where it does not, or once solved, the currents alone decide.
@@ -580,9 +399,9 @@ MAS::OperatingPoint ngspice_operating_point_of(const json& tas, const std::vecto
         if (declaresIc && !shot) {
             // Not settled: solve for the periodic steady state. Converged, it is re-run briefly from that
             // state; not converged, the shot state is only a better start and is verified over kVerifyPeriods.
-            const double residual = shoot(tasRun);
+            const double residual = solve_periodic_state(tasRun, fidelity, period, junctionTemperature);
             shot = true;
-            if (residual <= kShootTolerance) {
+            if (residual <= kPeriodicStateTolerance) {
                 set_stop_time(tasRun, kShotRunPeriods * period);
                 continue;
             }

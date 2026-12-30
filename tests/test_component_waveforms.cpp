@@ -643,3 +643,17 @@ TEST_CASE("a stated efficiency does not raise the simulated output (ABT #2762)",
     CHECK(none == Catch::Approx(c.power).epsilon(0.05));
     CHECK(stated == Catch::Approx(none).epsilon(0.03));
 }
+
+// The site's default SEPIC: L1 + L2 ring with the coupling capacitor for longer than any run lasts, so the run was refused as
+// not steady after 6000 periods. The deck declares its state, so it is solved for the periodic one (ABT #4335).
+TEST_CASE("SEPIC: a ring that outlasts the run is solved for its periodic state", "[components][steady-state]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("libngspice not linked, skipped"); return; }
+    const json spec = json::parse(R"KH({"designRequirements": {"efficiency": 0.9, "inputType": "dc", "inputVoltage": {"nominal": 48}, "switchingFrequency": {"nominal": 100000}, "outputs": [{"name": "out", "voltage": {"nominal": 12}, "regulation": "voltage"}]}, "operatingPoints": [{"name": "full_load", "inputVoltage": 48, "ambientTemperature": 25, "outputs": [{"name": "out", "power": 60}]}]})KH");
+    const std::string tas = Kirchhoff::api::design_tas("sepic", spec.dump());
+    const std::string run = Kirchhoff::api::component_waveforms(tas, R"({"origin":"REQUIREMENTS"})");
+    INFO(run.substr(0, 300));
+    REQUIRE(run.rfind("Exception", 0) != 0);
+    const json w = json::parse(run);
+    CHECK(w.at("railStats").at("outputs").at(0).at("powerMean").get<double>() == Catch::Approx(60.0).epsilon(0.02));
+    CHECK(w.at("steadyState").at("simulatedTime").get<double>() < 0.005);   // 500 periods; the refused run was 6000
+}
