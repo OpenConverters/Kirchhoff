@@ -34,6 +34,7 @@ AcfDesign design_acf(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
     AcfDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Rail polarity (ABT #904): design math on |Vout|; the sign only relabels terminals.
     d.outputVoltage = std::fabs(nominal(dr.at("outputs").at(0).at("voltage")));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
@@ -335,6 +336,7 @@ json build_acf_tas(const AcfDesign& d) {
         // current available; a larger Lm trades ZVS margin for lower magnetizing current, and Alf chose
         // minimum-only (no upper bound) for the ACF too.
         /*lmIsMinimum=*/true);
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     req::set_leakage_requirement(xfmr["inputs"], std::vector<double>(turnsRatios.size(), d.leakageInductance), "maximum");
 
     json cc; cc["capacitor"] = json::object();   // active-clamp capacitor

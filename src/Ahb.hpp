@@ -14,6 +14,7 @@
 // FULL_BRIDGE rectifier (not center-tapped): MKF's AHB center-tapped deck fails to converge here, and
 // the full-bridge variant is correct (Vout 11.80 V for 48->12V/24W). (CT-secondary deck issue noted.)
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
@@ -43,6 +44,7 @@ struct AhbDesign {
     // than a shared-enum value so the sibling resonant/bridge topologies' rectifier switches are untouched.
     bool ahbFlyback = false;
     nlohmann::json config;     // Cout (output filter)
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

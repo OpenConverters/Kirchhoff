@@ -26,6 +26,7 @@ CukDesign design_cuk(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
     CukDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Output voltage is stored as a magnitude (MKF treats Cuk Vout as |Vo|); take abs to be robust to
     // a negative setpoint in the TAS.
     // ONE output, and say so. This cell has a single output rail; asking for more used to design
@@ -403,6 +404,7 @@ json build_cuk_tas(const CukDesign& d) {
         t1["magnetic"] = json::object();
         t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.2, {N}, {"primary", "secondary"},
             std::nullopt, 25.0, tw);
+        req::set_insulation_requirement(t1["inputs"], d.isolationVoltage, d.config);
         c1b["capacitor"] = json::object();
         c1b["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.secondaryCouplingCapacitance;
         c1b["inputs"]["designRequirements"]["ratedVoltage"] =

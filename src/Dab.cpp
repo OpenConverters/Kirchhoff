@@ -179,6 +179,7 @@ DabDesign design_dab(const json& tasInputs) {
     d.switchDuty = cfg::get(config, "switchDutyFraction", kSwitchDuty);
     d.loadResistance = Vo * Vo / P;
     d.config = config;
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Output capacitors: what the secondary bridge's current charges them by, at the end of the input range where that
     // is larger. Pinned (config.outputCapacitance, one value per output): as given.
     const auto pinnedCout = cfg::pinned_parts_per_output(config, "outputCapacitance", dr.at("outputs").size(), "Dual active bridge");
@@ -339,6 +340,7 @@ json build_dab_tas(const DabDesign& d) {
     // inductor (Lm = max(.., 10*Lr)) for the magnetizing-ripple/ZVS, so maximising Lm (lmIsMinimum)
     // detunes its operating point and it stops regulating (verified). abt #56.
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, turnsRatios, isoSides, std::nullopt, 25.0, windings);
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     // useLeakageInductance (ABT #95): fold Lr into the transformer leakage — set L_leak == Lr so the emitter
     // recovers K = sqrt(1 − L_leak/Lm) (same L_leak = Lm·(1−K²) relation every KH coupled magnetic uses; cf.
     // Llc/Cuk). With this the coupling itself provides the tank inductance and NO discrete Lr is emitted.

@@ -10,6 +10,7 @@
 // No MKF model exists, and FHA is poor for a capacitive-filter LCC (Cp charges between rectifier conduction
 // intervals), so the design is solved on the exact steady state (solve_lcc) and validated against ngspice.
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <array>
 #include <vector>
@@ -87,6 +88,7 @@ struct LccDesign {
     double deadTimeFraction;
     double loadResistance, outputCapacitance;
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

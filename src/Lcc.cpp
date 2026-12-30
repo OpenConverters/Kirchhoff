@@ -364,6 +364,7 @@ LccDesign design_lcc(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
     LccDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     if (dr.at("outputs").size() != 1)
         throw std::invalid_argument(std::string(who) + "one output only");
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
@@ -569,6 +570,7 @@ json build_lcc_tas(const LccDesign& d) {
     // Lm is part of the tank (it shunts Cp), so it is a nominal value with a tolerance, not a floor.
     t1["inputs"] = req::magnetic_inputs(d.windingInductance, 0.1, {d.windingTurnsRatio}, {"primary", "secondary"}, std::nullopt, 25.0,
                                         AN::excitations_processed(opT1, "T1"));
+    req::set_insulation_requirement(t1["inputs"], d.isolationVoltage, d.config);
     // The leakage is part of the tank too: a nominal value.
     if (d.leakageInductance > 0) req::set_leakage_requirement(t1["inputs"], {d.leakageInductance}, "nominal");
 

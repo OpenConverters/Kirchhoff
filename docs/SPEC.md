@@ -54,7 +54,7 @@ collapses it with `resolve_dimensional_values(j, preferred)`:
     "outputs": [
       {"name": "out", "voltage": {"nominal": 12}, "regulation": "voltage"}
     ],
-    "isolationVoltage": 1500,                           // optional; Flyback only threads it to the magnetic
+    "isolationVoltage": 1500,                           // optional; every isolated converter passes it to its transformer
     "lineFrequency": {"nominal": 50}                    // required iff inputType != "dc"
   },
   "operatingPoints": [
@@ -285,7 +285,7 @@ chosen converter does not read is not refused: the design is made without it and
 | `tranStopTime` | `0.004` (DC), `0.06` pfc, `0.04` vienna, `0.006` flyback | transient window [s] |
 | `tranMaxTimeStep` | `5e-8` (DC), `2e-7` pfc, `5e-7` vienna | transient max step [s] |
 | `vDerate` | `0.8` | device voltage derating (rating = stress / derate); per-class `vDerateMosfet`/`vDerateDiode`/`vDerateCapacitor` fall back to this |
-| `insulationType` | `"reinforced"` with an `isolationVoltage`, else none | the transformer barrier's insulation (flyback, active_clamp_flyback): `"basic"` (simple) or `"reinforced"`, also `"functional"`, `"supplementary"`, `"double"`. Stating it is enough; the five below then have typical values, each changeable |
+| `insulationType` | `"reinforced"` with an `isolationVoltage`, else none | the insulation of an isolated converter's transformer: `"basic"` (simple) or `"reinforced"`, also `"functional"`, `"supplementary"`, `"double"`. Stating it is enough; the five below then have typical values, each changeable |
 | `insulationOvervoltageCategory` / `insulationPollutionDegree` / `insulationCti` | `"II"` / `"PD2"` / `"groupII"` | `I`..`IV` / `PD1`..`PD4` / `groupI`, `groupII`, `groupIIIA`, `groupIIIB` |
 | `insulationAltitude` / `insulationStandards` | `2000` / `["IEC 62368-1"]` | highest altitude [m] / list of IEC 60664-1, IEC 61558-1, IEC 60335-1, IEC 62368-1 |
 | `iDerateDiode` | `0.7` | diode current derating: a rectifier or clamp diode is rated at its design current / this (the resonant converters rate theirs at the peak current and do not read it) |
@@ -433,7 +433,7 @@ out-of-range `phaseCount` throws. `phaseCount=1` (default) is byte-identical to 
 | topology | efficiency default | pinning | key config (default) | quirks |
 |---|---|---|---|---|
 | **flyback** | **0.88** | inductance, turnsRatios[0] | `tranStopTime`(**0.006**) | multi-output; `isolationVoltage` > 0 gives the magnetic an insulation requirement (`insulation*` settings); Lm gapped (nominal+0.1 tol); **per-rail polarity** — a negative `outputs[i].voltage.nominal` puts that rail below ground (rail / secondary-ground terminals relabelled), magnetics unchanged |
-| **isolated_buck** (Fly-Buck) | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs** (primary + isolated); **operatingPoints[0] mandatory**; no isolationVoltage threading; every rail's turns ratio includes its rectifier's drop; the modelled rail current swings through the leakage (`couplingCoefficient`(0.999)) between the primary and the rail's capacitors, from zero after turn-off, pushed by the body diode in the dead time |
+| **isolated_buck** (Fly-Buck) | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs** (primary + isolated); **operatingPoints[0] mandatory**; every rail's turns ratio includes its rectifier's drop; the modelled rail current swings through the leakage (`couplingCoefficient`(0.999)) between the primary and the rail's capacitors, from zero after turn-off, pushed by the body diode in the dead time |
 | **isolated_buck_boost** | 1.0 | inductance, turnsRatios[0] | `inductorRippleRatio`(0.4) | **needs 2 outputs**; **operatingPoints[0] mandatory**; inverting primary rail (send magnitude); every rail's turns ratio is (Vpri+Vd)/(Viso+Vd), the duty (Vpri+Vd)/(Vin·η+Vpri+Vd) |
 
 ### Forward family

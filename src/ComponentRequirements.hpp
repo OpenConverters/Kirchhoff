@@ -429,6 +429,34 @@ inline json winding_excitation(const std::string& currentLabel, double frequency
     return e;
 }
 
+// The isolation voltage the spec states [V] (designRequirements.isolationVoltage), or nothing: absent or 0.
+inline std::optional<double> isolation_voltage(const json& designRequirements) {
+    if (!designRequirements.contains("isolationVoltage") || designRequirements.at("isolationVoltage").is_null()) return std::nullopt;
+    const json& stated = designRequirements.at("isolationVoltage");
+    if (!stated.is_number() || !(stated.get<double>() >= 0.0) || !std::isfinite(stated.get<double>()))
+        throw std::invalid_argument("designRequirements.isolationVoltage must be a finite number of volts >= 0, got " + stated.dump());
+    return stated.get<double>() > 0.0 ? std::optional<double>(stated.get<double>()) : std::nullopt;
+}
+
+// The insulation a transformer's barrier must meet, from the spec's isolation voltage and insulation* settings; none when it
+// states neither. The MAS insulation-requirements model coordinates from the mains supply voltage (it DERIVES the withstand):
+// it has no field for a dielectric-withstand target, and putting the withstand (e.g. 1500 V) into mainSupplyVoltage makes an
+// insulation coordinator read it as a 1500 V mains and reject it (IEC 62368-1 table 27). So coordinate at the actual peak
+// WORKING voltage the barrier sees (the largest winding peak).
+inline void set_insulation_requirement(json& inputs, const std::optional<double>& isolationVoltage, const json& config) {
+    const json insulation = cfg::insulation_requirements(config, isolationVoltage.has_value());
+    if (insulation.is_null()) return;
+    double workingVoltage = 0.0;
+    for (const auto& exc : inputs.at("operatingPoints").at(0).at("excitationsPerWinding"))
+        if (exc.contains("voltage") && exc.at("voltage").contains("processed"))
+            workingVoltage = std::max(workingVoltage, std::abs(exc.at("voltage").at("processed").value("peak", 0.0)));
+    if (!(workingVoltage > 0.0))
+        throw std::invalid_argument("the transformer needs insulation, but no winding has a peak voltage to coordinate it at");
+    json& requirement = inputs["designRequirements"]["insulation"];
+    requirement = insulation;
+    requirement["mainSupplyVoltage"]["nominal"] = workingVoltage;
+}
+
 // --- magnetic: full inputs (designRequirements + one operating point) ---
 // turnsRatioIsCeiling (optional, parallel to turnsRatios): mark a step-down ratio that was sized from
 // the topology's MAXIMUM duty as a CEILING. Such a ratio is emitted as a {maximum} requirement instead
@@ -471,30 +499,13 @@ inline json magnetic_inputs(double Lm, double lmTolerance,
             dr["turnsRatios"].push_back(json{{"nominal", turnsRatios[i]}});
     }
     dr["isolationSides"] = isolationSides;
-    if (const json insulation = cfg::insulation_requirements(insulationConfig, isolationVoltage.has_value());
-        !insulation.is_null()) {
-        // The MAS insulation-requirements
-        // model coordinates from the mains supply voltage (it DERIVES the withstand) — it has no field for
-        // a dielectric-withstand target, and putting the withstand (e.g. 1500 V) into mainSupplyVoltage
-        // makes an insulation coordinator read it as a 1500 V mains and reject it (IEC 62368-1 table 27).
-        // So coordinate at the actual peak WORKING voltage the barrier sees (the largest winding peak).
-        double workingVoltage = 0.0;
-        for (const auto& exc : excitationsPerWinding) {
-            if (exc.contains("voltage") && exc.at("voltage").contains("processed"))
-                workingVoltage = std::max(workingVoltage,
-                                          std::abs(exc.at("voltage").at("processed").value("peak", 0.0)));
-        }
-        if (workingVoltage > 0.0) {
-            dr["insulation"] = insulation;
-            dr["insulation"]["mainSupplyVoltage"]["nominal"] = workingVoltage;
-        }
-    }
     json op;
     op["conditions"]["ambientTemperature"] = ambientC;
     op["excitationsPerWinding"] = excitationsPerWinding;
     json inputs;
     inputs["designRequirements"] = dr;
     inputs["operatingPoints"] = json::array({op});
+    set_insulation_requirement(inputs, isolationVoltage, insulationConfig);
     return inputs;
 }
 

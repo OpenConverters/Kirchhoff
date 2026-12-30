@@ -13,6 +13,7 @@
 // N=1 diode, so the resonant family is compared at a documented 3% tolerance). The only design
 // difference vs LLC is the tank: Q=2 (vs 0.4), an explicit fr, and a large non-resonant Lm.
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 #include "CapacitorCurrent.hpp"
@@ -61,6 +62,7 @@ struct SrcDesign {
                                       // full-bridge primary (±Vin, bridge factor 1.0) — config.bridgeType (ABT #91)
     std::vector<SrcOutputLeg> outputs;   // >=1 entry; [0] duplicates the scalars above (ABT #86)
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

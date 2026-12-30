@@ -23,6 +23,7 @@ ForwardDesign design_forward(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
     ForwardDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Rail polarity (ABT #904): the design math is all on |Vout|; the sign only mirrors the
     // output side. Keep the magnitude here so every derived quantity is unchanged.
     d.outputVoltage = std::fabs(nominal(dr.at("outputs").at(0).at("voltage")));
@@ -217,6 +218,7 @@ json build_forward_tas(const ForwardDesign& d) {
         // window makes the magnetic adviser GAP the core down onto it; minimum-only leaves it ungapped,
         // as PSFB/AHB-forward (abt #56/#58). The derived Lm stays the floor and drives the excitations. (ABT #1484)
         /*lmIsMinimum=*/true);
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     // The reset winding takes the switch's current at turn-off. Until its leakage has let it, the diode clamp across the
     // primary holds the switch: above the reset voltage, Vin with the 1:1 winding (DiodeClamp.hpp). The secondaries'
     // leakage costs duty instead.

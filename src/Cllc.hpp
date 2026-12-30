@@ -58,6 +58,7 @@ struct CllcDesign {
     // the LV (Vout) bus and delivers to (and precharges) the HV (Vin) bus.
     bool reverse;
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

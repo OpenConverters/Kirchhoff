@@ -41,6 +41,7 @@ HardSwitchedBridgeDesign design_bridge(const json& tasInputs, bool fullBridge) {
     HardSwitchedBridgeDesign d{};
     d.fullBridge = fullBridge;
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     if (dr.at("outputs").size() != 1)
         throw std::invalid_argument(std::string(who) + "one output only (got " + std::to_string(dr.at("outputs").size()) + ")");
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
@@ -230,6 +231,7 @@ json build_bridge_tas(const HardSwitchedBridgeDesign& d) {
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, turnsRatios, isoSides, std::nullopt, 25.0,
                                           AN::excitations_processed(aopNom, "T1"), ceil,
                                           /*lmIsMinimum: an energy-transfer transformer*/ true);
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     req::set_leakage_requirement(xfmr["inputs"], std::vector<double>(turnsRatios.size(), d.leakageInductance), "maximum");
 
     // --- output inductor(s), at the nominal point: rising over the power interval, falling over the rest.

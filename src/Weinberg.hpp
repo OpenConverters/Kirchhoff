@@ -20,6 +20,7 @@
 // separate 1:1 two-winding magnetic. Per-winding leakage is folded into the coupling (K=0.9999), as
 // MKF's explicit Llk is only ~0.1% of each winding.
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
@@ -47,6 +48,7 @@ struct WeinbergDesign {
     bool synchronousRectifier;        // secondary CT-FW: real diodes (default) or SR MOSFETs (ABT #88)
     double deadFraction;              // SR / bridge complementary-drive dead band (fraction of the period)
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

@@ -11,6 +11,7 @@
 // any DC in the primary (no flux walking from a duty mismatch: the midpoint shifts instead). Each carries a
 // balancing resistor that pins the midpoint at Vin/2 against capacitor leakage mismatch.
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
@@ -39,6 +40,7 @@ struct HardSwitchedBridgeDesign {
     CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     RectifierType rectifierType = RectifierType::CenterTapped;
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

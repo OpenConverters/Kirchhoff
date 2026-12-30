@@ -54,6 +54,7 @@ PushPullDesign design_push_pull(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
     PushPullDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Rail polarity (ABT #904): the design math is all on |Vout|; the sign only mirrors the
     // output side. Keep the magnitude here so every derived quantity is unchanged.
     d.outputVoltage = std::fabs(nominal(dr.at("outputs").at(0).at("voltage")));
@@ -297,6 +298,7 @@ json build_push_pull_tas(const PushPullDesign& d) {
         // window makes the magnetic adviser GAP the core down onto it; minimum-only leaves it ungapped,
         // as PSFB/AHB-forward (abt #56/#58). The derived Lm stays the floor and drives the excitations. (ABT #1484)
         /*lmIsMinimum=*/true);
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     { std::vector<double> leakage(xfmrRatios.size(), d.leakageInductance); leakage.at(0) = clamp.leakage;
       req::set_leakage_requirement(xfmr["inputs"], leakage, "maximum"); }
     json capd; capd["capacitor"] = json::object();      // main-rail output cap (output-filter stage)

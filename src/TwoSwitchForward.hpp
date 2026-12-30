@@ -4,6 +4,7 @@
 // together) put Vin across the transformer primary during ON; two clamp diodes reset the core during
 // OFF (no separate demag winding). Secondary feeds a buck-like output stage. Port of MKF TwoSwitchForward.
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 #include "CapacitorCurrent.hpp"
@@ -36,6 +37,7 @@ struct TwoSwitchForwardDesign {
     double outputCapacitance;
     std::vector<TwoSwitchForwardOutputLeg> outputs;   // >=1 entry; [0] duplicates the scalars above
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
     // config.forcedDutyCycle (ABT #2134): dutyPinned, and the rails as REQUESTED (outputs[] then carry the
     // rails delivered at the pinned duty; the worst-corner ratings still use the requested ones).
     bool dutyPinned = false;

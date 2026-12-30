@@ -17,6 +17,7 @@
 // MKF's settled Vout the deck mirrors MKF's per-switch 100 Ω ∥ 100 pF snubbers on all eight switches
 // (MKF's convergence/damping snubbers, which also set the conduction droop).
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 #include "CapacitorCurrent.hpp"
@@ -55,6 +56,7 @@ struct DabDesign {
                                    // emit NO discrete series inductor; false -> discrete Lr in series (ABT #95)
     std::vector<DabOutputLeg> outputs;  // one entry per designRequirements.outputs[] (>=1)
     nlohmann::json config;         // tasInputs["config"] — user overrides for otherwise-derived values
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

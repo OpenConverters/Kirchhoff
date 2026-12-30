@@ -10,6 +10,7 @@
 // Same family as PSFB but with bus = Vin/2 (so n is ~half) — reuses the PSFB rectifier/output template
 // + leakage-aware K + body diodes + snubbers; the new piece is the stacked NPC leg + split caps.
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
@@ -36,6 +37,7 @@ struct PshbDesign {
     CapacitorCurrent outputCapacitorCurrent;   // at the worst input voltage
     RectifierType rectifierType = RectifierType::FullBridge;  // FB default
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 PshbDesign design_pshb(const nlohmann::json& tasInputs);

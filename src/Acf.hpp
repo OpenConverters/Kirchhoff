@@ -12,6 +12,7 @@
 // (MKF reference designs with diodeVoltageDrop=0; both decks have the same ideal-ish diode). Clamp
 // switch is driven complementary to the main switch (assembler complementary drive).
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 #include "CapacitorCurrent.hpp"
@@ -48,6 +49,7 @@ struct AcfDesign {
     double outputCapacitance;
     std::vector<AcfOutputLeg> outputs;   // >=1 entry; [0] duplicates the scalars above
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
     // config.forcedDutyCycle (ABT #2134): dutyPinned, and the rails as REQUESTED (outputs[] then carry the
     // rails delivered at the pinned duty; the worst-corner ratings still use the requested ones).
     bool dutyPinned = false;

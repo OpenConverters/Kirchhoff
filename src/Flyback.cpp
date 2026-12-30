@@ -65,7 +65,7 @@ FlybackDesign design_flyback(const json& tasInputs) {
     const double vinMax = PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::MAXIMUM);
     d.inputVoltageMin = vinMin;
     d.inputVoltageMax = vinMax;
-    d.isolationVoltage = dr.value("isolationVoltage", 0.0);
+    d.isolationVoltage = req::isolation_voltage(dr).value_or(0.0);   // 0: none stated
 
     // Total delivered power across all output rails (multi-output, ABT #86): the magnetizing inductance
     // and the primary current must store/carry the SUM of the rails, not just output 0. Single output ->

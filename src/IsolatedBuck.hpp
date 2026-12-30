@@ -40,6 +40,7 @@ struct IsolatedBuckDesign {
     double secondaryLoadResistance;   // first-secondary load (== secondaries[0].loadResistance)
     double outputCapacitance;
     nlohmann::json config;         // primary Cpri (sets the settling RC)
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
     double secondaryCapacitance;      // first-secondary Cout (== secondaries[0].capacitance)
     // Every declared isolated secondary (output[1..]). Size == outputs.size()-1 (>=1). With exactly one
     // entry the deck keeps the legacy single-secondary-INTERNAL topology byte-for-byte; with more, every

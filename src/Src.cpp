@@ -84,6 +84,7 @@ SrcDesign design_src(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
     SrcDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Rail polarity (ABT #904): design math on |Vout|; the sign only relabels terminals.
     d.outputVoltage = std::fabs(nominal(dr.at("outputs").at(0).at("voltage")));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
@@ -594,6 +595,7 @@ json build_src_tas(const SrcDesign& d) {
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, turnsRatios, isoSides,
         std::nullopt, 25.0, windings);
+    req::set_insulation_requirement(t1["inputs"], d.isolationVoltage, d.config);
     // One leakage entry PER SECONDARY winding (ABT #172, as the LLC): up to Lr, and the separate inductor is what the
     // transformer's own leakage leaves (ABT #4227).
     req::set_leakage_requirement(t1["inputs"], turnsRatios.size(), transformer.leakage, d.resonantInductance);

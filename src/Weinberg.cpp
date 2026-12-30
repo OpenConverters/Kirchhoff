@@ -35,6 +35,7 @@ WeinbergDesign design_weinberg(const json& tasInputs) {
     require_one_output(tasInputs, "Weinberg");
     WeinbergDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Primary-drive + rectifier variants (config-gated, no schema change; defaults = MKF V1 classic).
     {
         const std::string v = cfg::get_str(d.config, "variant", "classic");
@@ -229,8 +230,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
 
     // Main transformer: CT primary (2 halves) + CT secondary (2 halves) = 4 coupled windings via
     // turnsRatios=[1, n, n]. Opposite-dot wound (encoded by the start/end node order below). K=0.9999.
-    // Isolated -> isolationSides {primary, primary, secondary, secondary}; WeinbergDesign carries no
-    // isolationVoltage -> nullopt.
+    // Isolated -> isolationSides {primary, primary, secondary, secondary}.
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, {1.0, nXfmr, nXfmr},
         {"primary", "primary", "secondary", "secondary"}, std::nullopt, 25.0, wT1,
@@ -243,6 +243,7 @@ json build_weinberg_tas(const WeinbergDesign& d) {
         // beyond the fringing limit, so no core could be advised and the adviser's relaxed retries ran
         // away (WASM std::bad_alloc). L1's value is the floor.
         /*lmIsMinimum=*/true);
+    req::set_insulation_requirement(t1["inputs"], d.isolationVoltage, d.config);
     // MAS weinberg.couplingCoefficientMain: the main transformer's coupling — its leakage requirement, per
     // primary-to-winding pair, L_leak = (1 − k²)·Lm (the relation the deck emitter inverts).
     if (cfg::has(d.config, "couplingCoefficientMain")) {

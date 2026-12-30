@@ -4,6 +4,7 @@
 //   Vin -> L1 -> nodeA;  S1: nodeA -> gnd;  C1: nodeA -> nodeB;  D1: nodeB -> gnd (anode at nodeB);
 //   L2: nodeB -> Vout(neg);  Cout: Vout -> gnd.  Port of MKF Cuk (V1 non-isolated). M(D) = -D/(1-D).
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
@@ -41,6 +42,7 @@ struct CukDesign {
     // ways. Same source/load-swap mechanism as the CLLC bidirectional (ABT #85).
     bool reverse = false;
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

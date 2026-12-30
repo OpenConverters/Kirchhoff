@@ -16,6 +16,7 @@
 // + the ~0.9 V diode drop vs MKF's ideal source + ~0 V diode). LLC.h itself notes ±10 % vs bench is
 // normal, so the resonant family is compared at a documented 3 % tolerance.
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 #include "CapacitorCurrent.hpp"
@@ -63,6 +64,7 @@ struct LlcDesign {
                                       // full-bridge primary (±Vin, bridge factor 1.0) — config.bridgeType (ABT #91)
     std::vector<LlcOutputLeg> outputs;   // >=1 entry; [0] duplicates the scalars above (ABT #86)
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /**

@@ -114,6 +114,7 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
     const json& op = tasInputs.at("operatingPoints").at(0);
     IsolatedBuckDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     d.primaryVoltage   = nominal(dr.at("outputs").at(0).at("voltage"));
     d.secondaryVoltage = nominal(dr.at("outputs").at(1).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
@@ -368,6 +369,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
         json xfmr; xfmr["magnetic"] = json::object();
         xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, xfmrRatios, isoSides, std::nullopt, 25.0,
             AN::excitations_processed(aopNom, "T1"));
+        req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
         xfmr["inputs"]["designRequirements"]["leakageInductance"] = leakage_requirement(d, xfmrRatios.size());
 
         const auto capacitorCurrents = capacitor_currents(d);
@@ -534,12 +536,12 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     const double VrSec    = (d.secondaryVoltage + (d.inputVoltageMax - d.primaryVoltage) / N) / cfg::v_derate_diode(d.config);
 
     // Coupled inductor (2-winding magnetic): primary winding = the buck inductor (Lmag), secondary
-    // winding gives the isolated flyback rail. turnsRatios = [N]. (Non-galvanic isolationVoltage not
-    // carried on the spec -> std::nullopt.)
+    // winding gives the isolated flyback rail. turnsRatios = [N].
     std::vector<std::string> isoSides{"primary", "secondary"};
     json xfmr; xfmr["magnetic"] = json::object();
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, {N}, isoSides, std::nullopt, 25.0,
         AN::excitations_processed(aopNom, "T1"));
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     xfmr["inputs"]["designRequirements"]["leakageInductance"] = leakage_requirement(d, 1);
 
     const auto capacitorCurrents = capacitor_currents(d);

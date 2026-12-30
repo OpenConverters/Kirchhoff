@@ -214,6 +214,7 @@ CllcDesign design_cllc(const json& tasInputs) {
     require_one_output(tasInputs, "CLLC");
     CllcDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Rail polarity (ABT #904): reject a negative setpoint loudly. Without this it would flow
     // straight into the design math (negative load resistance and friends) and emit nonsense.
     for (const auto& o : dr.at("outputs"))
@@ -780,6 +781,7 @@ json build_cllc_tas(const CllcDesign& d) {
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, {n}, isoSides,
         std::nullopt, 25.0, AN::excitations_processed(windings.operatingPoint, "T1"));
+    req::set_insulation_requirement(t1["inputs"], d.isolationVoltage, d.config);
     // MAS cllcResonant.integratedResonantInductor1/2 (default true): the resonant inductor realised as the
     // transformer's own leakage. The transformer must then REALISE that leakage, primary-referred:
     // Lr1 (primary side) + n²·Lr2 (secondary side); the discrete Lr1/Lr2 are folded out of the cell below.

@@ -5,6 +5,7 @@
 // two rectifier diodes (full-wave) feeding a buck-like output (Lout + Cout). Port of MKF PushPull.
 // ONE 4-winding magnetic (Lpri_top, Lpri_bot, Lsec_top, Lsec_bot), turnsRatios = [1, N, N].
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 #include "CapacitorCurrent.hpp"
@@ -39,6 +40,7 @@ struct PushPullDesign {
     double outputCapacitance;
     std::vector<PushPullOutputLeg> outputs;   // >=1 entry; [0] duplicates the scalars above
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
     // config.forcedDutyCycle (ABT #2134): dutyPinned, and the rails as REQUESTED (outputs[] then carry the
     // rails delivered at the pinned duty; the worst-corner ratings still use the requested ones).
     bool dutyPinned = false;

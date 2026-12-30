@@ -14,6 +14,7 @@
 // diode Dpri returning to the negative cap) rather than a buck rail, and the single switch is
 // flyback-modulated (no synchronous low side).
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <vector>
 #include "Fidelity.hpp"
@@ -42,6 +43,7 @@ struct IsolatedBuckBoostDesign {
     double secondaryLoadResistance;   // secondary load (explicit internal resistor)
     double outputCapacitance;
     nlohmann::json config;         // primary Cpri (sets the settling RC)
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
     double secondaryCapacitance;      // secondary Cout
     // >=1 entry; secondaries[0] duplicates the secondary* scalars above. Additional entries (ABT #86)
     // are extra isolated rails exposed on external vout<i> ports.

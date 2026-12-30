@@ -40,6 +40,7 @@ AhbDesign design_ahb(const json& tasInputs) {
     require_one_output(tasInputs, "asymmetric half bridge");
     AhbDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
     d.efficiency = req::conversion_efficiency(dr);
@@ -341,6 +342,7 @@ json build_ahb_tas(const AhbDesign& d) {
         // FLYBACK variant the transformer IS the energy store — Lm is a designed, gapped value (the flyback
         // storage inductance), NOT to be maximised — so pass false there. (ABT #87.)
         /*lmIsMinimum=*/!d.ahbFlyback);
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     // MAS asymmetricHalfBridge.leakageInductance / useLeakageInductance: with the leakage used (for ZVS, the
     // default) the transformer must REALISE the stated primary leakage; without it the leakage is a parasitic
     // bounded by the stated value.

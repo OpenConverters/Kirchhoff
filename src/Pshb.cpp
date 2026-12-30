@@ -27,6 +27,7 @@ PshbDesign design_pshb(const json& tasInputs) {
     require_one_output(tasInputs, "phase-shifted half bridge");
     PshbDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
     d.efficiency = req::conversion_efficiency(dr);
@@ -284,6 +285,7 @@ json build_pshb_tas(const PshbDesign& d) {
         // window makes the magnetic adviser GAP the core down onto it; minimum-only leaves it ungapped,
         // as PSFB/AHB-forward (abt #56/#58). The derived Lm stays the floor and drives the excitations. (ABT #1484)
         /*lmIsMinimum=*/true);
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     // MAS useLeakageInductance: the series (ZVS) inductance is realised as T1's leakage — each secondary pair
     // then carries Lr (primary-referred) and the discrete Lr is folded out of the stage below.
     const bool leakageIsSeriesInductor = cfg::get_bool(d.config, "useLeakageInductance", false);

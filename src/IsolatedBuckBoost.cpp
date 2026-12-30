@@ -23,6 +23,7 @@ IsolatedBuckBoostDesign design_isolated_buck_boost(const json& tasInputs) {
         throw std::runtime_error("isolated_buck_boost design: needs 2 outputs (primary + isolated secondary)");
     IsolatedBuckBoostDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // The primary rail INVERTS, so the requirement may declare it with either sign; the design math
     // works on the magnitude (same treatment as the secondary below). build_*_tas emits it back SIGNED.
     d.primaryVoltage   = std::abs(nominal(dr.at("outputs").at(0).at("voltage")));
@@ -237,11 +238,11 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
     // gnd), secondary winding gives the isolated rail. turnsRatios = [N]. Flyback dot polarity: primary
     // dot at pri_in, secondary dot at gnd (opposite ends) so the secondary blocks during ON / conducts
     // during OFF — encoded by primary_start=pri_in, secondary1_start=gnd (the dotted "start" terminals).
-    // (Non-galvanic isolationVoltage not carried on the spec -> std::nullopt.)
     std::vector<std::string> isoSides{"primary", "secondary"};
     json xfmr; xfmr["magnetic"] = json::object();
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, {N}, isoSides, std::nullopt, 25.0,
         AN::excitations_processed(aopNom, "T1"));
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
 
     // Every corner with its own loads: a pinned duty rates Vin_min on the requested rails and the nominal on the delivered.
     auto capacitorCurrent = [&](size_t winding) {
@@ -409,6 +410,7 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
     json xfmr; xfmr["magnetic"] = json::object();
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, Ns, isoSides, std::nullopt, 25.0,
         AN::excitations_processed(aopNom, "T1"));
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
 
     // Every corner with its own loads: a pinned duty rates Vin_min on the requested rails and the nominal on the delivered.
     auto capacitorCurrent = [&](size_t winding) {

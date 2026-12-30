@@ -20,6 +20,7 @@
 // We diverge from MKF here BY DESIGN: a clean ideal SR rectifies the tank (Vout follows the resonant
 // gain, ~300 V on this operating point) rather than reproducing MKF's specific solver-timed SR (187 V).
 
+#include <optional>
 #include <nlohmann/json.hpp>
 #include "CapacitorCurrent.hpp"
 #include "Fidelity.hpp"
@@ -47,6 +48,7 @@ struct ClllcDesign {
     bool reverse;                      // config.powerFlowDirection == "reverse": Vout side sources, HV
                                        // (Vin) side receives — bidirectional CLLLC (V2G / OBC), ABT #85.
     nlohmann::json config;
+    std::optional<double> isolationVoltage;   // [V] as the spec states it: the transformer then has an insulation requirement
 };
 
 /** Design a symmetric CLLLC (full bridge primary, current-aware synchronous-rectifier secondary). */

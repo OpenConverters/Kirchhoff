@@ -97,6 +97,7 @@ LlcDesign design_llc(const json& tasInputs) {
     const json& dr = tasInputs.at("designRequirements");
     LlcDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     // Rail polarity (ABT #904): design math on |Vout|; the sign only relabels terminals.
     d.outputVoltage = std::fabs(nominal(dr.at("outputs").at(0).at("voltage")));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
@@ -541,6 +542,7 @@ json build_llc_tas(const LlcDesign& d) {
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, turnsRatios, isoSides,
         std::nullopt, 25.0, windings);
+    req::set_insulation_requirement(t1["inputs"], d.isolationVoltage, d.config);
     // One leakage entry PER SECONDARY winding (ABT #172): the CIAS emitter maps entry i to secondary i+1 and takes a missing
     // one as near-ideal, which made a centre tap's halves unequal. MAS llcResonant.integratedResonantInductor: the
     // transformer realises Lr; else it may have up to Lr, and the separate inductor is what its leakage leaves (ABT #4227).

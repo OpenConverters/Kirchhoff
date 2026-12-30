@@ -293,3 +293,52 @@ TEST_CASE("SEPIC: the simulated inductor voltage averages to zero", "[design-mag
     const json v = l1.at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").at(0).at("voltage").at("processed");
     CHECK(std::abs(v.at("average").get<double>()) < 0.005 * v.at("peak").get<double>());
 }
+
+// Only the flyback and the active clamp flyback read it: every other converter dropped the stated isolation without a word.
+TEST_CASE("Every isolated converter passes the stated isolation on to its transformer", "[design-magnetics][insulation]") {
+    struct Case { const char* topology; double lowest, nominal, highest, output, power; };
+    const std::vector<Case> cases = {
+        {"acf", 36, 48, 60, 12, 100}, {"ahb", 370, 390, 410, 12, 360}, {"cllc", 380, 400, 420, 400, 3000},
+        {"clllc", 380, 400, 420, 400, 3000}, {"dab", 380, 400, 420, 48, 1000}, {"forward", 36, 48, 60, 12, 100},
+        {"half_bridge", 380, 400, 420, 12, 300}, {"full_bridge", 380, 400, 420, 48, 1000}, {"lcc", 380, 400, 420, 48, 500},
+        {"llc", 380, 400, 420, 48, 500}, {"psfb", 380, 400, 420, 48, 1000}, {"pshb", 380, 400, 420, 48, 1000},
+        {"push_pull", 36, 48, 60, 12, 100}, {"src", 380, 400, 420, 48, 500}, {"two_switch_forward", 380, 400, 420, 12, 200},
+        {"weinberg", 42, 48, 54, 48, 200}, {"flyback", 36, 48, 60, 12, 30}, {"active_clamp_flyback", 300, 325, 350, 20, 60},
+        {"isolated_buck", 36, 48, 60, 12, 10}, {"isolated_buck_boost", 18, 24, 30, 12, 10}};
+    for (const auto& c : cases) {
+        INFO(c.topology);
+        json spec;
+        spec["designRequirements"] = {{"efficiency", 0.95}, {"inputType", "dc"}, {"switchingFrequency", {{"nominal", 100e3}}},
+            {"inputVoltage", {{"minimum", c.lowest}, {"nominal", c.nominal}, {"maximum", c.highest}}}};
+        json required = json::array(), delivered = json::array();
+        const std::string name = c.topology;
+        if (name == "isolated_buck" || name == "isolated_buck_boost") {   // the regulated primary rail comes first
+            required.push_back({{"name", "primary"}, {"voltage", {{"nominal", 12.0}}}, {"regulation", "voltage"}});
+            delivered.push_back({{"name", "primary"}, {"power", 5.0}});
+        }
+        required.push_back({{"name", "out"}, {"voltage", {{"nominal", c.output}}}, {"regulation", "voltage"}});
+        delivered.push_back({{"name", "out"}, {"power", c.power}});
+        spec["designRequirements"]["outputs"] = required;
+        spec["operatingPoints"] = json::array({{{"name", "full load"}, {"inputVoltage", c.nominal}, {"ambientTemperature", 25.0},
+                                                {"outputs", delivered}}});
+        const auto requirements = [&](const json& s) {
+            const std::string answer = Kirchhoff::api::design_magnetic_inputs(c.topology, s.dump());
+            INFO(answer.substr(0, 300));
+            REQUIRE(answer.rfind("Exception", 0) != 0);
+            return json::parse(answer).at("designRequirements"); };
+        CHECK_FALSE(requirements(spec).contains("insulation"));
+        json stated = spec;
+        stated["designRequirements"]["isolationVoltage"] = 3000.0;
+        const json reinforced = requirements(stated);
+        REQUIRE(reinforced.contains("insulation"));
+        CHECK(reinforced.at("insulation").at("insulationType") == "reinforced");
+        CHECK(reinforced.at("insulation").at("mainSupplyVoltage").at("nominal").get<double>() > 0.0);
+        json basic = spec;
+        basic["config"]["insulationType"] = "basic";
+        const json simple = requirements(basic);
+        REQUIRE(simple.contains("insulation"));
+        CHECK(simple.at("insulation").at("insulationType") == "basic");
+        stated["designRequirements"]["isolationVoltage"] = -1.0;
+        CHECK(Kirchhoff::api::design_magnetic_inputs(c.topology, stated.dump()).rfind("Exception", 0) == 0);
+    }
+}

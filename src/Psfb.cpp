@@ -41,6 +41,7 @@ PsfbDesign design_psfb(const json& tasInputs) {
     require_one_output(tasInputs, "phase-shifted full bridge");
     PsfbDesign d{};
     d.config = cfg::object_of(tasInputs);
+    d.isolationVoltage = req::isolation_voltage(tasInputs.at("designRequirements"));
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
     d.efficiency = req::conversion_efficiency(dr);
@@ -270,6 +271,7 @@ json build_psfb_tas(const PsfbDesign& d) {
     xfmr["inputs"] = req::magnetic_inputs(Lm, 0.1, turnsRatios, isoSides, std::nullopt, 25.0, xwindings,
         /*turnsRatioIsCeiling=*/{}, /*lmIsMinimum (PSFB transformer: maximise Lm ungapped -> K~0.999,
           low leakage; PSFB has a SEPARATE series Lr for ZVS so it does NOT tie Lm to Lr like DAB. abt #56)=*/true);
+    req::set_insulation_requirement(xfmr["inputs"], d.isolationVoltage, d.config);
     // MAS useLeakageInductance: the series (ZVS) inductance is realised as T1's leakage — each secondary pair
     // then carries Lr (primary-referred) and the discrete Lr is folded out of the stage below.
     const bool leakageIsSeriesInductor = cfg::get_bool(d.config, "useLeakageInductance", false);
