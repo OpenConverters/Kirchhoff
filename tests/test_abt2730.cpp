@@ -1092,6 +1092,46 @@ TEST_CASE("A resistor-programmed pin's capacitors are not timing components", "[
     CHECK(*v.switchingFrequency == Approx(300e3).epsilon(1e-12));
 }
 
+// ABT #3049 (census 2026-12-29 / triage 2026-12-30, TIDA-01096, TPS92513HV RT/CLK): the design's netlist puts on the
+// programming pin R5 (191 k to ground, the R_T) and R29 (4.02 k), whose far end N_C34_1 holds only C34 (470 pF) on to the
+// sync input net SYNC_CLK (C34.2, C35.2). R29 carries no DC current and is not a timing resistor; that fragment, copied
+// from TIDA-01096 out/TAS.json (values from its BOM), is added to the pin here. With anything but capacitors on R29's far
+// end it is a second R_T again.
+TEST_CASE("A resistor into an AC-coupled sync input is not a timing resistor", "[abt2730][abt3049][rtsync]") {
+    auto deck_with_sync = [](bool dcPath) {
+        json t = crossstage_rt_deck();
+        for (auto& s : t["topology"]["stages"]) {
+            if (s["name"] != "ctl") continue;
+            auto& c = s["circuit"];
+            c["components"].push_back(comp("R29", resistor_seed(4.02e3)));
+            c["components"].push_back(comp("C34", capacitor_seed(470e-12)));
+            c["components"].push_back(comp("C35", capacitor_seed(470e-12)));
+            for (auto& n : c["connections"])
+                if (n["name"] == "fa") n["endpoints"].push_back({{"component", "R29"}, {"pin", "2"}});
+            json far = net("N_C34_1", {{"R29", "1"}, {"C34", "1"}});
+            if (dcPath) {   // TEST INPUT: a 10 k from R29's far end to ground, a DC path
+                c["components"].push_back(comp("Rdc", resistor_seed(10e3)));
+                far["endpoints"].push_back({{"component", "Rdc"}, {"pin", "1"}});
+                for (auto& n : c["connections"])
+                    if (n["name"] == "gnd") n["endpoints"].push_back({{"component", "Rdc"}, {"pin", "2"}});
+            }
+            c["connections"].push_back(far);
+            c["connections"].push_back(net("SYNC_CLK", {{"C34", "2"}, {"C35", "2"}}));
+            for (auto& n : c["connections"])   // TEST INPUT: C35's other end (in the design U3's RT/CLK) on ground
+                if (n["name"] == "gnd") n["endpoints"].push_back({{"component", "C35"}, {"pin", "1"}});
+        }
+        return t;
+    };
+    const auto& v = only_derived(assemble(deck_with_sync(false)));
+    REQUIRE(v.timingResistor);
+    CHECK(v.timingResistor->component == "RT");
+    REQUIRE(v.switchingFrequency);
+    CHECK(*v.switchingFrequency == Approx(300e3).epsilon(1e-12));
+    const auto e = assembler_error(deck_with_sync(true));
+    CHECK(e.reason() == Kirchhoff::AssemblerErrorReason::AmbiguousTimingComponent);
+    CHECK(e.fields() == std::vector<std::string>{"U1.FA/SD"});
+}
+
 // ABT #3049 (census 2026-12-11, PMP21278: three Nidec CJS-1201TA slide switches, PEAS 'switch'): a PEAS family the
 // assembler has no lowering for is the typed refusal UnsupportedFamily, naming the discriminator and located on the
 // component, never an untyped runtime_error.

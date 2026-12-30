@@ -1569,6 +1569,25 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 for (const auto& o : sync_outputs_on(sname, cname, n)) out.push_back(o);
         return out;
     };
+    // Is every other pin of the component at terminal t on a net that, besides it, carries only capacitor terminals (no
+    // DC path: not node 0, not a converter terminal, nothing but capacitors)? Such a component carries no DC current.
+    auto dc_blocked_far_end = [&](const DeckNets::Terminal& t) {
+        bool any = false;
+        for (const auto& [p, n] : deckNets.pins_of(t.stage, t.component)) {
+            if (p == t.pin) continue;
+            any = true;
+            if (n == "0" || deckNets.is_external(n)) return false;
+            bool capacitor = false;
+            for (const auto& o : deckNets.terminals_on(n)) {
+                if (o.stage == t.stage && o.component == t.component) continue;
+                const json& od = *deckData.at({o.stage, o.component});
+                if (!od.is_object() || !od.contains("capacitor")) return false;
+                capacitor = true;
+            }
+            if (!capacitor) return false;
+        }
+        return any;
+    };
     // oscillator.pinSelection (CTAS 428f8d0, 20179c7): the selection pin and the setting its tie picks: on one of the
     // controller's ground nets (pins[] ground / agnd / pgnd, or node 0) = low = AnalogGround, on the net of one of its
     // vin / vcc pins = high = BiasSupply. nullopt when the record has no pinSelection. A pin not wired: MissingField; on
@@ -1725,6 +1744,11 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
                 syncDrivers.insert(syncDrivers.end(), across.begin(), across.end());
                 continue;
             }
+            // A resistor whose far end reaches only capacitors carries no DC current from the pin, so it does not set
+            // the programmed current: it is the series resistor of an AC-coupled sync input (TIDA-01096: TPS92513HV
+            // RT/CLK, R5 191 k to ground = R_T, R29 4.02 k -> C34 470 pF -> SYNC_CLK) or of an RC filter. Read
+            // from the netlist only. ABT #3049.
+            if (readsR && nd.is_object() && nd.contains("resistor") && dc_blocked_far_end(term)) continue;
             if (readsR && nd.is_object() && nd.contains("resistor")) {
                 set_once(t.resistance, lowering_of(term.stage, term.component, [&] {
                              return passive_atom_value(RAS::ras_to_cias(nd, nf), "resistor", "resistance");
