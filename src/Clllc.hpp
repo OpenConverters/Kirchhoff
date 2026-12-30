@@ -39,7 +39,7 @@ struct ClllcDesign {
     double resonantFrequency;          // fr = designRequirements.switchingFrequency: the tank resonance
     double operatingFrequency;         // the frequency the bridges are driven at: fr when the turns ratio gives the
                                        // output there, else the FHA-solved frequency in the band (ABT #1503)
-    double requiredGain;               // tank gain the delivered rail needs (forward N·Vout/(η·Vin))
+    double requiredGain;               // tank gain the delivered rail needs (forward N·Vout/Vin)
     double switchDuty;                 // primary per-switch on-fraction
     double loadResistance;
     double outputCapacitance;

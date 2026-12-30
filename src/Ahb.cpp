@@ -56,7 +56,8 @@ AhbDesign design_ahb(const json& tasInputs) {
     const double vinMin = PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::MINIMUM);
     d.inputVoltageMin = vinMin;
     d.inputVoltageMax = vinMax;
-    // Stated efficiency: the transformer must deliver (Vo+Vd)/η, so the conversion ratio is compensated.
+    // Stated efficiency: margin in the turns ratio only. The running duty is solved without it, for the losses that
+    // are modelled, so the simulated output is the one asked for (ABT #2762).
     const double etaConv = req::conversion_efficiency(dr);
 
 
@@ -118,13 +119,13 @@ AhbDesign design_ahb(const json& tasInputs) {
     // The duty that delivers Vo through that transformer at an input voltage: gain(D) = n*Vwinding/(eta*Vin), with
     // gain = D (flyback variant) or 2*D*(1-D), which peaks at 1/2 (D = 0.5): the root on the stated duty's side.
     auto dutyAt = [&](double vin) {
-        const double gain = n * vWinding / (etaConv * vin * ahbFactor);
+        const double gain = n * vWinding / (vin * ahbFactor);
         const double reachable = d.ahbFlyback ? 1.0 : 0.5;
         if (!(gain <= reachable * (1.0 + 1e-9)))   // 1e-9: floating-point rounding only
             throw std::invalid_argument("design_ahb: with a turns ratio of " + std::to_string(n) + " the output of " +
                                         std::to_string(Vo) + " V cannot be reached at an input of " + std::to_string(vin) +
                                         " V (the converter gives at most " +
-                                        std::to_string(reachable * etaConv * vin * ahbFactor / n - (vWinding - Vo)) +
+                                        std::to_string(reachable * vin * ahbFactor / n - (vWinding - Vo)) +
                                         " V). Lower the turns ratio or raise the minimum input voltage.");
         if (d.ahbFlyback) return gain;
         const double half = 0.5 * std::sqrt(std::max(0.0, 1.0 - 2.0 * gain));
@@ -142,7 +143,7 @@ AhbDesign design_ahb(const json& tasInputs) {
         // magnetizing ripple is a fraction of the primary average current (Ipri_avg = Pin/(Vin·D)). No
         // output inductor — the flyback rectifier feeds Cout directly.
         const double Pin = d.outputPower / d.efficiency;
-        const double onVolts = n * vWinding / etaConv;            // Vin*D, the same at every input voltage
+        const double onVolts = n * vWinding;            // Vin*D, the same at every input voltage
         const double IpriAvg = Pin / std::max(onVolts, 1e-6);
         const double ripple = cfg::get(d.config, "magnetizingRippleRatio", 0.4);
         d.magnetizingInductance = req::provided_inductance(dr).value_or(

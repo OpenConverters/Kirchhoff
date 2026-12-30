@@ -8,6 +8,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "Kirchhoff.hpp"
 #include "KirchhoffApi.hpp"
@@ -601,4 +602,44 @@ TEST_CASE("the parts' mean powers close the power balance, diodes included", "[c
             CHECK(std::abs(pin - pout - parts) < 1e-3 * pin);
         }
     }
+}
+
+// The efficiency a spec states is margin: the simulated converter still delivers the power asked for, at any of them
+// (ABT #2762, #4320: with 0.9 the half bridge asked for 240 W gave 314 W).
+TEST_CASE("a stated efficiency does not raise the simulated output (ABT #2762)", "[components][efficiency]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice — skipped"); return; }
+    struct Case { const char* topology; double vin, vout, power; };
+    const Case c = GENERATE(Case{"buck", 48, 12, 60}, Case{"boost", 12, 48, 60}, Case{"fsbb", 24, 20, 60},
+                            Case{"inverting_buck_boost", 24, 12, 24}, Case{"cuk", 48, 12, 60}, Case{"zeta", 48, 12, 60},
+                            Case{"weinberg", 48, 12, 60}, Case{"ahb", 400, 12, 240}, Case{"psfb", 400, 12, 600},
+                            Case{"pshb", 400, 12, 300}, Case{"dab", 400, 48, 1000}, Case{"llc", 400, 12, 240},
+                            Case{"src", 400, 12, 240}, Case{"cllc", 400, 48, 1000}, Case{"clllc", 400, 48, 1000},
+                            Case{"isolated_buck", 48, 12, 30}, Case{"isolated_buck_boost", 48, 12, 30});
+    auto delivered = [&](double efficiency) {
+        json spec = {
+            {"designRequirements", {{"efficiency", efficiency}, {"inputType", "dc"}, {"inputVoltage", {{"nominal", c.vin}}},
+                                    {"switchingFrequency", {{"nominal", 100000}}},
+                                    {"outputs", json::array({{{"name", "out"}, {"voltage", {{"nominal", c.vout}}},
+                                                              {"regulation", "voltage"}}})}}},
+            {"operatingPoints", json::array({{{"inputVoltage", c.vin}, {"ambientTemperature", 25},
+                                              {"outputs", json::array({{{"name", "out"}, {"power", c.power}}})}}})}};
+        if (std::string(c.topology).rfind("isolated_", 0) == 0) {   // the measured primary rail and an isolated one like it
+            for (json* outputs : {&spec["designRequirements"]["outputs"], &spec["operatingPoints"][0]["outputs"]}) {
+                outputs->push_back(outputs->at(0));
+                outputs->back()["name"] = "isolated";
+            }
+        }
+        const std::string tas = Kirchhoff::api::design_tas(c.topology, spec.dump());
+        INFO(c.topology << " at a stated efficiency of " << efficiency << ": " << tas.substr(0, 200));
+        REQUIRE(tas.rfind("Exception:", 0) != 0);
+        const std::string out = Kirchhoff::api::component_waveforms(tas, R"({"origin":"REQUIREMENTS"})");
+        INFO(out.substr(0, 300));
+        REQUIRE(out.rfind("Exception:", 0) != 0);
+        return json::parse(out).at("railStats").at("outputs").at(0).at("powerMean").get<double>();
+    };
+    // The same distance from the target whatever the efficiency (the ratios are rounded to two decimals).
+    const double none = delivered(1.0), stated = delivered(0.85);
+    INFO(c.topology << ": " << none << " W without a stated efficiency, " << stated << " W at 0.85, asked for " << c.power);
+    CHECK(none == Catch::Approx(c.power).epsilon(0.05));
+    CHECK(stated == Catch::Approx(none).epsilon(0.03));
 }

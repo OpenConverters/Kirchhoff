@@ -99,8 +99,9 @@ DabDesign design_dab(const json& tasInputs) {
     // default) phase shift is the one at the LOWEST input, where the rated power needs the most.
     const double vinNominal = PEAS::resolve_dimensional_values(iv);
     const double Vo = d.outputVoltage, Fs = d.switchingFrequency;
-    // Stated efficiency: the tank carries the INPUT power Pout/η (sizes Lr and Lm).
-    const double P = d.outputPower / req::conversion_efficiency(dr);
+    // The series inductance and the phase shift carry the OUTPUT power, so the simulated output is the one asked for. A
+    // stated efficiency is margin: it sizes the magnetizing inductance, for the input power (ABT #2762).
+    const double P = d.outputPower, inputPower = P / req::conversion_efficiency(dr);
     const double D3 = d3deg * M_PI / 180.0;
 
     // 1. Turns ratio N = V1_nom / V2_nom (MKF rounds to 2 decimals).
@@ -134,9 +135,9 @@ DabDesign design_dab(const json& tasInputs) {
             vinMin, Vo, N, D3, d1deg * M_PI / 180.0, d2deg * M_PI / 180.0, Fs, P);
     }
 
-    // 3. Magnetizing inductance: max(Vin²/(1.2·Fs·P), 10·L) — 30% magnetizing-ripple target, floored
+    // 3. Magnetizing inductance: max(Vin²/(1.2·Fs·Pin), 10·L) — 30% magnetizing-ripple target, floored
     //    at 10× the series inductance (MKF Dab::process_design_requirements step 4).
-    double LmFromCurrent = vinMax * vinMax / (1.2 * Fs * P);   // the ripple is largest at Vin_max
+    double LmFromCurrent = vinMax * vinMax / (1.2 * Fs * inputPower);   // the ripple is largest at Vin_max
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         std::max(LmFromCurrent, 10.0 * d.seriesInductance));
 

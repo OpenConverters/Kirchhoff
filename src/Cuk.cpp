@@ -18,8 +18,8 @@ constexpr double kRippleRatioL1 = 0.4;   // ΔIL1 / IL1,avg
 constexpr double kL2RipplePct = 0.30;    // ΔIL2 / IL2,avg
 constexpr double kC1RipplePct = 0.05;    // ΔVC1 / VC1
 constexpr double kCoRipplePct = 0.01;    // ΔVo  / |Vo|
-// Cuk CCM ideal-ish duty (n=1): D = (|Vo|+Vd) / (Vin*eff + |Vo| + Vd).
-double duty(double vin, double voMag, double vd, double eff) { return (voMag + vd) / (vin * eff + voMag + vd); }
+// Cuk CCM ideal-ish duty (n=1): D = (|Vo|+Vd) / (Vin + |Vo| + Vd). The stated efficiency does not raise it.
+double duty(double vin, double voMag, double vd) { return (voMag + vd) / (vin * kRunningEfficiency + voMag + vd); }
 } // namespace
 
 CukDesign design_cuk(const json& tasInputs) {
@@ -114,8 +114,8 @@ CukDesign design_cuk(const json& tasInputs) {
         c.source = d.reverse ? d.outputVoltageMag : vin;
         c.delivered = d.reverse ? vin : d.outputVoltageMag * n;
         c.deliveredCurrent = d.reverse ? d.outputPower / vin : iout / n;
-        c.duty = duty(c.source, c.delivered, dutyDrop, d.efficiency);
-        c.sourceCurrent = c.deliveredCurrent * c.duty / (1.0 - c.duty);   // C1's charge balance
+        c.duty = duty(c.source, c.delivered, dutyDrop);
+        c.sourceCurrent = c.deliveredCurrent * c.duty / ((1.0 - c.duty) * d.efficiency);   // C1's charge balance, and the margin
         return c; };
     auto worst = [&](auto&& f) { return std::max(f(vinMin), f(vinMax)); };
     d.dutyCycle = cellAt(d.inputVoltage).duty;
@@ -552,8 +552,8 @@ json build_cuk_tas(const CukDesign& d) {
     }
     // Start from the state the converter repeats just before the main switch turns on, the rectifier still conducting
     // (as the SEPIC, ABT #3988): from rest this lossless circuit rings for thousands of periods. Every inductor is at
-    // the low end of its ripple. The duty makes up for the losses the efficiency states, which this circuit does not have:
-    // its output settles above the nominal one, at the voltage the duty gives. The output's current runs from Vout through L2 into node B, against L2's own direction.
+    // the low end of its ripple. The output is the voltage the duty gives, the nominal one unless the duty is pinned.
+    // The output's current runs from Vout through L2 into node B, against L2's own direction.
     { const double vd = d.diodeDrop, n = d.isolated ? d.turnsRatio : 1.0;
       const double source = d.reverse ? d.outputVoltageMag : d.inputVoltage;
       const double delivered = source / n * d.dutyCycle / (1.0 - d.dutyCycle) - vd;

@@ -115,7 +115,8 @@ LlcDesign design_llc(const json& tasInputs) {
     d.inputVoltageMin = vinMin;
     d.inputVoltageMax = vinMax;
 
-    // Stated efficiency: the transformer must deliver (Vo+Vd)/η, so the conversion ratio is compensated.
+    // Stated efficiency: margin in the turns ratio only. The running frequency is solved without it, for the losses that
+    // are modelled, so the simulated output is the one asked for (ABT #2762).
     const double etaConv = req::conversion_efficiency(dr);
 
     const double Vin = d.inputVoltage, Vo = d.outputVoltage;
@@ -283,7 +284,7 @@ LlcDesign design_llc(const json& tasInputs) {
         if (const auto pinnedCr = req::provided_resonant_capacitance(dr)) s.resonantCapacitance = *pinnedCr;
     };
     // ── Operating frequency (ABT #1503) ──
-    // The LLC regulates by frequency: the main rail needs the tank gain M = n·clamp/(η·Vbridge), and the frequency is the
+    // The LLC regulates by frequency: the main rail needs the tank gain M = n·clamp/Vbridge, and the frequency is the
     // one in the band at which the tank delivers it, solved through the deck's own circuit (ABT #4084; the first-harmonic
     // model it replaces is exact only at the resonance: below it the deck delivered up to 13 % more than designed).
     // One converter for the whole input range (ABT #4006): the unity-gain ratio of the nominal input, moved only as far as
@@ -300,7 +301,7 @@ LlcDesign design_llc(const json& tasInputs) {
         for (const auto& o : solved) if (o.ratio == candidate && o.vin == vin) return o;
         LlcDesign s = d;
         build_around(s, candidate);
-        const LlcTank at = llc_tank(s, etaConv * Vbridge * vin / Vin);
+        const LlcTank at = llc_tank(s, Vbridge * vin / Vin);
         solved.push_back({candidate, vin, s, at, AN::LlcRegulationBranch(bandMin / at.resonantFrequency, bandMax / at.resonantFrequency,
                                                                        at.loadConductance, at.network)});
         return solved.back();
@@ -311,7 +312,7 @@ LlcDesign design_llc(const json& tasInputs) {
                                        "unity gain at the nominal " + num(vinNom) + " V"};
         ratio = range_turns_ratio(request, [&](double candidate, double vin) {
             const Operating& o = operating(candidate, vin);
-            return TwoSidedRegulationCheck{candidate / o.design.turnsRatio * required_gain(o.design, etaConv * Vbridge * vin / Vin),
+            return TwoSidedRegulationCheck{candidate / o.design.turnsRatio * required_gain(o.design, Vbridge * vin / Vin),
                                            o.branch.gains()};
         });
     }
@@ -323,13 +324,13 @@ LlcDesign design_llc(const json& tasInputs) {
             const Operating& o = operating(ratio, Vin);
             const auto reached = o.branch.gains();
             if (!reached) break;
-            const double next = ratio * reached->maximum / required_gain(o.design, etaConv * Vbridge);
+            const double next = ratio * reached->maximum / required_gain(o.design, Vbridge);
             const bool done = std::abs(next - ratio) <= kRatioTolerance * ratio;
             if (done) break;
             ratio = next;
         }
     build_around(d, ratio);
-    const LlcTank tank = llc_tank(d, etaConv * Vbridge);
+    const LlcTank tank = llc_tank(d, Vbridge);
     std::optional<AN::SrcExactTank> operatingTank;
     if (driveAtFsw) {
         // Explicit open-loop request ("I know the design I want", ABT #1539): drive the tank at exactly the
@@ -349,12 +350,12 @@ LlcDesign design_llc(const json& tasInputs) {
         const double M = point.gain;
         operatingTank = point;
         d.requiredGain = M;
-        // The rail each secondary delivers at gain M: its winding is clamped at M·η·Vbridge/n_i.
+        // The rail each secondary delivers at gain M: its winding is clamped at M·Vbridge/n_i.
         for (size_t i = 0; i < d.outputs.size(); ++i) {
             auto& leg = d.outputs[i];
             const double drop = llc_clamp(d, leg) - llc_winding_terminal(d, leg).first;
             const double delivered = (d.rectifierType == RectifierType::VoltageDoubler ? 2.0 : 1.0) *
-                                     (M * etaConv * Vbridge / leg.turnsRatio - drop);
+                                     (M * Vbridge / leg.turnsRatio - drop);
             if (!(delivered > 0.0))
                 throw std::invalid_argument(
                     "design_llc: driven at " + num(d.operatingFrequency) + " Hz the tank gain is " + num(M) +
@@ -366,7 +367,7 @@ LlcDesign design_llc(const json& tasInputs) {
         d.outputVoltage = d.outputs.at(0).voltage;
         d.outputPower = d.outputs.at(0).power;
     } else {
-        d.requiredGain = required_gain(d, etaConv * Vbridge);
+        d.requiredGain = required_gain(d, Vbridge);
         const auto& branch = operating(ratio, Vin).branch;
         operatingTank = branch.at_gain(d.requiredGain);
         if (const auto only = branch.lowest(); !operatingTank && singleFrequency && only &&
@@ -403,7 +404,7 @@ LlcDesign design_llc(const json& tasInputs) {
         if (!driveAtFsw)
             for (double vin : {vinMin, vinMax}) {
                 if (vin == Vin) continue;
-                const auto at = operating(ratio, vin).branch.at_gain(required_gain(d, etaConv * Vbridge * vin / Vin));
+                const auto at = operating(ratio, vin).branch.at_gain(required_gain(d, Vbridge * vin / Vin));
                 if (!at) continue;   // refused when run there
                 ripple = worst_of(ripple, rectified_ripple(*at, tank.resonantFrequency));
                 d.resonantCapacitorPeakVoltage = std::max(d.resonantCapacitorPeakVoltage, at->capacitorPeak * Vbridge * vin / Vin);

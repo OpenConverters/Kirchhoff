@@ -90,19 +90,19 @@ BoostDesign design_boost(const json& tasInputs) {
     d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage / N);  // bound rectifier diode Vf at the operating current (ABT #3480)
     const double Vo = d.outputVoltage + d.diodeDrop;
     // With a synchronous rectifier the output path is a near-ideal MOSFET (no Vf), so NO diode-drop
-    // compensation: D = 1 - Vin*eff/Vout. With a diode, compensate for its forward drop as MKF does.
+    // compensation: D = 1 - Vin/Vout. With a diode, compensate for its forward drop as MKF does.
     d.dutyCycle = d.synchronousRectifier
-        ? 1.0 - d.inputVoltage * d.efficiency / d.outputVoltage
-        : 1.0 - d.inputVoltage * d.efficiency / Vo;  // MKF Boost::calculate_duty_cycle
-    // A boost can only STEP UP: it needs Vout > Vin/efficiency, otherwise the duty goes <= 0 and the
+        ? 1.0 - d.inputVoltage / d.outputVoltage
+        : 1.0 - d.inputVoltage / Vo;   // the stated efficiency does not raise it (kRunningEfficiency)
+    // A boost can only STEP UP: it needs Vout > Vin, otherwise the duty goes <= 0 and the
     // sized output capacitance (iout*D/(fsw*ripple*Vo)) flips NEGATIVE (abt #68). Fail loud rather than
     // emit a degraded/negative design (CLAUDE.md no-fallback rule) — a mis-specced step-down boost is a
     // spec error the caller must fix, not silently clamp.
     if (d.dutyCycle <= 0.0)
         throw std::runtime_error(
-            "Kirchhoff boost: requires Vout > Vin/efficiency (boost cannot step down); got Vin="
+            "Kirchhoff boost: requires Vout > Vin (boost cannot step down); got Vin="
             + std::to_string(d.inputVoltage) + " V, Vout=" + std::to_string(d.outputVoltage)
-            + " V, efficiency=" + std::to_string(d.efficiency) + " -> duty <= 0");
+            + " V -> duty <= 0");
 
     // Inductance — faithful port of MKF Boost::process_design_requirements():
     //   maximumCurrentRiple = currentRippleRatio · Iout
@@ -127,21 +127,18 @@ BoostDesign design_boost(const json& tasInputs) {
     // worst corner, the largest duty, i.e. Vin_min (the operating duty law above, at Vin_min; a spec without a
     // range gives the operating duty).
     const double worstDuty = d.synchronousRectifier
-        ? 1.0 - vinMin * d.efficiency / d.outputVoltage
-        : 1.0 - vinMin * d.efficiency / Vo;
+        ? 1.0 - vinMin / d.outputVoltage
+        : 1.0 - vinMin / Vo;
     if (d.levels > 2) {
         // FCML: the inductor sees a Vout/(N−1) step at (N−1)·fs. L for the worst ripple over the input range; Cout as the
         // plain boost (the output is fed by the top pair once per period); each flying capacitor for its charge at the
         // largest inductor current (Vin_min).
-        // The cell runs the efficiency-compensated duty, i.e. the lossless cell's output at Vo/η (buck D·Vin, boost
-        // Vin/(1−D) — both Vo/η): size from that waveform, the one the deck switches.
         const int M = d.levels - 1;
-        const double voCell = d.outputVoltage / d.efficiency;
         double vsMax = 0, qMax = 0;
         for (int i = 0; i <= 40; ++i) {
             const double vin = d.inputVoltageMin + (d.inputVoltageMax - d.inputVoltageMin) * i / 40.0;
-            vsMax = std::max(vsMax, analytical::fcml_ripple_volt_seconds(true, d.levels, vin, voCell, d.switchingFrequency));
-            qMax = std::max(qMax, analytical::fcml_flying_charge_per_amp(true, d.levels, vin, voCell, d.switchingFrequency)
+            vsMax = std::max(vsMax, analytical::fcml_ripple_volt_seconds(true, d.levels, vin, d.outputVoltage, d.switchingFrequency));
+            qMax = std::max(qMax, analytical::fcml_flying_charge_per_amp(true, d.levels, vin, d.outputVoltage, d.switchingFrequency)
                                   * d.outputPower / (d.efficiency * vin));
         }
         if (!req::provided_inductance(dr) && !(vsMax > 0))

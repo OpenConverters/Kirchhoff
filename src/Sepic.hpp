@@ -13,7 +13,7 @@ namespace Kirchhoff {
 struct SepicDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
     double outputVoltage, outputPower, switchingFrequency, efficiency, diodeDrop;
-    double dutyCycle;            // D = (Vout+Vd)/(Vin*eff + Vout + Vd)  (operating, nominal Vin)
+    double dutyCycle;            // D = (Vout+Vd)/(Vin + Vout + Vd)  (operating, nominal Vin)
     double inductanceL1;         // input inductor (H)
     double inductanceL2;         // second inductor (H)
     double couplingCapacitance;  // Cs (F)

@@ -46,9 +46,9 @@ IsolatedBuckBoostDesign design_isolated_buck_boost(const json& tasInputs) {
     const json& opOut = tasInputs.at("operatingPoints").at(0).at("outputs");
     const size_t nOut = dr.at("outputs").size();
 
-    // Flyback duty D = V_pri / (Vin·η + V_pri).  N = (V_pri + Vd)/(V_sec + Vd).
+    // Flyback duty D = V_pri / (Vin + V_pri) (the stated efficiency does not raise it: kRunningEfficiency).  N = (V_pri + Vd)/(V_sec + Vd).
     const double Vd = req::rectifier_drop(d.config, Ipri);  // bound rectifier diode Vf at the primary rectifier current (ABT #3480)
-    d.dutyCycle  = (Vpri + Vd) / (Vin * d.efficiency + Vpri + Vd);
+    d.dutyCycle  = (Vpri + Vd) / (Vin * kRunningEfficiency + Vpri + Vd);
     // Both windings conduct through their rectifier in the off-time; without the drops a 15 V rail sat at 17.6 V (ABT #4312).
     const double N = (Vpri + Vd) / (Vsec + req::rectifier_drop(d.config, Isec));
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
@@ -85,7 +85,7 @@ IsolatedBuckBoostDesign design_isolated_buck_boost(const json& tasInputs) {
     // Output capacitors: every rail's rectifier conducts while the switch is off, so during the on-time, longest at
     // Vin_min, each capacitor feeds its load alone. Pinned (config.outputCapacitance, one value per output): as given.
     const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", nOut, "Isolated buck-boost");
-    const double longestOnTime = (Vpri + Vd) / (vinMin * d.efficiency + Vpri + Vd) / Fs;
+    const double longestOnTime = (Vpri + Vd) / (vinMin * kRunningEfficiency + Vpri + Vd) / Fs;
     auto capacitance = [&](size_t output, double current, double voltage) {
         return pinnedCout ? (*pinnedCout)[output] : cfg::capacitance_for_unfed_time(d.config, current, longestOnTime, voltage); };
     d.outputCapacitance  = capacitance(0, Ipri, Vpri);
@@ -110,16 +110,16 @@ IsolatedBuckBoostDesign design_isolated_buck_boost(const json& tasInputs) {
 
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives the switch at exactly that duty, and
     // the rails it delivers into the requested loads (held) become the result. The primary rail follows the
-    // solver's own duty relation D = (Vpri+Vd)/(Vin·η+Vpri+Vd) (isolated_buck_boost_duty_cycle), i.e.
-    // Vpri = D·Vin·η/(1−D) − Vd; each isolated rail clamps to its winding's flyback voltage (Vpri+Vd)/N_k − Vd, the
+    // solver's own duty relation D = (Vpri+Vd)/(Vin+Vpri+Vd) (isolated_buck_boost_duty_cycle), i.e.
+    // Vpri = D·Vin/(1−D) − Vd; each isolated rail clamps to its winding's flyback voltage (Vpri+Vd)/N_k − Vd, the
     // voltage analytical_isolated_buck_boost puts across it. The stage above stays sized from the requested rails.
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config)) {
-        const double Dp = *forcedDuty, eta = d.efficiency;
+        const double Dp = *forcedDuty;
         // The drop is the one at the current the rail delivers, which follows its voltage: solved together.
         const auto dropAt = [&](double v) { return req::rectifier_drop(d.config, v / d.loadResistance); };
         const double vPri = Kirchhoff::analytical::solve_output_voltage_for_duty(
-            [&](double v) { return Kirchhoff::analytical::isolated_buck_boost_duty_cycle(Vin, v, dropAt(v), eta); },
-            Dp, 2.0 * Dp * Vin * eta / (1.0 - Dp), "Isolated buck-boost");
+            [&](double v) { return Kirchhoff::analytical::isolated_buck_boost_duty_cycle(Vin, v, dropAt(v), kRunningEfficiency); },
+            Dp, 2.0 * Dp * Vin / (1.0 - Dp), "Isolated buck-boost");
         const double vdRect = dropAt(vPri);
         d.dutyPinned = true;
         d.requestedVoltages = {d.primaryVoltage};
@@ -154,7 +154,7 @@ static CapacitorCurrent primary_capacitor_current(const MAS::OperatingPoint& op,
                                                   double vin, double vPri, double load) {
     const double period = 1.0 / d.switchingFrequency;
     const double Vd = req::rectifier_drop(d.config, d.primaryPower / d.primaryVoltage);
-    const double onTime = (vPri + Vd) / (vin * d.efficiency + vPri + Vd) * period;
+    const double onTime = (vPri + Vd) / (vin * kRunningEfficiency + vPri + Vd) * period;
     const auto [time, current] = Kirchhoff::analytical::winding_current_samples(op, 0, period);
     double square = 0.0, peak = 0.0;
     for (size_t i = 1; i < time.size(); ++i) {

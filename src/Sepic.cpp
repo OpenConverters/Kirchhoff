@@ -19,8 +19,8 @@ constexpr double kRippleRatioL1 = 0.4;   // ΔIL1 / IL1,avg (current_ripple_rati
 constexpr double kL2RipplePct = 0.30;    // ΔIL2 / IL2,avg
 constexpr double kCsRipplePct = 0.05;    // ΔVCs / VCs
 constexpr double kCoRipplePct = 0.01;    // ΔVo  / Vo
-// SEPIC CCM ideal-ish duty: D = (Vo+Vd) / (Vin*eff + Vo + Vd).
-double duty(double vin, double vo, double vd, double eff) { return (vo + vd) / (vin * eff + vo + vd); }
+// SEPIC CCM ideal-ish duty: D = (Vo+Vd) / (Vin + Vo + Vd). The stated efficiency does not raise it.
+double duty(double vin, double vo, double vd) { return (vo + vd) / (vin * kRunningEfficiency + vo + vd); }
 } // namespace
 
 SepicDesign design_sepic(const json& tasInputs) {
@@ -66,11 +66,11 @@ SepicDesign design_sepic(const json& tasInputs) {
     d.diodeDrop = req::fixed_diode_drop(d.config) ? *req::fixed_diode_drop(d.config)
                                          : (d.synchronousRectifier ? 0.0 : req::rectifier_drop(d.config, d.outputPower / d.outputVoltage));
     // Operating duty (deck/stimulus) at the nominal input.
-    d.dutyCycle = duty(d.inputVoltage, d.outputVoltage, d.diodeDrop, d.efficiency);
+    d.dutyCycle = duty(d.inputVoltage, d.outputVoltage, d.diodeDrop);
 
     // L1 sized at the worst corner (max Vin) for its current-ripple target (MKF process_design_requirements).
-    const double dMax = duty(vinMax, d.outputVoltage, d.diodeDrop, d.efficiency);
-    const double iL1avg = iout * dMax / (1.0 - dMax);
+    const double dMax = duty(vinMax, d.outputVoltage, d.diodeDrop);
+    const double iL1avg = iout * dMax / ((1.0 - dMax) * d.efficiency);   // the input current, margin included
     const double dIL1 = cfg::get(d.config, "l1RippleRatio", kRippleRatioL1) * iL1avg;
     // A pinned magnetizing inductance (the chosen L1 — design around the magnetic) overrides the sizing.
     d.inductanceL1 = req::provided_inductance(dr).value_or(vinMax * dMax / (dIL1 * fsw));
@@ -79,10 +79,10 @@ SepicDesign design_sepic(const json& tasInputs) {
     // Vin_min); a spec without a range (both corners = the operating Vin) is unchanged.
     const double dIL2 = cfg::get(d.config, "l2RippleRatio", kL2RipplePct) * iout;
     auto l2At = [&](double vin) {
-        return vin * duty(vin, d.outputVoltage, d.diodeDrop, d.efficiency) / (dIL2 * fsw); };
+        return vin * duty(vin, d.outputVoltage, d.diodeDrop) / (dIL2 * fsw); };
     auto csAt = [&](double vin) {
         const double dVcs = cfg::get(d.config, "couplingCapRipple", kCsRipplePct) * vin;        // VCs = Vin
-        return iout * duty(vin, d.outputVoltage, d.diodeDrop, d.efficiency) / (dVcs * fsw); };
+        return iout * duty(vin, d.outputVoltage, d.diodeDrop) / (dVcs * fsw); };
     d.inductanceL2 = std::max(l2At(vinMin), l2At(vinMax));
     d.couplingCapacitance = std::max(csAt(vinMin), csAt(vinMax));
     // Pins: the design call's L2 and Cs (config.inductanceL2 / config.couplingCapacitance), so an evaluation at
@@ -93,11 +93,11 @@ SepicDesign design_sepic(const json& tasInputs) {
     // The output is fed by the rectifier, which conducts only while Q1 is off: during the on-time Cout alone carries
     // the load, so it gives up Iout*D/fsw every cycle, most at Vin_min.
     d.outputCapacitance = cfg::pinned_part(d.config, "outputCapacitance", "SEPIC").value_or(
-        iout * duty(vinMin, d.outputVoltage, d.diodeDrop, d.efficiency) / (fsw * dVo));
+        iout * duty(vinMin, d.outputVoltage, d.diodeDrop) / (fsw * dVo));
     // What the capacitors carry, with the inductors as they are: Cs carries L2's current while Q1 is on and L1's while it
     // is off, and the rectifier takes both inductors' current to the output while Q1 is off.
     for (double vin : {vinMin, vinMax}) {
-        const double D = duty(vin, d.outputVoltage, d.diodeDrop, d.efficiency);
+        const double D = duty(vin, d.outputVoltage, d.diodeDrop);
         const double ripple1 = vin * D / (d.inductanceL1 * fsw), ripple2 = vin * D / (d.inductanceL2 * fsw);
         const double both = iout / (1.0 - D), bothRipple = ripple1 + ripple2;
         d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, pulse_fed(
@@ -196,7 +196,7 @@ json build_sepic_tas(const SepicDesign& d) {
     json cs; cs["capacitor"] = json::object();
     cs["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.couplingCapacitance;
     // Cs holds the input voltage, moved by half its ripple.
-    const double csRipple = iout * duty(d.inputVoltageMax, d.outputVoltage, d.diodeDrop, d.efficiency) / (d.couplingCapacitance * fsw);
+    const double csRipple = iout * duty(d.inputVoltageMax, d.outputVoltage, d.diodeDrop) / (d.couplingCapacitance * fsw);
     cs["inputs"]["designRequirements"]["ratedVoltage"] = (d.inputVoltageMax + 0.5 * csRipple) / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cs["inputs"]["designRequirements"], d.couplingCapacitorCurrent, d.inputVoltageMin,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
@@ -302,8 +302,8 @@ json build_sepic_tas(const SepicDesign& d) {
     // Start from the state the converter repeats just before Q1 turns on, the rectifier still conducting: the output
     // charged, node B a drop above it, node A higher by the coupling capacitor's Vin, both inductors at the valley of
     // their ripple. From rest this lossless circuit rings for thousands of periods; stated in full, this state is what
-    // the extractor solves the steady state from (it samples at the same instant). The duty makes up for the losses the
-    // efficiency states, which this circuit does not have: its output settles above the nominal one, where the duty puts it.
+    // the extractor solves the steady state from (it samples at the same instant). The output is
+    // the voltage the duty gives, the nominal one unless the duty is pinned.
     { const double coupling = d.coupledInductor ? 1.0 + d.couplingCoefficient : 1.0;   // both windings see one voltage
       const double onVoltSeconds = d.inputVoltage * d.dutyCycle / fsw / coupling;   // across L1, and through Cs across L2
       const double settled = d.inputVoltage * d.dutyCycle / (1.0 - d.dutyCycle) - d.diodeDrop;

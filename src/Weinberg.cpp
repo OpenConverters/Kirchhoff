@@ -23,8 +23,9 @@ constexpr double kCoRipplePct = 0.01;   // output-cap voltage ripple fraction (M
 constexpr double kMaxDuty     = 0.95;
 
 // MKF Weinberg::calculate_duty_cycle (boost branch — the design always lands D>0.5 here).
-double duty_boost(double Vin, double Vo, double n, double eta) {
-    double M = Vo / (Vin * eta);
+// The stated efficiency does not raise it (kRunningEfficiency).
+double duty_boost(double Vin, double Vo, double n) {
+    double M = Vo / (Vin * kRunningEfficiency);
     return 1.0 - 1.0 / (2.0 * n * M);
 }
 } // namespace
@@ -61,21 +62,22 @@ WeinbergDesign design_weinberg(const json& tasInputs) {
     const double Iout = d.outputPower / Vo;
 
     // Turns ratio sized at MAX Vin to keep D ≥ 0.55 (boost regime) across the input range:
-    //   n = 1 / (2·M·(1−D_target)),  M = Vo/(Vin_max·η).   (MKF process_design_requirements)
+    //   n = 1 / (2·M·(1−D_target)),  M = Vo/Vin_max.   (MKF process_design_requirements)
+    // Losses only raise the duty, so the lossless converter is the corner: a stated efficiency has no margin to add here.
 const double Vd = req::rectifier_drop(d.config, d.outputPower / Vo);  // bound rectifier diode Vf at the rectifier current (ABT #3480)
-    const double Mmax = (Vo + Vd) / (vinMax * eta);
+    const double Mmax = (Vo + Vd) / vinMax;
     double n = 1.0 / (2.0 * Mmax * (1.0 - cfg::get(d.config, "boostDutyTarget", kDTarget)));
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
     d.turnsRatio = req::provided_turns_ratio(dr, 1).value_or(std::round(n * 1000.0) / 1000.0);
     // Boost-regime duty at nominal Vin (the deck simulates at nominal Vin).
-d.dutyCycle = duty_boost(Vin, Vo + Vd, d.turnsRatio, eta);
+d.dutyCycle = duty_boost(Vin, Vo + Vd, d.turnsRatio);
     d.switchDuty = d.dutyCycle;
 
     // L1 sized at MIN Vin (worst case): ΔI_L1 = ripple·I_L1perWinding, I_L1perWinding = Iin/2,
     // Iin = Iout·M_boost/η (power balance Vin·Iin·η = Vo·Iout, M = Vo/Vin). L1 = Vin_min·D_eff/(ΔI_L1·Fs),
     // D_eff = max(2D−1, D).
-    const double Dmin = duty_boost(vinMin, Vo, d.turnsRatio, eta);
+    const double Dmin = duty_boost(vinMin, Vo, d.turnsRatio);
     const double Mboost = 1.0 / (2.0 * d.turnsRatio * (1.0 - Dmin));
     const double Iin = Iout * Mboost / eta;
     const double dIL1 = cfg::get(d.config, "l1RippleRatio", kRippleRatio) * (Iin / 2.0);
@@ -88,7 +90,7 @@ d.dutyCycle = duty_boost(Vin, Vo + Vd, d.turnsRatio, eta);
     // Output cap from the 1% ripple target: Co = Iout·D/(ΔVo·Fs), ΔVo = coRipplePct·Vo.
     // One design over the whole input range (ABT #2160): sized at the range's worst corner, the largest duty,
     // i.e. Vin_min (the operating duty law above at Vin_min; a spec without a range gives the operating duty).
-    const double worstDuty = duty_boost(vinMin, Vo + Vd, d.turnsRatio, eta);
+    const double worstDuty = duty_boost(vinMin, Vo + Vd, d.turnsRatio);
     d.outputCapacitance = Iout * worstDuty / (cfg::get(d.config, "outputCapRipple", kCoRipplePct) * Vo * Fs);
     // It carries the rectifiers' pulses less the load: two per period, in the times only one switch conducts (1 - D each).
     d.outputCapacitorCurrent = pulse_fed(Iout / std::sqrt(2.0 * (1.0 - worstDuty)), Iout / (2.0 * (1.0 - worstDuty)), Iout);

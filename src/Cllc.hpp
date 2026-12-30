@@ -43,8 +43,8 @@ struct CllcDesign {
                                        // band where the FHA tank gain delivers it (ABT #1503); switchingFrequency
                                        // under config.driveAtSwitchingFrequency, when outputVoltage/outputPower carry
                                        // the rail the tank delivers there (ABT #1539)
-    double requiredGain;               // tank gain the delivered rail needs (forward n·Vout/(η·Vin); reverse
-                                       // Vin/(η·n·Vout)); an engine-sized ratio has 1/gainHeadroom; the realized FHA
+    double requiredGain;               // tank gain the delivered rail needs (forward n·Vout/Vin; reverse
+                                       // Vin/(n·Vout)); an engine-sized ratio has 1/gainHeadroom; the realized FHA
                                        // gain under config.driveAtSwitchingFrequency
     double switchDuty;                 // per-switch on-fraction (~0.47, complementary with dead time)
     double loadResistance;
@@ -72,8 +72,7 @@ SynchronousTurnOff synchronous_turn_off(const nlohmann::json& config, double rat
  *        normalised to its driven side for analytical::llc_exact_tank. Forward, the Vin side drives and the receiving
  *        bridge is synchronous: its switches and the sense resistor in series with the tank above the controller's turn-off
  *        level, the body diodes below it. Reverse, the Vout side drives and the primary's body diodes rectify.
- * @param drivingVoltage The driving bus the network is normalised with (the design's, less its efficiency; the full one
- *        for the waveforms).
+ * @param drivingVoltage The driving bus the network is normalised with (the bridge's own bus).
  * @param outputPower The load the tank delivers. @param ratedPower The load the synchronous rectifier's switches are bought for.
  */
 struct TwoSidedTank { double impedance, resonantFrequency, loadConductance; analytical::SrcTankNetwork network; };

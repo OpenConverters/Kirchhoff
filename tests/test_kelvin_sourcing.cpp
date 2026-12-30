@@ -61,6 +61,7 @@ TEST_CASE("kelvin sourcing: design -> select_components -> bind_part -> DATASHEE
     REQUIRE_FALSE(is_exception(tas));
 
     std::string resStr = kapi::select_components(tas, dir, "", R"({"topology":"flyback"})");
+    INFO(resStr.substr(0, 600));   // the reason, when it is an exception
     REQUIRE_FALSE(is_exception(resStr));
     json res = json::parse(resStr);
     REQUIRE(res.contains("components"));
@@ -217,6 +218,7 @@ TEST_CASE("kelvin sourcing: a hand-written maximumEsr is reported as notSent Rul
     REQUIRE_FALSE(capRef.empty());                                      // premise: the flyback has a capacitor
 
     const std::string resStr = kapi::select_components(tas.dump(), dir, "", R"({"topology":"flyback"})");
+    INFO(resStr.substr(0, 600));   // the reason, when it is an exception
     REQUIRE_FALSE(is_exception(resStr));
     const json res = json::parse(resStr);
     bool found = false;

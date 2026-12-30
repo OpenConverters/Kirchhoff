@@ -279,10 +279,11 @@ double winding_voltage(const MAS::OperatingPoint& op, std::size_t w, const std::
 // Ported from MKF converter_models/Buck.cpp (calculate_duty_cycle + process_operating_points_for_input_voltage).
 MAS::OperatingPoint analytical_buck(double inputVoltage, double outputVoltage, double outputCurrent,
                                     double switchingFrequency, double inductance,
-                                    double diodeVoltageDrop, double efficiency, double maximumDutyCycle) {
+                                    double diodeVoltageDrop, double /*efficiency: the inductor carries the output current*/,
+                                    double maximumDutyCycle) {
     using Lbl = MAS::WaveformLabel;
 
-    double dutyCycle = (outputVoltage + diodeVoltageDrop) / ((inputVoltage + diodeVoltageDrop) * efficiency);
+    double dutyCycle = (outputVoltage + diodeVoltageDrop) / (inputVoltage + diodeVoltageDrop);
     if (dutyCycle >= 1.0)
         throw std::invalid_argument("analytical_buck: required duty cycle >= 1 (Vout too close to Vin)");
     if (dutyCycle > maximumDutyCycle)
@@ -333,7 +334,7 @@ MAS::OperatingPoint analytical_boost(double inputVoltage, double outputVoltage, 
                                      double diodeVoltageDrop, double efficiency, double maximumDutyCycle) {
     using Lbl = MAS::WaveformLabel;
 
-    double dutyCycle = 1.0 - inputVoltage * efficiency / (outputVoltage + diodeVoltageDrop);
+    double dutyCycle = 1.0 - inputVoltage / (outputVoltage + diodeVoltageDrop);
     if (dutyCycle >= 1.0)
         throw std::invalid_argument("analytical_boost: required duty cycle >= 1");
     if (dutyCycle <= 0.0)
@@ -354,7 +355,7 @@ MAS::OperatingPoint analytical_boost(double inputVoltage, double outputVoltage, 
     MAS::Waveform currentWaveform, voltageWaveform;
     if (primaryCurrentMinimum >= 0) {  // CCM
         currentWaveform = WP::create_waveform(Lbl::TRIANGULAR, primaryCurrentPeakToPeak, switchingFrequency,
-                                              dutyCycle, primaryCurrentAverage);
+                                              dutyCycle, primaryCurrentAverage / efficiency);
         voltageWaveform = WP::create_waveform(Lbl::RECTANGULAR, primaryVoltagePeakToPeak, switchingFrequency,
                                               dutyCycle, 0.0);
     } else {  // DCM
@@ -1495,7 +1496,7 @@ MAS::OperatingPoint analytical_weinberg(double inputVoltage, double outputVoltag
     using Lbl = MAS::WaveformLabel;
     if (!(inductance > 0)) throw std::invalid_argument("analytical_weinberg: input inductance L1 must be > 0");
     if (!(switchingFrequency > 0)) throw std::invalid_argument("analytical_weinberg: switching frequency must be > 0");
-    const double D = weinberg_duty_cycle(inputVoltage, outputVoltage, turnsRatio, diodeVoltageDrop, efficiency,
+    const double D = weinberg_duty_cycle(inputVoltage, outputVoltage, turnsRatio, diodeVoltageDrop, kRunningEfficiency,
                                          maximumDutyCycle);
     // The classic Weinberg carries TWO magnetics fed only through the switches: the 1:1 input coupled
     // inductor L1 (one half in series with each T1 primary half) and the push-pull transformer T1. With both
@@ -1507,11 +1508,11 @@ MAS::OperatingPoint analytical_weinberg(double inputVoltage, double outputVoltag
                                     " < 0.5 (buck regime, M = 2D/n); the classic Weinberg (L1 "
                                     "fed only through the switches) is modelled in the boost regime D >= 0.5 only — "
                                     "lower the turns ratio n so M = 1/(2·n·(1−D)) lands D above 0.5");
-    // Boost regime, M = (Vo+Vd)/(Vin·η) = 1/(2·n·(1−D)). The secondaries deliver n·Iin during 2·(1−D)·T, so
-    // ampere-turn balance fixes Iin = Iout/(2n(1−D)) = Iout·M — which is also the power balance
-    // Vin·Iin = (Vo+Vd)·Iout/η, since M already carries η (the former Iout·M/η counted η twice).
+    // Boost regime, M = (Vo+Vd)/Vin = 1/(2·n·(1−D)). The secondaries deliver n·Iin during 2·(1−D)·T, so
+    // ampere-turn balance fixes Iin = Iout/(2n(1−D)) = Iout·M; the stated efficiency adds its margin once:
+    // Vin·Iin = (Vo+Vd)·Iout/η.
     const double M = weinberg_conversion_ratio_boost(D, turnsRatio);
-    const double Iin = outputCurrent * M;
+    const double Iin = outputCurrent * M / efficiency;
     const double n = turnsRatio;
     const double period = 1.0 / switchingFrequency, half = period / 2.0;
     const double tOv = (2.0 * D - 1.0) * half;      // each overlap (both switches on), twice per period
@@ -1566,7 +1567,7 @@ MAS::OperatingPoint analytical_weinberg(double inputVoltage, double outputVoltag
     return with_model_duty(std::move(operatingPoint), D);
 }
 
-// SEPIC/Cuk/Zeta share the same CCM duty: D = (Vo+Vd)·n / (Vin·η + (Vo+Vd)·n).
+// SEPIC/Cuk/Zeta share the same CCM duty: D = (Vo+Vd)·n / (Vin·η + (Vo+Vd)·n), η = kRunningEfficiency for the waveforms.
 static double single_inductor_duty_cycle(double inputVoltage, double outputVoltage, double diodeVoltageDrop,
                                          double efficiency, double turnsRatio, double maximumDutyCycle,
                                          const char* who) {
@@ -1585,7 +1586,7 @@ MAS::OperatingPoint analytical_sepic(double inputVoltage, double outputVoltage,
                                      double inductanceL1, double diodeVoltageDrop, double efficiency,
                                      double maximumDutyCycle) {
     using Lbl = MAS::WaveformLabel;
-    double dutyCycle = single_inductor_duty_cycle(inputVoltage, outputVoltage, diodeVoltageDrop, efficiency, 1.0, maximumDutyCycle, "analytical_sepic");
+    double dutyCycle = single_inductor_duty_cycle(inputVoltage, outputVoltage, diodeVoltageDrop, kRunningEfficiency, 1.0, maximumDutyCycle, "analytical_sepic");
     double IL1avg = outputCurrent * dutyCycle / ((1.0 - dutyCycle) * efficiency);
     double deltaIL1 = inductanceL1 > 0 ? (inputVoltage * dutyCycle) / (inductanceL1 * switchingFrequency) : 0.0;
     double primaryVoltagePeakToPeak = inputVoltage + outputVoltage;
@@ -1621,7 +1622,7 @@ MAS::OperatingPoint analytical_cuk(double inputVoltage, double outputVoltage,
                                    double outputCurrent, double switchingFrequency,
                                    double inductanceL1, double diodeVoltageDrop, double efficiency,
                                    double maximumDutyCycle) {
-    const double dutyCycle = single_inductor_duty_cycle(inputVoltage, std::abs(outputVoltage), diodeVoltageDrop, efficiency, 1.0, maximumDutyCycle, "analytical_cuk");
+    const double dutyCycle = single_inductor_duty_cycle(inputVoltage, std::abs(outputVoltage), diodeVoltageDrop, kRunningEfficiency, 1.0, maximumDutyCycle, "analytical_cuk");
     const double IL1avg = outputCurrent * dutyCycle / ((1.0 - dutyCycle) * 1.0 * efficiency);
     return cuk_inductor(inputVoltage, dutyCycle, IL1avg, switchingFrequency, inductanceL1);
 }
@@ -1630,7 +1631,7 @@ MAS::OperatingPoint analytical_cuk_delivered_inductor(double sourceVoltage, doub
                                                       double deliveredCurrent, double switchingFrequency,
                                                       double inductance, double diodeVoltageDrop, double efficiency,
                                                       double maximumDutyCycle) {
-    const double dutyCycle = single_inductor_duty_cycle(sourceVoltage, std::abs(deliveredVoltage), diodeVoltageDrop, efficiency, 1.0, maximumDutyCycle, "analytical_cuk_delivered_inductor");
+    const double dutyCycle = single_inductor_duty_cycle(sourceVoltage, std::abs(deliveredVoltage), diodeVoltageDrop, kRunningEfficiency, 1.0, maximumDutyCycle, "analytical_cuk_delivered_inductor");
     return cuk_inductor(sourceVoltage, dutyCycle, deliveredCurrent, switchingFrequency, inductance);
 }
 
@@ -1640,7 +1641,7 @@ MAS::OperatingPoint analytical_zeta(double inputVoltage, double outputVoltage,
                                     double inductanceL1, double diodeVoltageDrop, double efficiency,
                                     double maximumDutyCycle) {
     using Lbl = MAS::WaveformLabel;
-    double dutyCycle = single_inductor_duty_cycle(inputVoltage, outputVoltage, diodeVoltageDrop, efficiency, 1.0, maximumDutyCycle, "analytical_zeta");
+    double dutyCycle = single_inductor_duty_cycle(inputVoltage, outputVoltage, diodeVoltageDrop, kRunningEfficiency, 1.0, maximumDutyCycle, "analytical_zeta");
     double IL1avg = outputCurrent * dutyCycle / ((1.0 - dutyCycle) * efficiency);
     double deltaIL1 = inductanceL1 > 0 ? (inputVoltage * dutyCycle) / (inductanceL1 * switchingFrequency) : 0.0;
     double primaryVoltagePeakToPeak = inputVoltage + outputVoltage;
@@ -1702,7 +1703,7 @@ MAS::OperatingPoint analytical_inverting_buck_boost(double inputVoltage, double 
     using Lbl = MAS::WaveformLabel;
     const InvertingBuckBoostTiming tm = inverting_buck_boost_timing(inputVoltage, outputVoltage, outputCurrent,
                                                                     switchingFrequency, inductance,
-                                                                    diodeVoltageDrop, efficiency);
+                                                                    diodeVoltageDrop, kRunningEfficiency);
     if (tm.dutyCycle > maximumDutyCycle)
         throw std::invalid_argument("analytical_inverting_buck_boost: required duty cycle " + std::to_string(tm.dutyCycle)
                                     + " exceeds maximumDutyCycle " + std::to_string(maximumDutyCycle));
@@ -1710,7 +1711,8 @@ MAS::OperatingPoint analytical_inverting_buck_boost(double inputVoltage, double 
     const double dI = inputVoltage * tm.tOn / inductance;
     MAS::Waveform currentWaveform, voltageWaveform;
     if (!tm.dcm) {
-        const double iAvg = outputCurrent / (1.0 - tm.dutyCycle);
+        // The output's current plus the input's, the latter with the stated efficiency's margin.
+        const double iAvg = outputCurrent * (1.0 + tm.dutyCycle / ((1.0 - tm.dutyCycle) * efficiency));
         currentWaveform = WP::create_waveform(Lbl::TRIANGULAR, dI, switchingFrequency, tm.dutyCycle, iAvg);
         voltageWaveform = WP::create_waveform(Lbl::RECTANGULAR, vOn - vOff, switchingFrequency, tm.dutyCycle, 0.0);
     } else {
@@ -1816,18 +1818,18 @@ MAS::OperatingPoint analytical_fsbb(double inputVoltage, double outputVoltage,
         primaryVoltagePtp = inputVoltage + outputVoltage;  // +Vin (D) / −Vo (1−D), volt-second balanced
         dutyForWaveform = D;
     } else if (outputVoltage < inputVoltage) {  // BUCK (transition band already routed above)
-        double D_buck = outputVoltage / (inputVoltage * efficiency);
+        double D_buck = outputVoltage / inputVoltage;
         double tOn = D_buck * period;
         iL_avg = outputCurrent;
         dIL = (inputVoltage - outputVoltage) * tOn / inductance;
         primaryVoltagePtp = inputVoltage;
         dutyForWaveform = D_buck;
     } else if (outputVoltage > inputVoltage) {  // BOOST
-        double D_boost = 1.0 - (inputVoltage * efficiency) / outputVoltage;
+        double D_boost = 1.0 - inputVoltage / outputVoltage;
         if (D_boost >= 1.0 || D_boost <= 0.0) throw std::invalid_argument("analytical_fsbb: boost D out of range");
         if (D_boost >= maximumDutyCycle - 0.01) throw std::invalid_argument("analytical_fsbb: boost D exceeds maximumDutyCycle");
         double tOn = D_boost * period;
-        iL_avg = outputCurrent / (1.0 - D_boost);
+        iL_avg = outputCurrent / ((1.0 - D_boost) * efficiency);
         dIL = inputVoltage * tOn / inductance;
         primaryVoltagePtp = outputVoltage;
         dutyForWaveform = D_boost;
@@ -2089,8 +2091,8 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
                                              const std::vector<double>& secondaryOutputCurrents,
                                              const std::vector<double>& turnsRatios,
                                              double switchingFrequency, double inductance,
-                                             double diodeVoltageDrop, double efficiency, double deadTime,
-                                             std::optional<double> bodyDiodeVoltageDrop,
+                                             double diodeVoltageDrop, double /*efficiency: the winding carries the output currents*/,
+                                             double deadTime, std::optional<double> bodyDiodeVoltageDrop,
                                              const std::optional<IsolatedBuckRailSwing>& swing) {
     using Lbl = MAS::WaveformLabel;
     const size_t nSec = secondaryOutputCurrents.size();
@@ -2102,7 +2104,7 @@ MAS::OperatingPoint analytical_isolated_buck(double inputVoltage, double primary
     if (swing && swing->secondaryCapacitances.size() != nSec)
         throw std::invalid_argument("analytical_isolated_buck: the rail swing needs one capacitance per isolated secondary");
     (void)secondaryOutputVoltages;  // structural; the flyback secondary winding voltage is set by Vpri/n.
-    double dutyCycle = isolated_buck_duty_cycle(inputVoltage, primaryOutputVoltage, efficiency);
+    double dutyCycle = isolated_buck_duty_cycle(inputVoltage, primaryOutputVoltage, kRunningEfficiency);
     if (dutyCycle >= 1) throw std::invalid_argument("analytical_isolated_buck: duty cycle must be smaller than 1");
     const double period = 1.0 / switchingFrequency;
 
@@ -2223,14 +2225,15 @@ MAS::OperatingPoint analytical_isolated_buck_boost(double inputVoltage, double p
                                                    const std::vector<double>& secondaryOutputCurrents,
                                                    double switchingFrequency, double inductance,
                                                    const std::vector<double>& turnsRatios,
-                                                   double diodeVoltageDrop, double efficiency) {
+                                                   double diodeVoltageDrop,
+                                                   double /*efficiency: the windings carry the output currents*/) {
     using Lbl = MAS::WaveformLabel;
     if (secondaryOutputVoltages.empty() ||
         secondaryOutputVoltages.size() != secondaryOutputCurrents.size() ||
         secondaryOutputVoltages.size() != turnsRatios.size())
         throw std::invalid_argument("analytical_isolated_buck_boost: need one current and one turnsRatio per isolated secondary");
     (void)secondaryOutputVoltages;  // structural (per-rail); the secondary winding voltage follows Vpri.
-    double dutyCycle = isolated_buck_boost_duty_cycle(inputVoltage, primaryOutputVoltage, diodeVoltageDrop, efficiency);
+    double dutyCycle = isolated_buck_boost_duty_cycle(inputVoltage, primaryOutputVoltage, diodeVoltageDrop, kRunningEfficiency);
     if (dutyCycle >= 1) throw std::invalid_argument("analytical_isolated_buck_boost: duty cycle must be smaller than 1");
     double tOn = dutyCycle / switchingFrequency;
 

@@ -12,7 +12,7 @@ namespace Kirchhoff {
 struct BuckDesign {
     double inputVoltage, outputVoltage, outputPower, switchingFrequency, efficiency, diodeDrop;
     double inputVoltageMin, inputVoltageMax;   // design corners
-    double dutyCycle;       // D = (Vout+Vd)/((Vin+Vd)*eff)  (MKF Buck::calculate_duty_cycle);
+    double dutyCycle;       // D = (Vout+Vd)/(Vin+Vd)  (MKF Buck::calculate_duty_cycle);
                             // synchronous rectifier uses D = Vout/(Vin*eff) (no diode-drop compensation)
     double inductance;      // buck inductor (H)
     double loadResistance;  // Vout^2/Pout

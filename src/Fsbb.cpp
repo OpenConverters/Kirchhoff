@@ -108,10 +108,10 @@ FsbbDesign design_fsbb(const json& tasInputs) {
     const double band = cfg::get(d.config, "fsbbTransitionBand", 0.10);
     if (Vsrc > Vdel * (1.0 + band)) {
         d.region = "buck";
-        d.regionDuty = Vdel / (Vsrc * d.efficiency);
+        d.regionDuty = Vdel / Vsrc;   // the stated efficiency does not raise it (kRunningEfficiency)
     } else if (Vsrc < Vdel * (1.0 - band)) {
         d.region = "boost";
-        d.regionDuty = 1.0 - (Vsrc * d.efficiency) / Vdel;
+        d.regionDuty = 1.0 - Vsrc / Vdel;
     } else {
         d.region = "buckBoost";
         d.regionDuty = d.dutyCycle;

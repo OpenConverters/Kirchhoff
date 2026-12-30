@@ -60,7 +60,7 @@ InvertingBuckBoostDesign design_inverting_buck_boost(const json& tasInputs) {
     const double iout = d.outputPower / d.outputVoltageMag, fsw = d.switchingFrequency;
     d.diodeDrop = d.synchronousRectifier ? 0.0 : req::rectifier_drop(d.config, iout);
     const double vOff = d.outputVoltageMag + d.diodeDrop;
-    auto ccmDuty = [&](double vin) { return vOff / (vin * d.efficiency + vOff); };
+    auto ccmDuty = [&](double vin) { return vOff / (vin * kRunningEfficiency + vOff); };
 
     // Critical inductance at a given Vin: the CCM valley iL_avg − ΔiL/2 reaches zero.
     //   Lcrit = Vin·D·(1−D)/(2·Iout·fsw); smallest at Vin,min, which is where DCM must still hold.
@@ -76,7 +76,7 @@ InvertingBuckBoostDesign design_inverting_buck_boost(const json& tasInputs) {
     } else {
         // Ripple sized at Vin,max, where ΔiL = Vin·D/(L·fsw) is largest, against the inductor average there.
         const double dMaxVin = ccmDuty(d.inputVoltageMax);
-        const double iAvgAtVinMax = iout / (1.0 - dMaxVin);
+        const double iAvgAtVinMax = iout * (1.0 + dMaxVin / ((1.0 - dMaxVin) * d.efficiency));   // margin in the input current
         const double ripple = cfg::max_current_ripple(d.config, cfg::ripple_ratio(d.config, 0.4), iAvgAtVinMax,
                                                       iAvgAtVinMax, "design_inverting_buck_boost",
                                                       cfg::has(d.config, "rippleRatio"));
@@ -84,12 +84,12 @@ InvertingBuckBoostDesign design_inverting_buck_boost(const json& tasInputs) {
             d.inputVoltageMax * dMaxVin / (ripple * fsw));
     }
     d.dutyCycle = analytical::inverting_buck_boost_timing(d.inputVoltage, d.outputVoltageMag, iout, fsw,
-                                                          d.inductance, d.diodeDrop, d.efficiency).dutyCycle;
+                                                          d.inductance, d.diodeDrop, kRunningEfficiency).dutyCycle;
     d.loadResistance = d.outputVoltageMag * d.outputVoltageMag / d.outputPower;
     // Cout alone carries the load while Q1 conducts: ΔVo = Iout·tOn/Cout. Sized at the longest on-time
     // (Vin,min) for the configured ripple fraction.
     const double tOnMax = analytical::inverting_buck_boost_timing(d.inputVoltageMin, d.outputVoltageMag, iout, fsw,
-                                                                  d.inductance, d.diodeDrop, d.efficiency).tOn;
+                                                                  d.inductance, d.diodeDrop, kRunningEfficiency).tOn;
     d.outputCapacitance = iout * tOnMax / (cfg::output_ripple_fraction(d.config) * d.outputVoltageMag);
     return d;
 }
@@ -123,7 +123,7 @@ json build_inverting_buck_boost_tas(const InvertingBuckBoostDesign& d) {
     const double IpkL   = AN::winding_current(aopWorst, 0, "peak");
     const double IrmsL  = AN::winding_current(aopWorst, 0, "rms");
     const double Dmax   = AN::inverting_buck_boost_timing(d.inputVoltageMin, d.outputVoltageMag, iout, fsw,
-                                                          d.inductance, d.diodeDrop, d.efficiency).dutyCycle;
+                                                          d.inductance, d.diodeDrop, kRunningEfficiency).dutyCycle;
     cfg::check_maximum_switch_current(d.config, IpkL, "build_inverting_buck_boost_tas");
     const double IswRms = std::sqrt(Dmax) * IrmsL;
     // Q1 and the rectifier both block the full swing Vin + |Vo| (the sw node moves between +Vin and −|Vo|).

@@ -18,8 +18,8 @@ constexpr double kRippleRatioL1 = 0.4;   // ΔIL1 / IL1,avg
 constexpr double kL2RipplePct = 0.30;    // ΔIL2 / IL2,avg
 constexpr double kCcRipplePct = 0.05;    // ΔVCc / VCc
 constexpr double kCoRipplePct = 0.01;    // ΔVo  / Vo
-// Zeta CCM ideal-ish duty: D = (Vo+Vd) / (Vin*eff + Vo + Vd).
-double duty(double vin, double vo, double vd, double eff) { return (vo + vd) / (vin * eff + vo + vd); }
+// Zeta CCM ideal-ish duty: D = (Vo+Vd) / (Vin + Vo + Vd). The stated efficiency does not raise it.
+double duty(double vin, double vo, double vd) { return (vo + vd) / (vin * kRunningEfficiency + vo + vd); }
 } // namespace
 
 ZetaDesign design_zeta(const json& tasInputs) {
@@ -63,11 +63,11 @@ ZetaDesign design_zeta(const json& tasInputs) {
     // Sync MOSFET has no forward drop → size duty with Vd=0 so the open-loop deck lands on target.
     d.diodeDrop = req::fixed_diode_drop(d.config) ? *req::fixed_diode_drop(d.config)
                                          : (d.synchronousRectifier ? 0.0 : req::rectifier_drop(d.config, d.outputPower / d.outputVoltage));
-    d.dutyCycle = duty(d.inputVoltage, d.outputVoltage, d.diodeDrop, d.efficiency);
+    d.dutyCycle = duty(d.inputVoltage, d.outputVoltage, d.diodeDrop);
 
     // L1 sized at the worst corner (max Vin) for its current-ripple target (MKF).
-    const double dMax = duty(vinMax, d.outputVoltage, d.diodeDrop, d.efficiency);
-    const double iL1avg = iout * dMax / (1.0 - dMax);
+    const double dMax = duty(vinMax, d.outputVoltage, d.diodeDrop);
+    const double iL1avg = iout * dMax / ((1.0 - dMax) * d.efficiency);   // the input current, margin included
     // Ripple-ratio rule by default; config "maximumSwitchCurrent" instead sizes L1 so the peak primary
     // inductor current (iL1avg + ΔIL1/2) lands exactly on the cap (ABT #95).
     const double dIL1 = cfg::max_current_ripple(d.config, cfg::get(d.config, "l1RippleRatio", kRippleRatioL1),
@@ -80,9 +80,9 @@ ZetaDesign design_zeta(const json& tasInputs) {
     const double dIL2 = cfg::get(d.config, "l2RippleRatio", kL2RipplePct) * iout;
     const double dVcc = cfg::get(d.config, "couplingCapRipple", kCcRipplePct) * d.outputVoltage;       // VCc = Vout
     auto l2At = [&](double vin) {
-        return vin * duty(vin, d.outputVoltage, d.diodeDrop, d.efficiency) / (dIL2 * fsw); };
+        return vin * duty(vin, d.outputVoltage, d.diodeDrop) / (dIL2 * fsw); };
     auto ccAt = [&](double vin) {
-        return iout * duty(vin, d.outputVoltage, d.diodeDrop, d.efficiency) / (dVcc * fsw); };
+        return iout * duty(vin, d.outputVoltage, d.diodeDrop) / (dVcc * fsw); };
     d.inductanceL2 = std::max(l2At(vinMin), l2At(vinMax));
     d.couplingCapacitance = std::max(ccAt(vinMin), ccAt(vinMax));
     // Pins: the design call's L2 and Cc (config.inductanceL2 / config.couplingCapacitance), so an evaluation at
@@ -94,7 +94,7 @@ ZetaDesign design_zeta(const json& tasInputs) {
     // What the capacitors carry, with the inductors as they are: L2 feeds the output, and Cc carries L2's current while
     // Q1 is on and L1's while it is off.
     for (double vin : {vinMin, vinMax}) {
-        const double D = duty(vin, d.outputVoltage, d.diodeDrop, d.efficiency);
+        const double D = duty(vin, d.outputVoltage, d.diodeDrop);
         const double ripple1 = vin * D / (d.inductanceL1 * fsw), ripple2 = vin * D / (d.inductanceL2 * fsw);
         d.outputCapacitorCurrent = worst_of(d.outputCapacitorCurrent, inductor_fed(ripple2));
         d.couplingCapacitorCurrent = worst_of(d.couplingCapacitorCurrent,
@@ -184,7 +184,7 @@ json build_zeta_tas(const ZetaDesign& d) {
     json cc; cc["capacitor"] = json::object();
     cc["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.couplingCapacitance;
     // Cc holds the output voltage, moved by half its ripple (largest at the lowest input).
-    const double ccRipple = iout * duty(d.inputVoltageMin, d.outputVoltage, d.diodeDrop, d.efficiency) / (d.couplingCapacitance * fsw);
+    const double ccRipple = iout * duty(d.inputVoltageMin, d.outputVoltage, d.diodeDrop) / (d.couplingCapacitance * fsw);
     cc["inputs"]["designRequirements"]["ratedVoltage"] = (d.outputVoltage + 0.5 * ccRipple) / cfg::v_derate_capacitor(d.config);
     req::state_capacitor_current(cc["inputs"]["designRequirements"], d.couplingCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
@@ -291,8 +291,7 @@ json build_zeta_tas(const ZetaDesign& d) {
     // the switch node lies the coupling capacitor's Vout below it, both inductors are at the valley of their ripple.
     { const double coupling = d.coupledInductor ? 1.0 + d.couplingCoefficient : 1.0;   // both windings see one voltage
       const double onVoltSeconds = d.inputVoltage * d.dutyCycle / d.switchingFrequency;
-      // The duty makes up for the losses the efficiency states, which this circuit does not have: its output settles
-      // above the nominal one, at the voltage the duty gives.
+      // The output is the voltage the duty gives, the nominal one unless the duty is pinned.
       const double vo = d.inputVoltage * d.dutyCycle / (1.0 - d.dutyCycle) - d.diodeDrop;
       const double iOut = d.outputPower / d.outputVoltage * vo / d.outputVoltage;
       const double valley1 = iOut * d.dutyCycle / (1.0 - d.dutyCycle) - 0.5 * onVoltSeconds / (d.inductanceL1 * coupling);

@@ -12,7 +12,7 @@ namespace Kirchhoff {
 struct BoostDesign {
     double inputVoltage, outputVoltage, outputPower, switchingFrequency, efficiency, diodeDrop;
     double inputVoltageMin, inputVoltageMax;   // design corners (min V: max current; max V: max stress)
-    double dutyCycle;       // D = 1 - Vin*eff/(Vout+Vd) (diode); D = 1 - Vin*eff/Vout (synchronous, no Vf)
+    double dutyCycle;       // D = 1 - Vin/(Vout+Vd) (diode); D = 1 - Vin/Vout (synchronous, no Vf)
     double inductance;      // boost inductor (H)
     double loadResistance;  // Vout^2/Pout
     double outputCapacitance;

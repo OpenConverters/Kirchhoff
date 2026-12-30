@@ -55,7 +55,9 @@ ClllcDesign design_clllc(const json& tasInputs) {
     d.inputVoltageMin = vinMin; d.inputVoltageMax = vinMax;
 
     const double Vin = d.inputVoltage, Vo = d.outputVoltage;
-    const double eta = req::conversion_efficiency(dr);   // stated efficiency compensated
+    // Stated efficiency: margin in the turns ratio only. The running frequency is solved without it (kRunningEfficiency),
+    // so the simulated output is the one asked for (ABT #2762).
+    const double eta = req::conversion_efficiency(dr);
     const double fr = d.switchingFrequency;
     d.resonantFrequency = fr;
     const double Rload = Vo * Vo / d.outputPower;
@@ -145,7 +147,7 @@ ClllcDesign design_clllc(const json& tasInputs) {
     auto regulation_at = [&](double N, double v) {
         ClllcDesign t = d;
         size_tank(t, N);
-        return two_sided_regulation_check("design_clllc", d.config, d.reverse, N, eta, v, Vo, d.outputPower,
+        return two_sided_regulation_check("design_clllc", d.config, d.reverse, N, kRunningEfficiency, v, Vo, d.outputPower,
                                           t.magnetizingInductance, t.primaryResonantInductance,
                                           t.primaryResonantCapacitance, t.secondaryResonantInductance,
                                           t.secondaryResonantCapacitance, &branches);
@@ -191,21 +193,21 @@ ClllcDesign design_clllc(const json& tasInputs) {
     d.loadResistance = Rload;
 
     // ── Operating frequency (ABT #1503) ──
-    // The CLLLC regulates by frequency. An engine-sized ratio (N = η·Vin/Vout) is the unity-gain ratio, so it runs
-    // at fr. A pinned ratio generally is not: driving it at fr anyway clamped the transformer to ±N·Vout while the
+    // The CLLLC regulates by frequency. An engine-sized ratio (N = η·Vin/Vout) needs the gain η: at fr with no
+    // stated efficiency, above it with one. A pinned ratio generally is not: driving it at fr anyway clamped the transformer to ±N·Vout while the
     // tank current came from a drive that delivers a different voltage. Solve the frequency in the band where the
     // FHA gain delivers the output, or refuse (same tank model and solve as the CLLC).
     const auto op = two_sided_resonant_operating_point(
         "design_clllc",
         req::provided_turns_ratio(dr, 0).has_value() ? "pinned turns ratio" : "turns ratio",
-        d.config, d.reverse, N, eta, Vin, Vo, d.outputPower, d.resonantFrequency,
+        d.config, d.reverse, N, kRunningEfficiency, Vin, Vo, d.outputPower, d.resonantFrequency,
         d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
         d.secondaryResonantInductance, d.secondaryResonantCapacitance, &branches);
     d.operatingFrequency = op.operatingFrequency;
     d.requiredGain = op.requiredGain;
     // Output capacitor for the worst input voltage. Pinned (config.outputCapacitance): as given.
     const TwoSidedCapacitorStress stress = two_sided_worst_capacitor_stress(
-        "design_clllc", d.config, op, d.reverse, d.turnsRatio, eta, Vin, vinMin, vinMax, Vo, d.outputPower, d.resonantFrequency,
+        "design_clllc", d.config, op, d.reverse, d.turnsRatio, kRunningEfficiency, Vin, vinMin, vinMax, Vo, d.outputPower, d.resonantFrequency,
         d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance,
         d.secondaryResonantCapacitance, &branches);
     const RectifiedRipple& ripple = stress.outputRipple;

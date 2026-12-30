@@ -22,6 +22,12 @@
 #include <vector>
 
 namespace Kirchhoff {
+
+// The efficiency a converter is RUN at. Its duty, frequency or phase shift is solved for the losses the model has, so the
+// simulated output is the one asked for; the efficiency a spec states is margin, in the turns ratio, the input current and
+// the parts (ABT #2762).
+inline constexpr double kRunningEfficiency = 1.0;
+
 namespace analytical {
 
 // --- build_<topo>_tas bridge: embed an analytical operating point's excitations, and read its stresses ---
@@ -111,9 +117,9 @@ MAS::OperatingPoint analytical_buck(double inputVoltage, double outputVoltage, d
                                     double maximumDutyCycle = 1.0);
 
 // Boost (CCM + DCM). One winding excitation (the input inductor): TRIANGULAR current whose AVERAGE is the
-// input current Iout·(Vout+Vd)/Vin (not the load current), ripple from the inductance; RECTANGULAR
+// input current Iout·(Vout+Vd)/(Vin·η) (not the load current), ripple from the inductance; RECTANGULAR
 // voltage (Vin during on, Vin-Vout-Vd during off). Ported from MKF Boost::process_operating_points_for_
-// input_voltage. Throws if the duty (1 - Vin·η/(Vout+Vd)) is <= 0 (Vin above Vout) or >= 1, or if it
+// input_voltage. Throws if the duty (1 - Vin/(Vout+Vd)) is <= 0 (Vin above Vout) or >= 1, or if it
 // exceeds `maximumDutyCycle` (config-gated; defaults to 1.0 to preserve the historical singularity-only
 // guard byte-for-byte — a caller passes a tighter cfg::get(config,"maximumDutyCycle",…) to enforce it).
 MAS::OperatingPoint analytical_boost(double inputVoltage, double outputVoltage, double outputCurrent,
@@ -286,6 +292,7 @@ std::pair<std::vector<double>, std::vector<double>> winding_current_samples(cons
 // Inverting buck-boost (ABT #1433): single switch, single inductor L1 (sw -> gnd), output rail −|Vo|.
 // Not an MKF port (MKF never had this topology): its own closed form, validated against ngspice.
 // The operating mode follows from the inductance — CCM when the CCM valley current stays >= 0, DCM otherwise.
+// The operating point runs at kRunningEfficiency; its efficiency is margin in the CCM input current.
 //   CCM: D = (|Vo|+Vd)/(Vin·η + |Vo|+Vd),  iL_avg = Iout/(1−D),  ΔiL = Vin·D/(L·fsw)
 //   DCM: ½·L·Ipk²·fsw = Iout·(|Vo|+Vd)/η  ->  tOn = √(2·L·Iout·(|Vo|+Vd)/(η·fsw·Vin²)),  tOff = L·Ipk/(|Vo|+Vd)
 // The winding voltage is taken sw -> gnd: +Vin while Q1 conducts, −(|Vo|+Vd) while D1 does, 0 when dry.
@@ -309,8 +316,8 @@ MAS::OperatingPoint analytical_inverting_buck_boost(double inputVoltage, double 
 enum class FsbbMode { BUCK_BOOST_AUTO, SIMULTANEOUS, SPLIT_PWM };
 
 // Four-switch buck-boost (single-phase, non-bidirectional). One "Inductor" excitation.
-// BUCK_BOOST_AUTO (default): BUCK region (Vo < Vin) D = Vo/(Vin·η), iL_avg = Iout, pp_voltage = Vin;
-// BOOST region (Vo > Vin) D = 1 − Vin·η/Vo, iL_avg = Iout/(1−D), pp_voltage = Vo (ported from MKF
+// BUCK_BOOST_AUTO (default): BUCK region (Vo < Vin) D = Vo/Vin, iL_avg = Iout, pp_voltage = Vin;
+// BOOST region (Vo > Vin) D = 1 − Vin/Vo, iL_avg = Iout/((1−D)·η), pp_voltage = Vo (ported from MKF
 // FourSwitchBuckBoost.cpp BUCK/BOOST branches); throws at Vo == Vin.
 // SIMULTANEOUS: charge phase applies +Vin across L for D·T, discharge phase −Vo for (1−D)·T,
 // D = Vo/(Vin+Vo), iL_avg = Iout/(1−D), ΔiL = Vin·D·T/L, pp_voltage = Vin+Vo (volt-second balanced).
@@ -552,11 +559,11 @@ FlybackTiming flyback_timing(double inputVoltage, const std::vector<double>& out
                              double switchingFrequency, double inductance, double diodeVoltageDrop,
                              double efficiency);
 
-// Isolated buck-boost (fly-buck-boost) duty D = (Vpri+Vd)/(Vin·η+Vpri+Vd): the design's, losses lengthen the on-time.
+// Isolated buck-boost (fly-buck-boost) duty D = (Vpri+Vd)/(Vin·η+Vpri+Vd). A converter runs it at kRunningEfficiency.
 double isolated_buck_boost_duty_cycle(double inputVoltage, double primaryOutputVoltage, double diodeVoltageDrop,
                                       double efficiency);
 
-// Isolated buck (fly-buck) duty D = Vpri/Vin·η — the law analytical_isolated_buck runs the switch at.
+// Isolated buck (fly-buck) duty D = Vpri/Vin·η, run at kRunningEfficiency.
 double isolated_buck_duty_cycle(double inputVoltage, double primaryOutputVoltage, double efficiency);
 
 // The two dead times of the fly-buck's complementary pair (QS1 high side on for D·T from t = 0, then a dead time,

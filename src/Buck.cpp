@@ -78,14 +78,14 @@ BuckDesign design_buck(const json& tasInputs) {
         d.synchronousRectifier = true;
     }
 
-    // Buck duty (MKF): D = (Vout+Vd) / ((Vin+Vd)*eff). Ideal -> Vout/Vin.
+    // Buck duty: D = (Vout+Vd) / (Vin+Vd). Ideal -> Vout/Vin. The stated efficiency does not raise it (kRunningEfficiency).
     d.diodeDrop = req::rectifier_drop(d.config, d.outputPower / d.outputVoltage / N);  // bound rectifier diode Vf at the operating current (ABT #3480)
     const double Vo = d.outputVoltage + d.diodeDrop;
     // With a synchronous rectifier the freewheel path is a near-ideal MOSFET (no Vf), so NO diode-drop
-    // compensation: D = Vout/(Vin*eff). With a diode, compensate for its forward drop as MKF does.
+    // compensation: D = Vout/Vin. With a diode, compensate for its forward drop as MKF does.
     d.dutyCycle = d.synchronousRectifier
-        ? d.outputVoltage / (d.inputVoltage * d.efficiency)
-        : Vo / ((d.inputVoltage + d.diodeDrop) * d.efficiency);
+        ? d.outputVoltage / d.inputVoltage
+        : Vo / (d.inputVoltage + d.diodeDrop);
 
     // Inductance (MKF Buck::process_design_requirements):
     //   maximumCurrentRiple = currentRippleRatio * Iout
@@ -102,15 +102,12 @@ BuckDesign design_buck(const json& tasInputs) {
         // FCML: the inductor sees a Vin/(N−1) step at (N−1)·fs; its worst ripple over the input range is where the
         // duty within a sub-period is nearest ½. Size L for it, Cout for that ripple at (N−1)·fs, and each flying
         // capacitor for its charge at the smallest step (Vin_min).
-        // The cell runs the efficiency-compensated duty, i.e. the lossless cell's output at Vo/η (buck D·Vin, boost
-        // Vin/(1−D) — both Vo/η): size from that waveform, the one the deck switches.
         const int M = d.levels - 1;
-        const double voCell = d.outputVoltage / d.efficiency;
         double vsMax = 0, qMax = 0;
         for (int i = 0; i <= 40; ++i) {
             const double vin = d.inputVoltageMin + (d.inputVoltageMax - d.inputVoltageMin) * i / 40.0;
-            vsMax = std::max(vsMax, analytical::fcml_ripple_volt_seconds(false, d.levels, vin, voCell, d.switchingFrequency));
-            qMax = std::max(qMax, analytical::fcml_flying_charge_per_amp(false, d.levels, vin, voCell, d.switchingFrequency));
+            vsMax = std::max(vsMax, analytical::fcml_ripple_volt_seconds(false, d.levels, vin, d.outputVoltage, d.switchingFrequency));
+            qMax = std::max(qMax, analytical::fcml_flying_charge_per_amp(false, d.levels, vin, d.outputVoltage, d.switchingFrequency));
         }
         if (!req::provided_inductance(dr) && !(vsMax > 0))
             throw std::invalid_argument("design_buck: the FCML inductor ripple vanishes over the whole input range (D·(N−1) is "

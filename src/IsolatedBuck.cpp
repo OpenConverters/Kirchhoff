@@ -78,7 +78,7 @@ std::vector<CapacitorCurrent> capacitor_currents(const IsolatedBuckDesign& d) {
     const analytical::IsolatedBuckRailSwing swing = rail_swing(d);
     std::vector<CapacitorCurrent> worst(1 + d.secondaries.size());
     for (double vin : {d.inputVoltageMin, d.inputVoltageMax}) {
-        const double duty = d.dutyPinned ? d.dutyCycle : d.primaryVoltage / (vin * d.efficiency);
+        const double duty = d.dutyPinned ? d.dutyCycle : d.primaryVoltage / (vin * kRunningEfficiency);
         const double offTime = (1.0 - duty) * period;
         const double ripple = d.primaryVoltage * offTime / d.magnetizingInductance;
         std::vector<std::vector<double>> current(worst.size(), std::vector<double>(kSamples));
@@ -130,8 +130,8 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
     const double Vin = d.inputVoltage, Vpri = d.primaryVoltage, Vsec = d.secondaryVoltage, Fs = d.switchingFrequency;
     const double Ipri = d.primaryPower / Vpri;
 
-    // D = V_pri / (Vin·η).  N = V_pri / (V_sec + Vd): without the rectifier's drop a 5 V rail sat at 4.2 V (ABT #4312).
-    d.dutyCycle  = Vpri / (Vin * d.efficiency);
+    // D = V_pri / Vin (the stated efficiency does not raise it: kRunningEfficiency).  N = V_pri / (V_sec + Vd): without the rectifier's drop a 5 V rail sat at 4.2 V (ABT #4312).
+    d.dutyCycle  = Vpri / (Vin * kRunningEfficiency);
     const double N = Vpri / (Vsec + req::rectifier_drop(d.config, d.secondaryPower / Vsec));
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
@@ -177,7 +177,7 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
     // (config.outputCapacitance, one value per output): as given.
     const auto pinnedCout = cfg::pinned_parts_per_output(d.config, "outputCapacitance", nOut, "Isolated buck");
     auto primaryCharge = [&](double vin) {
-        const double D = Vpri / (vin * d.efficiency);
+        const double D = Vpri / (vin * kRunningEfficiency);
         const double halfRipple = 0.5 * (vin - Vpri) * Vpri / (vin * Fs * d.magnetizingInductance);
         auto positive = [&](double offset, double time) {   // the positive area of a ramp of +-halfRipple about offset
             if (offset >= halfRipple) return offset * time;
@@ -187,7 +187,7 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
     };
     d.outputCapacitance = pinnedCout ? (*pinnedCout)[0]
         : cfg::capacitance_for_unfed_time(d.config, 1.0, std::max(primaryCharge(vinMin), primaryCharge(vinMax)), Vpri);
-    const double longestOnTime = Vpri / (vinMin * d.efficiency) / Fs;
+    const double longestOnTime = Vpri / (vinMin * kRunningEfficiency) / Fs;
     for (size_t k = 0; k < d.secondaries.size(); ++k) {
         auto& leg = d.secondaries[k];
         leg.capacitance = pinnedCout ? (*pinnedCout)[k + 1]
@@ -227,18 +227,14 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
 
     // "I know the design I want" (ABT #2134): config.forcedDutyCycle drives QS1 at exactly that duty, and the
     // rails it delivers into the requested loads (held) become the result. The primary rail follows the solver's
-    // own duty law D = Vpri/Vin·η (isolated_buck_duty_cycle), i.e. Vpri = D·Vin/η; each isolated rail clamps to
+    // own duty law D = Vpri/Vin (isolated_buck_duty_cycle), i.e. Vpri = D·Vin; each isolated rail clamps to
     // its winding's flyback voltage Vpri/N_k − Vd, the voltage analytical_isolated_buck puts across it. The stage
     // above (turns ratios, Lmag, capacitors) stays sized from the requested rails.
     if (const auto forcedDuty = cfg::forced_duty_cycle(d.config)) {
-        const double Dp = *forcedDuty, eta = d.efficiency;
+        const double Dp = *forcedDuty;
         if (!(Dp > 0.0 && Dp < 1.0))
             throw std::invalid_argument("Duty Cycle: the isolated buck needs a Duty Cycle between 0 and 1; got " +
                                         duty_pin::num(Dp) + ".");
-        if (!(Dp < eta))
-            throw std::invalid_argument("Duty Cycle: with an efficiency of " + duty_pin::num(eta) + " the isolated "
-                                        "buck model reaches a duty of " + duty_pin::num(Dp) + " only with the primary "
-                                        "rail at or above the input voltage. Lower the Duty Cycle.");
         d.dutyPinned = true;
         d.requestedVoltages = {d.primaryVoltage};
         d.requestedPowers = {d.primaryPower};
@@ -263,17 +259,17 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
                 leg.power = vSec * vSec / leg.loadResistance;
             }
         };
-        deliver(Dp * Vin / eta);
+        deliver(Dp * Vin);
         if (d.forcedDeadTime) {
-            // With dead times the model's duty is Vpri·η/Vin + dutyShift(Vpri): the primary rail the pinned duty
+            // With dead times the model's duty is Vpri/Vin + dutyShift(Vpri): the primary rail the pinned duty
             // delivers is its fixed point (the shift depends on the rail through the currents it sets).
             bool converged = false;
             for (int it = 0; it < 50 && !converged; ++it) {
                 const double shift = analytical::isolated_buck_dead_times(
-                    d.primaryVoltage * eta / Vin, Vin, d.primaryVoltage,
+                    d.primaryVoltage / Vin, Vin, d.primaryVoltage,
                     magnetizingCurrentAverage(d.primaryVoltage, d.primaryPower), Fs, d.magnetizingInductance,
                     *d.forcedDeadTime, *req::fixed_diode_drop(d.config)).dutyShift;
-                const double vPri = (Dp - shift) * Vin / eta;
+                const double vPri = (Dp - shift) * Vin;
                 if (!(vPri > 0.0))
                     throw std::invalid_argument("Isolated buck: a Duty Cycle of " + duty_pin::num(Dp) + " is spent "
                                                 "on the dead times; no primary rail is left. Raise the Duty Cycle "

@@ -13,7 +13,7 @@ namespace Kirchhoff {
 struct ZetaDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
     double outputVoltage, outputPower, switchingFrequency, efficiency, diodeDrop;
-    double dutyCycle;            // D = (Vo+Vd)/(Vin*eff + Vo + Vd)
+    double dutyCycle;            // D = (Vo+Vd)/(Vin + Vo + Vd)
     double inductanceL1;         // magnetizing inductor (node_SW -> gnd)
     double inductanceL2;         // output inductor (node_X -> Vout)
     double couplingCapacitance;  // Cc (F), holds ~Vo

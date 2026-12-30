@@ -343,6 +343,8 @@ CllcDesign design_cllc(const json& tasInputs) {
     // whole input range (ABT #4006): the headroom ratio of the nominal input, moved only as far as the tank needs to
     // regulate every input inside the band; a range no ratio covers is refused. Without a range, or driven at a stated
     // frequency (the output is then a result), the headroom ratio is kept.
+    // Stated efficiency: margin in the turns ratio only. The running frequency is solved without it (kRunningEfficiency),
+    // so the simulated output is the one asked for (ABT #2762).
     const double efficiency = req::conversion_efficiency(dr), headroom = cfg::get(d.config, "gainHeadroom", kGainHeadroom);
     const bool ranged = vinMin < vinMax;
     const double vinNom = ranged ? PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::NOMINAL) : Vin;
@@ -358,7 +360,7 @@ CllcDesign design_cllc(const json& tasInputs) {
             d.turnsRatio = range_turns_ratio(request, [&](double ratio, double vin) {
                 CllcDesign s = d;
                 size_tank(s, ratio);
-                return two_sided_regulation_check("design_cllc", d.config, request.reverse, ratio, efficiency, vin, Vo,
+                return two_sided_regulation_check("design_cllc", d.config, request.reverse, ratio, kRunningEfficiency, vin, Vo,
                                                   d.outputPower, s.magnetizingInductance, s.primaryResonantInductance,
                                                   s.primaryResonantCapacitance, s.secondaryResonantInductance,
                                                   s.secondaryResonantCapacitance, &branches);
@@ -423,7 +425,7 @@ CllcDesign design_cllc(const json& tasInputs) {
                                         " Hz lies outside the band [" + (fmin ? num(*fmin) : std::string("-")) +
                                         ", " + (fmax ? num(*fmax) : std::string("-")) + "] Hz");
         const double RacDrive = (8.0 * N * N / (M_PI * M_PI)) * Rload;
-        const TwoSidedTank tank = two_sided_tank(d.config, false, N, req::conversion_efficiency(dr) * Vin, Vo, d.outputPower,
+        const TwoSidedTank tank = two_sided_tank(d.config, false, N, Vin, Vo, d.outputPower,
             d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance,
             d.secondaryResonantCapacitance, d.outputPower);
         const double at = fsw / tank.resonantFrequency;
@@ -437,7 +439,7 @@ CllcDesign design_cllc(const json& tasInputs) {
                 num(RacDrive) + " ohm): the bridge loses ZVS and the operating point is not physical. Raise the "
                 "operating frequency");
         const double M = point.gain;
-        const double delivered = M * req::conversion_efficiency(dr) * Vin / N;
+        const double delivered = M * Vin / N;
         d.operatingFrequency = fsw;
         size_capacitors(two_sided_capacitor_stress(point, tank.resonantFrequency, false, N, Vin));
         d.requiredGain = M;
@@ -458,13 +460,13 @@ CllcDesign design_cllc(const json& tasInputs) {
         pinnedRatio ? "pinned turns ratio"
                     : "turns ratio sized with a gain headroom of " +
                           num(cfg::get(d.config, "gainHeadroom", kGainHeadroom)),
-        d.config, d.reverse, d.turnsRatio, req::conversion_efficiency(dr), Vin, Vo, d.outputPower, d.resonantFrequency,
+        d.config, d.reverse, d.turnsRatio, kRunningEfficiency, Vin, Vo, d.outputPower, d.resonantFrequency,
         d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
         d.secondaryResonantInductance, d.secondaryResonantCapacitance, &branches);
     d.operatingFrequency = op.operatingFrequency;
     d.requiredGain = op.requiredGain;
     size_capacitors(two_sided_worst_capacitor_stress(
-        "design_cllc", d.config, op, d.reverse, d.turnsRatio, req::conversion_efficiency(dr), Vin, vinMin, vinMax, Vo, d.outputPower,
+        "design_cllc", d.config, op, d.reverse, d.turnsRatio, kRunningEfficiency, Vin, vinMin, vinMax, Vo, d.outputPower,
         d.resonantFrequency, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
         d.secondaryResonantInductance, d.secondaryResonantCapacitance, &branches));
     return d;

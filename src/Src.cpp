@@ -101,7 +101,8 @@ SrcDesign design_src(const json& tasInputs) {
     const double vinMin = PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::MINIMUM);
     d.inputVoltageMin = vinMin;
     d.inputVoltageMax = vinMax;
-    // Stated efficiency: the transformer must deliver (Vo+Vd)/η, so the conversion ratio is compensated.
+    // Stated efficiency: margin in the turns ratio only. The running frequency is solved without it, for the losses that
+    // are modelled, so the simulated output is the one asked for (ABT #2762).
     const double etaConv = req::conversion_efficiency(dr);
 
 
@@ -340,10 +341,9 @@ SrcDesign design_src(const json& tasInputs) {
     const double tankF0 = 1.0 / (2.0 * M_PI * std::sqrt(d.resonantInductance * d.resonantCapacitance));
     const double tankR0 = std::sqrt(d.resonantInductance / d.resonantCapacitance);
     auto loadConductance = [&]() { return tankR0 / (M_PI * M_PI / 8.0 * reflectedRac()); };   // R0/Re
-    // The tank sees the bridge at η·Vbridge: the efficiency-compensated drive the ratio is sized for. The circuit
-    // around it is the deck's (ABT #2179; the current doubler's output inductors included).
+    // The tank sees the bridge's own voltage. The circuit around it is the deck's (ABT #2179; the current doubler's output inductors included).
     const analytical::SrcTankNetwork tankNetwork = analytical::src_tank_network(
-        src_tank_circuit(d), d.resonantInductance, d.resonantCapacitance, etaConv * Vbridge, leg_turns_ratios(d));
+        src_tank_circuit(d), d.resonantInductance, d.resonantCapacitance, Vbridge, leg_turns_ratios(d));
     auto tankGainAt = [&](double f) {
         return analytical::src_exact_tank(f / tankF0, loadConductance(), tankNetwork).gain; };
     if (driveAtFsw) {
@@ -359,7 +359,7 @@ SrcDesign design_src(const json& tasInputs) {
         for (size_t i = 0; i < d.outputs.size(); ++i) {
             auto& leg = d.outputs[i];
             const double k = d.rectifierType == RectifierType::FullBridge ? 2.0 : 1.0;
-            const double delivered = M * etaConv * Vbridge / leg.turnsRatio - k * leg.diodeDrop;
+            const double delivered = M * Vbridge / leg.turnsRatio - k * leg.diodeDrop;
             if (!(delivered > 0.0))
                 throw std::invalid_argument("design_src: driven at " + std::to_string(fsw) + " Hz the tank gain is " +
                                             std::to_string(M) + ", which leaves output " + std::to_string(i + 1) +
@@ -374,7 +374,7 @@ SrcDesign design_src(const json& tasInputs) {
         // The SRC regulates by frequency: the tank gain peaks at resonance (M = 1) and falls monotonically above it
         // (the inductive, ZVS branch). At EVERY operating input, the range minimum included (Alf 2026-10-31, ABT
         // #2171), the bridge runs at the frequency that delivers exactly the target output: the main rail needs
-        //   n·(Vo + k·Vd) = M·η·Vbridge   ⇒   M = n·(Vo + k·Vd)/(η·Vbridge)
+        //   n·(Vo + k·Vd) = M·Vbridge   ⇒   M = n·(Vo + k·Vd)/Vbridge
         // (the relation the ratio above is sized from), and the exact tank (analytical::src_exact_frequency_ratio,
         // ABT #2173) gives the frequency of that gain into the design's reflected load. At Vin_min that gain is the
         // 1/gainHeadroom the ratio carries, so the bridge runs just above resonance; higher inputs run higher. A
@@ -385,8 +385,8 @@ SrcDesign design_src(const json& tasInputs) {
         const double VdMain = d.outputs.at(0).diodeDrop;
         const double nMain = d.outputs.at(0).turnsRatio;
         // The main rail's output at tank gain M.
-        auto railAtGain = [&](double M) { return M * etaConv * Vbridge / nMain - kMain * VdMain; };
-        const double Mt = nMain * (Vo + kMain * VdMain) / (etaConv * Vbridge);
+        auto railAtGain = [&](double M) { return M * Vbridge / nMain - kMain * VdMain; };
+        const double Mt = nMain * (Vo + kMain * VdMain) / Vbridge;
         if (!(Mt > 0.0))
             throw std::invalid_argument("design_src: the main rail needs a non-positive tank gain " + num(Mt));
         const double Mres = tankGainAt(tankF0);   // through the circuit the gain at resonance is not exactly 1
@@ -444,7 +444,7 @@ SrcDesign design_src(const json& tasInputs) {
             for (double vin : {d.inputVoltageMin, d.inputVoltageMax}) {
                 const double bridge = Vbridge * vin / d.inputVoltage;
                 const auto network = analytical::src_tank_network(src_tank_circuit(d), d.resonantInductance,
-                                                                  d.resonantCapacitance, etaConv * bridge, leg_turns_ratios(d));
+                                                                  d.resonantCapacitance, bridge, leg_turns_ratios(d));
                 const double gain = d.tankGain * d.inputVoltage / vin;
                 if (gain > analytical::src_exact_tank(1.0, loadConductance(), network).gain) continue;   // refused there
                 account(analytical::src_exact_tank(analytical::src_exact_frequency_ratio(gain, loadConductance(), network),

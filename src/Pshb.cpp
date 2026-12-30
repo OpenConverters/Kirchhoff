@@ -42,7 +42,8 @@ PshbDesign design_pshb(const json& tasInputs) {
     const double vinMax = PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::MAXIMUM);
     const double vinMin = PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::MINIMUM);
     d.inputVoltageMin = vinMin;
-    // Stated efficiency: the transformer must deliver (Vo+Vd)/η, so the conversion ratio is compensated.
+    // Stated efficiency: margin in the turns ratio only. The running duty is solved without it, for the losses that
+    // are modelled, so the simulated output is the one asked for (ABT #2762).
     const double etaConv = req::conversion_efficiency(dr);
  d.inputVoltageMax = vinMax;
 
@@ -111,7 +112,7 @@ PshbDesign design_pshb(const json& tasInputs) {
     // plus the share of the period Lr takes to reverse the current.
     const double nWinding = d.rectifierType == RectifierType::CurrentDoubler
         ? d.turnsRatio / cfg::get(d.config, "cdOutputFactor", 0.5) : d.turnsRatio;
-    auto effectiveDutyAt = [&](double v) { return nWinding * (Vo + Vdtot) / (etaConv * v); };
+    auto effectiveDutyAt = [&](double v) { return nWinding * (Vo + Vdtot) / v; };
     auto commandedDutyAt = [&](double v) {
         const double lost = 4.0 * Lr * Io * Fs / (nWinding * v);
         return effectiveDutyAt(v) + lost - std::min(saved, 0.5 * lost);

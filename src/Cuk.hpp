@@ -14,7 +14,7 @@ struct CukDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
     double outputVoltageMag;     // |Vo| (output is negative)
     double outputPower, switchingFrequency, efficiency, diodeDrop;
-    double dutyCycle;            // D = (|Vo|+Vd)/(Vin*eff + |Vo| + Vd)
+    double dutyCycle;            // D = (|Vo|+Vd)/(Vin + |Vo| + Vd)
     double inductanceL1;         // input inductor (H)
     double inductanceL2;         // output inductor (H)
     double couplingCapacitance;  // C1 (F), holds Vin+|Vo|; isolated: Vin
