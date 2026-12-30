@@ -1865,6 +1865,18 @@
     "power": 22000,
     "switchingFrequency": 183700.0,
     "frequencyNote": "geometric middle of the stated operating range"
+   },
+   {
+    "design": "He (UMD dissertation) 3.3 kW CLLC, 9:8 planar",
+    "source": "https://api.drum.lib.umd.edu/server/api/core/bitstreams/513635fc-a092-48e0-83ed-ead77286debb/content",
+    "inputVoltage": {
+     "minimum": 400.0,
+     "maximum": 450.0
+    },
+    "outputVoltage": 335,
+    "power": 3300,
+    "switchingFrequency": 1000000.0,
+    "note": "output: the middle of 250 to 420 V"
    }
   ],
   "ambientTemperature": {
@@ -1989,6 +2001,18 @@
     "outputVoltage": 60,
     "power": 4800,
     "switchingFrequency": 250000.0
+   },
+   {
+    "design": "TI TIDM-02013 7.4 kW OBC (DC-DC stage)",
+    "source": "https://www.ti.com/lit/pdf/TIDUF18A",
+    "inputVoltage": {
+     "minimum": 400.0,
+     "maximum": 450.0
+    },
+    "outputVoltage": 350,
+    "power": 7400,
+    "switchingFrequency": 500000.0,
+    "note": "output: the middle of 250 to 450 V; reinforced isolation stated without a voltage"
    }
   ],
   "ambientTemperature": {
@@ -2099,6 +2123,258 @@
     "outputVoltage": 600,
     "power": 1000,
     "switchingFrequency": 50000.0
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "llc_mhz": {
+  "designs": [
+   {
+    "design": "EPC9174 1.2 kW 1/8 brick LLC DCX (4:1)",
+    "source": "https://epc-co.com/epc/documents/guides/EPC9174_qsg.pdf",
+    "inputVoltage": {
+     "minimum": 40.0,
+     "maximum": 60.0
+    },
+    "outputVoltage": 12,
+    "power": 1200,
+    "switchingFrequency": 1000000.0,
+    "config": {
+     "rectifierType": "centerTapped",
+     "bridgeType": "fullBridge"
+    }
+   },
+   {
+    "design": "EPC9159 1 kW LLC DCX",
+    "source": "https://epc-co.com/epc/documents/guides/EPC9159_qsg.pdf",
+    "inputVoltage": {
+     "minimum": 9.0,
+     "maximum": 40.0
+    },
+    "outputVoltage": 12,
+    "power": 750,
+    "switchingFrequency": 1600000.0,
+    "note": "through-power mode: what the transformer carries; the board's default wiring gives 1000 W from 48 V",
+    "config": {
+     "rectifierType": "centerTapped",
+     "bridgeType": "fullBridge"
+    }
+   },
+   {
+    "design": "EPC9105 IBC",
+    "source": "https://epc-co.com/epc/documents/guides/EPC9105_qsg.pdf",
+    "inputVoltage": {
+     "minimum": 36.0,
+     "maximum": 60.0
+    },
+    "outputVoltage": 12,
+    "power": 350,
+    "switchingFrequency": 1200000.0
+   },
+   {
+    "design": "EPC91110 5.5 kW ISOP LLC",
+    "source": "https://epc-co.com/epc/documents/guides/EPC91110_qsg.pdf",
+    "inputVoltage": {
+     "minimum": 90.0,
+     "maximum": 112.5
+    },
+    "outputVoltage": 50,
+    "power": 1375,
+    "switchingFrequency": 1000000.0,
+    "note": "one of the four modules in series at the input: a quarter of the board's 360 to 450 V and 5500 W",
+    "config": {
+     "rectifierType": "centerTapped"
+    }
+   },
+   {
+    "design": "TI PMP20978",
+    "source": "https://www.ti.com/lit/pdf/TIDUDX9",
+    "inputVoltage": {
+     "minimum": 380.0,
+     "maximum": 400.0
+    },
+    "outputVoltage": 48,
+    "power": 1000,
+    "switchingFrequency": 950000.0,
+    "note": "the input limits are the three test points"
+   },
+   {
+    "design": "TI PMP21842",
+    "source": "https://www.ti.com/lit/pdf/TIDT088",
+    "inputVoltage": {
+     "minimum": 380.0,
+     "maximum": 400.0
+    },
+    "outputVoltage": 12,
+    "power": 500,
+    "switchingFrequency": 500000.0
+   },
+   {
+    "design": "TI PMP21309",
+    "source": "https://www.ti.com/lit/pdf/TIDT033",
+    "inputVoltage": {
+     "minimum": 380.0,
+     "maximum": 400.0
+    },
+    "outputVoltage": 24,
+    "power": 500,
+    "switchingFrequency": 500000.0
+   },
+   {
+    "design": "Ahmed, Nabih, Lee, Li: 48 V regulated LLC, integrated matrix transformer (4:1)",
+    "source": "https://www.osti.gov/servlets/purl/2441440",
+    "inputVoltage": {
+     "minimum": 40.0,
+     "maximum": 60.0
+    },
+    "outputVoltage": 12,
+    "power": 1000,
+    "switchingFrequency": 1000000.0
+   },
+   {
+    "design": "Ammar, Nour, Knott (DTU) 65 W LLC",
+    "source": "https://zenodo.org/record/3491813/files/CPERE_2019_A-High-Efficiency-1-MHz-65W-GaN-Based-LLC-Resonant-DC-DC-Converter.pdf",
+    "inputVoltage": {
+     "minimum": 360.0,
+     "maximum": 440.0
+    },
+    "outputVoltage": 48,
+    "power": 65,
+    "switchingFrequency": 1000000.0,
+    "config": {
+     "rectifierType": "fullBridge"
+    }
+   },
+   {
+    "design": "TI PMP22835",
+    "source": "https://www.ti.com/lit/pdf/TIDT226",
+    "inputVoltage": {
+     "minimum": 23.0,
+     "maximum": 25.0
+    },
+    "outputVoltage": 20,
+    "power": 6,
+    "switchingFrequency": 1000000.0,
+    "isolationVoltage": 2500,
+    "note": "its -4 V rail is left out"
+   },
+   {
+    "design": "TI PMP23240 (two catalog transformers 750319177)",
+    "source": "https://www.ti.com/lit/pdf/TIDT302",
+    "inputVoltage": {
+     "minimum": 11.4,
+     "maximum": 12.6
+    },
+    "outputVoltage": 18,
+    "power": 1.5,
+    "switchingFrequency": 600000.0,
+    "note": "one of its two transformers, each with one 18 V rail"
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "flyback_mhz": {
+  "designs": [
+   {
+    "design": "TI PMP9648",
+    "source": "https://www.ti.com/lit/pdf/TIDU890",
+    "inputVoltage": {
+     "minimum": 36.0,
+     "maximum": 57.0
+    },
+    "outputVoltage": 12,
+    "power": 12,
+    "switchingFrequency": 1000000.0
+   },
+   {
+    "design": "TI PMP4190",
+    "source": "https://www.ti.com/lit/pdf/SLVU738",
+    "inputVoltage": {
+     "minimum": 3.0,
+     "maximum": 6.0
+    },
+    "outputVoltage": 5,
+    "power": 2.5,
+    "switchingFrequency": 1000000.0
+   },
+   {
+    "design": "TI PMP23470",
+    "source": "https://www.ti.com/lit/pdf/TIDT396",
+    "inputVoltage": {
+     "minimum": 42.0,
+     "maximum": 57.0
+    },
+    "outputVoltage": 24,
+    "power": 16.8,
+    "switchingFrequency": 750000.0
+   },
+   {
+    "design": "TI PMP10703",
+    "source": "https://www.ti.com/lit/pdf/TIDUAY0",
+    "inputVoltage": {
+     "minimum": 9.0,
+     "maximum": 14.0
+    },
+    "outputVoltage": 30,
+    "power": 3,
+    "switchingFrequency": 600000.0,
+    "note": "+15 and -15 V taken as one 30 V output"
+   }
+  ],
+  "ambientTemperature": {
+   "low": 40,
+   "high": 70,
+   "scale": "linear",
+   "source": "maximum ambient of 193 Power Integrations reports, P5 to P95 (one pool for every wizard)"
+  },
+  "efficiency": {
+   "value": 0.95,
+   "source": "engineering choice"
+  }
+ },
+ "full_bridge_mhz": {
+  "designs": [
+   {
+    "design": "TI PMP23391",
+    "source": "https://www.ti.com/lit/pdf/TIDT424",
+    "inputVoltage": {
+     "minimum": 22.0,
+     "maximum": 36.0
+    },
+    "outputVoltage": 12,
+    "power": 300,
+    "switchingFrequency": 500000.0,
+    "isolationVoltage": 1500
+   },
+   {
+    "design": "TI PMP23200",
+    "source": "https://www.ti.com/lit/pdf/TIDT372",
+    "inputVoltage": {
+     "minimum": 22.0,
+     "maximum": 36.0
+    },
+    "outputVoltage": 5,
+    "power": 100,
+    "switchingFrequency": 500000.0,
+    "isolationVoltage": 1750
    }
   ],
   "ambientTemperature": {

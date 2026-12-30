@@ -49,4 +49,11 @@ WIZARDS = {
     "cllc": Wizard("cllc", "ngspice", 20270129),
     "clllc": Wizard("clllc", "ngspice", 20270130),
     "vienna": Wizard("vienna", "analytical", 20270131),
+    # version 4: published designs whose transformer switches from 500 kHz to 1.6 MHz.
+    "llc_mhz": Wizard("llc", "ngspice", 20270132),
+    "flyback_mhz": Wizard("flyback", "ngspice", 20270133),
+    "full_bridge_mhz": Wizard("full_bridge", "ngspice", 20270134),
 }
+
+# The converters with a barrier between input and output: their transformer has an insulation requirement.
+ISOLATED = set(WIZARDS) - {"buck", "boost", "inverting_buck_boost", "fsbb", "sepic", "zeta", "cuk", "pfc", "vienna", "cmc"}

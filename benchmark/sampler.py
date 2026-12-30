@@ -3,7 +3,7 @@ import math
 
 from scipy.stats import qmc
 
-from wizards import WIZARDS
+from wizards import ISOLATED, WIZARDS
 
 DIMENSIONS = 6
 
@@ -31,6 +31,24 @@ def _frequency(u, power_position, r):
     """Power and frequency are linked: the upper limit falls (log scale) from low to high power."""
     top = r["highAtLowPower"] * (r["highAtHighPower"] / r["highAtLowPower"]) ** power_position
     return r["low"] * (top / r["low"]) ** u
+
+
+REINFORCED_FROM = 3000      # [V] of the isolation voltage the designs state; below it basic insulation
+TOUCHABLE = 60              # [V] DC: the limit of a circuit a person may touch (IEC 62368-1, ES1)
+
+
+def _add_insulation(wizard, spec, stated):
+    """The level an isolated converter's transformer must meet. Engineering choice (approved by the maintainer 2026-12-30):
+    by the stated isolation voltage; where none is stated, reinforced when a side can exceed TOUCHABLE, else basic."""
+    if wizard not in ISOLATED:
+        return
+    requirements = spec["designRequirements"]
+    if stated is not None:
+        requirements["isolationVoltage"], reinforced = stated, stated >= REINFORCED_FROM
+    else:
+        highest = max([requirements["inputVoltage"]["maximum"], *(o["voltage"]["nominal"] for o in requirements["outputs"])])
+        reinforced = highest > TOUCHABLE
+    spec.setdefault("config", {})["insulationType"] = "reinforced" if reinforced else "basic"
 
 
 def _add_primary_rail(spec, rail):
@@ -62,6 +80,7 @@ def _design_spec(wizard, d, u, r):
         spec["config"] = dict(d["config"])
     if "primaryRail" in r:
         _add_primary_rail(spec, r["primaryRail"])
+    _add_insulation(wizard, spec, d.get("isolationVoltage"))
     return spec
 
 
@@ -103,8 +122,6 @@ def _converter_spec(wizard, u, r, variant):
         "outputs": [{"name": "out", "voltage": {"nominal": output}, "regulation": "voltage"}]}
     if wizard == "pfc":
         requirements["lineFrequency"] = {"nominal": r["lineFrequency"]["value"]}
-    if "isolationVoltage" in r:
-        requirements["isolationVoltage"] = r["isolationVoltage"]["value"]
     spec = {"designRequirements": requirements,
             "operatingPoints": [{"name": "nominal input, full load", "inputVoltage": nominal, "ambientTemperature": ambient,
                                  "outputs": [{"name": "out", "power": power}]}]}
@@ -112,6 +129,7 @@ def _converter_spec(wizard, u, r, variant):
         spec["config"] = dict(variant)
     if "primaryRail" in r:
         _add_primary_rail(spec, r["primaryRail"])
+    _add_insulation(wizard, spec, r["isolationVoltage"]["value"] if "isolationVoltage" in r else None)
     if wizard == "llc":
         # The regulation band Kirchhoff takes by default (docs/SPEC.md, llc), stated so that a spec does not depend on it.
         frequency = requirements["switchingFrequency"]["nominal"]

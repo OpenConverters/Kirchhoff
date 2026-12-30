@@ -15,6 +15,7 @@ class Status(str, Enum):
     PHYSICS_SUSPECT = "PHYSICS_SUSPECT"
     ENGINES_DISAGREE = "ENGINES_DISAGREE"
     MKF_REFUSED = "MKF_REFUSED"
+    OTHER_DESIGN = "OTHER_DESIGN"       # an operating point only: Kirchhoff could not keep the same magnetics there
 
 
 VOLT_SECOND_LIMIT = 0.01        # |mean winding voltage| over its peak
@@ -23,7 +24,7 @@ POWER_BALANCE_LIMIT = 0.02      # power into the primary against the power out o
 RMS_DIFFERENCE_FLAG = 0.10      # information only: engines disagree on a winding's RMS current
 RMS_DIFFERENCE_LIMIT = 0.20     # beyond it one of the two is wrong: ENGINES_DISAGREE, not for the FEM comparison
 # Their outputs draw from the core's field, so MAS counts the current into the dot (MAS docs/inputs.md, "Flyback outputs").
-FIELD_FED_OUTPUTS = {"flyback", "active_clamp_flyback", "two_switch_flyback", "isolated_buck", "isolated_buck_boost"}
+FIELD_FED_OUTPUTS = {"flyback", "flyback_mhz", "active_clamp_flyback", "two_switch_flyback", "isolated_buck", "isolated_buck_boost"}
 
 
 def windings(inputs):

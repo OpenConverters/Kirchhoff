@@ -2,6 +2,7 @@
 from collections import Counter
 
 from checks import MEAN_CURRENT_LIMIT, POWER_BALANCE_LIMIT, VOLT_SECOND_LIMIT, Status
+from operating_points import OTHER_POINTS
 
 
 def _table(header, rows):
@@ -12,6 +13,13 @@ def _table(header, rows):
 def _span(values, unit, scale=1.0):
     values = sorted(v * scale for v in values)
     return f"{values[0]:.3g} / {values[len(values) // 2]:.3g} / {values[-1]:.3g} {unit}" if values else "-"
+
+
+def _grouped(pairs):
+    out = {}
+    for key, value in pairs:
+        out.setdefault(key, []).append(value)
+    return out
 
 
 def write(samples, rows, manifest):
@@ -48,6 +56,16 @@ def write(samples, rows, manifest):
                      _span([r["powerBalanceError"] for r in made if r["wizard"] == w and r["powerBalanceError"] is not None], "%", 100),
                      f"{sum(r['voltSecondError'] > VOLT_SECOND_LIMIT for r in made if r['wizard'] == w)} of "
                      f"{sum(r['wizard'] == w for r in made)}"] for w in wizards]),
+            "## Operating points\n",
+            "Each magnetic is designed at its nominal input and full load. The other points use the same magnetics; a point is left "
+            "out when Kirchhoff cannot keep them the same there or when it fails a check.\n",
+            _table(["Operating point", "Magnetics", "Left out"],
+                   [["designed at", len(made), 0]] +
+                   [[p, sum(p in r["operatingPointNames"] for r in made), sum(p in r["operatingPointsLeftOut"] for r in made)] for p in OTHER_POINTS]),
+            _table(["Wizard", "Operating point", "Left out", "Reason", "Example"],
+                   [[w, p, len(g), code, g[0]] for (w, p, code), g in _grouped(
+                       ((r["wizard"], p, x["code"] or x["status"]), r["id"])
+                       for r in made for p, x in r["operatingPointsLeftOut"].items()).items()]),
             "## Analytical against ngspice RMS current\n",
             _table(["Magnetic", "Records", "Largest difference per record (min / median / max)", "Flagged above 10 %"],
                    [[f"{w} {m}", len(g), _span([r["rmsDifference"] for r in g], "%", 100), sum(r["rmsDifferenceFlag"] for r in g)]
@@ -67,6 +85,13 @@ def write(samples, rows, manifest):
                         _span([s["spec"]["designRequirements"]["switchingFrequency"]["nominal"] for s in g], "kHz", 1e-3)]
                        for w in wizards if w != "cmc" for g in [[s for s in converters if s["wizard"] == w]]]))
     borrowed = [s for s in samples if s.get("frequencyBorrowedFrom")]
+    noted = [(w, d) for w, r in manifest["ranges"].items() for d in r.get("designs", []) if d.get("note")]
+    out += ["## Published designs that needed a choice\n", _table(["Wizard", "Design", "Choice"], [[w, d["design"], d["note"]] for w, d in noted])]
+    insulation = Counter(s["spec"]["config"]["insulationType"] for s in converters if "insulationType" in s["spec"].get("config", {}))
+    out += ["## Insulation of the isolated converters\n",
+            "The type is an engineering choice: reinforced from 3000 V of stated isolation voltage, basic below it; where none is stated, "
+            "reinforced when a side can exceed 60 V DC, else basic.\n",
+            _table(["Type", "Converters"], sorted(insulation.items()))]
     out += [f"## Published designs without a stated switching frequency ({len(borrowed)})\n",
             _table(["Converter", "Design", "Frequency taken from"], [[s["id"], s["design"], s["frequencyBorrowedFrom"]] for s in borrowed])]
     unsourced = [f"{w}.{k}" for w, r in manifest["ranges"].items() for k, v in r.items()

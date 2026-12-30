@@ -11,10 +11,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import checks                       # noqa: E402
+import operating_points             # noqa: E402
 import pipeline                     # noqa: E402
+import sampler                      # noqa: E402
 from checks import Status           # noqa: E402
 from sampler import sample          # noqa: E402
-from wizards import WIZARDS         # noqa: E402
+from wizards import ISOLATED, WIZARDS  # noqa: E402
 
 with open(os.path.join(HERE, "ranges.json")) as f:
     RANGES = json.load(f)
@@ -194,6 +196,43 @@ def test_period_mean_closes_an_open_grid_and_refuses_another_span():
         checks.period_mean(open_grid, 2 * f)
 
 
+# ── insulation and operating points ─────────────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("wizard", [w for w in WIZARDS if w != "cmc"])
+def test_every_isolated_converter_and_no_other_states_an_insulation_level(wizard):
+    for s in sample(wizard, RANGES, 16):
+        level = s["spec"].get("config", {}).get("insulationType")
+        assert level in (("reinforced", "basic") if wizard in ISOLATED else (None,))
+
+
+@pytest.mark.parametrize("stated, input_voltage, output_voltage, level", [
+    (3000, 24, 12, "reinforced"), (2999, 400, 12, "basic"), (None, 60, 60, "basic"), (None, 60.1, 12, "reinforced"),
+    (None, 24, 61, "reinforced")])
+def test_the_insulation_level(stated, input_voltage, output_voltage, level):
+    spec = {"designRequirements": {"inputVoltage": {"minimum": 10, "maximum": input_voltage},
+                                   "outputs": [{"voltage": {"nominal": output_voltage}}]}}
+    sampler._add_insulation("flyback", spec, stated)
+    assert spec["config"]["insulationType"] == level
+    assert spec["designRequirements"].get("isolationVoltage") == stated
+
+
+def test_every_converter_says_how_its_parts_are_held():
+    assert set(operating_points.HOLD) == set(WIZARDS) - {"cmc"}
+
+
+def test_the_lowest_input_changes_the_input_only():
+    other = operating_points.lowest_input(BUCK)
+    assert other["operatingPoints"][0]["inputVoltage"] == BUCK["designRequirements"]["inputVoltage"]["minimum"]
+    assert other["operatingPoints"][0]["outputs"] == BUCK["operatingPoints"][0]["outputs"]
+    assert operating_points.lowest_input(other) is None
+
+
+def test_another_inductance_or_turns_ratio_is_another_magnetic():
+    one = {"T1": (1e-3, [4.0])}
+    assert operating_points.same_magnetics(one, {"T1": (1.01e-3, [4.0])})
+    for other in ({"T1": (1.02e-3, [4.0])}, {"T1": (1e-3, [4.1])}, {"T1": (1e-3, [])}, {"T2": (1e-3, [4.0])}):
+        assert not operating_points.same_magnetics(one, other)
+
+
 # ── with Kirchhoff ───────────────────────────────────────────────────────────────────────────────────────────────────
 def test_a_psfb_record_straight_from_topology_waveforms_has_no_waveform(validator):
     import PyKirchhoff
@@ -226,6 +265,24 @@ def test_a_setting_kirchhoff_does_not_use_stops_the_run(validator):
     spec["config"] = {"rectifierType": "fullBridge"}
     with pytest.raises(ValueError):
         pipeline.process({"id": "buck-003", "wizard": "buck", "spec": spec}, validator)
+
+
+def test_a_buck_has_the_same_inductor_at_its_three_operating_points(validator):
+    spec = copy.deepcopy(BUCK)
+    [(row, inputs)] = pipeline.process({"id": "buck-004", "wizard": "buck", "spec": spec}, validator)
+    assert (row["status"], len(row["operatingPointNames"]), row["operatingPointsLeftOut"]) == ("OK", 3, {})
+    points = {p["name"]: p["excitationsPerWinding"][0] for p in inputs["operatingPoints"]}
+    assert list(points)[1:] == ["lowest input, full load", "nominal input, half load"]
+    load = spec["operatingPoints"][0]["outputs"][0]["power"] / spec["designRequirements"]["outputs"][0]["voltage"]["nominal"]
+    means = [checks.period_mean(w["current"]["waveform"], w["frequency"]) for w in points.values()]
+    assert means == pytest.approx([load, load, load / 2], rel=0.05)
+
+
+def test_an_operating_point_that_would_change_the_magnetic_is_left_out(validator, monkeypatch):
+    monkeypatch.setitem(operating_points.HOLD, "buck", [])       # nothing held: half the load gives another inductor
+    [(row, inputs)] = pipeline.process({"id": "buck-005", "wizard": "buck", "spec": copy.deepcopy(BUCK)}, validator)
+    assert (row["status"], len(row["operatingPointNames"]), len(inputs["operatingPoints"])) == ("OK", 2, 2)
+    assert row["operatingPointsLeftOut"]["nominal input, half load"]["status"] == "OTHER_DESIGN"
 
 
 def test_a_large_difference_between_the_engines_is_a_status():
