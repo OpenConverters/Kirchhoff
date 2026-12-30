@@ -480,14 +480,14 @@ TEST_CASE("extract(NGSPICE): a run that ends inside start-up is extended to stea
     for (const auto& [topo, spec] : cases) {
         if (topo == "weinberg") {
             // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171). The web
-            // Weinberg spec's range is 20-30 V with turns ratios [1, 0.5]: at 30 V the operating point needs D = 0.444,
+            // Weinberg spec's range is 20-30 V with turns ratios [1, 0.5]: at 25 V, its nominal, the operating point needs D = 0.480,
             // the buck regime, which the classic Weinberg model does not cover. Both engines refuse the spec, so the
             // steady-state extension is no longer exercised on this deck.
             for (const char* engine : {"analytical", "ngspice"}) {
                 const std::string out = Kirchhoff::api::process_converter(topo, spec, engine);
                 INFO("topology=" << topo << " engine=" << engine << " out=" << out.substr(0, 300));
                 REQUIRE(out.rfind("Exception:", 0) == 0);
-                CHECK_THAT(out, Catch::Matchers::ContainsSubstring("cannot be evaluated at the input voltage 30 V"));
+                CHECK_THAT(out, Catch::Matchers::ContainsSubstring("needs D = 0.480000 < 0.5"));
             }
             continue;
         }
@@ -498,7 +498,7 @@ TEST_CASE("extract(NGSPICE): a run that ends inside start-up is extended to stea
     }
 }
 
-TEST_CASE("extract(NGSPICE): a deck that never settles is an error, not an operating point",
+TEST_CASE("extract(NGSPICE): a slow deck started cold comes back at its steady state, not in its start-up",
           "[extract][steady-state]") {
     if (!Kirchhoff::ngspice_in_process_available()) {
         WARN("libngspice not linked — steady-state extract skipped");
@@ -506,23 +506,27 @@ TEST_CASE("extract(NGSPICE): a deck that never settles is an error, not an opera
     }
     // The web isolated-buck default WITHOUT its initial conditions: its output LC (240 uH, 100 uF,
     // Q ~ 300) rings for ~0.3 s from a cold start, far beyond any bounded run. It used to come back as a
-    // 3.1 A primary peak against 0.14 A analytical; it must be refused.
+    // 3.1 A primary peak against 0.14 A analytical, and was then refused (STEADY_STATE_NOT_REACHED). At the duty without the
+    // stated efficiency (ABT #2762) the steady-state solve closes: it must give the point the precharged deck gives.
     // The capacitors and the coupling are the ones the circuit was written with (Alf 2026-12-23): today's design has
     // smaller capacitors and a 0.999 coupling, and settles.
     json tas = json::parse(Kirchhoff::api::design_tas("isolated_buck", R"KH({"designRequirements":{"inputType":"dc","inputVoltage":{"minimum":36,"maximum":72},"switchingFrequency":{"nominal":750000},"outputs":[{"name":"out","voltage":{"nominal":10},"regulation":"voltage"},{"name":"out2","voltage":{"nominal":10},"regulation":"voltage"}],"efficiency":0.9},"operatingPoints":[{"name":"full_load","inputVoltage":54,"ambientTemperature":25,"outputs":[{"name":"out","power":0.2},{"name":"out2","power":1}]}],"config":{"rippleRatio":0.4,"tranStopTime":0.00006933333333333333,"outputCapacitance":[0.0001,0.0001],"couplingCoefficient":0.9999}})KH"));
     REQUIRE(tas.at("simulation").contains("initialConditions"));
+    const auto peaks = [](const json& deck) {
+        const std::string out = Kirchhoff::api::extract_operating_point(deck.dump(), "ngspice", "");
+        INFO(out.substr(0, 300));
+        REQUIRE(out.rfind("Exception:", 0) != 0);
+        const json excs = json::parse(out).at("excitationsPerWinding");
+        REQUIRE(excs.size() == 2);
+        return std::make_pair(peak_abs(excs.at(0).at("current")), peak_abs(excs.at(1).at("current")));
+    };
+    const auto [primary, secondary] = peaks(tas);
     tas["simulation"].erase("initialConditions");
-    const std::string out = Kirchhoff::api::extract_operating_point(tas.dump(), "ngspice", "");
-    INFO(out.substr(0, 300));
-    REQUIRE(out.rfind("Exception:", 0) == 0);
-    // Decided on the code and its fields, never on the message (STEADY_STATE_NOT_REACHED).
-    const json err = json::parse(out.substr(std::string("Exception: ").size())).at("error");
-    CHECK(err.at("code") == "STEADY_STATE_NOT_REACHED");
-    CHECK(err.at("codeNumber") == static_cast<int>(Kirchhoff::KirchhoffErrorCode::STEADY_STATE_NOT_REACHED));
-    const json& data = err.at("data");
-    CHECK(data.at("windingChange").get<double>() > data.at("windingChangeLimit").get<double>());
-    CHECK(data.at("simulatedTime").get<double>() > 0.0);
-    CHECK(data.contains("winding"));
+    const auto [coldPrimary, coldSecondary] = peaks(tas);
+    INFO("precharged " << primary << " / " << secondary << " A, cold " << coldPrimary << " / " << coldSecondary << " A");
+    CHECK(coldPrimary == Catch::Approx(primary).epsilon(0.03));
+    CHECK(coldSecondary == Catch::Approx(secondary).epsilon(0.03));
+    CHECK(coldPrimary < 0.3);   // the start-up transient's was 3.1 A
 }
 
 TEST_CASE("extract(NGSPICE): the isolated buck reaches its own periodic steady state", "[extract][steady-state]") {
@@ -531,8 +535,8 @@ TEST_CASE("extract(NGSPICE): the isolated buck reaches its own periodic steady s
         return;
     }
     // The web isolated-buck default. Its output LC (240 uH, 100 uF, Q ~ 300) rings for ~0.3 s from any
-    // start that is not the deck's exact equilibrium, and the lossless deck, driven at the loss-compensated
-    // duty D = Vpri/(Vin*eta), settles at ~11.15 V rather than the 10 V design point. The extractor must
+    // start that is not the deck's exact equilibrium, and the deck, driven at
+    // the duty D = Vpri/Vin (the stated efficiency does not change it, ABT #2762), settles near the 10 V design point. The extractor must
     // solve for the deck's periodic steady state (shooting on the declared initial conditions) and extract
     // that period: the secondary then carries exactly the isolated rail's load current on average (charge
     // balance holds only in steady state), and each winding correlates with its analytical current.
@@ -556,7 +560,7 @@ TEST_CASE("extract(NGSPICE): the isolated buck reaches its own periodic steady s
     const double iSecMean = mean_of(excs.at(1).at("current"));
     INFO("secondary mean current=" << iSecMean);
     CHECK(iSecMean > 0.095);
-    CHECK(iSecMean < 0.115);   // 1 W on a rail that the lossless deck puts at ~10.4 V: ~0.104 A
+    CHECK(iSecMean < 0.115);   // 1 W on a rail that the deck puts near its 10 V: ~0.1 A
     const json& ana = j.at("analyticalWaveforms").at("T1").at("excitationsPerWinding");
     CHECK(correlation(excs.at(0).at("current"), ana.at(0).at("current")) > 0.8);
     CHECK(correlation(excs.at(1).at("current"), ana.at(1).at("current")) > 0.8);
@@ -643,15 +647,15 @@ TEST_CASE("extract(NGSPICE): the CLLLC I-know default at 380 V reaches its stead
         WARN("libngspice not linked — steady-state extract skipped");
         return;
     }
-    // The web's CLLLC "I know the design I want" default (Lm 350 uH, n 8, Lr1 50 uH, Cr1 33 nF, 90-150 kHz band,
-    // nominal 120 kHz) evaluated at 380 V: the engine solves 105.6 kHz, below the 123.9 kHz tank resonance. The run
+    // The web's CLLLC "I know the design I want" default (Lm 350 uH, n 8.5, Lr1 50 uH, Cr1 33 nF, 90-150 kHz band,
+    // nominal 120 kHz) evaluated at 380 V: the engine solves 103.8 kHz, below the 123.9 kHz tank resonance. The run
     // settles within ~2 ms (its output holds to +-3 mV over 60 ms) with a stationary ~6 kHz beat on the secondary
     // current; it was refused as "did not reach steady state within 0.032 s (winding 1 still changes by 5.49 %)".
-    const std::string spec = R"KH({"designRequirements":{"inputType":"dc","inputVoltage":{"minimum":380,"maximum":420},"switchingFrequency":{"nominal":120000},"outputs":[{"name":"out","voltage":{"nominal":48},"regulation":"voltage"}],"efficiency":0.95,"magnetizingInductance":{"nominal":0.00035},"turnsRatios":[{"nominal":8}]},"operatingPoints":[{"name":"full_load","inputVoltage":380,"ambientTemperature":25,"outputs":[{"name":"out","power":240}]}],"config":{"resonantBandMin":90000,"resonantBandMax":150000,"primarySeriesInductance":5e-05,"primaryResonantCapacitance":3.3e-08}})KH";
+    const std::string spec = R"KH({"designRequirements":{"inputType":"dc","inputVoltage":{"minimum":380,"maximum":420},"switchingFrequency":{"nominal":120000},"outputs":[{"name":"out","voltage":{"nominal":48},"regulation":"voltage"}],"efficiency":0.95,"magnetizingInductance":{"nominal":0.00035},"turnsRatios":[{"nominal":8.5}]},"operatingPoints":[{"name":"full_load","inputVoltage":380,"ambientTemperature":25,"outputs":[{"name":"out","power":240}]}],"config":{"resonantBandMin":90000,"resonantBandMax":150000,"primarySeriesInductance":5e-05,"primaryResonantCapacitance":3.3e-08}})KH";
     const std::string analytical = Kirchhoff::api::process_converter("clllc", spec, "analytical");
     REQUIRE(analytical.rfind("Exception:", 0) != 0);
     const double fsw = json::parse(analytical).at("diagnostics").at("switchingFrequency").get<double>();
-    CHECK(fsw == Catch::Approx(105.6e3).epsilon(0.002));
+    CHECK(fsw == Catch::Approx(103.8e3).epsilon(0.002));
     const std::string out = Kirchhoff::api::process_converter("clllc", spec, "ngspice");
     INFO(out.substr(0, 400));
     REQUIRE(out.rfind("Exception:", 0) != 0);
@@ -910,10 +914,10 @@ TEST_CASE("Reverse Cuk: delivers the Vin rail, every part sized for its side", "
             Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS)), 300.0);
         INFO(run.error);
         REQUIRE(run.success);
-        // The duty makes up for the losses the efficiency states; this lossless circuit settles above the nominal by them.
+        // The stated efficiency does not raise the rail (ABT #2762).
         const auto delivered = run.average("vin", (kCycles - 10) * period, kCycles * period);
         REQUIRE(delivered.has_value());
-        CHECK_THAT(*delivered, Catch::Matchers::WithinRel(vin / 0.9, 0.01));
+        CHECK_THAT(*delivered, Catch::Matchers::WithinRel(vin, 0.01));
         // The rail stays within its 1 % ripple.
         const auto& rail = run.vectors.at("vin");
         double low = std::numeric_limits<double>::max(), high = std::numeric_limits<double>::lowest();
@@ -921,13 +925,14 @@ TEST_CASE("Reverse Cuk: delivers the Vin rail, every part sized for its side", "
             if (run.time[i] > (kCycles - 1) * period) { low = std::min(low, rail[i]); high = std::max(high, rail[i]); }
         CHECK(high - low < 0.011 * *delivered);
 
-        // The largest ripple over the input range is the one asked for: 0.4 of L1's own mean current, 0.3 of L2's.
+        // The largest ripple over the input range is the one asked for: 0.4 of L1's own mean current, 0.3 of L2's,
+        // which is the source's: it carries the stated efficiency's margin (0.9, ABT #2762).
         const auto ripple = [&](double v, double inductance, double current) {
-            const double D = v / (vo * 0.9 + v);
+            const double D = v / (vo + v);
             return std::pair{vo * D * period / inductance / current, v * (1.0 - D) * period / inductance / current}; };
-        const double D16 = 16.0 / (vo * 0.9 + 16.0);
+        const double D16 = 16.0 / (vo + 16.0);
         CHECK_THAT(ripple(16.0, d.inductanceL1, power / 16.0).second, Catch::Matchers::WithinRel(0.4, 1e-6));
-        CHECK_THAT(ripple(16.0, d.inductanceL2, power / 16.0 * D16 / (1.0 - D16)).first, Catch::Matchers::WithinRel(0.3, 1e-6));
+        CHECK_THAT(ripple(16.0, d.inductanceL2, power / 16.0 * D16 / (1.0 - D16) / 0.9).first, Catch::Matchers::WithinRel(0.3, 1e-6));
 
         const json* cell = nullptr;
         for (const auto& stage : tas.at("topology").at("stages"))

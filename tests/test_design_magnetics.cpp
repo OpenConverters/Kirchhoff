@@ -282,8 +282,8 @@ TEST_CASE("Isolated buck: the rail's current swings through the leakage as simul
         CAPTURE(w);
         CHECK(current(t1, w).at("rms").get<double>() == Approx(t1.at("analyticalCurrentRms").at(w).get<double>()).epsilon(0.10));
     }
-    // The lossless deck runs at the duty for 95 % efficiency, so its rails settle at 1/0.95 of nominal.
-    CHECK(current(t1, 1).at("average").get<double>() == Approx(12.31 / 15.0 / 0.95).epsilon(0.02));
+    // The stated 95 % efficiency does not raise the rails (ABT #2762).
+    CHECK(current(t1, 1).at("average").get<double>() == Approx(12.31 / 15.0).epsilon(0.02));
 }
 
 // A SEPIC whose L1 current repeats within the settling tolerance while its flux still gained 1 % of the peak voltage per period.

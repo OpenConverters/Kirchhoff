@@ -369,7 +369,7 @@ LccDesign design_lcc(const json& tasInputs) {
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
     if (!(d.outputVoltage > 0)) throw std::invalid_argument(std::string(who) + "the output voltage must be positive");
     const double fSpec = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 1.0);
+    d.efficiency = req::conversion_efficiency(dr);
     if (tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty()) {
         const json& op = tasInputs.at("operatingPoints").at(0);
         d.inputVoltage = op.at("inputVoltage").get<double>();

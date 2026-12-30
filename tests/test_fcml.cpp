@@ -99,16 +99,16 @@ TEST_CASE("FCML design: (N-1)² smaller inductor, flying capacitors sized, contr
         const auto b = Kirchhoff::design_boost(spec(200, 400, 400, 100e3, {{"levels", n}}));
         CHECK(b.flyingCapacitance > 0);
     }
-    // At efficiency η the cell switches D = Vo/(η·Vin): L is sized from that waveform (the lossless cell's output
-    // Vo/η), the one the deck runs — not from Vo/Vin.
+    // A stated efficiency does not change the duty the cell switches at, D = Vo/Vin (ABT #2762): L is sized from that
+    // waveform, the one the deck runs.
     {
         json s = spec(48, 12, 120, 200e3, {{"levels", 3}});
         s["designRequirements"]["efficiency"] = 0.75;   // far enough from 1 that sizing from Vo would differ by ~4 %
         const auto d = Kirchhoff::design_buck(s);
-        CHECK_THAT(d.dutyCycle, WithinRel(12.0 / (0.75 * 48.0), 1e-9));
+        CHECK_THAT(d.dutyCycle, WithinRel(12.0 / 48.0, 1e-9));
         double worst = 0;
         for (int i = 0; i <= 400; ++i) {
-            const double vin = 43.2 + (52.8 - 43.2) * i / 400.0, x = 12.0 / 0.75 / vin * 2, delta = x - std::floor(x);
+            const double vin = 43.2 + (52.8 - 43.2) * i / 400.0, x = 12.0 / vin * 2, delta = x - std::floor(x);
             worst = std::max(worst, vin / 2 * delta * (1 - delta) / (200e3 * 2));
         }
         CHECK_THAT(d.inductance, WithinRel(worst / (0.4 * 10.0), 0.01));

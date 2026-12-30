@@ -42,7 +42,7 @@ ViennaDesign design_vienna(const json& tasInputs) {
     d.lineFrequency      = nominal(dr.at("lineFrequency"));
     d.outputVoltage      = nominal(dr.at("outputs").at(0).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency         = dr.value("efficiency", 1.0);
+    d.efficiency         = req::conversion_efficiency(dr);
     if (tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty())
         d.outputPower = tasInputs.at("operatingPoints").at(0).at("outputs").at(0).at("power").get<double>();
     else

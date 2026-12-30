@@ -117,7 +117,7 @@ TwoSidedTank two_sided_tank(const json& config, bool reverse, double turnsRatio,
 }
 
 TwoSidedWindings two_sided_windings(const json& config, bool reverse, double turnsRatio, double inputVoltage, double outputVoltage,
-                                    double outputPower, double operatingFrequency, double magnetizingInductance,
+                                    double outputPower, double efficiency, double operatingFrequency, double magnetizingInductance,
                                     double primaryResonantInductance, double primaryResonantCapacitance,
                                     double secondaryResonantInductance, double secondaryResonantCapacitance) {
     namespace AN = Kirchhoff::analytical;
@@ -130,14 +130,14 @@ TwoSidedWindings two_sided_windings(const json& config, bool reverse, double tur
     if (!reverse) {
         w.operatingPoint = AN::analytical_cllc(driving, {receiving}, {outputPower / receiving}, {n}, operatingFrequency,
             magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance, secondaryResonantInductance,
-            secondaryResonantCapacitance, 1.0, AN::SrcRectifier::FULL_BRIDGE, network);
+            secondaryResonantCapacitance, 1.0, AN::SrcRectifier::FULL_BRIDGE, network, efficiency);
     } else {
         // Reverse (ABT #85): the same circuit with its sides exchanged, so the model's [driving, receiving] windings are
         // T1's [secondary (Vout), primary (Vin)]. The primary is the PASSIVE winding and the secondary the SOURCE (MAS);
         // the solve has the driven one passive, so both currents change sign. Voltages are in the common dot reference.
         MAS::OperatingPoint raw = AN::analytical_cllc(driving, {receiving}, {outputPower / receiving}, {1.0 / n},
             operatingFrequency, magnetizingInductance / (n * n), secondaryResonantInductance, secondaryResonantCapacitance,
-            primaryResonantInductance, primaryResonantCapacitance, 1.0, AN::SrcRectifier::FULL_BRIDGE, network);
+            primaryResonantInductance, primaryResonantCapacitance, 1.0, AN::SrcRectifier::FULL_BRIDGE, network, efficiency);
         auto& ex = raw.get_mutable_excitations_per_winding();
         MAS::OperatingPointExcitation vinW = ex.at(1), voutW = ex.at(0);
         vinW.set_name(std::string("Primary"));
@@ -222,7 +222,7 @@ CllcDesign design_cllc(const json& tasInputs) {
                 "Kirchhoff CLLC: a negative output rail is not supported by this topology. Its secondary is an ACTIVE BRIDGE, whose output polarity is set by the gate PATTERN rather than by device orientation, so the mirror used for the diode-rectified topologies (flyback, forward family, push-pull, acf, llc, src) does not apply here. Send |Vout| — refusing rather than silently designing a POSITIVE rail (ABT #904).");
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 1.0);
+    d.efficiency = req::conversion_efficiency(dr);
     if (tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty()) {
         const json& op = tasInputs.at("operatingPoints").at(0);
         d.inputVoltage = op.at("inputVoltage").get<double>();
@@ -466,7 +466,7 @@ CllcDesign design_cllc(const json& tasInputs) {
     d.operatingFrequency = op.operatingFrequency;
     d.requiredGain = op.requiredGain;
     size_capacitors(two_sided_worst_capacitor_stress(
-        "design_cllc", d.config, op, d.reverse, d.turnsRatio, kRunningEfficiency, Vin, vinMin, vinMax, Vo, d.outputPower,
+        "design_cllc", d.config, op, d.reverse, d.turnsRatio, d.efficiency, Vin, vinMin, vinMax, Vo, d.outputPower,
         d.resonantFrequency, d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance,
         d.secondaryResonantInductance, d.secondaryResonantCapacitance, &branches));
     return d;
@@ -512,18 +512,20 @@ TwoSidedCapacitorStress two_sided_worst_capacitor_stress(
         return two_sided_capacitor_stress(op.tank, op.operatingFrequency / op.tank.frequencyRatio, reverse, turnsRatio,
                                           reverse ? outputVoltage : vin);
     };
+    // The solves run without the stated efficiency; the driving side's current, and its capacitor's swing, carry its margin.
     TwoSidedCapacitorStress worst = of(operating, inputVoltage);
     for (double vin : {minimumInputVoltage, maximumInputVoltage})
-        if (two_sided_regulation_check(who, config, reverse, turnsRatio, efficiency, vin, outputVoltage, outputPower,
+        if (two_sided_regulation_check(who, config, reverse, turnsRatio, kRunningEfficiency, vin, outputVoltage, outputPower,
                                        magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
                                        secondaryResonantInductance, secondaryResonantCapacitance, branches).regulates()) {
             const auto at = of(two_sided_resonant_operating_point(
-                who, "turns ratio", config, reverse, turnsRatio, efficiency, vin, outputVoltage, outputPower,
+                who, "turns ratio", config, reverse, turnsRatio, kRunningEfficiency, vin, outputVoltage, outputPower,
                 resonantFrequency, magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
                 secondaryResonantInductance, secondaryResonantCapacitance, branches), vin);
             worst = {worst_of(worst.outputRipple, at.outputRipple), std::max(worst.primaryPeakVoltage, at.primaryPeakVoltage),
                      std::max(worst.secondaryPeakVoltage, at.secondaryPeakVoltage)};
         }
+    (reverse ? worst.secondaryPeakVoltage : worst.primaryPeakVoltage) /= efficiency;
     return worst;
 }
 
@@ -719,7 +721,7 @@ json build_cllc_tas(const CllcDesign& d) {
     // excitations below come from. ItankX: the Vin side (primary winding, Lr1, primary bridge); IsecX: the Vout side.
     const double fr = d.operatingFrequency;
     const TwoSidedWindings windings = two_sided_windings(
-        d.config, d.reverse, n, d.inputVoltage, d.outputVoltage, d.outputPower, fr, d.magnetizingInductance,
+        d.config, d.reverse, n, d.inputVoltage, d.outputVoltage, d.outputPower, d.efficiency, fr, d.magnetizingInductance,
         d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance);
     const double ItankRms = windings.inputSideRms, ItankPk = windings.inputSidePeak, ItankPkPk = 2.0 * ItankPk;
     const double IsecRms = windings.outputSideRms, IsecPk = windings.outputSidePeak, IsecPkPk = 2.0 * IsecPk;

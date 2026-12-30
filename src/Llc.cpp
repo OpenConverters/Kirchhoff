@@ -100,7 +100,7 @@ LlcDesign design_llc(const json& tasInputs) {
     // Rail polarity (ABT #904): design math on |Vout|; the sign only relabels terminals.
     d.outputVoltage = std::fabs(nominal(dr.at("outputs").at(0).at("voltage")));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 1.0);
+    d.efficiency = req::conversion_efficiency(dr);
     if (tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty()) {
         const json& op = tasInputs.at("operatingPoints").at(0);
         d.inputVoltage = op.at("inputVoltage").get<double>();
@@ -115,9 +115,8 @@ LlcDesign design_llc(const json& tasInputs) {
     d.inputVoltageMin = vinMin;
     d.inputVoltageMax = vinMax;
 
-    // Stated efficiency: margin in the turns ratio only. The running frequency is solved without it, for the losses that
-    // are modelled, so the simulated output is the one asked for (ABT #2762).
-    const double etaConv = req::conversion_efficiency(dr);
+    // Stated efficiency: margin in the input current and the parts that carry it. The turns ratio takes none, so the tank runs
+    // at the frequency asked for (ABT #2762, #4267).
 
     const double Vin = d.inputVoltage, Vo = d.outputVoltage;
     const double Iout = d.outputPower / Vo;
@@ -150,14 +149,14 @@ LlcDesign design_llc(const json& tasInputs) {
     const double VbridgeNom = Vbridge * vinNom / Vin;
     auto nForRail = [&](double Vo_i, double Vd_i) -> double {
         switch (d.rectifierType) {
-            case RectifierType::FullBridge:     return etaConv * VbridgeNom / (Vo_i + 2.0 * Vd_i);
-            case RectifierType::VoltageDoubler: return 2.0 * etaConv * VbridgeNom / (Vo_i + 2.0 * Vd_i);
+            case RectifierType::FullBridge:     return VbridgeNom / (Vo_i + 2.0 * Vd_i);
+            case RectifierType::VoltageDoubler: return 2.0 * VbridgeNom / (Vo_i + 2.0 * Vd_i);
             case RectifierType::CurrentDoubler:
                 // CD delivers ~half the winding peak; the REALIZED factor (≈0.465) sits a bit below the ideal 0.5
                 // from rectifier conduction + sinusoidal averaging at fr. Documented + config-overridable
                 // (cdOutputFactor), in the spirit of the KirchhoffConfig numerical constants.
-                return cfg::get(d.config, "cdOutputFactor", 0.465) * etaConv * VbridgeNom / (Vo_i + Vd_i);
-            case RectifierType::CenterTapped:   return etaConv * VbridgeNom / (Vo_i + Vd_i);
+                return cfg::get(d.config, "cdOutputFactor", 0.465) * VbridgeNom / (Vo_i + Vd_i);
+            case RectifierType::CenterTapped:   return VbridgeNom / (Vo_i + Vd_i);
         }
         throw std::runtime_error("Kirchhoff LLC: unreachable rectifier type");
     };
@@ -399,7 +398,7 @@ LlcDesign design_llc(const json& tasInputs) {
     CapacitorCurrent perAmpere{};
     double chargeTime = 0.0;
     {
-        d.resonantCapacitorPeakVoltage = operatingTank->capacitorPeak * Vbridge;
+        d.resonantCapacitorPeakVoltage = operatingTank->capacitorPeak * Vbridge / d.efficiency;
         RectifiedRipple ripple = rectified_ripple(*operatingTank, tank.resonantFrequency);
         if (!driveAtFsw)
             for (double vin : {vinMin, vinMax}) {
@@ -407,7 +406,7 @@ LlcDesign design_llc(const json& tasInputs) {
                 const auto at = operating(ratio, vin).branch.at_gain(required_gain(d, Vbridge * vin / Vin));
                 if (!at) continue;   // refused when run there
                 ripple = worst_of(ripple, rectified_ripple(*at, tank.resonantFrequency));
-                d.resonantCapacitorPeakVoltage = std::max(d.resonantCapacitorPeakVoltage, at->capacitorPeak * Vbridge * vin / Vin);
+                d.resonantCapacitorPeakVoltage = std::max(d.resonantCapacitorPeakVoltage, at->capacitorPeak * Vbridge * vin / Vin / d.efficiency);
             }
         perAmpere = ripple.perAmpere;
         chargeTime = ripple.chargeTime;
@@ -465,8 +464,8 @@ json build_llc_tas(const LlcDesign& d) {
     const double Iout = d.outputPower / d.outputVoltage;
     const LlcTank tankCircuit = llc_tank(d, Vdrive);
     const AN::SrcExactTank tank = AN::llc_exact_tank(fr / tankCircuit.resonantFrequency, tankCircuit.loadConductance, tankCircuit.network);
-    const double ItankRms  = tank.currentRms() * Vdrive / tankCircuit.impedance;   // primary winding current
-    const double ItankPk   = tank.currentPeak() * Vdrive / tankCircuit.impedance;
+    const double ItankRms  = tank.currentRms() * Vdrive / tankCircuit.impedance / d.efficiency;   // primary winding current, with its margin
+    const double ItankPk   = tank.currentPeak() * Vdrive / tankCircuit.impedance / d.efficiency;
     const double ItankPkPk = 2.0 * ItankPk;
     const int wpo = rectifier_windings_per_output(d.rectifierType);  // 2 (CT) | 1 (FB/CD/VD)
     // Secondary rectifier current peak: a rectified half-sine of the reflected tank current, pk=(π/2)·Iout
@@ -536,7 +535,8 @@ json build_llc_tas(const LlcDesign& d) {
     }
     const MAS::OperatingPoint aopT1 = AN::analytical_llc(d.inputVoltage, vEmbeds, iEmbeds, nEmbeds, fr,
                                                          d.magnetizingInductance, d.resonantInductance,
-                                                         d.resonantCapacitance, d.fullBridge ? 1.0 : 0.5, rect, llc_tank_circuit(d));
+                                                         d.resonantCapacitance, d.fullBridge ? 1.0 : 0.5, rect, llc_tank_circuit(d),
+                                                         d.efficiency);
     const std::vector<json> windings = AN::excitations_processed(aopT1, "T1");
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, turnsRatios, isoSides,

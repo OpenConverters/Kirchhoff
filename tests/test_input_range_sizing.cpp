@@ -244,14 +244,14 @@ TEST_CASE("SRC: frequency regulation delivers the output at every input of the r
         CHECK(d.at(vop).resonantCapacitance == d.at(36.0).resonantCapacitance);
     }
     // The tank is solved through the converter's circuit (Lm, leakage, split caps, diode drop — ABT #2179), driven
-    // at the derated bridge amplitude η·k·Vin.
+    // at the bridge amplitude k·Vin; the stated efficiency is margin in the ratio and the current (ABT #2762).
     auto network = [&](const Kirchhoff::SrcDesign& dd, double vop) {
         return Kirchhoff::analytical::src_tank_network(Kirchhoff::src_tank_circuit(dd), dd.resonantInductance,
-                                                       dd.resonantCapacitance, eta * k * vop, {dd.turnsRatio});
+                                                       dd.resonantCapacitance, k * vop, {dd.turnsRatio});
     };
     // Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo (ABT #2171). The tank resonates at the
-    // 100 kHz design frequency, and at 36 V the bridge runs just above it, at the gain n·(Vo+Vd)/(η·k·Vin_min) — the
-    // 1/1.08 headroom the ratio carries (to its 0.01 rounding).
+    // 100 kHz design frequency, and at 36 V the bridge runs just above it, at the gain n·(Vo+Vd)/(k·Vin_min) — the
+    // 1/1.08 headroom and the efficiency the ratio carries (to its 0.01 rounding).
     {
         const double n36 = d.at(36.0).turnsRatio, Vd36 = d.at(36.0).outputs.at(0).diodeDrop;
         const auto& d36 = d.at(36.0);
@@ -261,7 +261,7 @@ TEST_CASE("SRC: frequency regulation delivers the output at every input of the r
                    WithinRel(Kirchhoff::analytical::src_exact_frequency_ratio(d36.tankGain, R0 / (n36 * n36 * d36.loadResistance),
                                                                                 network(d36, vinMin)) *
                                  100e3, 1e-9));
-        CHECK_THAT(d.at(36.0).tankGain, WithinRel(n36 * (vo + Vd36) / (eta * k * vinMin), 1e-12));
+        CHECK_THAT(d.at(36.0).tankGain, WithinRel(n36 * (vo + Vd36) / (k * vinMin), 1e-12));
         CHECK(d.at(36.0).tankGain < 1.0);
     }
     CHECK_THAT(1.0 / (2.0 * M_PI * std::sqrt(d.at(36.0).resonantInductance * d.at(36.0).resonantCapacitance)),
@@ -284,7 +284,7 @@ TEST_CASE("SRC: frequency regulation delivers the output at every input of the r
             CHECK(st.at("waveform").at("frequency").get<double>() == d.at(vop).switchingFrequency);
         // The output reaches its target at every input: the series tank's exact gain at the operating frequency into
         // the reflected load (the rectifier's DC resistance referred to the primary, n²·R) delivers exactly the 12 V
-        // target, n·(Vo+Vd) = M·η·k·Vin. Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo (ABT
+        // target, n·(Vo+Vd) = M·k·Vin. Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo (ABT
         // #2171) — before, 36 V ran at resonance and every input delivered that point's 1.08 headroom.
         const auto& dd = d.at(vop);
         const double n = dd.turnsRatio, Vd = dd.outputs.at(0).diodeDrop;
@@ -293,25 +293,34 @@ TEST_CASE("SRC: frequency regulation delivers the output at every input of the r
         const auto tank = Kirchhoff::analytical::src_exact_tank(dd.switchingFrequency / f0,
                                                                 R0 / (n * n * dd.loadResistance), network(dd, vop));
         const double M = tank.gain;
-        const double delivered = M * eta * k * vop / n - Vd;
-        CHECK_THAT(M, WithinRel(n * (vo + Vd) / (eta * k * vop), 1e-9));
+        const double delivered = M * k * vop / n - Vd;
+        CHECK_THAT(M, WithinRel(n * (vo + Vd) / (k * vop), 1e-9));
         CHECK_THAT(delivered, WithinRel(vo, 1e-9));
         CHECK(dd.outputVoltage == vo);
         // Regulated, the primary carries the same rectified (load) current at every input (unregulated at resonance it
         // doubled from 36 V to 72 V: 6.07 A -> 12.15 A rms); its rms is the exact tank current's, a sine at 36 V and
         // two arcs per half period above resonance. 1 %: the 256-sample waveform.
         CHECK_THAT(res.at("diagnostics").at("primaryRmsCurrent").get<double>(),
-                   WithinRel(tank.currentRms() * k * vop / R0, 0.01));
+                   WithinRel(tank.currentRms() * k * vop / R0 / eta, 0.01));
         // Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo (ABT #2171): 36 V now runs above
         // resonance too (two arcs, not a sine), and the rms rises with the frequency, 5.35 / 5.51 / 5.54 A at
         // 36 / 54 / 72 V (it was 6.07 / 6.17 / 6.27 A with 36 V at resonance delivering the 1.08 headroom).
         CHECK_THAT(res.at("diagnostics").at("primaryRmsCurrent").get<double>(),
                    WithinRel(r.at(36.0).at("diagnostics").at("primaryRmsCurrent").get<double>(), 0.04));
     }
-    // Below the range minimum no frequency delivers the output: refused, naming the input and what it reaches.
+    // Below the range minimum the margin of the ratio (1.08 headroom, stated efficiency 0.9) still carries the output down to
+    // 30 V = 36 V * 0.9 / 1.08, at the tank's resonance and with the same ratio (refused until ABT #2762).
     {
-        const std::string e = run_error("src", at_input_voltage(base, 30.0));
-        CHECK_THAT(e, ContainsSubstring("at the input voltage 30 V"));
+        const auto below = Kirchhoff::design_src(at_input_voltage(base, 30.0));
+        CHECK(below.turnsRatio == d.at(36.0).turnsRatio);
+        CHECK(below.switchingFrequency >= 100e3);
+        CHECK_THAT(below.switchingFrequency, WithinRel(100e3, 0.02));
+        CHECK_THAT(below.outputVoltage, WithinRel(vo, 1e-6));
+    }
+    // Further down no frequency delivers the output: refused, naming the input and the range (Alf 2026-12-30).
+    {
+        const std::string e = run_error("src", at_input_voltage(base, 25.0));
+        CHECK_THAT(e, ContainsSubstring("at the input voltage 25 V"));
         CHECK_THAT(e, ContainsSubstring("range minimum 36 V"));
     }
     // A switching band whose maximum lies below the frequency 72 V needs is refused, with the output it reaches.
@@ -573,9 +582,9 @@ json clllc_pinned(json spec, const json& designDiagnostics) {
     return spec;
 }
 
-// The design against its own simulation (Alf 2026-12-25). The deck carries no losses for the stated efficiency, so it delivers
-// the design's rail over that efficiency; in reverse that rail has no capacitor of its own in the deck and gets 10 uF here.
-void check_clllc_simulated(const Kirchhoff::ClllcDesign& d, double efficiency) {
+// The design against its own simulation (Alf 2026-12-25): it delivers the design's rail, whatever the stated efficiency (ABT
+// #2762); in reverse that rail has no capacitor of its own in the deck and gets 10 uF here.
+void check_clllc_simulated(const Kirchhoff::ClllcDesign& d) {
     json tas = Kirchhoff::build_clllc_tas(d);
     for (auto& an : tas.at("simulation").at("analyses"))
         if (an.value("type", "") == "transient") an["stopTime"] = 0.030;
@@ -586,10 +595,11 @@ void check_clllc_simulated(const Kirchhoff::ClllcDesign& d, double efficiency) {
         deck.insert(end, "Cbus Vin 0 10u\n");
     }
     const auto r = Kirchhoff::run_ngspice_in_process(deck);
+    INFO(Kirchhoff::to_string(r.status) << ": " << r.error);
     REQUIRE(r.success);
     const auto delivered = r.average(d.reverse ? "vin" : "vout", r.time.back() - 100.0 / d.operatingFrequency, r.time.back());
     REQUIRE(delivered.has_value());
-    CHECK_THAT(*delivered, WithinRel((d.reverse ? d.inputVoltage : d.outputVoltage) / efficiency, 0.01));
+    CHECK_THAT(*delivered, WithinRel(d.reverse ? d.inputVoltage : d.outputVoltage, 0.01));
 }
 
 void check_clllc_design_then_pin(const std::string& direction) {
@@ -607,7 +617,7 @@ void check_clllc_design_then_pin(const std::string& direction) {
         CHECK(d.operatingFrequency >= 90e3);
         CHECK(d.operatingFrequency <= 150e3);
         CHECK(r.at("diagnostics").at("switchingFrequency").get<double>() == d.operatingFrequency);
-        check_clllc_simulated(d, 0.95);
+        check_clllc_simulated(d);
     }
 }
 
@@ -638,24 +648,26 @@ TEST_CASE("CLLLC: an input range no turns ratio covers inside the band is refuse
 TEST_CASE("CLLLC: the ratio sits the stated gain margin inside the end of the working window nearest unity",
           "[input-range][clllc]") {
     // Alf 2026-11-01: "End nearest unity, with a margin". Over 350-450 V (Alf 2026-12-25: 380-420 V no longer needs a
-    // shifted ratio) the unity-at-nominal ratio 0.95*400/48 = 7.91667 leaves the 350 V corner less than
-    // cfg::kClllcRatioGainMargin under the tank's peak. The design steps down until that corner needs exactly
-    // peak/(1 + margin), and the 450 V corner keeps at least the margin above the lowest gain of the band.
+    // shifted ratio) the ratio 0.95*400/48 = 7.91667 (unity at nominal, less the efficiency) leaves the 450 V corner less
+    // than cfg::kClllcRatioGainMargin above the lowest gain of the band. The design steps up until that corner needs exactly
+    // lowest*(1 + margin), and the 350 V corner keeps at least the margin under the tank's peak. (With the efficiency in the
+    // running gain it was the 350 V corner that bound, and the ratio stepped down; ABT #2762.)
     json s = clllc_web_spec(400.0);
     s["designRequirements"]["inputVoltage"] = {{"minimum", 350.0}, {"maximum", 450.0}};
     const auto d = Kirchhoff::design_clllc(s);
     const double m = Kirchhoff::cfg::kClllcRatioGainMargin;
     const auto at = [&](double vin) {
         const auto chk = Kirchhoff::two_sided_regulation_check(
-            "design_clllc", s.at("config"), false, d.turnsRatio, 0.95, vin, 48.0, 240.0, d.magnetizingInductance,
+            "design_clllc", s.at("config"), false, d.turnsRatio, Kirchhoff::kRunningEfficiency, vin, 48.0, 240.0, d.magnetizingInductance,
             d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance);
         REQUIRE(chk.reachable);
         return chk;
     };
     const auto low = at(350.0), high = at(450.0);
-    CHECK_THAT(low.requiredGain, WithinRel(low.reachable->maximum / (1.0 + m), 1e-6));
-    CHECK(high.requiredGain >= high.reachable->minimum * (1.0 + m));
-    CHECK(d.turnsRatio < 0.95 * 400.0 / 48.0);
+    // The ratio is settled to a hundredth of the margin it keeps (range_turns_ratio).
+    CHECK(low.requiredGain <= low.reachable->maximum / (1.0 + m));
+    CHECK_THAT(high.requiredGain, WithinRel(high.reachable->minimum * (1.0 + m), 0.01 * m));
+    CHECK(d.turnsRatio > 0.95 * 400.0 / 48.0);
     // Both ends deliver in simulation with the ratio kept.
     for (double vin : {350.0, 450.0}) {
         INFO("at " << vin << " V");
@@ -663,7 +675,7 @@ TEST_CASE("CLLLC: the ratio sits the stated gain margin inside the end of the wo
         end["operatingPoints"][0]["inputVoltage"] = vin;
         const auto e = Kirchhoff::design_clllc(end);
         CHECK_THAT(e.turnsRatio, WithinRel(d.turnsRatio, 1e-9));
-        check_clllc_simulated(e, 0.95);
+        check_clllc_simulated(e);
     }
 }
 

@@ -239,15 +239,15 @@ TEST_CASE("Duty and dead-time pins are refused where they cannot be honoured", "
 
 TEST_CASE("Isolated buck-boost: a duty above the efficiency runs and reports the rail it gives",
           "[duty-pin][isolated-buck-boost]") {
-    // D = (V + Vd)/(Vin·η + V + Vd) has no limit at η (ABT #4312): 12 V asked for, about 820 V given at 0.95.
-    const double D = 0.95, vin = 48.0, eta = 0.9;
+    // D = (V + Vd)/(Vin + V + Vd) has no limit at η (ABT #4312, #2762): 12 V asked for, about 911 V given at 0.95.
+    const double D = 0.95, vin = 48.0;
     json s = spec(36.0, vin, 72.0, vin, {{12.0, 20.0}, {12.0, 10.0}}, 100e3, json::object(), json{{"forcedDutyCycle", D}});
     const json r = process("isolated_buck_boost", s);
     CHECK(stimulus_duty(r, "QS1") == D);
     CHECK_THAT(analytical_primary_duty(r), WithinAbs(D, 1e-9));
     const json& o = r.at("diagnostics").at("outputs").at(0);
     CHECK(o.at("requestedVoltage").get<double>() == 12.0);
-    const double drop = D * vin * eta / (1.0 - D) - o.at("voltage").get<double>();   // the rectifier's
+    const double drop = D * vin / (1.0 - D) - o.at("voltage").get<double>();   // the rectifier's
     CHECK(drop > 0.0);
     CHECK(drop < 1.5);
     s["config"]["forcedDutyCycle"] = 1.0;
@@ -256,9 +256,9 @@ TEST_CASE("Isolated buck-boost: a duty above the efficiency runs and reports the
 
 TEST_CASE("Isolated buck runs its deck and its model at the pinned duty, the rails it delivers are results",
           "[duty-pin][isolated-buck]") {
-    // Vpri follows the solver's own law D = Vpri/Vin·η, so Vpri = D·Vin/η; each isolated rail is the winding's
+    // Vpri follows the solver's own law D = Vpri/Vin, so Vpri = D·Vin; each isolated rail is the winding's
     // flyback voltage Vpri/N_k less its rectifier drop.
-    const double D = 0.3, vin = 48.0, eta = 0.9;
+    const double D = 0.3, vin = 48.0;
     for (const auto& outs : {std::vector<std::pair<double, double>>{{12.0, 60.0}, {5.0, 10.0}},
                              std::vector<std::pair<double, double>>{{12.0, 60.0}, {5.0, 10.0}, {3.3, 5.0}}}) {
         CAPTURE(outs.size());
@@ -270,7 +270,7 @@ TEST_CASE("Isolated buck runs its deck and its model at the pinned duty, the rai
         CHECK(d.at("forcedDutyCycle").get<double>() == D);
         REQUIRE(d.at("outputs").size() == outs.size());
         const double vpri = d.at("outputs").at(0).at("voltage").get<double>();
-        CHECK_THAT(vpri, WithinRel(D * vin / eta, 1e-12));
+        CHECK_THAT(vpri, WithinRel(D * vin, 1e-12));
         const json& ratios = component(r, "T1").at("data").at("inputs").at("designRequirements").at("turnsRatios");
         for (size_t i = 0; i < outs.size(); ++i) {
             CAPTURE(i);
@@ -290,10 +290,12 @@ TEST_CASE("Isolated buck runs its deck and its model at the pinned duty, the rai
 }
 
 TEST_CASE("Isolated buck duty pins that cannot be honoured are refused", "[duty-pin][isolated-buck][errors]") {
-    // η = 0.9: D = 0.95 needs the primary rail above the input voltage.
-    CHECK_THAT(refusal("isolated_buck", spec(36.0, 48.0, 72.0, 48.0, {{12.0, 60.0}, {5.0, 10.0}}, 100e3,
-                                             json::object(), json{{"forcedDutyCycle", 0.95}})),
-               ContainsSubstring("Duty Cycle"));
+    // D = 0.95 gives a primary rail of 0.95·48 V whatever the stated efficiency (0.9 here); a duty of 1 is none (ABT #2762).
+    const auto pinned = [](double duty) { return spec(36.0, 48.0, 72.0, 48.0, {{12.0, 60.0}, {5.0, 10.0}}, 100e3,
+                                                      json::object(), json{{"forcedDutyCycle", duty}}); };
+    CHECK_THAT(process("isolated_buck", pinned(0.95)).at("diagnostics").at("outputs").at(0).at("voltage").get<double>(),
+               WithinRel(0.95 * 48.0, 1e-12));
+    CHECK_THAT(refusal("isolated_buck", pinned(1.0)), ContainsSubstring("Duty Cycle"));
 }
 
 // ── Isolated buck dead time (Alf 2026-11-01: "Kirchhoff takes the dead time", "Use the spec's diode drop") ──────
@@ -518,8 +520,8 @@ TEST_CASE("Isolated buck dead time below efficiency 1: the current that reaches 
         const json an = process("isolated_buck", isolated_buck_web_default_spec(Vin));
         const double D = analytical_primary_duty(an);
         const AN::IsolatedBuckDeadTimes regime =
-            AN::isolated_buck_dead_times(Vpri / Vin * eta, Vin, Vpri, imAverage, fs, L, td, Vf);
-        CHECK_THAT(D, WithinAbs(Vpri / Vin * eta + regime.dutyShift, 1e-12));
+            AN::isolated_buck_dead_times(Vpri / Vin, Vin, Vpri, imAverage, fs, L, td, Vf);
+        CHECK_THAT(D, WithinAbs(Vpri / Vin + regime.dutyShift, 1e-12));
         CHECK_FALSE(regime.negative[0]);
         CHECK(regime.negative[1]);
         const double x = regime.conduction[1];
@@ -683,17 +685,17 @@ TEST_CASE("Reverse-flow CLLC and CLLLC report the driving bridge's duty", "[duty
 
 TEST_CASE("Four-switch buck-boost reports the duty of the leg that switches, and both legs in buck-boost",
           "[duty-pin][fsbb]") {
-    const double eta = 0.9;
+    // The spec states an efficiency of 0.9: margin, not duty (ABT #2762).
     SECTION("buck region: the buck leg's duty") {
         const json r = process("fsbb", spec(36.0, 48.0, 72.0, 48.0, {{12.0, 60.0}}, 100e3, json::object(),
                                             json::object()));
-        CHECK_THAT(analytical_primary_duty(r), WithinAbs(12.0 / (48.0 * eta), 1e-12));
+        CHECK_THAT(analytical_primary_duty(r), WithinAbs(12.0 / 48.0, 1e-12));
         CHECK_FALSE(r.at("diagnostics").contains("boostLegDutyCycle"));
     }
     SECTION("boost region: the boost leg's duty") {
         const json r = process("fsbb", spec(10.0, 12.0, 14.0, 12.0, {{48.0, 60.0}}, 100e3, json::object(),
                                             json::object()));
-        CHECK_THAT(analytical_primary_duty(r), WithinAbs(1.0 - 12.0 * eta / 48.0, 1e-12));
+        CHECK_THAT(analytical_primary_duty(r), WithinAbs(1.0 - 12.0 / 48.0, 1e-12));
         CHECK_FALSE(r.at("diagnostics").contains("boostLegDutyCycle"));
     }
     SECTION("buck-boost split-PWM: buck leg t2, boost leg t1") {

@@ -46,7 +46,7 @@ WeinbergDesign design_weinberg(const json& tasInputs) {
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", 0.02);   // SR / bridge complementary dead band
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 1.0);
+    d.efficiency = req::conversion_efficiency(dr);
     {
         const json& op = tasInputs.at("operatingPoints").at(0);
         d.inputVoltage = op.at("inputVoltage").get<double>();

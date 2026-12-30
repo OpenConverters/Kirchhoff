@@ -138,7 +138,7 @@ TwoSidedCapacitorStress two_sided_capacitor_stress(const analytical::SrcExactTan
 
 /**
  * @brief The same at the worst of the operating point and the two ends of the input range. An input the tank cannot
- *        deliver the output from sets none.
+ *        deliver the output from sets none. `efficiency`: margin on the driving side's capacitor (its current).
  */
 TwoSidedCapacitorStress two_sided_worst_capacitor_stress(
     const std::string& who, const nlohmann::json& config, const TwoSidedOperatingPoint& operating, bool reverse, double turnsRatio,
@@ -157,7 +157,7 @@ struct TwoSidedWindings {
 };
 TwoSidedWindings two_sided_windings(
     const nlohmann::json& config, bool reverse, double turnsRatio, double inputVoltage, double outputVoltage, double outputPower,
-    double operatingFrequency, double magnetizingInductance, double primaryResonantInductance,
+    double efficiency, double operatingFrequency, double magnetizingInductance, double primaryResonantInductance,
     double primaryResonantCapacitance, double secondaryResonantInductance, double secondaryResonantCapacitance);
 
 /**

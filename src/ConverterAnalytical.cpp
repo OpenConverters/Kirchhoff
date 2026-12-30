@@ -4457,7 +4457,8 @@ MAS::OperatingPoint analytical_src_through_circuit(const SrcExactTank& tank, dou
                                                    const std::vector<double>& outputVoltages,
                                                    const std::vector<double>& outputCurrents,
                                                    const std::vector<double>& turnsRatios, double fsw, double w0,
-                                                   double R0, double Vg, SrcRectifier rectifier, bool leakageOutside = false) {
+                                                   double R0, double Vg, SrcRectifier rectifier, double efficiency,
+                                                   bool leakageOutside = false) {
     using Lbl = MAS::WaveformLabel;
     const int N = 256, totalSamples = N + 1;
     const double dt = 1.0 / fsw / N, M = outputGain;
@@ -4475,7 +4476,7 @@ MAS::OperatingPoint analytical_src_through_circuit(const SrcExactTank& tank, dou
     {
         std::vector<double> iP(totalSamples), vP(totalSamples);
         for (int k = 0; k < totalSamples; ++k) {
-            iP[k] = st[k].i * Vg / R0;
+            iP[k] = st[k].i * Vg / R0 / efficiency;   // the input current, with the stated efficiency's margin
             vP[k] = turnsRatios[0] * outputVoltages[0] * st[k].vp / M;   // the primary terminal: Lm's voltage
         }
         push(operatingPoint, iP, vP, "Primary");
@@ -4518,7 +4519,7 @@ MAS::OperatingPoint analytical_src(double inputVoltage,
                                    double switchingFrequency,
                                    double resonantInductance, double resonantCapacitance,
                                    double bridgeVoltageFactor, SrcRectifier rectifier,
-                                   const std::optional<SrcCircuit>& circuit) {
+                                   const std::optional<SrcCircuit>& circuit, double efficiency) {
     using Lbl = MAS::WaveformLabel;
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         outputVoltages.size() != turnsRatios.size())
@@ -4555,7 +4556,7 @@ MAS::OperatingPoint analytical_src(double inputVoltage,
         : src_exact_tank(Lambda, R0 * reflectedConductance);
     const double w0 = 2.0 * M_PI * fr;
     if (circuit) return analytical_src_through_circuit(tank, tank.gain, 1.0, outputVoltages, outputCurrents, turnsRatios,
-                                                       fsw, w0, R0, Vg, rectifier);
+                                                       fsw, w0, R0, Vg, rectifier, efficiency);
 
     const int N = 256;
     const int totalSamples = N + 1;              // closed period (last == first)
@@ -4576,7 +4577,9 @@ MAS::OperatingPoint analytical_src(double inputVoltage,
     MAS::OperatingPoint operatingPoint;
     // Primary: the exact tank current, ±n·Vout transformer voltage in phase with it.
     {
-        MAS::Waveform iW; iW.set_ancillary_label(Lbl::CUSTOM); iW.set_data(ILr_full); iW.set_time(time_full);
+        std::vector<double> iPrimary = ILr_full;
+        for (double& i : iPrimary) i /= efficiency;   // the input current, with the stated efficiency's margin
+        MAS::Waveform iW; iW.set_ancillary_label(Lbl::CUSTOM); iW.set_data(iPrimary); iW.set_time(time_full);
         MAS::Waveform vW; vW.set_ancillary_label(Lbl::CUSTOM); vW.set_data(Vpri_full); vW.set_time(time_full);
         operatingPoint.get_mutable_excitations_per_winding().push_back(
             WP::complete_excitation(iW, vW, fsw, "Primary"));
@@ -4675,7 +4678,7 @@ MAS::OperatingPoint analytical_llc(double inputVoltage,
                                    double resonantCapacitance,
                                    double bridgeVoltageFactor,
                                    SrcRectifier rectifier,
-                                   const std::optional<SrcCircuit>& circuit) {
+                                   const std::optional<SrcCircuit>& circuit, double efficiency) {
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         outputVoltages.size() != turnsRatios.size())
         throw std::invalid_argument("analytical_llc: outputVoltages/outputCurrents/turnsRatios "
@@ -4704,7 +4707,7 @@ MAS::OperatingPoint analytical_llc(double inputVoltage,
     // carries that, each secondary its stated output current; the windings swing the output voltage and its diodes' drop.
     const double outputGain = tank.gain - (network.rectifier == SrcRectifier::FULL_BRIDGE ? 2.0 : 1.0) * network.diodeDrop;
     return analytical_src_through_circuit(tank, outputGain, turnsRatios[0] * outputVoltages[0] / (outputGain * Vg), outputVoltages, outputCurrents, turnsRatios, switchingFrequency, w0, R0, Vg,
-                                          rectifier);
+                                          rectifier, efficiency);
 }
 
 // ── CLLC / CLLLC: the same circuit, the exact tank with a resonant capacitor on each side (ABT #4084) ──
@@ -4713,7 +4716,7 @@ MAS::OperatingPoint analytical_two_sided(const std::string& who, double inputVol
                                          const std::vector<double>& outputCurrents, const std::vector<double>& turnsRatios,
                                          double switchingFrequency, double magnetizingInductance, double Lr1, double Cr1,
                                          double Lr2, double Cr2, double bridgeVoltageFactor, SrcRectifier rectifier,
-                                         const std::optional<SrcTankNetwork>& network) {
+                                         const std::optional<SrcTankNetwork>& network, double efficiency) {
     if (outputVoltages.size() != 1 || outputCurrents.size() != 1 || turnsRatios.size() != 1)
         throw std::invalid_argument(who + ": one output, with its voltage, current and turns ratio");
     const double Vout = outputVoltages[0], Iout = outputCurrents[0], n = turnsRatios[0], Lm = magnetizingInductance;
@@ -4735,7 +4738,7 @@ MAS::OperatingPoint analytical_two_sided(const std::string& who, double inputVol
         throw std::invalid_argument(who + ": the tank input is capacitive at " + fha_num(switchingFrequency) + " Hz");
     // As the LLC's: the primary carries what the tank takes in, the secondary the stated output current.
     return analytical_src_through_circuit(tank, tank.gain, n * Vout / (tank.gain * Vg), outputVoltages, outputCurrents, turnsRatios,
-                                          switchingFrequency, w0, R0, Vg, rectifier, true);
+                                          switchingFrequency, w0, R0, Vg, rectifier, efficiency, true);
 }
 }  // namespace
 
@@ -4745,10 +4748,10 @@ MAS::OperatingPoint analytical_cllc(double inputVoltage, const std::vector<doubl
                                     double primaryResonantInductance, double primaryResonantCapacitance,
                                     double secondaryResonantInductance, double secondaryResonantCapacitance,
                                     double bridgeVoltageFactor, SrcRectifier rectifier,
-                                    const std::optional<SrcTankNetwork>& network) {
+                                    const std::optional<SrcTankNetwork>& network, double efficiency) {
     return analytical_two_sided("analytical_cllc", inputVoltage, outputVoltages, outputCurrents, turnsRatios, switchingFrequency,
                                 magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
-                                secondaryResonantInductance, secondaryResonantCapacitance, bridgeVoltageFactor, rectifier, network);
+                                secondaryResonantInductance, secondaryResonantCapacitance, bridgeVoltageFactor, rectifier, network, efficiency);
 }
 MAS::OperatingPoint analytical_clllc(double inputVoltage, const std::vector<double>& outputVoltages,
                                     const std::vector<double>& outputCurrents, const std::vector<double>& turnsRatios,
@@ -4756,10 +4759,10 @@ MAS::OperatingPoint analytical_clllc(double inputVoltage, const std::vector<doub
                                     double primaryResonantInductance, double primaryResonantCapacitance,
                                     double secondaryResonantInductance, double secondaryResonantCapacitance,
                                     double bridgeVoltageFactor, SrcRectifier rectifier,
-                                    const std::optional<SrcTankNetwork>& network) {
+                                    const std::optional<SrcTankNetwork>& network, double efficiency) {
     return analytical_two_sided("analytical_clllc", inputVoltage, outputVoltages, outputCurrents, turnsRatios, switchingFrequency,
                                 magnetizingInductance, primaryResonantInductance, primaryResonantCapacitance,
-                                secondaryResonantInductance, secondaryResonantCapacitance, bridgeVoltageFactor, rectifier, network);
+                                secondaryResonantInductance, secondaryResonantCapacitance, bridgeVoltageFactor, rectifier, network, efficiency);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

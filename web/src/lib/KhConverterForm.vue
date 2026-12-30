@@ -179,7 +179,7 @@ async function onSolve() {
       <div class="grid2">
         <label class="fld">
           <span class="fld-label">Efficiency <span class="u">0–1</span></span>
-          <input class="fld-in" type="number" step="0.01" min="0.5" max="1" v-model.number="form.efficiency" />
+          <input class="fld-in" type="number" step="0.01" min="0.5" max="1" v-model.number="form.efficiency" placeholder="none" title="Optional. Adds margin to the turns ratio, the input current and the parts." />
         </label>
         <label class="fld">
           <span class="fld-label">Ambient <span class="u">°C</span></span>

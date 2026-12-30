@@ -107,7 +107,7 @@ TEST_CASE("inverting buck-boost: CCM duty, inductance and a negative rail in the
     CHECK_FALSE(d.dcm);
     CHECK_THAT(d.outputVoltageMag, WithinRel(12.0, 1e-12));
     const double vOff = 12.0 + d.diodeDrop;
-    CHECK_THAT(d.dutyCycle, WithinRel(vOff / (24.0 * 0.95 + vOff), 1e-9));
+    CHECK_THAT(d.dutyCycle, WithinRel(vOff / (24.0 + vOff), 1e-9));
     CHECK(d.inductance > d.criticalInductance);   // CCM sizing lands above the boundary
 
     // A magnitude-stated setpoint designs the same converter.

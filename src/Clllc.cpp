@@ -40,7 +40,7 @@ ClllcDesign design_clllc(const json& tasInputs) {
                 "Kirchhoff CLLLC: a negative output rail is not supported by this topology. Its secondary is an ACTIVE BRIDGE, whose output polarity is set by the gate PATTERN rather than by device orientation, so the mirror used for the diode-rectified topologies (flyback, forward family, push-pull, acf, llc, src) does not apply here. Send |Vout| — refusing rather than silently designing a POSITIVE rail (ABT #904).");
     d.outputVoltage = nominal(dr.at("outputs").at(0).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 1.0);
+    d.efficiency = req::conversion_efficiency(dr);
     if (tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty()) {
         const json& op = tasInputs.at("operatingPoints").at(0);
         d.inputVoltage = op.at("inputVoltage").get<double>();
@@ -207,7 +207,7 @@ ClllcDesign design_clllc(const json& tasInputs) {
     d.requiredGain = op.requiredGain;
     // Output capacitor for the worst input voltage. Pinned (config.outputCapacitance): as given.
     const TwoSidedCapacitorStress stress = two_sided_worst_capacitor_stress(
-        "design_clllc", d.config, op, d.reverse, d.turnsRatio, kRunningEfficiency, Vin, vinMin, vinMax, Vo, d.outputPower, d.resonantFrequency,
+        "design_clllc", d.config, op, d.reverse, d.turnsRatio, d.efficiency, Vin, vinMin, vinMax, Vo, d.outputPower, d.resonantFrequency,
         d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance,
         d.secondaryResonantCapacitance, &branches);
     const RectifiedRipple& ripple = stress.outputRipple;
@@ -273,7 +273,7 @@ json build_clllc_tas(const ClllcDesign& d) {
     // excitations below come from. ItankX: the Vin side (primary winding, Lr1, primary bridge); IsecX: the Vout side.
     const double fr = d.operatingFrequency;
     const TwoSidedWindings windings = two_sided_windings(
-        d.config, d.reverse, n, d.inputVoltage, d.outputVoltage, d.outputPower, fr, d.magnetizingInductance,
+        d.config, d.reverse, n, d.inputVoltage, d.outputVoltage, d.outputPower, d.efficiency, fr, d.magnetizingInductance,
         d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance, d.secondaryResonantCapacitance);
     const double ItankRms = windings.inputSideRms, ItankPk = windings.inputSidePeak, ItankPkPk = 2.0 * ItankPk;
     const double IsecRms = windings.outputSideRms, IsecPk = windings.outputSidePeak, IsecPkPk = 2.0 * IsecPk;

@@ -32,7 +32,7 @@ InvertingBuckBoostDesign design_inverting_buck_boost(const json& tasInputs) {
     if (!(d.outputVoltageMag > 0))
         throw std::invalid_argument("inverting_buck_boost design: output voltage must be non-zero");
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 0.9);
+    d.efficiency = req::conversion_efficiency(dr);
     if (tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty()) {
         const json& op = tasInputs.at("operatingPoints").at(0);
         d.inputVoltage = op.at("inputVoltage").get<double>();

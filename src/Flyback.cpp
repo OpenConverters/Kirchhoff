@@ -47,7 +47,7 @@ FlybackDesign design_flyback(const json& tasInputs) {
     const double v0Signed = nominal(dr.at("outputs").at(0).at("voltage"), "outputVoltage");
     d.outputVoltage = std::fabs(v0Signed);
     d.switchingFrequency = nominal(dr.at("switchingFrequency"), "switchingFrequency");
-    d.efficiency = dr.value("efficiency", 0.88);
+    d.efficiency = req::conversion_efficiency(dr);
 
     // operating point (Vin, Pout): prefer operatingPoints[0], else designRequirements.
     if (tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty()) {

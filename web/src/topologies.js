@@ -41,7 +41,7 @@ const T = (id, name, family, desc, preset = {}) => ({
   id, name, family, desc,
   preset: {
     vinMin: null, vinNom: 48, vinMax: null,
-    fs: 100e3, efficiency: 0.9, ambient: 25, junctionTemperature: 100,
+    fs: 100e3, efficiency: null, ambient: 25, junctionTemperature: 100,
     isolation: null, lineFrequency: null, inputType: 'dc',
     outputs: [{ name: 'out', voltage: 12, power: 60 }],
     minOutputs: 1, maxOutputs: 4,
@@ -584,7 +584,6 @@ export function knobGroups(topologyId) {
 // variant axis so the chosen variant lands in spec.config under the engine's key.
 export function buildSpec(form, topologyId) {
   const dr = {
-    efficiency: form.efficiency,
     inputType: form.inputType,
     inputVoltage: dimensional(form.vinMin, form.vinNom, form.vinMax),
     switchingFrequency: { nominal: form.fs },
@@ -594,6 +593,8 @@ export function buildSpec(form, topologyId) {
       regulation: 'voltage',
     })),
   }
+  // Optional: left empty, the engine designs without margin (ABT #2762).
+  if (form.efficiency !== null && form.efficiency !== undefined && form.efficiency !== '') dr.efficiency = form.efficiency
   if (form.isolation) dr.isolationVoltage = form.isolation
   if (form.inputType !== 'dc') dr.lineFrequency = { nominal: form.lineFrequency }
 

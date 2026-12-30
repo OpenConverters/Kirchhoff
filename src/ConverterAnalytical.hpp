@@ -875,7 +875,8 @@ private:
 // resonance, non-positive fsw / Lr / Cr / turns ratio / load. With `circuit` (ABT #2179) the tank is solved through
 // that circuit (src_tank_network at Vg = k_bridge·Vin): the primary carries the tank current (magnetizing current
 // included), the winding voltages follow the clamp (±n·Vout while a diode conducts, the magnetizing branch's voltage
-// while none does) and each secondary carries its share of the rectified current.
+// while none does) and each secondary carries its share of the rectified current. A stated `efficiency` is margin in the
+// primary's current only, here and in the LLC, CLLC and CLLLC below.
 MAS::OperatingPoint analytical_src(double inputVoltage,
                                    const std::vector<double>& outputVoltages,
                                    const std::vector<double>& outputCurrents,
@@ -884,7 +885,8 @@ MAS::OperatingPoint analytical_src(double inputVoltage,
                                    double resonantInductance, double resonantCapacitance,
                                    double bridgeVoltageFactor = 1.0,
                                    SrcRectifier rectifier = SrcRectifier::FULL_BRIDGE,
-                                   const std::optional<SrcCircuit>& circuit = std::nullopt);
+                                   const std::optional<SrcCircuit>& circuit = std::nullopt,
+                                   double efficiency = kRunningEfficiency);
 
 // The LLC tank under the First-Harmonic Approximation — the ONE model both the operating-frequency solve
 // (design_llc) and the waveform solver (analytical_llc) use. A series Ls-Cr branch feeds Lm in parallel with
@@ -916,7 +918,8 @@ MAS::OperatingPoint analytical_llc(double inputVoltage,
                                    double resonantCapacitance,
                                    double bridgeVoltageFactor = 0.5,
                                    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED,
-                                   const std::optional<SrcCircuit>& circuit = std::nullopt);
+                                   const std::optional<SrcCircuit>& circuit = std::nullopt,
+                                   double efficiency = kRunningEfficiency);
 
 // CLLC / CLLLC bidirectional resonant converters: one circuit, a series tank (Cr1 + Lr1) and a second one (Lr2 + Cr2) on
 // the other side of the magnetizing inductance. The exact piecewise-linear steady state of that tank at
@@ -938,7 +941,8 @@ MAS::OperatingPoint analytical_cllc(double inputVoltage,
                                     double secondaryResonantCapacitance,
                                     double bridgeVoltageFactor = 1.0,
                                     SrcRectifier rectifier = SrcRectifier::FULL_BRIDGE,
-                                    const std::optional<SrcTankNetwork>& network = std::nullopt);
+                                    const std::optional<SrcTankNetwork>& network = std::nullopt,
+                                    double efficiency = kRunningEfficiency);
 MAS::OperatingPoint analytical_clllc(double inputVoltage,
                                     const std::vector<double>& outputVoltages,
                                     const std::vector<double>& outputCurrents,
@@ -951,7 +955,8 @@ MAS::OperatingPoint analytical_clllc(double inputVoltage,
                                     double secondaryResonantCapacitance,
                                     double bridgeVoltageFactor = 1.0,
                                     SrcRectifier rectifier = SrcRectifier::FULL_BRIDGE,
-                                    const std::optional<SrcTankNetwork>& network = std::nullopt);
+                                    const std::optional<SrcTankNetwork>& network = std::nullopt,
+                                    double efficiency = kRunningEfficiency);
 
 // ── Phase 6: three-phase AC-input PFC (Vienna rectifier) ─────────────────────
 // Vienna rectifier — a 3-phase, 3-level unidirectional boost PFC. The magnetic is the PER-PHASE boost

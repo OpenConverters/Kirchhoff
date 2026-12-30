@@ -87,7 +87,7 @@ SrcDesign design_src(const json& tasInputs) {
     // Rail polarity (ABT #904): design math on |Vout|; the sign only relabels terminals.
     d.outputVoltage = std::fabs(nominal(dr.at("outputs").at(0).at("voltage")));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 1.0);
+    d.efficiency = req::conversion_efficiency(dr);
     if (tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty()) {
         const json& op = tasInputs.at("operatingPoints").at(0);
         d.inputVoltage = op.at("inputVoltage").get<double>();
@@ -101,7 +101,7 @@ SrcDesign design_src(const json& tasInputs) {
     const double vinMin = PEAS::resolve_dimensional_values(iv, PEAS::DimensionalValues::MINIMUM);
     d.inputVoltageMin = vinMin;
     d.inputVoltageMax = vinMax;
-    // Stated efficiency: margin in the turns ratio only. The running frequency is solved without it, for the losses that
+    // Stated efficiency: margin in the turns ratio, the input current and the parts. The running frequency is solved without it, for the losses that
     // are modelled, so the simulated output is the one asked for (ABT #2762).
     const double etaConv = req::conversion_efficiency(dr);
 
@@ -436,7 +436,7 @@ SrcDesign design_src(const json& tasInputs) {
             return CapacitorCurrent{std::sqrt(std::max(0.0, square / (mean * mean) - 1.0)), peak / mean};
         };
         auto account = [&](const analytical::SrcExactTank& tank, double bridge) {
-            d.resonantCapacitorPeakVoltage = std::max(d.resonantCapacitorPeakVoltage, tank.capacitorPeak * bridge);
+            d.resonantCapacitorPeakVoltage = std::max(d.resonantCapacitorPeakVoltage, tank.capacitorPeak * bridge / d.efficiency);
             if (d.rectifierType != RectifierType::CurrentDoubler) perAmpere = worst_of(perAmpere, rectified(tank));
         };
         account(analytical::src_exact_tank(d.switchingFrequency / tankF0, loadConductance(), tankNetwork), Vbridge);
@@ -525,8 +525,8 @@ json build_src_tas(const SrcDesign& d) {
     const AN::SrcExactTank tank = AN::src_exact_tank(
         fr / tankF0, tankR0 * reflectedConductance,
         AN::src_tank_network(tankCircuit, d.resonantInductance, d.resonantCapacitance, Vdrive, nEmbeds));
-    const double ItankRms  = tank.currentRms() * Vdrive / tankR0;   // primary winding current
-    const double ItankPk   = tank.currentPeak() * Vdrive / tankR0;
+    const double ItankRms  = tank.currentRms() * Vdrive / tankR0 / d.efficiency;   // primary winding current, with its margin
+    const double ItankPk   = tank.currentPeak() * Vdrive / tankR0 / d.efficiency;
     const double ItankPkPk = 2.0 * ItankPk;
     const int wpo = rectifier_windings_per_output(d.rectifierType);  // 2 (CT) | 1 (FB/CD)
     // Secondary rectifier current peak: a rectified half-sine of the reflected tank current, pk=(π/2)·Iout
@@ -589,7 +589,7 @@ json build_src_tas(const SrcDesign& d) {
                                   ? AN::SrcRectifier::CENTER_TAPPED : AN::SrcRectifier::FULL_BRIDGE;
     const MAS::OperatingPoint aopT1 = AN::analytical_src(d.inputVoltage, vEmbeds, iEmbeds, nEmbeds, fr,
                                                          d.resonantInductance, d.resonantCapacitance,
-                                                         d.fullBridge ? 1.0 : 0.5, rect, tankCircuit);
+                                                         d.fullBridge ? 1.0 : 0.5, rect, tankCircuit, d.efficiency);
     const std::vector<json> windings = AN::excitations_processed(aopT1, "T1");
     json t1; t1["magnetic"] = json::object();
     t1["inputs"] = req::magnetic_inputs(d.magnetizingInductance, 0.1, turnsRatios, isoSides,

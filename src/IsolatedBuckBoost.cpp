@@ -28,7 +28,7 @@ IsolatedBuckBoostDesign design_isolated_buck_boost(const json& tasInputs) {
     d.primaryVoltage   = std::abs(nominal(dr.at("outputs").at(0).at("voltage")));
     d.secondaryVoltage = std::abs(nominal(dr.at("outputs").at(1).at("voltage")));  // magnitude (rail may be inverting)
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 1.0);
+    d.efficiency = req::conversion_efficiency(dr);
     {
         const json& op = tasInputs.at("operatingPoints").at(0);
         d.inputVoltage   = op.at("inputVoltage").get<double>();

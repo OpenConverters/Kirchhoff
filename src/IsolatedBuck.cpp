@@ -117,7 +117,7 @@ IsolatedBuckDesign design_isolated_buck(const json& tasInputs) {
     d.primaryVoltage   = nominal(dr.at("outputs").at(0).at("voltage"));
     d.secondaryVoltage = nominal(dr.at("outputs").at(1).at("voltage"));
     d.switchingFrequency = nominal(dr.at("switchingFrequency"));
-    d.efficiency = dr.value("efficiency", 1.0);
+    d.efficiency = req::conversion_efficiency(dr);
     d.inputVoltage   = op.at("inputVoltage").get<double>();
     d.primaryPower   = op.at("outputs").at(0).at("power").get<double>();
     d.secondaryPower = op.at("outputs").at(1).at("power").get<double>();

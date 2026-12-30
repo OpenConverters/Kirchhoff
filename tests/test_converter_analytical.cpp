@@ -2066,8 +2066,7 @@ struct TwoSidedDeckRun { double vDelivered, pSource, pLoad; };
 TwoSidedDeckRun run_two_sided_deck(const nlohmann::json& tas, double fsw, double vSource, const char* sourceBranch,
                                    const char* deliveredNode, double loadResistance, double stopTime = 0.016);
 // The design against its own simulation (Alf 2026-12-25: not against the sine approximation, which is up to 14 % off
-// here). The deck carries no losses for the stated efficiency, so its rail is the design's with the losses put back:
-// (Vout + 2·Vd)/η − 2·Vd. The resonant inductor is simulated as its own part (integrated: ABT #1545, open).
+// here). The stated efficiency does not raise it (ABT #2762). The resonant inductor is simulated as its own part (integrated: ABT #1545, open).
 void check_llc_simulated(nlohmann::json spec, double inputVoltage, double tolerance) {
     if (!Kirchhoff::ngspice_in_process_available()) { WARN("no libngspice: the simulated output is not checked"); return; }
     spec["operatingPoints"].at(0)["inputVoltage"] = inputVoltage;
@@ -2075,11 +2074,9 @@ void check_llc_simulated(nlohmann::json spec, double inputVoltage, double tolera
     const Kirchhoff::LlcDesign d = Kirchhoff::design_llc(spec);
     const TwoSidedDeckRun deck = run_two_sided_deck(Kirchhoff::build_llc_tas(d), d.operatingFrequency, inputVoltage,
                                                     "vvin#branch", "vout", d.loadResistance);
-    const double eta = spec.at("designRequirements").at("efficiency").get<double>(), Vd = d.outputs.at(0).diodeDrop;
-    const double lossless = (d.outputVoltage + 2.0 * Vd) / eta - 2.0 * Vd;
     INFO("Vin " << inputVoltage << " V, fsw " << d.operatingFrequency << " Hz: designed " << d.outputVoltage
-         << " V, without the stated losses " << lossless << " V, simulated " << deck.vDelivered << " V");
-    CHECK(deck.vDelivered == Catch::Approx(lossless).epsilon(tolerance));
+         << " V, simulated " << deck.vDelivered << " V");
+    CHECK(deck.vDelivered == Catch::Approx(d.outputVoltage).epsilon(tolerance));
 }
 }  // namespace
 
@@ -2101,13 +2098,13 @@ TEST_CASE("LLC design ends when the rectifier current starts a conduction interv
 
 TEST_CASE("LLC pinned n=3, full bridge, 425 V -> 90 V: no frequency in the band reaches it, so it throws (ABT #1503)",
           "[analytical][llc][abt1503]") {
-    // Needed gain n·(Vout+2Vd)/(η·Vin) ≈ 0.67; the tank reaches no less than 0.754 up to 300 kHz.
+    // Needed gain n·(Vout+2Vd)/Vin ≈ 0.65; the tank reaches no less than 0.754 up to 300 kHz.
     const std::string out = Kirchhoff::api::process_converter("llc", llc_1503_spec(3.0, "fullBridge").dump(), "analytical");
     INFO(out.substr(0, 600));
     REQUIRE(out.rfind("Exception:", 0) == 0);
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("pinned turns ratio 3 cannot deliver 90 V from 425 V"));
-    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("needs a tank gain of 0.668"));
-    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("only reaches [0.7539"));
+    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("needs a tank gain of 0.648"));
+    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("only reaches [0.7538"));
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("[100000, 300000] Hz"));
 }
 
@@ -2130,8 +2127,8 @@ TEST_CASE("LLC pinned turns ratio: the operating point is solved in the band, me
             CHECK(d.operatingFrequency >= 100e3);
             CHECK(d.operatingFrequency <= 300e3);
             CHECK((d.operatingFrequency < d.resonantFrequency) == c.belowResonance);
-            // ... and the converter delivers the output there: Vout = M·η·k·Vin/n − 2·Vd, and simulated.
-            CHECK(d.requiredGain * eta * c.k * Vin / c.n - 2.0 * Vd == Catch::Approx(Vout).epsilon(0.001));
+            // ... and the converter delivers the output there: Vout = M·k·Vin/n − 2·Vd, and simulated.
+            CHECK(d.requiredGain * c.k * Vin / c.n - 2.0 * Vd == Catch::Approx(Vout).epsilon(0.001));
             check_llc_simulated(spec, Vin, 0.01);
 
             const std::string raw = Kirchhoff::api::process_converter("llc", spec.dump(), "analytical");
@@ -2172,7 +2169,7 @@ TEST_CASE("LLC half bridge whose pinned ratio covers its whole input range: diag
     // refused at 350 V (it needs gain 1.62, the band reaches 1.40), which took its diagnostics, excitation and
     // power-balance checks with it. This SEPARATE design carries them: the same llc_1503_spec tank, band and load
     // (350-425 V -> 90 V / 3300 W, Lm 29 uH, Ln 4.8, fr 180 kHz, band 100-300 kHz, half bridge) with n = 1.8, which
-    // needs M = n·(Vout + 2·Vd)/(η·0.5·Vin) ≈ 0.97 at 350 V and ≈ 0.80 at 425 V, inside the band at both ends (with
+    // needs M = n·(Vout + 2·Vd)/(0.5·Vin) ≈ 0.94 at 350 V and ≈ 0.78 at 425 V, inside the band at both ends (with
     // this tank n 1.5-1.9 covers the range; from n 2.0 the 350 V end needs more gain than the band reaches).
     const double n = 1.8, k = 0.5;
     const nlohmann::json spec = llc_1503_spec(n, "halfBridge");
@@ -2186,7 +2183,7 @@ TEST_CASE("LLC half bridge whose pinned ratio covers its whole input range: diag
     CHECK(d.operatingFrequency >= 100e3);
     CHECK(d.operatingFrequency <= 300e3);
     const double M = d.requiredGain;
-    CHECK(M * eta * k * Vin / n - 2.0 * Vd == Catch::Approx(Vout).epsilon(0.001));
+    CHECK(M * k * Vin / n - 2.0 * Vd == Catch::Approx(Vout).epsilon(0.001));
     for (const double vin : {350.0, 425.0}) check_llc_simulated(spec, vin, 0.01);
 
     // Both ends of the range are evaluated by process_converter; neither refuses.
@@ -2244,7 +2241,7 @@ nlohmann::json two_sided_1503_spec(double turnsRatio) {
 nlohmann::json two_sided_deck(const Kirchhoff::CllcDesign& d) { return Kirchhoff::build_cllc_tas(d); }
 nlohmann::json two_sided_deck(const Kirchhoff::ClllcDesign& d) { return Kirchhoff::build_clllc_tas(d); }
 template <class D>
-void check_two_sided_simulated(const D& d, double efficiency) {
+void check_two_sided_simulated(const D& d) {
     nlohmann::json tas = two_sided_deck(d);
     for (auto& an : tas.at("simulation").at("analyses"))
         if (an.value("type", "") == "transient") an["stopTime"] = 0.030;   // as the pinned-tank decks below
@@ -2255,13 +2252,14 @@ void check_two_sided_simulated(const D& d, double efficiency) {
         deck.insert(end, "Cbus Vin 0 10u\n");
     }
     const auto r = Kirchhoff::run_ngspice_in_process(deck);
+    INFO(Kirchhoff::to_string(r.status) << ": " << r.error);
     REQUIRE(r.success);
     const auto delivered = r.average(d.reverse ? "vin" : "vout", r.time.back() - 100.0 / d.operatingFrequency, r.time.back());
     REQUIRE(delivered.has_value());
-    const double lossless = (d.reverse ? d.inputVoltage : d.outputVoltage) / efficiency;
-    INFO("n " << d.turnsRatio << ", Vin " << d.inputVoltage << " V, fsw " << d.operatingFrequency << " Hz: designed without the stated losses "
-         << lossless << " V, simulated " << *delivered << " V");
-    CHECK(*delivered == Catch::Approx(lossless).epsilon(0.01));
+    const double designed = d.reverse ? d.inputVoltage : d.outputVoltage;   // the stated efficiency does not raise it
+    INFO("n " << d.turnsRatio << ", Vin " << d.inputVoltage << " V, fsw " << d.operatingFrequency << " Hz: designed "
+         << designed << " V, simulated " << *delivered << " V");
+    CHECK(*delivered == Catch::Approx(designed).epsilon(0.01));
 }
 
 // Solve checks shared by both topologies: in band, on the expected side of fr, gain meets Vout; then the emitted
@@ -2273,9 +2271,9 @@ void check_two_sided_operating_point(const char* topology, const D& d, const nlo
     CHECK(d.operatingFrequency >= 70e3);
     CHECK(d.operatingFrequency <= 200e3);
     CHECK((d.operatingFrequency < d.resonantFrequency) == belowResonance);
-    // Vout = M·η·Vin/N (full bridge both sides).
-    CHECK(d.requiredGain * eta * Vin / d.turnsRatio == Catch::Approx(Vout).epsilon(0.001));
-    check_two_sided_simulated(d, eta);
+    // Vout = M·Vin/N (full bridge both sides).
+    CHECK(d.requiredGain * Vin / d.turnsRatio == Catch::Approx(Vout).epsilon(0.001));
+    check_two_sided_simulated(d);
 
     const std::string raw = Kirchhoff::api::process_converter(topology, spec.dump(), "analytical");
     INFO(raw.substr(0, 400));
@@ -2300,17 +2298,17 @@ void check_two_sided_operating_point(const char* topology, const D& d, const nlo
 
 TEST_CASE("CLLC: the operating frequency is solved from the FHA gain in the band, meets Vout and balances power "
           "(ABT #1503)", "[analytical][cllc][abt1503]") {
-    SECTION("engine-sized ratio with the 1.08 gain headroom runs above resonance at gain 1/1.08") {
+    SECTION("engine-sized ratio with the 1.08 gain headroom and the efficiency's margin runs above resonance at gain 0.95/1.08") {
         const nlohmann::json spec = two_sided_1503_spec(0.0);
         const Kirchhoff::CllcDesign d = Kirchhoff::design_cllc(spec);
         CHECK(d.turnsRatio == Catch::Approx(0.95 * 400.0 / (1.08 * 48.0)));
-        CHECK(d.requiredGain == Catch::Approx(1.0 / 1.08));
+        CHECK(d.requiredGain == Catch::Approx(0.95 / 1.08));
         check_two_sided_operating_point("cllc", d, spec, false);
     }
-    SECTION("pinned n=8.5 needs gain 1.07, below resonance") {
+    SECTION("pinned n=8.5 needs gain 1.02, below resonance") {
         const nlohmann::json spec = two_sided_1503_spec(8.5);
         const Kirchhoff::CllcDesign d = Kirchhoff::design_cllc(spec);
-        CHECK(d.requiredGain == Catch::Approx(8.5 * 48.0 / (0.95 * 400.0)));
+        CHECK(d.requiredGain == Catch::Approx(8.5 * 48.0 / 400.0));
         check_two_sided_operating_point("cllc", d, spec, true);
     }
 }
@@ -2393,15 +2391,15 @@ TEST_CASE("CLLC and CLLLC: the deck starts in the state the design predicts (ABT
     SECTION("CLLLC") { check_starts_settled(Kirchhoff::design_clllc(two_sided_1503_spec(0.0))); }
 }
 
-TEST_CASE("CLLC pinned n=12, 400 V -> 48 V: no frequency in the band reaches gain 1.52, so it throws (ABT #1503)",
+TEST_CASE("CLLC pinned n=12, 400 V -> 48 V: no frequency in the band reaches gain 1.44, so it throws (ABT #1503)",
           "[analytical][cllc][abt1503]") {
     const std::string out = Kirchhoff::api::process_converter("cllc", two_sided_1503_spec(12.0).dump(), "analytical");
     INFO(out.substr(0, 800));
     REQUIRE(out.rfind("Exception:", 0) == 0);
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("pinned turns ratio 12 cannot deliver 48 V from 400 V"));
-    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("needs a tank gain of 1.51579"));
+    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("needs a tank gain of 1.44"));
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("[70000, 200000] Hz only reaches ["));
-    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("A turns ratio of 7.91667 gives the output at the tank resonance (100000 Hz)"));
+    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("A turns ratio of 8.33333 gives the output at the tank resonance (100000 Hz)"));
 }
 
 TEST_CASE("CLLLC: the unity-gain ratio stays at resonance; a pinned ratio solves its frequency in the band (ABT #1503)",
@@ -2434,52 +2432,52 @@ TEST_CASE("CLLLC: the unity-gain ratio stays at resonance; a pinned ratio solves
             CHECK(op.operatingFrequency >= 70e3);
             CHECK(op.operatingFrequency <= 200e3);
         }
-        // Unity gain at 400 V: the switches' drop puts it just below resonance, 98.1 kHz (Alf 2026-12-26).
-        check_two_sided_operating_point("clllc", d, spec, true);
-    }
-    SECTION("pinned N=7.5 needs gain 0.947, above resonance") {
-        const nlohmann::json spec = two_sided_1503_spec(7.5);
-        const Kirchhoff::ClllcDesign d = Kirchhoff::design_clllc(spec);
-        CHECK(d.requiredGain == Catch::Approx(7.5 * 48.0 / (0.95 * 400.0)));
+        // The efficiency's margin in the ratio: gain 0.95 at 400 V, above resonance (ABT #2762).
         check_two_sided_operating_point("clllc", d, spec, false);
     }
-    SECTION("pinned N=8.05 needs gain 1.017, below resonance, and 1.070 at 380 V, the low end of its range") {
+    SECTION("pinned N=7.5 needs gain 0.9, above resonance") {
+        const nlohmann::json spec = two_sided_1503_spec(7.5);
+        const Kirchhoff::ClllcDesign d = Kirchhoff::design_clllc(spec);
+        CHECK(d.requiredGain == Catch::Approx(7.5 * 48.0 / 400.0));
+        check_two_sided_operating_point("clllc", d, spec, false);
+    }
+    SECTION("pinned N=8.05 needs gain 0.966, above resonance, and 1.017 at 380 V, the low end of its range") {
         // The sine approximation put this tank's peak at ~1.03 and refused 380 V; the simulated tank delivers it (Alf
         // 2026-12-25: accept it, checked by simulation).
         const nlohmann::json spec = two_sided_1503_spec(8.05);
-        check_two_sided_operating_point("clllc", Kirchhoff::design_clllc(spec), spec, true);
+        check_two_sided_operating_point("clllc", Kirchhoff::design_clllc(spec), spec, false);
         nlohmann::json low = spec;
         low["operatingPoints"][0]["inputVoltage"] = 380.0;
         const Kirchhoff::ClllcDesign d = Kirchhoff::design_clllc(low);
-        CHECK(d.requiredGain == Catch::Approx(8.05 * 48.0 / (0.95 * 380.0)));
-        check_two_sided_simulated(d, 0.95);
+        CHECK(d.requiredGain == Catch::Approx(8.05 * 48.0 / 380.0));
+        check_two_sided_simulated(d);
     }
 }
 
-TEST_CASE("CLLLC pinned N=4, 400 V -> 48 V: no frequency in the band reaches gain 0.505, so it throws (ABT #1503)",
+TEST_CASE("CLLLC pinned N=4, 400 V -> 48 V: no frequency in the band reaches gain 0.48, so it throws (ABT #1503)",
           "[analytical][clllc][abt1503]") {
     const std::string out = Kirchhoff::api::process_converter("clllc", two_sided_1503_spec(4.0).dump(), "analytical");
     INFO(out.substr(0, 800));
     REQUIRE(out.rfind("Exception:", 0) == 0);
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("pinned turns ratio 4 cannot deliver 48 V from 400 V"));
-    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("needs a tank gain of 0.505263"));
+    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("needs a tank gain of 0.48"));
     CHECK_THAT(out, Catch::Matchers::ContainsSubstring("[70000, 200000] Hz only reaches ["));
-    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("A turns ratio of 7.91667 gives the output at the tank resonance (100000 Hz)"));
+    CHECK_THAT(out, Catch::Matchers::ContainsSubstring("A turns ratio of 8.33333 gives the output at the tank resonance (100000 Hz)"));
 }
 
 TEST_CASE("CLLC reverse power flow: the Vout-side drive solves its own frequency and balances power (ABT #1503)",
           "[analytical][cllc][reverse][abt1503]") {
     // Reverse: the 48 V side drives Lr2/Cr2 with Lm/N² and delivers 400 V through 1/N. The engine-sized ratio
-    // N = η·Vin/(1.08·Vout) needs gain 1.08/η² = 1.197 there, below resonance, and covers the 380-420 V range (ABT #4006).
+    // N = η·Vin/(1.08·Vout) needs gain 1.08/η = 1.137 there, below resonance, and covers the 380-420 V range (ABT #4006).
     nlohmann::json spec = two_sided_1503_spec(0.0);
     spec["config"]["powerFlowDirection"] = "reverse";
     const Kirchhoff::CllcDesign d = Kirchhoff::design_cllc(spec);
     const double Vin = 400.0, Vout = 48.0, P = 480.0, eta = 0.95, N = d.turnsRatio;
-    CHECK(d.requiredGain == Catch::Approx(Vin / (eta * N * Vout)));
-    CHECK(d.requiredGain == Catch::Approx(1.08 / (eta * eta)));
+    CHECK(d.requiredGain == Catch::Approx(Vin / (N * Vout)));
+    CHECK(d.requiredGain == Catch::Approx(1.08 / eta));
     CHECK(d.operatingFrequency >= 70e3);
     CHECK(d.operatingFrequency < d.resonantFrequency);
-    check_two_sided_simulated(d, eta);
+    check_two_sided_simulated(d);
 
     const std::string raw = Kirchhoff::api::process_converter("cllc", spec.dump(), "analytical");
     INFO(raw.substr(0, 400));
@@ -2576,36 +2574,18 @@ TwoSidedDeckRun run_two_sided_deck(const nlohmann::json& tas, double fsw, double
 //  - power flows forward through the transformer on both windings, and balances with the analytical operating
 //    point taken to the deck's output voltage (5 %: the deck's receiving bridge rectifies through ideal diodes
 //    where the analytical model has an ideal SR, and the FHA sinusoid stands in for the simulated tank current).
-//    The analytical point sits at the spec Vout with the design's efficiency losses; the ideal-part deck has
-//    none of those losses and settles where its tank gain puts it (e.g. the unity-gain CLLLC at Vin/N = 412 V
-//    for a 400 V spec at η = 0.97), so the analytical winding powers are scaled by (Vout_deck / Vout_spec)²,
+//    The deck settles where its tank gain puts it, so the analytical winding powers are scaled by (Vout_deck / Vout_spec)²,
 //    the load power ratio of the resistive load at the two voltages,
 //  - the deck's source-to-load efficiency is plausible (ideal parts: above 90 %, and no energy created).
 template <class D>
 void check_two_sided_ngspice(const char* topology, const D& d, const nlohmann::json& spec, const nlohmann::json& tas,
-                             double stopTime = 0.016, const char* refusedAtRangeEnd = nullptr) {
+                             double stopTime = 0.016) {
     const double Vin = 400.0, Vout = 400.0;
     const TwoSidedDeckRun deck = run_two_sided_deck(tas, d.operatingFrequency, Vin, "vvin#branch", "vout",
                                                     d.loadResistance, stopTime);
     const std::string rawSim = Kirchhoff::api::process_converter(topology, spec.dump(), "ngspice");
     const std::string rawAn  = Kirchhoff::api::process_converter(topology, spec.dump(), "analytical");
     INFO(rawSim.substr(0, 400));
-    if (refusedAtRangeEnd) {
-        // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171). Both engines
-        // refuse the spec; the design's own deck at the operating point still runs and is checked on its own.
-        INFO(rawAn.substr(0, 400));
-        for (const std::string* raw : {&rawSim, &rawAn}) {
-            REQUIRE(raw->rfind("Exception:", 0) == 0);
-            CHECK_THAT(*raw, Catch::Matchers::ContainsSubstring(std::string("cannot be evaluated at the input voltage ") +
-                                                                refusedAtRangeEnd));
-        }
-        INFO(topology << ": deck Vout " << deck.vDelivered << " V, Psource " << deck.pSource << " W, Pload "
-             << deck.pLoad << " W");
-        CHECK(deck.vDelivered == Catch::Approx(Vout).epsilon(0.06));
-        CHECK(deck.pLoad / deck.pSource > 0.90);
-        CHECK(deck.pLoad / deck.pSource <= 1.0);
-        return;
-    }
     REQUIRE(rawSim.rfind("Exception:", 0) != 0);
     REQUIRE(rawAn.rfind("Exception:", 0) != 0);
     const nlohmann::json simOut = nlohmann::json::parse(rawSim), anOut = nlohmann::json::parse(rawAn);
@@ -2770,18 +2750,10 @@ void check_tank_in_deck(const D& d, const nlohmann::json& tas) {
 // The design delivers its output in simulation, and the analytical operating point
 // balances power: the secondary delivers Pout, the primary carries Pout/η (2 %, as the #1503 checks).
 template <class D>
-void check_two_sided_solved(const char* topology, const D& d, const nlohmann::json& spec, double Pout, double eta,
-                            const char* refusedAtRangeEnd = nullptr) {
-    check_two_sided_simulated(d, eta);
+void check_two_sided_solved(const char* topology, const D& d, const nlohmann::json& spec, double Pout, double eta) {
+    check_two_sided_simulated(d);
     const std::string raw = Kirchhoff::api::process_converter(topology, spec.dump(), "analytical");
     INFO(raw.substr(0, 600));
-    if (refusedAtRangeEnd) {
-        // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171).
-        REQUIRE(raw.rfind("Exception:", 0) == 0);
-        CHECK_THAT(raw, Catch::Matchers::ContainsSubstring(std::string("cannot be evaluated at the input voltage ") +
-                                                           refusedAtRangeEnd));
-        return;
-    }
     REQUIRE(raw.rfind("Exception:", 0) != 0);
     const nlohmann::json out = nlohmann::json::parse(raw);
     CHECK(out.at("diagnostics").at("switchingFrequency").get<double>() == Catch::Approx(d.operatingFrequency));
@@ -2830,10 +2802,8 @@ TEST_CASE("CLLC with a pinned turns ratio sizes Ro and the secondary tank with T
     }
     SECTION("the #1503 solve still meets Vout and balances power at the pinned ratio") {
         const auto spec = cllc_web_spec(0.97, 200e-6);
-        // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171).
-        // The spec's range is 380-420 V: at 380 V n 0.97 needs gain 1.053, above the 1.008 this tank reaches.
-        check_two_sided_solved("cllc", Kirchhoff::design_cllc(spec), spec, 3300.0, 0.97,
-                               "380 V: design_cllc: the pinned turns ratio 0.97 cannot deliver 400 V from 380 V");
+        // The whole 380-420 V range runs: at 380 V n 0.97 needs gain 1.021 (ABT #2762; with the efficiency in it, 1.053).
+        check_two_sided_solved("cllc", Kirchhoff::design_cllc(spec), spec, 3300.0, 0.97);
     }
 }
 
@@ -2854,10 +2824,8 @@ TEST_CASE("CLLC ngspice with a pinned turns ratio: the symmetric tank reaches th
     const auto tas = Kirchhoff::build_cllc_tas(d);
     check_tank_in_deck(d, tas);
     CHECK(deck_element_value(deck_of(tas), "Lr2") == Catch::Approx(40e-6 / (0.97 * 0.97)).epsilon(1e-4));
-        // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171).
-    // The spec's range is 380-420 V: at 380 V n 0.97 needs gain 1.053, above the 1.008 this tank reaches.
-    check_two_sided_ngspice("cllc", d, spec, tas, 0.016,
-                            "380 V: design_cllc: the pinned turns ratio 0.97 cannot deliver 400 V from 380 V");
+    // The whole 380-420 V range runs: at 380 V n 0.97 needs gain 1.021 (ABT #2762; with the efficiency in it, 1.053).
+    check_two_sided_ngspice("cllc", d, spec, tas, 0.016);
 }
 
 TEST_CASE("CLLC honours pinned tank values and solves the operating frequency from them, or throws (ABT #1538)",
@@ -2890,10 +2858,8 @@ TEST_CASE("CLLC honours pinned tank values and solves the operating frequency fr
         CHECK(d.primaryResonantCapacitance == 40e-9);
         CHECK(d.magnetizingInductance == 200e-6);
         CHECK(d.secondaryResonantInductance == Catch::Approx(45e-6 / (0.97 * 0.97)));
-        // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171).
-        // The spec's range is 380-420 V: at 380 V n 0.97 needs gain 1.053, above the 1.008 this tank reaches.
-        check_two_sided_solved("cllc", d, spec, 3300.0, 0.97,
-                               "380 V: design_cllc: the pinned turns ratio 0.97 cannot deliver 400 V from 380 V");
+        // The whole 380-420 V range runs: at 380 V n 0.97 needs gain 1.021 (ABT #2762; with the efficiency in it, 1.053).
+        check_two_sided_solved("cllc", d, spec, 3300.0, 0.97);
     }
     SECTION("only Lr1 pinned: Cr1 follows so the tank still resonates at fr") {
         auto spec = cllc_web_spec(0.0, 0.0);
@@ -2931,8 +2897,8 @@ TEST_CASE("CLLC honours pinned tank values and solves the operating frequency fr
 
 TEST_CASE("CLLLC honours pinned primarySeriesInductance and primaryResonantCapacitance off fr and solves from them "
           "(ABT #1538)", "[analytical][clllc][abt1538]") {
-    SECTION("the web I-know seed: 400 V -> 48 V, N 8, Lm 500 uH, Lr1 50 uH, Cr1 33 nF (123.9 kHz against 120 kHz)") {
-        nlohmann::json spec = two_sided_1503_spec(8.0);
+    SECTION("the web I-know seed: 400 V -> 48 V, N 8.5, Lm 500 uH, Lr1 50 uH, Cr1 33 nF (123.9 kHz against 120 kHz)") {
+        nlohmann::json spec = two_sided_1503_spec(8.5)   /* 8 until Alf 2026-12-30: no gain for 420 V inside the band */;
         spec["designRequirements"]["switchingFrequency"] = {{"nominal", 120e3}};
         spec["designRequirements"]["magnetizingInductance"] = {{"nominal", 500e-6}};
         spec["config"] = {{"minSwitchingFrequency", 90e3}, {"maxSwitchingFrequency", 150e3},
@@ -2941,19 +2907,18 @@ TEST_CASE("CLLLC honours pinned primarySeriesInductance and primaryResonantCapac
         CHECK(d.primaryResonantInductance == 50e-6);
         CHECK(d.primaryResonantCapacitance == 33e-9);
         CHECK(d.magnetizingInductance == 500e-6);
-        CHECK(d.secondaryResonantInductance == Catch::Approx(50e-6 / 64.0));
-        CHECK(d.secondaryResonantCapacitance == Catch::Approx(64.0 * 33e-9));
+        CHECK(d.secondaryResonantInductance == Catch::Approx(50e-6 / (8.5 * 8.5)));
+        CHECK(d.secondaryResonantCapacitance == Catch::Approx(8.5 * 8.5 * 33e-9));
         CHECK(d.resonantFrequency == Catch::Approx(1.0 / (2.0 * M_PI * std::sqrt(50e-6 * 33e-9))));
         CHECK(d.operatingFrequency >= 90e3);
         CHECK(d.operatingFrequency <= 150e3);
         check_two_sided_solved("clllc", d, spec, 480.0, 0.95);
-        // At 420 V, the high end of its range, N 8 needs gain 0.962406: the sine approximation missed it by a hair (~150.06
-        // kHz) and refused; the simulated tank delivers it inside the band (Alf 2026-12-25).
+        // The 420 V end of its range is delivered inside the band too, gain 0.971.
         nlohmann::json high = spec;
         high["operatingPoints"][0]["inputVoltage"] = 420.0;
         const auto dHigh = Kirchhoff::design_clllc(high);
         CHECK(dHigh.operatingFrequency <= 150e3);
-        check_two_sided_simulated(dHigh, 0.95);
+        check_two_sided_simulated(dHigh);
         check_tank_in_deck(d, Kirchhoff::build_clllc_tas(d));
     }
     SECTION("a stated primaryResonantFrequency must agree with the pinned tank") {
@@ -2997,14 +2962,12 @@ TEST_CASE("CLLC / CLLLC ngspice with pinned tank values: the pins reach the deck
         // 30 ms: the pinned tank (characteristic impedance ~39 ohm against a ~32-39 ohm reflected load, Q ~1) rings
         // against the output capacitor longer than the engine-sized one; at 16 ms the output is still settling and
         // the source-to-load average reads a few 0.01 % above 1.
-        // Alf 2026-10-30: a design that cannot run at an end of its own input range throws (ABT #2171). The spec's
-        // range is 380-420 V: at 380 V N 0.95 needs gain 1.031, above the 1.004 this tank reaches.
-        check_two_sided_ngspice("clllc", d, spec, tas, 0.030,
-                                "380 V: design_clllc: the pinned turns ratio 0.95 cannot deliver 400 V from 380 V");
+        // The whole 380-420 V range runs: at 380 V N 0.95 needs unity gain (ABT #2762; with the efficiency in it, 1.031).
+        check_two_sided_ngspice("clllc", d, spec, tas, 0.030);
     }
 }
 
-// The web's CLLLC "I know the design I want" default (Alf 2026-11-01): Lm 350 uH, n 8, Lr1 50 uH, Cr1 33 nF, band
+// The web's CLLLC "I know the design I want" default (Alf 2026-11-01): Lm 350 uH, n 8.5 (Alf 2026-12-30; 8 cannot give 48 V at 420 V in the band), Lr1 50 uH, Cr1 33 nF, band
 // 90-150 kHz, 380-420 V -> 48 V / 240 W, efficiency 0.95, in the request shape kirchhoffRuntime.js buildKhConverterSpec
 // gives the ClllcWizard's I-know params: designRequirements.turnsRatios / magnetizingInductance, the tank pins in
 // config.primarySeriesInductance / primaryResonantCapacitance, the band in config.resonantBandMin/Max, the operating
@@ -3020,7 +2983,7 @@ nlohmann::json clllc_iknow_default_spec(double vop) {
     dr["outputs"] = nlohmann::json::array({{{"name", "out"}, {"voltage", {{"nominal", 48.0}}}, {"regulation", "voltage"}}});
     dr["efficiency"] = 0.95;
     dr["magnetizingInductance"] = {{"nominal", 350e-6}};
-    dr["turnsRatios"] = nlohmann::json::array({{{"nominal", 8.0}}});
+    dr["turnsRatios"] = nlohmann::json::array({{{"nominal", 8.5}}});
     s["operatingPoints"] = nlohmann::json::array({{{"name", "full_load"}, {"inputVoltage", vop},
         {"ambientTemperature", 25.0}, {"outputs", nlohmann::json::array({{{"name", "out"}, {"power", 240.0}}})}}});
     s["config"] = {{"resonantBandMin", 90e3}, {"resonantBandMax", 150e3},
@@ -3029,7 +2992,7 @@ nlohmann::json clllc_iknow_default_spec(double vop) {
 }
 }  // namespace
 
-TEST_CASE("CLLLC I-know default (Lm 350 uH, n 8, Lr 50 uH, Cr 33 nF) runs at 380, 400 and 420 V and delivers 48 V "
+TEST_CASE("CLLLC I-know default (Lm 350 uH, n 8.5, Lr 50 uH, Cr 33 nF) runs at 380, 400 and 420 V and delivers 48 V "
           "inside 90-150 kHz", "[ngspice][clllc][iknow]") {
     for (const double vin : {380.0, 400.0, 420.0}) {
         INFO("input " << vin << " V");
@@ -3040,7 +3003,7 @@ TEST_CASE("CLLLC I-know default (Lm 350 uH, n 8, Lr 50 uH, Cr 33 nF) runs at 380
         const nlohmann::json out = nlohmann::json::parse(raw);
         const auto d = Kirchhoff::design_clllc(spec);
         // The parts are the ones asked for.
-        CHECK(d.turnsRatio == 8.0);
+        CHECK(d.turnsRatio == 8.5);
         CHECK(d.magnetizingInductance == Catch::Approx(350e-6).epsilon(1e-12));
         CHECK(d.primaryResonantInductance == Catch::Approx(50e-6).epsilon(1e-12));
         CHECK(d.primaryResonantCapacitance == Catch::Approx(33e-9).epsilon(1e-12));
@@ -3051,13 +3014,12 @@ TEST_CASE("CLLLC I-know default (Lm 350 uH, n 8, Lr 50 uH, Cr 33 nF) runs at 380
         CHECK(fsw <= 150e3);
         for (const auto& st : out.at("tas").at("simulation").at("stimulus"))
             CHECK(st.at("waveform").at("frequency").get<double>() == Catch::Approx(fsw).epsilon(1e-12));
-        // The engine's own deck has ideal parts, so none of the 5 % losses the design compensates for: it delivers
-        // 48/0.95 = 50.53 V, within 1 %, with power flowing forward.
+        // The engine's own deck delivers the 48 V asked for, within 1 %, with power flowing forward.
         const TwoSidedDeckRun deck = run_two_sided_deck(out.at("tas"), fsw, vin, "vvin#branch", "vout",
                                                         d.loadResistance, 0.030);
         INFO("fsw " << fsw << " Hz, deck Vout " << deck.vDelivered << " V, Psource " << deck.pSource << " W, Pload "
              << deck.pLoad << " W");
-        CHECK(deck.vDelivered == Catch::Approx(48.0 / 0.95).epsilon(0.01));
+        CHECK(deck.vDelivered == Catch::Approx(48.0).epsilon(0.01));
         CHECK(deck.pLoad > 0.0);
         CHECK(deck.pLoad / deck.pSource > 0.90);
         CHECK(deck.pLoad / deck.pSource <= 1.0);
@@ -3160,9 +3122,9 @@ TEST_CASE("LLC driveAtSwitchingFrequency: the forced frequency reaches the deck 
             CHECK(d.resonantFrequency == Catch::Approx(180e3));
             CHECK(d.operatingFrequency == c.fsw);
             CHECK(d.loadResistance == Catch::Approx(Rload));
-            // The rail is the tank's: n·(Vo + 2·Vd) = M·η·k·Vin (full-bridge rectifier), power V²/R.
+            // The rail is the tank's: n·(Vo + 2·Vd) = M·k·Vin (full-bridge rectifier), power V²/R.
             const double M = d.requiredGain;
-            CHECK(d.outputVoltage == Catch::Approx(M * eta * k * Vin / n - 2.0 * Vd).epsilon(1e-9));
+            CHECK(d.outputVoltage == Catch::Approx(M * k * Vin / n - 2.0 * Vd).epsilon(1e-9));
             CHECK(d.outputPower == Catch::Approx(d.outputVoltage * d.outputVoltage / Rload).epsilon(1e-9));
             check_llc_simulated(spec, Vin, 0.01);
             if (c.side < 0) CHECK(M > 1.02);   // below resonance the LLC boosts
@@ -3242,12 +3204,13 @@ TEST_CASE("CLLC driveAtSwitchingFrequency: the tank resonates at config.resonant
                   Catch::Approx(120e3));
             CHECK(d.operatingFrequency == c.fsw);
             CHECK(d.loadResistance == Catch::Approx(Rload));
-            CHECK(d.outputVoltage == Catch::Approx(d.requiredGain * eta * Vin / n).epsilon(1e-9));
-            check_two_sided_simulated(d, eta);
+            CHECK(d.outputVoltage == Catch::Approx(d.requiredGain * Vin / n).epsilon(1e-9));
+            check_two_sided_simulated(d);
             CHECK(d.outputPower == Catch::Approx(d.outputVoltage * d.outputVoltage / Rload).epsilon(1e-9));
-            if (c.side == 0) CHECK(d.outputVoltage == Catch::Approx(400.0).epsilon(0.002));   // symmetric tank: M(fr) = 1 less the switches' drop
-            if (c.side < 0) CHECK(d.outputVoltage > 400.0);
-            if (c.side > 0) CHECK(d.outputVoltage < 0.99 * 400.0);
+            const double unity = Vin / n;   // the pinned 0.97 gives 412 V at unity gain; the efficiency does not lower it (ABT #2762)
+            if (c.side == 0) CHECK(d.outputVoltage == Catch::Approx(unity).epsilon(0.002));   // symmetric tank: M(fr) = 1 less the switches' drop
+            if (c.side < 0) CHECK(d.outputVoltage > unity);
+            if (c.side > 0) CHECK(d.outputVoltage < 0.99 * unity);
 
             const nlohmann::json tas = Kirchhoff::build_cllc_tas(d);
             CHECK(stimulus_frequency(tas) == c.fsw);
@@ -3301,7 +3264,7 @@ TEST_CASE("CLLC driveAtSwitchingFrequency: far below resonance the bridge curren
           "simulation's (ABT #1539)", "[ngspice][cllc][abt1539]") {
     nlohmann::json spec = cllc_1539_spec(50e3);
     spec["config"]["resonantBandMin"] = 30e3;
-    check_two_sided_simulated(Kirchhoff::design_cllc(spec), 0.97);
+    check_two_sided_simulated(Kirchhoff::design_cllc(spec));
 }
 
 // ── ABT #1539 (SRC): the wizard's resonant frequency was silently ignored — KH used switchingFrequency as both the
@@ -3340,24 +3303,25 @@ TEST_CASE("SRC driveAtSwitchingFrequency: the tank resonates at config.resonantF
             // The series tank's exact steady-state gain into the reflected design load (ABT #2173: the state-plane
             // solution replaced the FHA divider Rac/|Rac + jX|; the load is the rectifier's DC resistance referred to the
             // primary, n²·Rload), solved through the converter's circuit (Lm, leakage, split caps, diode drop — ABT
-            // #2179) at the derated drive η·k·Vin. Centre-tapped: n·(Vo + Vd) = M·η·k·Vin.
+            // #2179) driven at k·Vin. Centre-tapped: n·(Vo + Vd) = M·k·Vin.
             const double R0 = std::sqrt(d.resonantInductance / d.resonantCapacitance);
             namespace AN = Kirchhoff::analytical;
             const auto tank = AN::src_exact_tank(fsw / 100e3, R0 / (n * n * Rload),
                 AN::src_tank_network(Kirchhoff::src_tank_circuit(d), d.resonantInductance, d.resonantCapacitance,
-                                     eta * k * Vin, {n}));
+                                     k * Vin, {n}));
             const double M = tank.gain;
             CHECK(d.tankGain == Catch::Approx(M));
-            CHECK(d.outputVoltage == Catch::Approx(M * eta * k * Vin / n - Vd).epsilon(1e-9));
+            CHECK(d.outputVoltage == Catch::Approx(M * k * Vin / n - Vd).epsilon(1e-9));
             CHECK(d.outputPower == Catch::Approx(d.outputVoltage * d.outputVoltage / Rload).epsilon(1e-9));
             // At resonance the tank gain is 1 and the rail carries the design's 1.08 gain headroom; above it the series
             // tank steps down from there (M < 1). The turns ratio is sized at the range minimum 380 V (ABT #2160), so
             // driven at 400 V the resonant rail is 400/380 above the headroom point: 1.08·(48 + Vd)·400/380 − Vd = 54.7 V
-            // (it was 1.08·(48 + Vd) − Vd = 51.9 V with n sized at the 400 V operating point).
+            // (it was 1.08·(48 + Vd) − Vd = 51.9 V with n sized at the 400 V operating point), and 1/η above that: the ratio also
+            // carries the stated efficiency's margin (ABT #2762).
             // The transformer's leakage is part of Lr (ABT #4227): across Lm it lifts the gain at resonance to 1/k^2.
             const double coupling = Kirchhoff::src_tank_circuit(d).transformerCoupling;
             CHECK(coupling < 1.0);
-            const double resonantRail = 1.08 * (48.0 + Vd) * 400.0 / 380.0 / (coupling * coupling) - Vd;
+            const double resonantRail = 1.08 * (48.0 + Vd) * 400.0 / 380.0 / eta / (coupling * coupling) - Vd;
             if (fsw == 100e3) CHECK(d.outputVoltage == Catch::Approx(resonantRail).epsilon(1e-3));
             else { CHECK(M < 1.0); CHECK(d.outputVoltage < resonantRail); }
 
@@ -3366,7 +3330,7 @@ TEST_CASE("SRC driveAtSwitchingFrequency: the tank resonates at config.resonantF
             // The resonant inductor carries the exact tank current (ABT #2173; it was the FHA sinusoid Pin/(Vtank1·M)):
             // its rms from the state-plane solution through the circuit the deck carries, driven (lossless) at k·Vin, the
             // magnetizing current included (ABT #2179; it was the bare tank's rms in quadrature with a triangular Lm
-            // current).
+            // current), with the stated efficiency's margin (ABT #2762).
             {
                 const nlohmann::json* lr = nullptr;
                 std::function<void(const nlohmann::json&)> find = [&](const nlohmann::json& j) {
@@ -3383,7 +3347,7 @@ TEST_CASE("SRC driveAtSwitchingFrequency: the tank resonates at config.resonantF
                 const auto deckTank = AN::src_exact_tank(fsw / 100e3, R0 / (n * n * Rload),
                     AN::src_tank_network(Kirchhoff::src_tank_circuit(d), d.resonantInductance, d.resonantCapacitance,
                                          k * Vin, {n}));
-                const double expected = deckTank.currentRms() * k * Vin / R0;
+                const double expected = deckTank.currentRms() * k * Vin / R0 / eta;
                 INFO("Lr rms " << iLrRms << " A, expected " << expected << " A");
                 CHECK(iLrRms == Catch::Approx(expected).epsilon(1e-6));
             }
@@ -3405,20 +3369,20 @@ TEST_CASE("SRC driveAtSwitchingFrequency: the tank resonates at config.resonantF
             // bridge edges, so the balance is exact only in continuous time. The emitted power is the 256-sample
             // trapezoid of v·i, whose sampling error is ~1e-3 (0.08 % at 140 kHz): the transformer stays lossless to
             // within that.
-            // 0.14-0.19 % here, the same for any leakage (Alf, 2026-12-29: 0.2 %).
-            CHECK(s1.power + s2.power == Catch::Approx(pri.power).epsilon(2e-3));
+            // 0.14-0.19 % here, the same for any leakage (Alf, 2026-12-29: 0.2 %). The primary's current carries the stated
+            // efficiency's margin (ABT #2762), as P_pri = Pout/η does in the regulated designs.
+            CHECK(s1.power + s2.power == Catch::Approx(eta * pri.power).epsilon(2e-3));
             // Alf 2026-10-31: the tank model includes Lm (ABT #2179); the waveforms are emitted from the network
-            // driven lossless at k·Vin, not at the derated η·k·Vin the design's rail is sized at. That drive's network
+            // driven lossless at k·Vin, as the design's rail is. That drive's network
             // gain M' gives the transformer current that drive delivers, Io' = (M'·k·Vin/n − Vd)/Rload, and the
             // windings are emitted at ±Vout (Vout·w/M', w = ±M' while a diode conducts). Lm and the leakage store no
             // net energy over the period, so the exact lossless relation is P_pri = Vout·(M'·k·Vin/n − Vd)/Rload.
-            // (With M' = M it is Pout/η·(1 + Vd/Vout) − Pout·Vd/Vout: the diode loss is counted once, through Io'.)
             const double Mdrive = AN::src_exact_tank(fsw / 100e3, R0 / (n * n * Rload),
                 AN::src_tank_network(Kirchhoff::src_tank_circuit(d), d.resonantInductance, d.resonantCapacitance,
                                      k * Vin, {n})).gain;
             const double pLossless = d.outputVoltage * (Mdrive * k * Vin / n - Vd) / Rload;
             INFO("M' " << Mdrive << ", lossless P_pri " << pLossless << " W");
-            CHECK(pri.power == Catch::Approx(pLossless).epsilon(0.02));
+            CHECK(eta * pri.power == Catch::Approx(pLossless).epsilon(0.02));
         }
     }
 }
@@ -3460,10 +3424,10 @@ TEST_CASE("SRC: a resonant frequency without the flag, or a forced point below r
         CHECK(d.outputVoltage == 48.0);
         // The turns ratio is sized at the range minimum 380 V and the 400 V operating point is regulated by frequency
         // (ABT #2160): the bridge runs above fr. Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo
-        // (ABT #2171), so every input runs at the gain that delivers exactly 48 V, n·(Vo + k·Vd) = M·η·0.5·Vin (it was
+        // (ABT #2171), so every input runs at the gain that delivers exactly 48 V, n·(Vo + k·Vd) = M·0.5·Vin (it was
         // 380/400 of the resonant gain, i.e. the resonant point's 1.08 headroom carried to 400 V).
         const double kd = (d.rectifierType == Kirchhoff::RectifierType::FullBridge) ? 2.0 : 1.0;
-        CHECK(d.tankGain == Catch::Approx(d.turnsRatio * (48.0 + kd * d.outputs.at(0).diodeDrop) / (0.95 * 0.5 * 400.0))
+        CHECK(d.tankGain == Catch::Approx(d.turnsRatio * (48.0 + kd * d.outputs.at(0).diodeDrop) / (0.5 * 400.0))
                                 .epsilon(1e-9));
         CHECK(d.tankGain < 380.0 / 400.0);
         CHECK(d.switchingFrequency > 100e3);
