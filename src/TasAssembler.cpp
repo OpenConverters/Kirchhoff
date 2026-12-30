@@ -3032,10 +3032,9 @@ static std::string tas_to_spice(const json& tasDoc, const PEAS::Fidelity& fideli
         auto numAt = [](const json& obj, std::initializer_list<const char*> path) -> double {
             const json* cur = &obj;
             for (const char* k : path) { if (!cur->is_object() || !cur->contains(k)) return 0.0; cur = &cur->at(k); }
-            if (cur->is_number()) return cur->get<double>();
-            if (cur->is_object() && cur->contains("nominal") && cur->at("nominal").is_number())
-                return cur->at("nominal").get<double>();
-            return 0.0;
+            // A number or a dimensionWithTolerance; the same value the emitted card gets (ABT #4318: a C_j printed as
+            // a maximum only counted as 0, so the snubbers of a brick of real parts stayed).
+            return PEAS::resolve_dimensional_values(*cur);
         };
         double maxSnubberCap = 0.0;
         for (const auto& comp : brick.at("components"))

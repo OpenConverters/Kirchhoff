@@ -223,6 +223,32 @@ TEST_CASE("Real-MOSFET DAB keeps its bias resistor and its dV/dt snubber, conver
     CHECK(v < 15.0);
 }
 
+// The capacitance that decides whether the numerical dV/dt snubbers go is read as the card reads it: a junction capacitance
+// a sheet prints as a maximum only counts like the same one printed as a plain number (ABT #4318: it counted as none, so
+// the snubbers stayed).
+TEST_CASE("A junction capacitance stated as a maximum replaces the snubbers like a number (ABT #4318)",
+          "[real][fidelity][abt4318]") {
+    const json dab = json::parse(R"({
+        "designRequirements": { "efficiency": 1.0,
+            "inputVoltage": { "minimum": 45, "nominal": 48, "maximum": 51 },
+            "switchingFrequency": { "nominal": 100000 },
+            "outputs": [ { "name": "out", "voltage": { "nominal": 12 } } ] },
+        "operatingPoints": [ { "inputVoltage": 48, "outputs": [ { "power": 24 } ] } ]
+    })");
+    json mosfet = catalogue_record("mosfets", "IPW60R024CFD7");
+    mosfet["semiconductor"]["mosfet"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["outputCapacitance"] = 1e-9;
+    auto deck_with = [&](const json& junctionCapacitance) {
+        json diode = catalogue_record("diodes", "C3D10065A");
+        diode["semiconductor"]["diode"]["manufacturerInfo"]["datasheetInfo"]["electrical"]["junctionCapacitance"] = junctionCapacitance;
+        json tas = Kirchhoff::build_dab_tas(Kirchhoff::design_dab(dab));
+        REQUIRE(bind_real_semiconductors(tas, mosfet, diode).second > 0);
+        return Kirchhoff::tas_to_ngspice(tas, PEAS::Fidelity(PEAS::Fidelity::Origin::REQUIREMENTS), at_25_degC());
+    };
+    CHECK(deck_with(1e-9).find("Csn") == std::string::npos);                       // 1 nF is above the ~0.46 nF snubber
+    CHECK(deck_with(json{{"maximum", 1e-9}}).find("Csn") == std::string::npos);
+    CHECK(deck_with(json{{"maximum", 1e-10}}).find("Csn") != std::string::npos);   // 100 pF is below it
+}
+
 // ABT #96: the real-fidelity snubber strip is driven by an EXPLICIT marker
 // (cfg::mark_numerical_aid -> inputs.designRequirements.name == cfg::kNumericalAidName), NOT the refdes
 // prefix. The old test stripped ANY component whose refdes started with Csn/Rsn/Csw, silently deleting real,
