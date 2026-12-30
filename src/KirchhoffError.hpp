@@ -73,6 +73,9 @@ enum class KirchhoffErrorCode : int {
     // design_magnetics: the chosen engine has no time-domain waveform for a winding. fields(): winding (its index),
     // operatingPoint (its index).
     WAVEFORM_MISSING = 21,
+    // The stated switching frequency lies outside the stated switching band, so the two contradict each other.
+    // fields(): switchingFrequency [Hz], and bandMinimum / bandMaximum [Hz], each only when the spec states that end.
+    SWITCHING_FREQUENCY_OUTSIDE_BAND = 22,
 };
 
 // The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
@@ -109,6 +112,7 @@ inline const char* to_string(KirchhoffErrorCode code) noexcept {
         case KirchhoffErrorCode::DESIGN_REFUSED: return "DESIGN_REFUSED";
         case KirchhoffErrorCode::WAVEFORM_EXTRACTION_FAILED: return "WAVEFORM_EXTRACTION_FAILED";
         case KirchhoffErrorCode::WAVEFORM_MISSING: return "WAVEFORM_MISSING";
+        case KirchhoffErrorCode::SWITCHING_FREQUENCY_OUTSIDE_BAND: return "SWITCHING_FREQUENCY_OUTSIDE_BAND";
     }
     return nullptr;
 }
@@ -135,7 +139,9 @@ public:
         if (code != KirchhoffErrorCode::NOT_STEADY_STATE && code != KirchhoffErrorCode::STEADY_STATE_NOT_REACHED &&
             code != KirchhoffErrorCode::DEAD_TIME_INFEASIBLE && code != KirchhoffErrorCode::LEAKAGE_INFEASIBLE &&
             code != KirchhoffErrorCode::DESIGN_REFUSED && code != KirchhoffErrorCode::WAVEFORM_EXTRACTION_FAILED &&
-            code != KirchhoffErrorCode::WAVEFORM_MISSING && code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
+            code != KirchhoffErrorCode::WAVEFORM_MISSING &&
+            code != KirchhoffErrorCode::SWITCHING_FREQUENCY_OUTSIDE_BAND &&
+            code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
             throw std::logic_error("KirchhoffError: UNCLASSIFIED and the *_REFUSAL codes are api codes, never thrown; "
                                    "a KirchhoffError must carry a real code");
         if (code == KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)

@@ -3261,6 +3261,35 @@ TEST_CASE("CLLC driveAtSwitchingFrequency: contradictions, reverse flow and capa
     }
 }
 
+// The stated 120 kHz was the tank resonance, and the band quietly moved the converter elsewhere (found by PyOpenMagnetics, ABT #4291).
+TEST_CASE("CLLC and CLLLC: a stated switching frequency outside the stated band is refused", "[analytical][cllc][clllc][band]") {
+    using Code = Kirchhoff::KirchhoffErrorCode;
+    auto refusal = [](const std::string& topology, const nlohmann::json& config) -> std::map<std::string, double> {
+        nlohmann::json spec = two_sided_1525_spec(0.0, 0.97);
+        for (const char* key : {"resonantBandMin", "resonantBandMax"}) spec["config"].erase(key);
+        spec["config"].update(config);
+        try {
+            if (topology == "cllc") Kirchhoff::design_cllc(spec); else Kirchhoff::design_clllc(spec);
+        } catch (const Kirchhoff::KirchhoffError& e) {
+            if (e.code() == Code::SWITCHING_FREQUENCY_OUTSIDE_BAND) return e.fields();
+            throw;
+        }
+        return {};
+    };
+    using Fields = std::map<std::string, double>;
+    for (const std::string topology : {"cllc", "clllc"}) {
+        DYNAMIC_SECTION(topology) {
+            CHECK(refusal(topology, {{"resonantBandMin", 80e3}, {"resonantBandMax", 110e3}}) ==
+                  Fields{{"switchingFrequency", 120e3}, {"bandMinimum", 80e3}, {"bandMaximum", 110e3}});
+            CHECK(refusal(topology, {{"minSwitchingFrequency", 130e3}, {"maxSwitchingFrequency", 200e3}}) ==
+                  Fields{{"switchingFrequency", 120e3}, {"bandMinimum", 130e3}, {"bandMaximum", 200e3}});
+            CHECK(refusal(topology, {{"maxSwitchingFrequency", 110e3}}) == Fields{{"switchingFrequency", 120e3}, {"bandMaximum", 110e3}});
+            CHECK(refusal(topology, {{"resonantBandMin", 80e3}, {"resonantBandMax", 200e3}}).empty());
+            CHECK(refusal(topology, nlohmann::json::object()).empty());
+        }
+    }
+}
+
 TEST_CASE("CLLC driveAtSwitchingFrequency: far below resonance the bridge current lags again, and the design is the "
           "simulation's (ABT #1539)", "[ngspice][cllc][abt1539]") {
     nlohmann::json spec = cllc_1539_spec(50e3);

@@ -59,6 +59,7 @@ ClllcDesign design_clllc(const json& tasInputs) {
     // Stated efficiency: margin in the turns ratio only. The running frequency is solved without it (kRunningEfficiency),
     // so the simulated output is the one asked for (ABT #2762).
     const double eta = req::conversion_efficiency(dr);
+    check_two_sided_frequency_in_band("design_clllc", d.config, d.switchingFrequency);
     const double fr = d.switchingFrequency;
     d.resonantFrequency = fr;
     const double Rload = Vo * Vo / d.outputPower;

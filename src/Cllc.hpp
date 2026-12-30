@@ -104,6 +104,13 @@ struct TwoSidedBranches {
  *         would deliver the output at resonance, when no frequency in the band delivers it.
  */
 struct TwoSidedOperatingPoint { double operatingFrequency, requiredGain; analytical::SrcExactTank tank; };
+
+/**
+ * @brief Refuse a stated switching frequency that lies outside the stated switching band: the two contradict each other.
+ * @throws KirchhoffError SWITCHING_FREQUENCY_OUTSIDE_BAND naming both.
+ */
+void check_two_sided_frequency_in_band(const std::string& who, const nlohmann::json& config, double switchingFrequency);
+
 TwoSidedOperatingPoint two_sided_resonant_operating_point(
     const std::string& who, const std::string& ratioOrigin, const nlohmann::json& config, bool reverse,
     double turnsRatio, double efficiency, double inputVoltage, double outputVoltage, double outputPower,

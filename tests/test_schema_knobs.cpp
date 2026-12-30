@@ -18,6 +18,7 @@
 #include "Forward.hpp"
 #include "HardSwitchedBridge.hpp"
 #include "KirchhoffConfig.hpp"
+#include "KirchhoffError.hpp"
 #include "Llc.hpp"
 #include "Pfc.hpp"
 #include "Psfb.hpp"
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -126,14 +128,14 @@ TEST_CASE("schema: CLLC asymmetric tank ratios and the switching-frequency band"
     s["config"]["symmetricDesign"] = true;   // contradicts the ratios
     CHECK_THROWS_WITH(Kirchhoff::design_cllc(s), ContainsSubstring("symmetricDesign"));
     // The band bounds the OPERATING frequency, which is solved from the FHA gain (ABT #1503): the default 1.08 gain
-    // headroom needs gain 1/1.08, reached ~17 % above the 200 kHz resonance. A band starting at 210 kHz therefore
-    // holds the operating point (it used to throw because fr itself lay outside it); a band ending at 210 kHz does
-    // not, and the design refuses.
+    // headroom needs gain 1/1.08, reached ~17 % above the 200 kHz resonance. A band starting at 210 kHz holds that
+    // operating point but not the stated 200 kHz, and a stated frequency outside its own band is refused (Alf
+    // 2026-12-30); a band ending at 210 kHz holds the stated frequency but not the operating point, and is refused too.
     json band = spec(400, 48, 480, 200e3);
     band["config"]["minSwitchingFrequency"] = 210e3;
-    const auto inBand = Kirchhoff::design_cllc(band);
-    CHECK(inBand.operatingFrequency >= 210e3);
-    CHECK(inBand.operatingFrequency > inBand.resonantFrequency);
+    std::optional<Kirchhoff::KirchhoffErrorCode> refusal;
+    try { Kirchhoff::design_cllc(band); } catch (const Kirchhoff::KirchhoffError& e) { refusal = e.code(); }
+    CHECK(refusal == Kirchhoff::KirchhoffErrorCode::SWITCHING_FREQUENCY_OUTSIDE_BAND);
     json below = spec(400, 48, 480, 200e3);
     below["config"]["maxSwitchingFrequency"] = 210e3;
     // The headroom ratio, stated: an unstated one would now be moved to suit this band (ABT #4006).

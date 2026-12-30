@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <optional>
 #include <sstream>
+#include <map>
 #include <set>
 #include <tuple>
 #include <string>
@@ -70,6 +71,19 @@ static std::pair<std::optional<double>, std::optional<double>> two_sided_band(co
         throw std::invalid_argument(who + ": the switching-frequency band [" + num(*fmin) + ", " + num(*fmax) +
                                     "] Hz is not a band (need min <= max)");
     return {fmin, fmax};
+}
+
+void check_two_sided_frequency_in_band(const std::string& who, const json& config, double switchingFrequency) {
+    const auto [fmin, fmax] = two_sided_band(who, config);
+    if ((!fmin || switchingFrequency >= *fmin * (1.0 - 1e-9)) && (!fmax || switchingFrequency <= *fmax * (1.0 + 1e-9)))
+        return;
+    std::map<std::string, double> fields{{"switchingFrequency", switchingFrequency}};
+    if (fmin) fields["bandMinimum"] = *fmin;
+    if (fmax) fields["bandMaximum"] = *fmax;
+    throw KirchhoffError(KirchhoffErrorCode::SWITCHING_FREQUENCY_OUTSIDE_BAND,
+                         who + ": the stated switching frequency " + num(switchingFrequency) + " Hz lies outside the band [" +
+                             (fmin ? num(*fmin) : std::string("-")) + ", " + (fmax ? num(*fmax) : std::string("-")) + "] Hz",
+                         std::move(fields));
 }
 
 SynchronousTurnOff synchronous_turn_off(const json& config, double ratedPower, double receivingVoltage) {
@@ -252,6 +266,7 @@ CllcDesign design_cllc(const json& tasInputs) {
     // bridges switch at, config.resonantFrequency (when stated) the tank resonance, and the output voltage becomes a
     // result. A resonantFrequency that differs from switchingFrequency without the flag states two tank resonances.
     const bool driveAtFsw = cfg::get_bool(d.config, "driveAtSwitchingFrequency", false);
+    check_two_sided_frequency_in_band("design_cllc", d.config, d.switchingFrequency);
     double fr = d.switchingFrequency;
     if (cfg::has(d.config, "resonantFrequency")) {
         const double frStated = cfg::get(d.config, "resonantFrequency", 0.0);
@@ -420,11 +435,6 @@ CllcDesign design_cllc(const json& tasInputs) {
             throw std::invalid_argument("design_cllc: config.driveAtSwitchingFrequency with reverse power flow is not "
                                         "modelled; the forced-frequency operating point is forward only");
         const double fsw = d.switchingFrequency;
-        const auto [fmin, fmax] = two_sided_band("design_cllc", d.config);
-        if ((fmin && fsw < *fmin) || (fmax && fsw > *fmax))
-            throw std::invalid_argument("design_cllc: the operating switching frequency " + num(fsw) +
-                                        " Hz lies outside the band [" + (fmin ? num(*fmin) : std::string("-")) +
-                                        ", " + (fmax ? num(*fmax) : std::string("-")) + "] Hz");
         const double RacDrive = (8.0 * N * N / (M_PI * M_PI)) * Rload;
         const TwoSidedTank tank = two_sided_tank(d.config, false, N, Vin, Vo, d.outputPower,
             d.magnetizingInductance, d.primaryResonantInductance, d.primaryResonantCapacitance, d.secondaryResonantInductance,
