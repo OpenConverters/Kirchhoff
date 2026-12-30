@@ -1,4 +1,5 @@
 #include "Psfb.hpp"
+#include "NodeCapacitance.hpp"
 #include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "ComponentRequirements.hpp"
@@ -31,8 +32,8 @@ constexpr double kRippleRatio   = 0.3;    // output-inductor current ripple (MKF
 // Per-switch on-fraction. The bridge runs at ~50% duty; a dead time (here via duty < 0.5) keeps the
 // ideal switches from shoot-through at the leg crossover (duty=0.5 exactly = a vin->gnd short for the
 // 1ns gate-overlap every half-period -> huge current spikes that wreck the input-current average).
-// 200ns dead time matches MKF's computedDeadTime. The phase is compensated for the dead time below so
-// the commanded effective duty is unchanged.
+// 200ns dead time matches MKF's computedDeadTime. The gates' phase is compensated for the dead time below
+// (gatePhaseDeg) so the commanded effective duty is unchanged.
 constexpr double kSwitchDuty  = 0.48;   // 200ns dead time at Fs=100kHz (T=10us)
 } // namespace
 
@@ -67,12 +68,18 @@ PsfbDesign design_psfb(const json& tasInputs) {
     const double Io = d.outputPower / Vo;
     // One transformer for the whole input range: the stated duty is the one at the LOWEST input voltage, where the
     // converter needs the most; every other voltage runs at the smaller phase shift that gives the same output (below).
-    const double Dcmd = cfg::get(d.config, "commandedDuty", kCommandedDuty);
+    d.switchDuty = cfg::get(d.config, "switchDutyFraction", kSwitchDuty);
+    const double deadDuty = 1.0 - 2.0 * d.switchDuty;                          // the dead time, ratio of the half period
     const double largestDuty = cfg::get(d.config, "maximumPhaseShift", 1.0);   // ratio of the half period
+    const double Dcmd = std::min(cfg::get(d.config, "commandedDuty", kCommandedDuty), largestDuty - deadDuty);
+    if (!(deadDuty >= 0.0 && Dcmd > 0.0))
+        throw std::invalid_argument("design_psfb: a switch on-fraction of " + std::to_string(d.switchDuty) + " leaves no phase "
+                                    "shift to command below the maximum of " + std::to_string(largestDuty) + " of the half period");
     const double vSizing = vinMin;
     // MAS maximumPhaseShift (ratio of the half period): the commanded phase shift must not exceed it.
-    if (cfg::has(d.config, "maximumPhaseShift") && Dcmd > cfg::get(d.config, "maximumPhaseShift", 1.0))
-        throw std::invalid_argument("design_psfb: the commanded phase shift (duty " + std::to_string(Dcmd) +
+    if (cfg::has(d.config, "maximumPhaseShift") && cfg::get(d.config, "commandedDuty", kCommandedDuty) > largestDuty)
+        throw std::invalid_argument("design_psfb: the commanded phase shift (duty " +
+                                    std::to_string(cfg::get(d.config, "commandedDuty", kCommandedDuty)) +
                                     ") exceeds maximumPhaseShift " +
                                     std::to_string(cfg::get(d.config, "maximumPhaseShift", 1.0)));
     // Rectifier variant (FB default — MKF's CT deck is a fake CT; Kirchhoff's CT uses two REAL secondary
@@ -121,7 +128,7 @@ PsfbDesign design_psfb(const json& tasInputs) {
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
     // Two decimals; downwards where rounding up would ask for more than the largest phase shift.
     double rounded = std::round(n * 100.0) / 100.0;
-    if (rounded * Dcmd > n * largestDuty) rounded = std::floor(n * 100.0) / 100.0;
+    if (rounded * Dcmd > n * (largestDuty - deadDuty)) rounded = std::floor(n * 100.0) / 100.0;
     d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(rounded);
     // The phase shift that delivers Vo through that transformer at an input voltage: the effective duty the ratio needs,
     // plus the share of the period Lr takes to reverse the current.
@@ -129,9 +136,13 @@ PsfbDesign design_psfb(const json& tasInputs) {
         ? d.turnsRatio / cfg::get(d.config, "cdOutputFactor", 0.5) : d.turnsRatio;
     auto effectiveDutyAt = [&](double v) { return nWinding * (Vo + Vdtot) / v; };
     auto commandedDutyAt = [&](double v) { return effectiveDutyAt(v) + 4.0 * Lr * Io * Fs / (nWinding * v); };
-    if (commandedDutyAt(vSizing) > largestDuty * (1.0 + 1e-9))   // 1e-9: floating-point rounding only
+    // The pulse ends when the lagging leg's switch turns off, a dead time before the opposite one turns on. It starts as early
+    // while the current still runs through the leading leg's body diodes; once that has fallen to zero (half the reversal),
+    // the pulse waits for the switch. The gates' phase shift makes up for the rest of the dead time.
+    auto lateStartAt = [&](double v) { return deadDuty - std::min(deadDuty, 2.0 * Lr * Io * Fs / (nWinding * v)); };
+    if (commandedDutyAt(vSizing) + lateStartAt(vSizing) > largestDuty * (1.0 + 1e-9))   // 1e-9: floating-point rounding only
         throw std::invalid_argument("design_psfb: with a turns ratio of " + std::to_string(d.turnsRatio) + " the output of " +
-                                    std::to_string(Vo) + " V needs a phase shift of " + std::to_string(commandedDutyAt(vSizing)) +
+                                    std::to_string(Vo) + " V needs a phase shift of " + std::to_string(commandedDutyAt(vSizing) + lateStartAt(vSizing)) +
                                     " of the half period at the lowest input voltage, above the maximum of " +
                                     std::to_string(largestDuty) + ". Lower the turns ratio or raise the minimum input voltage.");
     const double Deff = effectiveDutyAt(Vin);
@@ -159,12 +170,9 @@ PsfbDesign design_psfb(const json& tasInputs) {
     d.magnetizingInductance = req::provided_inductance(dr).value_or(
         std::max(Lm, 20.0 * Lr));
 
-    d.switchDuty = cfg::get(d.config, "switchDutyFraction", kSwitchDuty);
     // Lagging-leg phase shift = 180*Deff_cmd (textbook PSFB phase-shift modulation: Deff = phi/180).
-    // The dead time and the Lr commutation both nibble at the delivered duty, but the anti-parallel
-    // body diodes carry the freewheel during dead time so the net effect is small; empirically the
-    // uncompensated phi lands the simulated Vout within ~1% of MKF (verified at the 48->12V/24W point).
     d.phaseDeg = 180.0 * d.commandedDuty;
+    d.gatePhaseDeg = d.phaseDeg + 180.0 * lateStartAt(Vin);
     d.loadResistance = Vo * Vo / d.outputPower;
     // Output capacitor: the inductor ripple at Vin_max, two pulses per period (a current doubler's two inductors overlap
     // into the same two pulses, twice as large). Pinned (config.outputCapacitance): as given.
@@ -259,9 +267,31 @@ json build_psfb_tas(const PsfbDesign& d) {
     namespace AN = Kirchhoff::analytical;
     const AN::SrcRectifier rect = currentDoubler ? AN::SrcRectifier::CURRENT_DOUBLER
         : d.rectifierType == RectifierType::CenterTapped ? AN::SrcRectifier::CENTER_TAPPED : AN::SrcRectifier::FULL_BRIDGE;
+    // REAL series-RC EMI/ring snubber across the transformer primary (a genuine board part, sourced +
+    // rendered — distinct from the numerical Csn* node caps). The primary square-wave node rings at each
+    // leg commutation against the leakage/Lr and switch Coss; a damper across the winding tames that ring.
+    // Sized from the ENERGY BUDGET (cfg::snubber_cap = eps·P/(Vin²·fsw)) + critical damping of Lr (cfg::critical_snubber_res), so it stores «
+    // throughput and does not detune the phase-shift power transfer. REAL refdes (Crc_pri/Rrc_pri, role
+    // "snubber") -> NOT matched by the numerical-aid strip (Csn*/Rsn*/Csw*).
+    // At the input range's highest bus voltage: the smallest cap, so the budget holds at every input voltage
+    // (ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
+    const double rcSnubC = cfg::snubber_cap(d.config, d.outputPower, d.inputVoltageMax, fsw);
+    const double rcSnubR = cfg::critical_snubber_res(d.config, d.seriesInductance, rcSnubC);
+    const double rcSnubPeak = d.inputVoltageMax * (1.0 + cfg::snubber_overshoot(rcSnubR, d.seriesInductance, rcSnubC));
+    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, rcSnubPeak, fsw, cfg::v_derate_capacitor(d.config));
+
+    // A bridge midpoint has both switches of its leg on it; a rectifier node one diode, or a full bridge's (and a voltage
+    // doubler's) two.
+    const bool twoDiodes = d.rectifierType == RectifierType::FullBridge || d.rectifierType == RectifierType::VoltageDoubler;
+    const double midpointCap = node::capacitance(d.config, 2.0 * node::switch_charge(ratedVds, maxRdsOn), d.inputVoltageMax);
+    const double rectifierCap = node::capacitance(d.config, (twoDiodes ? 2.0 : 1.0) *
+        node::rectifier_charge(ratedVr, Io / cfg::i_derate_diode(d.config), vrStress), vrStress);
+    // As the winding sees them while its voltage falls: one end of a winding moves, both ends of a centre-tapped one.
+    const AN::BridgeCapacitances capacitances{midpointCap,
+        (d.rectifierType == RectifierType::CenterTapped ? 2.0 : 1.0) * rectifierCap / (N * N), cfg::get_bool(d.config, "useLeakageInductance", false) ? 0.0 : rcSnubC, rcSnubR};
     const MAS::OperatingPoint aopT1 = AN::analytical_psfb(Vin, {Vo}, {Io}, {N}, fsw, Lm, d.seriesInductance,
                                                           d.outputInductance, d.phaseDeg,
-                                                          req::analytical_rectifier_drop(d.config), rect);
+                                                          req::analytical_rectifier_drop(d.config), rect, capacitances);
     const std::vector<json> xwindings = AN::excitations_processed(aopT1, "T1");
     // Series resonant/leakage inductor Lr: in series with the primary, so it carries that same current.
     json lr; lr["magnetic"] = json::object();
@@ -296,26 +326,12 @@ json build_psfb_tas(const PsfbDesign& d) {
     // rectifier off-state the secondary winding ends float (all four ideal diodes reverse-biased). Both
     // are nodes with no DC path, so ngspice fails (timestep too small) without a finite-dV/dt path. The
     // anti-parallel body diodes clamp the midpoints to [0, Vin]; the small node-to-gnd snubber caps tame
-    // the dV/dt at every switching/commutation instant. Physically real (device Coss + winding capac.);
-    // 2.2 nF leaves Vout within ~1%. (Same technique as push-pull / MKF's reference snubbers.)
-    auto snub = [&](double peakVoltage) { json c; c["capacitor"] = json::object();
-        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);  // bridge midpoint node cap
+    // the dV/dt at every switching/commutation instant. They stand for the switches' and diodes' own capacitance.
+    auto snub = [&](double capacitance, double peakVoltage) { json c; c["capacitor"] = json::object();
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = capacitance;
         c["inputs"]["designRequirements"]["ratedVoltage"] = peakVoltage / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
-
-    // REAL series-RC EMI/ring snubber across the transformer primary (a genuine board part, sourced +
-    // rendered — distinct from the numerical Csn* node caps). The primary square-wave node rings at each
-    // leg commutation against the leakage/Lr and switch Coss; a damper across the winding tames that ring.
-    // Sized from the ENERGY BUDGET (cfg::snubber_cap = eps·P/(Vin²·fsw)) + critical damping of Lr (cfg::critical_snubber_res), so it stores «
-    // throughput and does not detune the phase-shift power transfer. REAL refdes (Crc_pri/Rrc_pri, role
-    // "snubber") -> NOT matched by the numerical-aid strip (Csn*/Rsn*/Csw*).
-    // At the input range's highest bus voltage: the smallest cap, so the budget holds at every input voltage
-    // (ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
-    const double rcSnubC = cfg::snubber_cap(d.config, d.outputPower, d.inputVoltageMax, fsw);
-    const double rcSnubR = cfg::critical_snubber_res(d.config, d.seriesInductance, rcSnubC);
-    const double rcSnubPeak = d.inputVoltageMax * (1.0 + cfg::snubber_overshoot(rcSnubR, d.seriesInductance, rcSnubC));
-    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, rcSnubPeak, fsw, cfg::v_derate_capacitor(d.config));
 
     // CURRENT_DOUBLER second output inductor + loop-breaker (CD uses Lout as Lo1 plus a second Lo2).
     auto outInductor2 = [&]() { json m; m["magnetic"] = json::object();
@@ -377,8 +393,8 @@ json build_psfb_tas(const PsfbDesign& d) {
     case RectifierType::FullBridge: {
         // One secondary -> 4-diode bridge -> output inductor. (Original validated topology.)
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq), comp("Dr3", diodeReq),
-            comp("Dr4", diodeReq), comp("Lout", lout), comp("CsnA", snub(d.inputVoltageMax)), comp("CsnC", snub(d.inputVoltageMax)),
-            comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress)), comp("Rbsa", secBleedR()), comp("Rbsb", secBleedR())});
+            comp("Dr4", diodeReq), comp("Lout", lout), comp("CsnA", snub(midpointCap, d.inputVoltageMax)), comp("CsnC", snub(midpointCap, d.inputVoltageMax)),
+            comp("CsnSA", snub(rectifierCap, vrStress)), comp("CsnSB", snub(rectifierCap, vrStress)), comp("Rbsa", secBleedR()), comp("Rbsb", secBleedR())});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("Dr1", "anode"),
                                        pin("Dr3", "cathode"), pin("CsnSA", "1"), pin("Rbsa", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary1_end"), pin("Dr2", "anode"),
@@ -397,8 +413,8 @@ json build_psfb_tas(const PsfbDesign& d) {
         // Two REAL secondary half-windings -> 2 diodes -> output inductor; secondary CT = gnd. (A proper
         // center tap — not MKF's fake one — so it delivers full Vout.)
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq),
-            comp("Lout", lout), comp("CsnA", snub(d.inputVoltageMax)), comp("CsnC", snub(d.inputVoltageMax)),
-            comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
+            comp("Lout", lout), comp("CsnA", snub(midpointCap, d.inputVoltageMax)), comp("CsnC", snub(midpointCap, d.inputVoltageMax)),
+            comp("CsnSA", snub(rectifierCap, vrStress)), comp("CsnSB", snub(rectifierCap, vrStress))});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("Dr1", "anode"), pin("CsnSA", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary2_end"),   pin("Dr2", "anode"), pin("CsnSB", "1")}));
         conns.push_back(conn("out_rect", {pin("Dr1", "cathode"), pin("Dr2", "cathode"),
@@ -416,7 +432,7 @@ json build_psfb_tas(const PsfbDesign& d) {
         // between Lo2 and vout breaks the winding+Lo1+Lo2 all-inductor loop. (wpo=1, like the LLC CD.)
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq),
             comp("Lout", lout), comp("Lo2", outInductor2()), comp("Rlb", loopBreakR()),
-            comp("CsnA", snub(d.inputVoltageMax)), comp("CsnC", snub(d.inputVoltageMax)), comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
+            comp("CsnA", snub(midpointCap, d.inputVoltageMax)), comp("CsnC", snub(midpointCap, d.inputVoltageMax)), comp("CsnSA", snub(rectifierCap, vrStress)), comp("CsnSB", snub(rectifierCap, vrStress))});
         conns.push_back(conn("node_a", {pin("T1", "secondary1_start"), pin("Dr1", "cathode"),
                                         pin("Lout", "primary_start"), pin("CsnSA", "1")}));
         conns.push_back(conn("node_b", {pin("T1", "secondary1_end"), pin("Dr2", "cathode"),
@@ -480,12 +496,31 @@ json build_psfb_tas(const PsfbDesign& d) {
         return st; };
     tas["simulation"]["stimulus"] = json::array({
         stim("QA", 0.0), stim("QB", 180.0),
-        stim("QC", d.phaseDeg), stim("QD", 180.0 + d.phaseDeg)});
-    // Precharge the output rail to its design voltage. From 0 V the deck spent its whole simulated window
-    // in start-up (the output capacitor charging through the output inductor), and the extracted operating
-    // point carried several times the design currents; the extractor now also verifies steady state.
-    { json ic; ic["node"] = "Vout"; ic["voltage"] = d.outputVoltage;
-      tas["simulation"]["initialConditions"] = json::array({ic}); }
+        stim("QC", d.gatePhaseDeg), stim("QD", 180.0 + d.gatePhaseDeg)});
+    // Start AT the operating point: the rail at its voltage and every winding at the current it carries when QA turns on.
+    // From 0 V the deck spent its whole simulated window in start-up, and from 0 A the first half period leaves the
+    // transformer a direct current. Nothing in the ideal loop removes it, so a current doubler's two inductors then
+    // shared the load unequally for the whole run (47.3 A and 39.6 A of 87 A; 43.5 A and 43.1 A from these currents).
+    { json ics = json::array();
+      json rail; rail["node"] = "Vout"; rail["voltage"] = d.outputVoltage; ics.push_back(rail);
+      auto start = [&](const char* component, int winding, double current) {
+          json ic; ic["stage"] = "psfbCell"; ic["component"] = component; ic["winding"] = winding; ic["current"] = current;
+          ics.push_back(ic); };
+      // The record counts a secondary's current out of its dot, the deck into it.
+      for (size_t w = 0; w < xwindings.size(); ++w) {
+          const double atStart = xwindings[w].at("current").at("waveform").at("data").at(0).get<double>();
+          start("T1", static_cast<int>(w), w == 0 ? atStart : -atStart);
+          if (w == 0 && !leakageIsSeriesInductor) start("Lr", 0, atStart);
+      }
+      // An output inductor rises while its half bridge voltage reaches it (Deff of a half period) and falls for the rest.
+      // At t = 0 the current still commutates: the first one is about to reach its lowest value, a doubler's second one
+      // has been falling since its own pulse ended.
+      const bool doubler = d.rectifierType == RectifierType::CurrentDoubler;
+      const double half = 0.5 / d.switchingFrequency, slope = d.outputVoltage / d.outputInductance;
+      const double ripple = slope * ((doubler ? 2.0 : 1.0) - Deff) * half, mean = Io / (doubler ? 2.0 : 1.0);
+      start("Lout", 0, mean - 0.5 * ripple + slope * (d.commandedDuty - Deff) * half);
+      if (doubler) start("Lo2", 0, mean + 0.5 * ripple - slope * (1.0 - d.commandedDuty) * half);
+      tas["simulation"]["initialConditions"] = ics; }
     req::finalize_control_seeds(tas, Topology::PHASE_SHIFTED_FULL_BRIDGE_CONVERTER);  // CTAS seed: topology+fsw for switching controllers
     reference_ideal_gate_drives(tas);
     wire_controller_seeds(tas);

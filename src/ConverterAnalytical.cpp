@@ -2791,11 +2791,51 @@ AcfSolution solve_active_clamp_forward(double inputVoltage, const std::vector<do
 // center-tapped half-windings "Secondary i a" / "Secondary i b". The ZVS / ngspice
 // diagnostics MKF also computes do not shape any winding waveform and are omitted
 // (per the port brief). Throws on non-positive Fs / Lm / Lr / duty cycle.
+// The bridge voltage's fall when a switch turns off: Lr between the bridge node and the winding with their capacitances, the
+// load and magnetizing currents constant. Each voltage stays at zero once there: the node on the other switch or its diode, the
+// winding short-circuited by the rectifier.
+struct BridgeFall { std::vector<double> time, current, voltage, voltSeconds; };
+static BridgeFall bridge_fall(double bus, double current, double seriesInductance, const BridgeCapacitances& c, double longest, const char* who) {
+    BridgeFall fall{{0.0}, {current}, {bus}, {0.0}};
+    if (c.switchNode == 0.0 && c.winding == 0.0 && c.snubber == 0.0) { fall.voltage = {0.0}; return fall; }
+    if (!(c.switchNode > 0.0) || !(c.winding > 0.0) || !(c.snubber >= 0.0) || (c.snubber > 0.0 && !(c.snubberResistance > 0.0)))
+        throw std::invalid_argument(std::string(who) + ": the bridge node and the winding both need a capacitance above 0, and the "
+                                    "snubber capacitor a resistance above 0");
+    if (!(current > 0.0)) throw std::invalid_argument(std::string(who) + ": no primary current to bring the bridge voltage down");
+    struct State { double i, node, winding, snubber; };
+    const double series = c.switchNode * c.winding / (c.switchNode + c.winding);
+    double step = std::min(0.05 * std::sqrt(seriesInductance * series), 0.02 * bus * (c.switchNode + c.winding) / current);
+    if (c.snubber > 0.0) step = std::min(step, 0.2 * c.snubberResistance * c.snubber * c.winding / (c.snubber + c.winding));
+    bool nodeDown = false, windingDown = false;
+    const auto slope = [&](const State& s) {
+        const double branch = c.snubber > 0.0 ? (s.winding - s.snubber) / c.snubberResistance : 0.0;
+        return State{(s.node - s.winding) / seriesInductance, nodeDown ? 0.0 : -s.i / c.switchNode,
+                     windingDown ? 0.0 : (s.i - current - branch) / c.winding, c.snubber > 0.0 ? branch / c.snubber : 0.0}; };
+    const auto ahead = [](const State& s, const State& k, double h) {
+        return State{s.i + h * k.i, s.node + h * k.node, s.winding + h * k.winding, s.snubber + h * k.snubber}; };
+    State s{current, bus, bus, bus};
+    double t = 0.0;
+    while (!(nodeDown && windingDown) && t < longest) {
+        const double h = std::min(step, longest - t);
+        const State k1 = slope(s), k2 = slope(ahead(s, k1, h / 2.0)), k3 = slope(ahead(s, k2, h / 2.0)), k4 = slope(ahead(s, k3, h));
+        const double before = s.winding;
+        s = State{s.i + h / 6.0 * (k1.i + 2.0 * k2.i + 2.0 * k3.i + k4.i), s.node + h / 6.0 * (k1.node + 2.0 * k2.node + 2.0 * k3.node + k4.node),
+                  s.winding + h / 6.0 * (k1.winding + 2.0 * k2.winding + 2.0 * k3.winding + k4.winding),
+                  s.snubber + h / 6.0 * (k1.snubber + 2.0 * k2.snubber + 2.0 * k3.snubber + k4.snubber)};
+        if (s.node <= 0.0) { s.node = 0.0; nodeDown = true; }
+        if (s.winding <= 0.0) { s.winding = 0.0; windingDown = true; }
+        t += h;
+        fall.time.push_back(t); fall.current.push_back(s.i); fall.voltage.push_back(s.winding);
+        fall.voltSeconds.push_back(fall.voltSeconds.back() + 0.5 * (before + s.winding) * h);
+    }
+    return fall;
+}
+
 static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
     double Vbus, double Vo, double Io, double Fs,
     double Lm, double Lr, double Lo, double D_cmd, double freewheelTau,
     const std::vector<double>& turnsRatios, const char* who,
-    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED, double freewheelDrop = 0.0) {
+    SrcRectifier rectifier, double freewheelDrop, const BridgeCapacitances& capacitances) {
     using Lbl = MAS::WaveformLabel;
     namespace PBS = OpenMagnetics::PwmBridgeSolver;
 
@@ -2848,20 +2888,41 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
 
     auto segs = PBS::build_first_half_cycle(period, Vbus, D_cmd, dcl_duty);
 
+    // The bridge voltage falls after the power interval. Its volt-seconds belong to the magnetizing current, which is part of
+    // the current that makes it fall: they settle in a few rounds.
+    const double fullVoltSeconds = Vbus * std::min(D_cmd * Thalf, Thalf), longestFall = Thalf - std::min(D_cmd * Thalf, Thalf);
+    BridgeFall fall;
+    double fallVoltSeconds = 0.0;
+    for (int round = 0;; ++round) {
+        fall = bridge_fall(Vbus, ILo_max / n + (fullVoltSeconds - fallVoltSeconds) / (2.0 * Lm), Lr, capacitances, longestFall, who);
+        const double change = std::abs(fall.voltSeconds.back() - fallVoltSeconds);
+        fallVoltSeconds = fall.voltSeconds.back();
+        if (change <= 1e-6 * fullVoltSeconds) break;
+        if (round == 50) throw std::runtime_error(std::string(who) + ": the bridge voltage's fall does not settle");
+    }
+    const double fallTime = fall.time.back();
+    Im_peak += fallVoltSeconds / (2.0 * Lm);
+    const auto during_fall = [&](const std::vector<double>& values, double t) {
+        const size_t k = static_cast<size_t>(std::upper_bound(fall.time.begin(), fall.time.end(), t) - fall.time.begin());
+        if (k >= fall.time.size()) return values.back();
+        const double share = (t - fall.time[k - 1]) / (fall.time[k] - fall.time[k - 1]);
+        return values[k - 1] + share * (values[k] - values[k - 1]); };
+
     double t_dcl    = std::min(dcl_duty * Thalf, Thalf);
     double t_active = std::min(D_cmd * Thalf,    Thalf);
     if (t_active < t_dcl) t_active = t_dcl;
     const double Vsec_pk = Vbus / n;
 
-    // What the primary carries beyond the magnetizing current after t of the freewheel. Through the switches alone the
+    // What the primary carries beyond the magnetizing current after t of the freewheel, which starts where the fall ends. Through the switches alone the
     // reflected load current decays with the path's resistance. A diode in the path (freewheelDrop, the three-level bridge's
     // clamp diode) opposes the WHOLE primary current with a constant voltage and blocks at zero: the magnetizing current then
     // flows in the secondary (ABT #4312).
     const double dropCurrent = freewheelDrop * freewheelTau / Lr;
+    const double loadCurrentLeft = fallTime > 0.0 ? fall.current.back() - Im_peak : ILo_max / n;
     const auto freewheeling = [&](double t) {
         const double decay = std::exp(-t / freewheelTau);
-        if (!(freewheelDrop > 0.0)) return ILo_max / n * decay;
-        return std::max(0.0, (ILo_max / n + Im_peak + dropCurrent) * decay - dropCurrent) - Im_peak; };
+        if (!(freewheelDrop > 0.0)) return loadCurrentLeft * decay;
+        return std::max(0.0, (loadCurrentLeft + Im_peak + dropCurrent) * decay - dropCurrent) - Im_peak; };
 
     const int N_samples = 256;
     const double dt = Thalf / N_samples;
@@ -2917,14 +2978,21 @@ static MAS::OperatingPoint pwm_bridge_phase_shifted_core(
         if (s.is_commutation && (s.t_end - s.t_start) > 1e-15) {
             double cfrac = (t - s.t_start) / (s.t_end - s.t_start);
             // The reversal starts from what the freewheel left of the previous half cycle's current.
-            double ipri_start = -freewheeling(Thalf - t_active);
+            double ipri_start = -freewheeling(std::max(0.0, Thalf - t_active - fallTime));
             double ipri_end   =  ILo_min / n;
             Ipri_full[k] = ipri_start + (ipri_end - ipri_start) * cfrac + Im_full[k];
         } else if (s.is_active) {
             Ipri_full[k] = ILo_full[k] / n + Im_full[k];
         } else {
             double t_fw = t - t_active;
-            Ipri_full[k] = Im_peak + freewheeling(t_fw);
+            if (t_fw < fallTime) {
+                Vpri_full[k] = during_fall(fall.voltage, t_fw);
+                Im_full[k] = Im_at_seg_start[si] + during_fall(fall.voltSeconds, t_fw) / Lm;
+                Ipri_full[k] = during_fall(fall.current, t_fw);
+            } else {
+                Im_full[k] = Im_peak;
+                Ipri_full[k] = Im_peak + freewheeling(t_fw - fallTime);
+            }
         }
     }
 
@@ -3024,7 +3092,7 @@ MAS::OperatingPoint analytical_psfb(double inputVoltage,
                                     double switchingFrequency, double magnetizingInductance,
                                     double seriesInductance, double outputInductance,
                                     double phaseShiftDegrees, double diodeVoltageDrop,
-                                    SrcRectifier rectifier) {
+                                    SrcRectifier rectifier, const BridgeCapacitances& capacitances) {
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         outputVoltages.size() != turnsRatios.size())
         throw std::invalid_argument("analytical_psfb: outputVoltages/outputCurrents/turnsRatios "
@@ -3042,7 +3110,7 @@ MAS::OperatingPoint analytical_psfb(double inputVoltage,
     return pwm_bridge_phase_shifted_core(inputVoltage, outputVoltages[0], outputCurrents[0],
                                          switchingFrequency, magnetizingInductance, seriesInductance,
                                          outputInductance, D_cmd, freewheelTau, turnsRatios, "analytical_psfb",
-                                         rectifier);
+                                         rectifier, 0.0, capacitances);
 }
 
 // Ported from MKF converter_models/PhaseShiftedHalfBridge.cpp:318
@@ -3055,7 +3123,7 @@ MAS::OperatingPoint analytical_pshb(double inputVoltage,
                                     double switchingFrequency, double magnetizingInductance,
                                     double seriesInductance, double outputInductance,
                                     double phaseShiftDegrees, double diodeVoltageDrop,
-                                    SrcRectifier rectifier) {
+                                    SrcRectifier rectifier, const BridgeCapacitances& capacitances) {
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         outputVoltages.size() != turnsRatios.size())
         throw std::invalid_argument("analytical_pshb: outputVoltages/outputCurrents/turnsRatios "
@@ -3073,7 +3141,7 @@ MAS::OperatingPoint analytical_pshb(double inputVoltage,
     return pwm_bridge_phase_shifted_core(Vhb, outputVoltages[0], outputCurrents[0],
                                          switchingFrequency, magnetizingInductance, seriesInductance,
                                          outputInductance, D_cmd, freewheelTau, turnsRatios, "analytical_pshb",
-                                         rectifier, diodeVoltageDrop);
+                                         rectifier, diodeVoltageDrop, capacitances);
 }
 
 // Ported from MKF converter_models/AsymmetricHalfBridge.cpp:460

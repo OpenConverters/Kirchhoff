@@ -342,3 +342,13 @@ TEST_CASE("Every isolated converter passes the stated isolation on to its transf
         CHECK(Kirchhoff::api::design_magnetic_inputs(c.topology, stated.dump()).rfind("Exception", 0) == 0);
     }
 }
+
+// A phase-shifted bridge started without current kept the direct current of its first pulse in the transformer for the
+// whole run, and the two inductors of its current doubler shared 87 A as 47.3 A and 39.6 A.
+TEST_CASE("phase-shifted full bridge: the inductors of a current doubler share the load", "[design-magnetics][start-current]") {
+    const json s = json::parse(R"SPEC({"config": {"rectifierType": "currentDoubler"}, "designRequirements": {"efficiency": 0.95, "inputType": "dc", "inputVoltage": {"maximum": 418.6, "minimum": 255.6, "nominal": 337.1}, "isolationVoltage": 3500, "outputs": [{"name": "out", "regulation": "voltage", "voltage": {"nominal": 14}}], "switchingFrequency": {"nominal": 122000.0}}, "operatingPoints": [{"ambientTemperature": 60.0, "inputVoltage": 337.1, "name": "nominal input, full load", "outputs": [{"name": "out", "power": 1220.0}]}]})SPEC");
+    const json out = call("psfb", s, "ngspice");
+    const double first = current(magnetic(out, "Lout"), 0).at("offset").get<double>();
+    const double second = current(magnetic(out, "Lo2"), 0).at("offset").get<double>();
+    CHECK(first == Approx(second).epsilon(0.04));
+}

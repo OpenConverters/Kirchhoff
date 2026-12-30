@@ -27,7 +27,8 @@ struct PsfbDesign {
     double inputVoltage, inputVoltageMin, inputVoltageMax;
     double outputVoltage, outputPower, switchingFrequency, efficiency;
     double commandedDuty;          // D_cmd = phi/180 commanded effective duty (0.7)
-    double phaseDeg;               // lagging-leg phase shift in degrees (= 180*D_cmd, tuned)
+    double phaseDeg;               // lagging-leg phase shift of the bridge voltage in degrees (= 180*D_cmd)
+    double gatePhaseDeg;           // the one the gates get: phaseDeg plus the dead time the pulse starts late
     double switchDuty;             // per-switch on-fraction (~0.5 minus dead time)
     double effectiveDuty;          // Deff = D_cmd - duty-cycle loss (design point)
     double turnsRatio;             // n = Np:Ns (full secondary)

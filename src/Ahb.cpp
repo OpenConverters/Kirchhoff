@@ -1,4 +1,5 @@
 #include "Ahb.hpp"
+#include "NodeCapacitance.hpp"
 #include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
@@ -223,7 +224,11 @@ AhbDesign design_ahb(const json& tasInputs) {
         // largest at Vin_max.
         const double dIo = (d.rectifierType == RectifierType::CurrentDoubler ? 2.0 : 1.0) * vWinding *
                            std::fabs(0.5 - dutyAt(vinMax)) / (Fs * d.outputInductance);
-        d.outputCapacitorCurrent = inductor_fed(dIo);
+        // In the two dead times the inductor (a current doubler's two) sees Vo alone.
+        const double onTime = dutyAt(vinMax), offTime = 1.0 - onTime - 2.0 * d.deadFraction;
+        const double deadDrop = (d.rectifierType == RectifierType::CurrentDoubler ? 2.0 : 1.0) * Vo * d.deadFraction /
+                                (Fs * d.outputInductance);
+        d.outputCapacitorCurrent = inductor_fed(dIo, std::min(onTime, offTime), std::max(onTime, offTime), d.deadFraction, deadDrop);
         d.outputCapacitance = pinnedCout.value_or(cfg::capacitance_for_ripple_current(d.config, dIo, Fs, Vo));
     }
     return d;
@@ -388,8 +393,12 @@ json build_ahb_tas(const AhbDesign& d) {
     // Snubber caps at the switch midpoint (floats during dead time) and the secondary rectifier nodes
     // (float when all four rectifier diodes are off). Body diodes clamp the midpoint; the small
     // node-to-gnd caps tame dV/dt — physically real device/winding capacitance. (PSFB template.)
-    auto snub = [&](double peakVoltage) { json c; c["capacitor"] = json::object();
-        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
+    // The midpoint has both switches on it; a rectifier node one diode, or a full bridge's two.
+    const double midpointCap = node::capacitance(d.config, 2.0 * node::switch_charge(ratedVds, maxRdsOn), d.inputVoltageMax);
+    const double rectifierCap = node::capacitance(d.config, (d.rectifierType == RectifierType::FullBridge ? 2.0 : 1.0) *
+        node::rectifier_charge(ratedVr, Io / cfg::i_derate_diode(d.config), vrStress), vrStress);
+    auto snub = [&](double capacitance, double peakVoltage) { json c; c["capacitor"] = json::object();
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = capacitance;
         c["inputs"]["designRequirements"]["ratedVoltage"] = peakVoltage / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
@@ -428,7 +437,7 @@ json build_ahb_tas(const AhbDesign& d) {
     // other way round, every simulated winding came out sign-inverted and the centre-tapped halves swapped.
     std::vector<json> comps{
         comp("Q1", mosfetReq), comp("Q2", mosfetReq), comp("D1", diode()), comp("D2", diode()),
-        comp("Cb", cb), comp("T1", xfmr), comp("Csw", snub(d.inputVoltageMax)), comp("Rdmp", dampR()), comp("Cdmp", dampC())};
+        comp("Cb", cb), comp("T1", xfmr), comp("Csw", snub(midpointCap, d.inputVoltageMax)), comp("Rdmp", dampR()), comp("Cdmp", dampC())};
     std::vector<json> conns{
         conn("vin_net",  {pin("Q1", "drain"), pin("D1", "cathode"), pin("Cb", "1"), prt("vin")}),
         conn("sw_net",   {pin("Q1", "source"), pin("Q2", "drain"),
@@ -446,7 +455,7 @@ json build_ahb_tas(const AhbDesign& d) {
         // Active-clamp FLYBACK secondary: a SINGLE rectifier diode Dr1 feeding Cout directly — NO output
         // inductor. During Q1-off the transformer delivers its stored energy through Dr1 to the output. A
         // small dV/dt snubber tames the diode-node ring. (ABT #87.)
-        comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("CsnSA", snub(vrStress))});
+        comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("CsnSA", snub(rectifierCap, vrStress))});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_end"), pin("Dr1", "anode"), pin("CsnSA", "1")}));
         conns.push_back(conn("vout_net", {pin("Dr1", "cathode"), prt("vout")}));
         sgndEps.insert(sgndEps.end(), {pin("T1", "secondary1_start"), pin("CsnSA", "2"), prt("sgnd")});
@@ -457,7 +466,7 @@ json build_ahb_tas(const AhbDesign& d) {
     switch (d.rectifierType) {
     case RectifierType::FullBridge: {
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq), comp("Dr3", diodeReq),
-            comp("Dr4", diodeReq), comp("Lout", lout), comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
+            comp("Dr4", diodeReq), comp("Lout", lout), comp("CsnSA", snub(rectifierCap, vrStress)), comp("CsnSB", snub(rectifierCap, vrStress))});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("Dr1", "anode"),
                                        pin("Dr3", "cathode"), pin("CsnSA", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary1_end"), pin("Dr2", "anode"),
@@ -473,7 +482,7 @@ json build_ahb_tas(const AhbDesign& d) {
         break; }
     case RectifierType::CenterTapped: {
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq), comp("Lout", lout),
-            comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
+            comp("CsnSA", snub(rectifierCap, vrStress)), comp("CsnSB", snub(rectifierCap, vrStress))});
         conns.push_back(conn("sec_a", {pin("T1", "secondary1_start"), pin("Dr1", "anode"), pin("CsnSA", "1")}));
         conns.push_back(conn("sec_b", {pin("T1", "secondary2_end"),   pin("Dr2", "anode"), pin("CsnSB", "1")}));
         conns.push_back(conn("out_rect", {pin("Dr1", "cathode"), pin("Dr2", "cathode"),
@@ -488,7 +497,7 @@ json build_ahb_tas(const AhbDesign& d) {
     case RectifierType::CurrentDoubler: {
         comps.insert(comps.end(), {comp("Dr1", diodeReq), comp("Dr2", diodeReq),
             comp("Lout", lout), comp("Lo2", outInductor2()), comp("Rlb", loopBreakR()),
-            comp("CsnSA", snub(vrStress)), comp("CsnSB", snub(vrStress))});
+            comp("CsnSA", snub(rectifierCap, vrStress)), comp("CsnSB", snub(rectifierCap, vrStress))});
         conns.push_back(conn("node_a", {pin("T1", "secondary1_start"), pin("Dr1", "cathode"),
                                         pin("Lout", "primary_start"), pin("CsnSA", "1")}));
         conns.push_back(conn("node_b", {pin("T1", "secondary1_end"), pin("Dr2", "cathode"),

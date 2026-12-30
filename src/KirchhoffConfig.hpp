@@ -150,11 +150,10 @@ constexpr double kSnubberRes        = 100.0;  // series-RC / R∥C snubber dampi
 // derivation over-sizes them at the rectifier's low blocking voltage). Overridable per design via config.
 constexpr double kRectifierSnubberCap = 100e-12;  // R∥C across resonant/rectifier diodes (LLC/SRC/Weinberg)
 constexpr double kDiodeSnubberCap     = 1e-9;     // series-RC across a hard-commutated freewheel diode (Cuk)
-// Bridge midpoint node cap — a NUMERICAL solver constant, NOT a formula. It tames the ideal-switch floating-
-// midpoint dV/dt; empirically the same small value works across the whole bridge family (5 V → 800 V). An
-// operating-point derivation (C ∝ P/V²) was tried and REJECTED: it over-sizes at low Vin and shifts the
-// commutation droop enough to fail points. So it is a named, documented, overridable constant — never a
-// scattered literal. Override per design via config "nodeSnubberCap".
+// Switching node cap of the forward converters (active clamp, multi-output two-switch): a NUMERICAL solver constant, NOT a
+// formula. The active clamp's dead times follow from it. Derived from the switches as in the bridges (NodeCapacitance.hpp)
+// it is tens of pF, the dead times shrink below the gate edges and both switches conduct together, for no gain: model and
+// simulation agree within 1 % with this value. Override per design via config "nodeSnubberCap".
 constexpr double kNodeSnubberCap    = 2.2e-9;
 // Quasi-resonant (valley-switching) flyback drain-node resonant capacitance. This is a REAL, load-bearing
 // design element (it sets the valley timing t_v = π·√(Lm·Cr) the QRM design solves around), not a numerical
@@ -275,8 +274,8 @@ inline bool is_numerical_aid(const json& data) {
         && data.at("inputs").at("designRequirements").at("name") == kNumericalAidName;
 }
 
-// Numerical commutation-snubber capacitances — documented constants above, each overridable. (Not
-// operating-point-derived; see kNodeSnubberCap for why a formula is wrong for these.)
+// Numerical commutation-snubber capacitances — documented constants above, each overridable. (The nodes of
+// ahb, fsbb, psfb and pshb have the capacitance of their parts instead: NodeCapacitance.hpp.)
 inline double node_snubber_cap(const json& in)      { return get(in, "nodeSnubberCap",      kNodeSnubberCap); }
 inline double qr_resonant_cap(const json& in)       { return get(in, "resonantCapacitance", kQrResonantCap); }
 inline double rectifier_snubber_cap(const json& in) { return get(in, "rectifierSnubberCap", kRectifierSnubberCap); }

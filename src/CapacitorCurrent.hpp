@@ -24,6 +24,15 @@ inline CapacitorCurrent inductor_fed(double ripplePeakToPeak) {
     return {ripplePeakToPeak / std::sqrt(12.0), ripplePeakToPeak};
 }
 
+// The same with a dead time after each of the bridge's two intervals (all three as fractions of the period): the winding has
+// no voltage in it and the current drops by `deadDrop`. The current rises over the whole ripple, drops, covers what the two
+// drops leave of the ripple in the other interval, and drops again, so it stays closer to its mean than a triangle.
+inline CapacitorCurrent inductor_fed(double ripplePeakToPeak, double rise, double other, double dead, double deadDrop) {
+    const double top = 0.5 * ripplePeakToPeak, next = top - deadDrop;
+    const double meanSquare = (rise * top * top + other * next * next + 2.0 * dead * (top * top + top * next + next * next)) / 3.0;
+    return {std::sqrt(meanSquare), ripplePeakToPeak};
+}
+
 // Fed by a current that is on for part of the period and zero for the rest, with the load drawing its mean all the time.
 inline CapacitorCurrent pulse_fed(double pulseRmsOverPeriod, double pulsePeak, double loadCurrent) {
     const double square = pulseRmsOverPeriod * pulseRmsOverPeriod - loadCurrent * loadCurrent;

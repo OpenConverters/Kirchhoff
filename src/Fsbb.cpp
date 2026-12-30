@@ -1,4 +1,5 @@
 #include "Fsbb.hpp"
+#include "NodeCapacitance.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
 #include "ComponentRequirements.hpp"
@@ -264,7 +265,8 @@ json build_fsbb_tas(const FsbbDesign& d) {
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
     auto snub = [&]() { json c; c["capacitor"] = json::object();
-        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] =
+            node::capacitance(d.config, 2.0 * node::switch_charge(ratedVds, maxRdsOn), Vblock);   // both switches of the leg
         c["inputs"]["designRequirements"]["ratedVoltage"] = Vblock / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);   // dV/dt convergence aid — tagged for the real-fidelity strip (ABT #96)
         return c; };
@@ -508,7 +510,8 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     // Per-leg node snubbers. Csw* are SIM-only dV/dt aids (tagged numerical). Crc*/Rrc* are REAL EMI/ring
     // dampers sized from the per-leg energy budget (each hard-switched leg rings independently).
     auto snub = [&]() { json c; c["capacitor"] = json::object();
-        c["inputs"]["designRequirements"]["capacitance"]["nominal"] = cfg::node_snubber_cap(d.config);
+        c["inputs"]["designRequirements"]["capacitance"]["nominal"] =
+            node::capacitance(d.config, 2.0 * node::switch_charge(ratedVds, maxRdsOn), Vblock);   // both switches of the leg
         c["inputs"]["designRequirements"]["ratedVoltage"] = Vblock / cfg::v_derate_capacitor(d.config);
         cfg::mark_numerical_aid(c);
         return c; };

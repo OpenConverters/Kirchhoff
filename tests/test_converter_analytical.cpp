@@ -6,6 +6,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "NodeCapacitance.hpp"
 #include "ConverterAnalytical.hpp"
 #include "Buck.hpp"    // design_buck — ABT #95 maximumSwitchCurrent sizing tests
 #include "Boost.hpp"   // design_boost
@@ -3528,4 +3529,51 @@ TEST_CASE("analytical_pshb: the clamp diode stops the freewheeling primary curre
     CHECK(stopped[0] == Catch::Approx(0.0).margin(0.01));
     CHECK(stopped[1] == Catch::Approx(-n * magnetizing).epsilon(0.02));
     CHECK(running[0] > magnetizing);
+}
+
+// The same bridge while its voltage falls: the capacitances at the winding feed part of the load, so the primary current is
+// lower when it starts to freewheel. ngspice with these parts leaves 11.5 A of 19.2 A at 2.2 nF per node, 13.7 A at 220 pF.
+TEST_CASE("analytical_pshb: the primary current drops while the bridge voltage falls", "[analytical][solver][pshb][bridge-fall]") {
+    using Kirchhoff::analytical::analytical_pshb;
+    using Kirchhoff::analytical::BridgeCapacitances;
+    const double n = 1.9, phase = 23.0;
+    const auto solve = [&](const BridgeCapacitances& c) {
+        return analytical_pshb(440, {12}, {25}, {n}, 150e3, 11.68e-6, 0.1026e-6, 4.964e-6, phase, 0.9,
+                               Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE, c); };
+    const auto samples = [](const MAS::OperatingPoint& op) { return op.get_excitations_per_winding().at(0).get_current()->get_waveform()->get_data(); };
+    const auto rms = [](const MAS::OperatingPoint& op) { return *op.get_excitations_per_winding().at(0).get_current()->get_processed()->get_rms(); };
+    const auto after_fall = [&](double node) {   // the first sample after the power interval that no longer falls fast
+        const std::vector<double> i = samples(solve({node, node / (n * n), 62.5e-12, 81.0}));
+        const size_t top = static_cast<size_t>(std::max_element(i.begin(), i.begin() + 257) - i.begin());
+        size_t k = top;
+        while (i[k] - i[k + 1] > 0.3) ++k;
+        return i[k] / i[top]; };
+    const std::vector<double> ideal = samples(solve({})), before = samples(analytical_pshb(440, {12}, {25}, {n}, 150e3, 11.68e-6,
+        0.1026e-6, 4.964e-6, phase, 0.9, Kirchhoff::analytical::SrcRectifier::FULL_BRIDGE));
+    CHECK(ideal == before);                      // no capacitance: the model without them
+    CHECK(after_fall(2.2e-9) == Catch::Approx(11.5 / 19.2).epsilon(0.10));
+    CHECK(after_fall(220e-12) == Catch::Approx(13.7 / 19.2).epsilon(0.10));
+    CHECK(rms(solve({2.2e-9, 2.2e-9 / (n * n), 62.5e-12, 81.0})) < 0.9 * rms(solve({})));
+    CHECK_THROWS_AS(solve({2.2e-9, 0.0, 0.0, 0.0}), std::invalid_argument);      // a node without a winding capacitance
+    CHECK_THROWS_AS(solve({2.2e-9, 1e-9, 1e-10, 0.0}), std::invalid_argument);   // a snubber without its resistor
+    // The winding's voltage and its magnetizing current still belong together: no mean voltage over the period.
+    const auto v = *solve({2.2e-9, 2.2e-9 / (n * n), 62.5e-12, 81.0}).get_excitations_per_winding().at(0).get_voltage()->get_waveform();
+    const std::vector<double> volts = v.get_data(), at = *v.get_time();
+    double mean = 0.0;
+    for (size_t k = 1; k < volts.size(); ++k) mean += 0.5 * (volts[k] + volts[k - 1]) * (at[k] - at[k - 1]) * 150e3;
+    CHECK(mean == Catch::Approx(0.0).margin(220.0 / 512.0));      // within one sample of the 220 V step
+}
+
+TEST_CASE("A switching node has the capacitance of the parts on it", "[analytical][node-capacitance]") {
+    namespace node = Kirchhoff::node;
+    CHECK(node::switch_charge(100.0, 0.010) == Catch::Approx(38.2e-9));          // a typical 100 V, 10 mohm switch: 38 nC
+    CHECK(node::switch_charge(100.0, 0.020) == Catch::Approx(19.1e-9));          // twice the resistance, half the chip
+    CHECK(node::switch_charge(70.0, 0.010) > node::switch_charge(60.0, 0.010));
+    CHECK(node::switch_charge(70.0, 0.010) < node::switch_charge(80.0, 0.010));
+    CHECK(node::rectifier_charge(100.0, 20.0, 50.0) == Catch::Approx(2.0 * node::rectifier_charge(100.0, 10.0, 50.0)));
+    CHECK(node::capacitance(nlohmann::json::object(), 40e-9, 400.0) == Catch::Approx(100e-12));
+    CHECK(node::capacitance({{"nodeSnubberCap", 1e-9}}, 40e-9, 400.0) == Catch::Approx(1e-9));
+    CHECK_THROWS_AS(node::capacitance({{"nodeSnubberCap", 0.0}}, 40e-9, 400.0), std::invalid_argument);
+    CHECK_THROWS_AS(node::switch_charge(100.0, 0.0), std::invalid_argument);
+    CHECK_THROWS_AS(node::rectifier_charge(100.0, 0.0, 50.0), std::invalid_argument);
 }

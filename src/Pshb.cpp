@@ -1,4 +1,5 @@
 #include "Pshb.hpp"
+#include "NodeCapacitance.hpp"
 #include "DriveTiming.hpp"
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
@@ -269,9 +270,29 @@ json build_pshb_tas(const PshbDesign& d) {
         throw std::invalid_argument("Kirchhoff PSHB: rectifier variant not supported by the analytical "
                                     "solver (only fullBridge, centerTapped, currentDoubler)");
     }
+    // REAL series-RC EMI/ring snubber across the transformer primary (sourced + rendered, distinct from the
+    // numerical Csn* node caps). The primary swings ±Vhb and rings at each NPC commutation; a damper across
+    // the winding tames it. Sized from the ENERGY BUDGET (cfg::snubber_cap = eps·P/(Vhb²·fsw)) +
+    // critical damping of Lr (cfg::critical_snubber_res) so it stores « throughput. REAL refdes (Crc_pri/Rrc_pri) -> not matched by the strip.
+    // At the input range's highest half-bus voltage: the smallest cap, so the budget holds at every input voltage
+    // (ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
+    const double rcSnubC = cfg::snubber_cap(d.config, d.outputPower, 0.5 * d.inputVoltageMax, fsw);
+    // When the primary's voltage returns after the freewheel, Lr rings with this series R-C: the overshoot of its step.
+    const double rcSnubR = cfg::critical_snubber_res(d.config, d.seriesInductance, rcSnubC);
+    const double snubPeak = d.splitCapacitorPeakVoltage * (1.0 + cfg::snubber_overshoot(rcSnubR, d.seriesInductance, rcSnubC));
+    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, snubPeak, fsw, cfg::v_derate_capacitor(d.config));
+    // The bridge node moves half the bus against the two inner switches; a rectifier node has one diode, or a full bridge's
+    // two.
+    const bool twoDiodes = d.rectifierType == RectifierType::FullBridge;
+    const double midpointCap = node::capacitance(d.config, 2.0 * node::switch_charge(ratedVds, maxRdsOn), VhbMax);
+    const double rectifierCap = node::capacitance(d.config, (twoDiodes ? 2.0 : 1.0) *
+        node::rectifier_charge(ratedVr, Io / cfg::i_derate_diode(d.config), vrStress), vrStress);
+    // As the winding sees them while its voltage falls: one end of a winding moves, both ends of a centre-tapped one.
+    const AN::BridgeCapacitances capacitances{midpointCap,
+        (d.rectifierType == RectifierType::CenterTapped ? 2.0 : 1.0) * rectifierCap / (N * N), cfg::get_bool(d.config, "useLeakageInductance", false) ? 0.0 : rcSnubC, rcSnubR};
     const MAS::OperatingPoint aopT1 = AN::analytical_pshb(d.inputVoltage, {Vo}, {Io}, {N}, fsw, Lm,
                                                           d.seriesInductance, d.outputInductance,
-                                                          d.phaseDeg, req::rectifier_drop(d.config, Io / N), rect);
+                                                          d.phaseDeg, req::rectifier_drop(d.config, Io / N), rect, capacitances);
     xwindings = AN::excitations_processed(aopT1, "T1");
     // Series resonant/leakage inductor Lr: in series with the primary, so it carries that same current.
     json lr; lr["magnetic"] = json::object();
@@ -309,21 +330,10 @@ json build_pshb_tas(const PshbDesign& d) {
     json capd   = cap(d.outputCapacitance, d.outputVoltage / cfg::v_derate_capacitor(d.config));
     req::state_capacitor_current(capd["inputs"]["designRequirements"], d.outputCapacitorCurrent, d.outputVoltage,
                                  cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
-    auto nodeAid = [&](double peakVoltage) {
-        json j = cap(cfg::node_snubber_cap(d.config), peakVoltage / cfg::v_derate_capacitor(d.config));
+    auto nodeAid = [&](double capacitance, double peakVoltage) {
+        json j = cap(capacitance, peakVoltage / cfg::v_derate_capacitor(d.config));
         cfg::mark_numerical_aid(j); return j; };
-    const json snub = nodeAid(d.inputVoltageMax), secSnub = nodeAid(vrStress);   // dV/dt convergence aid (Csn*) — tagged for the real-fidelity strip (ABT #96)
-    // REAL series-RC EMI/ring snubber across the transformer primary (sourced + rendered, distinct from the
-    // numerical Csn* node caps). The primary swings ±Vhb and rings at each NPC commutation; a damper across
-    // the winding tames it. Sized from the ENERGY BUDGET (cfg::snubber_cap = eps·P/(Vhb²·fsw)) +
-    // critical damping of Lr (cfg::critical_snubber_res) so it stores « throughput. REAL refdes (Crc_pri/Rrc_pri) -> not matched by the strip.
-    // At the input range's highest half-bus voltage: the smallest cap, so the budget holds at every input voltage
-    // (ABT #2160); a spec without a range (Vin_max = the operating Vin) is unchanged.
-    const double rcSnubC = cfg::snubber_cap(d.config, d.outputPower, 0.5 * d.inputVoltageMax, fsw);
-    // When the primary's voltage returns after the freewheel, Lr rings with this series R-C: the overshoot of its step.
-    const double rcSnubR = cfg::critical_snubber_res(d.config, d.seriesInductance, rcSnubC);
-    const double snubPeak = d.splitCapacitorPeakVoltage * (1.0 + cfg::snubber_overshoot(rcSnubR, d.seriesInductance, rcSnubC));
-    const auto rcSnub = req::snubber(rcSnubC, rcSnubR, snubPeak, fsw, cfg::v_derate_capacitor(d.config));
+    const json snub = nodeAid(midpointCap, d.inputVoltageMax), secSnub = nodeAid(rectifierCap, vrStress);   // dV/dt convergence aid (Csn*) — tagged for the real-fidelity strip (ABT #96)
     // CURRENT_DOUBLER: the load current splits between the two output inductors, so EACH carries a
     // DC bias of Io/2 (IloAvg). Used for both Lout and Lo2 in the CD branch.
     auto outInductorCd = [&]() { json m; m["magnetic"] = json::object();

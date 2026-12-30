@@ -604,6 +604,16 @@ double solve_output_voltage_for_duty(const std::function<double(double)>& dutyAt
 // separate magnetics, sized by the caller (build_*_tas), not returned as excitations here.
 enum class SrcRectifier { FULL_BRIDGE, CENTER_TAPPED, CURRENT_DOUBLER };
 
+// What a phase-shifted bridge's current has to charge when a switch turns off, all as the primary sees it. While the bridge
+// node falls, the capacitances at the winding feed part of the load current, so the primary current drops before it starts to
+// freewheel. All 0 (the default): ideal switches, whose voltage falls at once and leaves the current as it was.
+struct BridgeCapacitances {
+    double switchNode = 0.0;          // [F] the moving bridge node
+    double winding = 0.0;             // [F] the rectifier nodes, across the primary winding
+    double snubber = 0.0;             // [F] of the series R-C across the primary winding (0: none)
+    double snubberResistance = 0.0;   // [ohm]
+};
+
 // ── Phase 4: the phase-shifted bridge family ────────────────────────────────
 // Each function reuses the shared header-only kernel OpenMagnetics::PwmBridgeSolver
 // (duty-cycle loss + three-segment sub-interval breakdown) exactly as the MKF bridge
@@ -629,7 +639,8 @@ MAS::OperatingPoint analytical_psfb(double inputVoltage,
                                     double switchingFrequency, double magnetizingInductance,
                                     double seriesInductance, double outputInductance,
                                     double phaseShiftDegrees, double diodeVoltageDrop = 0.0,
-                                    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED);
+                                    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED,
+                                    const BridgeCapacitances& capacitances = {});
 
 // The series inductor of a bridge whose transformer model is `transformer` (first winding = primary): it carries the
 // primary current, and its voltage is L·di/dt of that current over each sample step.
@@ -650,7 +661,8 @@ MAS::OperatingPoint analytical_pshb(double inputVoltage,
                                     double switchingFrequency, double magnetizingInductance,
                                     double seriesInductance, double outputInductance,
                                     double phaseShiftDegrees, double diodeVoltageDrop = 0.0,
-                                    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED);
+                                    SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED,
+                                    const BridgeCapacitances& capacitances = {});
 
 // Hard-switched (symmetric PWM) half or full bridge, CCM, single output (ABT #1434/#1435). The bridge
 // applies +Vb for D·T, nothing for (½−D)·T, −Vb for D·T and nothing again, with Vb = bridgeVoltageFactor·Vin
