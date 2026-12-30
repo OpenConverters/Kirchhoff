@@ -440,7 +440,9 @@ TEST_CASE("vienna peakOfLineOnly: the SIMULATED inductor window sits on the line
     auto peak_of = [](const MAS::OperatingPoint& op) {
         const auto& exc = op.get_excitations_per_winding().at(0);
         double pk = 0.0;
-        for (double x : exc.get_current()->get_waveform()->get_data()) pk = std::max(pk, std::abs(x));
+        // The getters return optionals by value: the waveform is held here, or the loop would read freed memory.
+        const auto waveform = exc.get_current().value().get_waveform().value();
+        for (double x : waveform.get_data()) pk = std::max(pk, std::abs(x));
         return pk;
     };
     const double analyticalPeak = peak_of(Kirchhoff::extract_operating_point(tas, Kirchhoff::ExtractEngine::ANALYTICAL));
