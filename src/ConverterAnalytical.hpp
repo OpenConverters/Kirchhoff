@@ -889,9 +889,9 @@ private:
 // Secondary i or two center-tapped "Secondary i Half {1,2}" half-windings. Throws on fsw below the tank
 // resonance, non-positive fsw / Lr / Cr / turns ratio / load. With `circuit` (ABT #2179) the tank is solved through
 // that circuit (src_tank_network at Vg = k_bridge·Vin): the primary carries the tank current (magnetizing current
-// included), the winding voltages follow the clamp (±n·Vout while a diode conducts, the magnetizing branch's voltage
-// while none does) and each secondary carries its share of the rectified current. A stated `efficiency` is margin in the
-// primary's current only, here and in the LLC, CLLC and CLLLC below.
+// included), the winding voltages follow the clamp (±n·(Vout + its diodes' drop) while a diode conducts, the magnetizing
+// branch's voltage while none does). With or without it each secondary carries exactly its stated output current. A
+// stated `efficiency` is margin in the primary's current only, here and in the LLC, CLLC and CLLLC below.
 MAS::OperatingPoint analytical_src(double inputVoltage,
                                    const std::vector<double>& outputVoltages,
                                    const std::vector<double>& outputCurrents,

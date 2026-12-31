@@ -909,6 +909,47 @@ TEST_CASE("analytical_src emits the exact tank current: rms, peak and power abov
     CHECK(std::abs(fhaRms / (t.currentRms() * scale) - 1.0) > 0.03);
 }
 
+TEST_CASE("analytical_src: the secondaries carry the output current, their windings the output and its diodes' drop (ABT #4103)",
+          "[analytical][solver][src][abt4103]") {
+    // 400 V full bridge -> 48 V / 5 A through n 7.5 at 125 kHz, its tank bare and through a circuit with 1 V diodes.
+    using namespace Kirchhoff::analytical;
+    const double Vin = 400.0, Vo = 48.0, Io = 5.0, n = 7.5, fsw = 125e3, Lr = 40e-6, Cr = 63.3e-9, drop = 1.0;
+    // The mean of what the windings of the output deliver (a half of a centre-tapped one conducts one polarity).
+    const auto delivered = [](const MAS::OperatingPoint& op) {
+        double sum = 0.0;
+        for (size_t w = 1; w < op.get_excitations_per_winding().size(); ++w) {
+            const auto waveform = *op.get_excitations_per_winding()[w].get_current()->get_waveform();
+            const auto& i = waveform.get_data();
+            const auto& t = *waveform.get_time();
+            for (size_t k = 1; k < i.size(); ++k) sum += 0.5 * (std::abs(i[k]) + std::abs(i[k - 1])) * (t[k] - t[k - 1]);
+        }
+        return sum * op.get_excitations_per_winding()[0].get_frequency();
+    };
+    const auto highest = [](const MAS::OperatingPoint& op) {
+        double top = 0.0;
+        for (const double v : op.get_excitations_per_winding()[1].get_voltage()->get_waveform()->get_data()) top = std::max(top, std::abs(v));
+        return top;
+    };
+    for (const auto rectifier : {SrcRectifier::FULL_BRIDGE, SrcRectifier::CENTER_TAPPED})
+        for (const double efficiency : {1.0, 0.9}) {
+            DYNAMIC_SECTION((rectifier == SrcRectifier::FULL_BRIDGE ? "full bridge" : "centre-tapped") << ", efficiency " << efficiency) {
+                SrcCircuit circuit;
+                circuit.magnetizingInductance = 400e-6;
+                circuit.rectifier = rectifier;
+                circuit.diodeDrop = drop;
+                const auto bare = analytical_src(Vin, {Vo}, {Io}, {n}, fsw, Lr, Cr, 1.0, rectifier, std::nullopt, efficiency);
+                const auto through = analytical_src(Vin, {Vo}, {Io}, {n}, fsw, Lr, Cr, 1.0, rectifier, circuit, efficiency);
+                INFO("mean output current: bare tank " << delivered(bare) << " A, through the circuit " << delivered(through)
+                     << " A; winding voltage " << highest(bare) << " and " << highest(through) << " V");
+                CHECK(delivered(bare) == Catch::Approx(Io).epsilon(0.005));
+                CHECK(delivered(through) == Catch::Approx(Io).epsilon(0.005));
+                const double diodes = rectifier == SrcRectifier::FULL_BRIDGE ? 2.0 : 1.0;
+                CHECK(highest(bare) == Catch::Approx(Vo).epsilon(1e-6));
+                CHECK(highest(through) == Catch::Approx(Vo + diodes * drop).epsilon(0.005));
+            }
+        }
+}
+
 TEST_CASE("analytical_src rejects below-resonance and bad tank", "[analytical][solver][src]") {
     using Kirchhoff::analytical::analytical_src;
     CHECK_THROWS(analytical_src(400, {48}, {5}, {8}, 80000, 40e-6, 63.3e-9));   // Lambda=0.8 < 1

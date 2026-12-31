@@ -4642,12 +4642,18 @@ MAS::OperatingPoint analytical_src(double inputVoltage,
         reflectedConductance += outputCurrents[i] / (outputVoltages[i] * turnsRatios[i] * turnsRatios[i]);
     }
     const double R0 = std::sqrt(Lr / Cr), Vg = k_bridge * inputVoltage;
-    const SrcExactTank tank = circuit
-        ? src_exact_tank(Lambda, R0 * reflectedConductance, src_tank_network(*circuit, Lr, Cr, Vg, turnsRatios))
-        : src_exact_tank(Lambda, R0 * reflectedConductance);
     const double w0 = 2.0 * M_PI * fr;
-    if (circuit) return analytical_src_through_circuit(tank, tank.gain, 1.0, outputVoltages, outputCurrents, turnsRatios,
-                                                       fsw, w0, R0, Vg, rectifier, efficiency);
+    // As the LLC's: each secondary carries its stated output current, and the windings swing the output voltage and its
+    // diodes' drop. A stated efficiency is margin in the primary's current only.
+    if (circuit) {
+        const SrcTankNetwork network = src_tank_network(*circuit, Lr, Cr, Vg, turnsRatios);
+        const SrcExactTank tank = src_exact_tank(Lambda, R0 * reflectedConductance, network);
+        const double outputGain = tank.gain - (network.rectifier == SrcRectifier::FULL_BRIDGE ? 2.0 : 1.0) * network.diodeDrop;
+        return analytical_src_through_circuit(tank, outputGain, n_main * outputVoltages[0] / (outputGain * Vg), outputVoltages,
+                                              outputCurrents, turnsRatios, fsw, w0, R0, Vg, rectifier, efficiency);
+    }
+    const SrcExactTank tank = src_exact_tank(Lambda, R0 * reflectedConductance);
+    const double delivered = n_main * outputVoltages[0] / (tank.gain * Vg);
 
     const int N = 256;
     const int totalSamples = N + 1;              // closed period (last == first)
@@ -4691,7 +4697,7 @@ MAS::OperatingPoint analytical_src(double inputVoltage,
                 std::vector<double> iSecData(totalSamples, 0.0), vSecData(totalSamples, 0.0);
                 for (int k = 0; k < totalSamples; ++k) {
                     double iPri = ILr_full[k];
-                    double i_share = iPri * n_i * share;
+                    double i_share = iPri * n_i * share * delivered;
                     // MAS convention: both halves in the dot reference (voltage in phase with the primary);
                     // half 2 conducts the negative polarity, so its SOURCE current is negative.
                     double i_half = (halfIdx == 0) ? std::max(0.0, i_share) : std::min(0.0, i_share);
@@ -4708,7 +4714,7 @@ MAS::OperatingPoint analytical_src(double inputVoltage,
         } else {  // FULL_BRIDGE: single secondary winding sees the full sinusoid.
             std::vector<double> iSecData(totalSamples, 0.0), vSecData(totalSamples, 0.0);
             for (int k = 0; k < totalSamples; ++k) {
-                iSecData[k] = ILr_full[k] * n_i * share;
+                iSecData[k] = ILr_full[k] * n_i * share * delivered;
                 vSecData[k] = (ILr_full[k] >= 0.0) ? +Vout_i : -Vout_i;
             }
             MAS::Waveform iW; iW.set_ancillary_label(Lbl::CUSTOM); iW.set_data(iSecData); iW.set_time(time_full);
