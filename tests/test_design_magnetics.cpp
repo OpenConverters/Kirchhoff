@@ -352,3 +352,14 @@ TEST_CASE("phase-shifted full bridge: the inductors of a current doubler share t
     const double second = current(magnetic(out, "Lo2"), 0).at("offset").get<double>();
     CHECK(first == Approx(second).epsilon(0.04));
 }
+
+// While the bridge freewheels, a high output current keeps the transformer's current up: the diodes' resistance as the
+// primary sees it falls with that current. Benchmark design psfb-001: 225 A, 15:1. A fixed 5 mOhm per diode gave
+// 11.7 A against 13.1 A simulated (ABT #4386).
+TEST_CASE("phase-shifted full bridge: the freewheel current of a high-current output", "[design-magnetics][freewheel-current]") {
+    const json s = json::parse(R"SPEC({"config": {"rectifierType": "fullBridge"}, "designRequirements": {"efficiency": 0.95, "inputType": "dc", "inputVoltage": {"maximum": 641.6, "minimum": 375.0, "nominal": 508.3}, "isolationVoltage": 3500, "outputs": [{"name": "out", "regulation": "voltage", "voltage": {"nominal": 14}}], "switchingFrequency": {"nominal": 118900.0}}, "operatingPoints": [{"ambientTemperature": 53.63, "inputVoltage": 508.3, "name": "nominal input, full load", "outputs": [{"name": "out", "power": 3151.0}]}]})SPEC");
+    const json out = call("psfb", s, "ngspice");
+    const json& t1 = magnetic(out, "T1");
+    for (size_t w = 0; w < 2; ++w)
+        CHECK(t1.at("analyticalCurrentRms").at(w).get<double>() == Approx(current(t1, w).at("rms").get<double>()).epsilon(0.05));
+}

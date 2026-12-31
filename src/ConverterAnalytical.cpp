@@ -3120,11 +3120,16 @@ MAS::OperatingPoint analytical_psfb(double inputVoltage,
     (void)diodeVoltageDrop;  // not used in PSFB waveform generation (only in the design-side Vo/turns-ratio)
 
     double D_cmd = std::abs(phaseShiftDegrees) / 180.0;   // effective commanded duty from phase shift
-    // PSFB freewheel: diode-dynamic-resistance-limited primary decay, τ = Lr/(n²·R_d),
-    // R_d = DIODE_RS = 5 mΩ (matches MKF's compute_diode_drop_at_current series term).
-    constexpr double DIODE_RS = 0.005;
-    double R_eff = turnsRatios[0] * turnsRatios[0] * DIODE_RS;
-    double freewheelTau = (seriesInductance > 0 && R_eff > 0) ? seriesInductance / R_eff : 1.0;
+    // PSFB freewheel: two switches short the primary (as the PSHB) and the rectifier shorts the secondary with all its diodes
+    // conducting. Between the diodes that carry more and those that carry less stays kT/q*ln((1 + x)/(1 - x)), about
+    // 2*kT/q*x, with x the winding's share of the most it can carry: Io; Io/2 in a current doubler. A centre-tapped half
+    // winding sees half of that voltage. A fixed 5 mΩ per diode, whatever its current, emptied the winding of a 225 A
+    // output within the freewheel, where the simulated current stays (ABT #4386).
+    constexpr double RON_PER_SWITCH = 0.01, THERMAL_VOLTAGE = 0.02585;   // the simulated switch; kT/q at 27 degC
+    const double share = rectifier == SrcRectifier::CENTER_TAPPED ? 1.0 : rectifier == SrcRectifier::CURRENT_DOUBLER ? 4.0 : 2.0;
+    const double junctionResistance = outputCurrents[0] > 0
+        ? share * turnsRatios[0] * turnsRatios[0] * THERMAL_VOLTAGE / outputCurrents[0] : 0.0;
+    double freewheelTau = (seriesInductance > 0) ? seriesInductance / (2.0 * RON_PER_SWITCH + junctionResistance) : 1.0;
     return pwm_bridge_phase_shifted_core(inputVoltage, outputVoltages[0], outputCurrents[0],
                                          switchingFrequency, magnetizingInductance, seriesInductance,
                                          outputInductance, D_cmd, freewheelTau, turnsRatios, "analytical_psfb",
