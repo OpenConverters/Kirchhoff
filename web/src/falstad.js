@@ -1294,9 +1294,8 @@ const LAYOUTS = {
       // DC-bus split divider: CsHi = Vin→mid, CsLo = mid→gnd; midpoint (net1) sits at Vin/2.
       CsHi: { pins: { 1: [272, 112], 2: [272, 304] }, line: (q, c) => `c 272 112 272 304 0 ${c.C(q)} ${c.vin / 2}` },
       CsLo: { pins: { 1: [272, 304], 2: [272, 480] }, line: (q, c) => `c 272 304 272 480 0 ${c.C(q)} ${c.vin / 2}` },
-      // Vertical switch stack S1..S4 → ideal flying-node drive (ABT#262; CircuitJS1 can't converge the
-      // stacked source-followers). Consumed by `drive` below; a 0..Vin square approximates the NPC
-      // 3-level flying node (net3) at its fundamental — the tank amplitude (±Vin/2 vs mid) is preserved.
+      // Vertical switch stack S1..S4 → ideal 3-level flying-node drive (ABT#262; CircuitJS1 can't converge the
+      // stacked source-followers). Consumed by `drive` below.
       // (The NPC clamp diodes DC1/DC2 are consumed by `drive` — see the note there — so they carry no
       // placement: restoring the real S1..S4 stack must restore their geometry with it.)
       // Resonant/leakage inductor: flying node (net3) → net5.
@@ -1308,16 +1307,11 @@ const LAYOUTS = {
               secondary1_start: [880, 240], secondary1_end: [880, 272],
               secondary2_start: [880, 288], secondary2_end: [880, 320] }
           : { primary_start: [800, 272], primary_end: [800, 304], secondary1_start: [880, 272], secondary1_end: [880, 304] },
-        // 3-level NOTE: unlike the other bridges (which use c.L(q), the transformer's OWN large
-        // magnetizing inductance), pshb's T1 uses c.Lm (the resonant-inductor-scaled value). The real NPC
-        // clamps the flying node to the bus mid during its ZERO level via DC1/DC2; a single 2-level ideal
-        // source (`drive` below) can't reproduce that and over-drives with the true (large) Lm. The smaller
-        // c.Lm acts as the effective shunt that stands in for the mid-clamp, landing Vout at design. (ABT#262)
         line: (q, c) => {
           const sec = 1 / resolveDim(q.req.turnsRatios[0], `${q.ref} turnsRatios[0]`)
           return isCTr(q)
-            ? `406 800 240 880 240 0 ${c.Lm} 0.999 1:${sec},${sec} 3 0 0 0`
-            : `T 800 272 880 272 0 ${c.Lm} ${sec} 0 0 0.999`
+            ? `406 800 240 880 240 0 ${c.L(q)} 0.999 1:${sec},${sec} 3 0 0 0`
+            : `T 800 272 880 272 0 ${c.L(q)} ${sec} 0 0 0.999`
         },
       },
       // Series-RC primary damper across the tank: Crc_pri (net5→net6) then Rrc_pri (net6→mid).
@@ -1381,18 +1375,23 @@ const LAYOUTS = {
       { line: `r 1312 176 1312 480 0 ${c.rload}`, tag: 'Rload', posts: [[1312, 176], [1312, 480]], attach: { '1312,176': ['Cout', '1'], '1312,480': ['Cout', '2'] } },
       { line: '207 1248 176 1296 176 0 vout', posts: [[1248, 176]] },
     ],
-    // Ideal 3-level drive (ABT#262): flying node net3 (448,272) swings a 0..Vin square at fsw, duty D
-    // against the gnd rail (448,480), in place of the S1..S4 stack. Tagged 'S1'. Referenced to gnd (see
-    // the llc note on the sign): the Vin+ rail here already carries CsHi so nothing dangles, and this
-    // sim's Lm stand-in below is tuned around this drive. The NPC CLAMP DIODES DC1/DC2 are consumed too: their far ends are
-    // the stack's inner nodes (net2/net4), which the single ideal source does not reproduce — drawn,
-    // they would hang off a wire stub with nothing on the other end. The mid-clamp they provide is
-    // already stood in for by T1's c.Lm shunt (see the T1 note above).
+    // Ideal 3-level drive (ABT#262): the flying node net3 (448,272) is at Vin while S1 conducts, at 0 while S4 does and
+    // at the bus mid otherwise, where the clamp diodes DC1/DC2 hold it. Two square sources in series from the gnd rail, as
+    // the hard-switched half bridge: the lower one Vin/2..Vin on S1's gate, the upper one -Vin/2..0, low on S4's.
+    // The former single source gave one pulse a period between 0 and -Vin, so the divider had to move by most of Vin
+    // through a magnetizing inductance made as small as Lr: the output swung for more than 100 ms (ABT #4284).
+    // DC1/DC2 are consumed too: their far ends are the stack's inner nodes (net2/net4), which these sources do not draw.
     drive: {
       fets: ['S1', 'S2', 'S3', 'S4', 'DC1', 'DC2'],
-      sources: (c) => [
-        { line: `v 448 272 448 480 0 2 ${c.fVis} ${c.vin / 2} ${c.vin / 2} 0 ${c.duty}`, posts: [[448, 272], [448, 480]], tag: 'S1' },
-      ],
+      sources: (c) => {
+        const d4 = c.dutyOf('S4'), wrap = (a) => ((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)
+        return [
+          { line: `v 448 480 448 384 0 2 ${c.fVis} ${c.vin / 4} ${(3 * c.vin) / 4} ${c.phaseShiftOf('S1')} ${c.dutyOf('S1')}`,
+            posts: [[448, 480], [448, 384]], tag: 'S1' },
+          { line: `v 448 384 448 272 0 2 ${c.fVis} ${c.vin / 4} ${-c.vin / 4} ${wrap(c.phaseShiftOf('S4') - 2 * Math.PI * d4)} ${1 - d4}`,
+            posts: [[448, 384], [448, 272]], tag: 'S4' },
+        ]
+      },
     },
     scopeSets: {
       overview:  [['S1', 'voltage'], ['Dr1', 'voltage'], ['Rload', 'voltage']],
