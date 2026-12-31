@@ -1414,7 +1414,7 @@ const LAYOUTS = {
       Lr1: { pins: { primary_start: [608, 256], primary_end: [720, 256] }, line: (q, c) => `l 608 256 720 256 0 ${c.L(q)} 0` },
       T1: {
         pins: { primary_start: [800, 256], primary_end: [800, 288], secondary1_start: [880, 256], secondary1_end: [880, 288] },
-        line: (q, c) => `T 800 256 880 256 0 ${c.Lm} ${1 / resolveDim(q.req.turnsRatios[0], `${q.ref} turnsRatios[0]`)} 0 0 0.999`,
+        line: (q, c) => `T 800 256 880 256 0 ${c.L(q)} ${1 / resolveDim(q.req.turnsRatios[0], `${q.ref} turnsRatios[0]`)} 0 0 0.999`,
       },
       // ── secondary resonant tank Lr2 → Cr2 (mirror of the primary) ─────────────────────────────
       Lr2: { pins: { primary_start: [944, 256], primary_end: [1056, 256] }, line: (q, c) => `l 944 256 1056 256 0 ${c.L(q)} 0` },
@@ -1718,7 +1718,7 @@ const LAYOUTS = {
       // Transformer: primary net4(start)→net2(end), secondary net5(start)→net6(end). Ratio from T1's own turnsRatios.
       T1: {
         pins: { primary_start: [784, 208], primary_end: [784, 240], secondary1_start: [848, 208], secondary1_end: [848, 240] },
-        line: (q, c) => `T 784 208 848 208 0 ${c.Lm} ${1 / resolveDim(q.req.turnsRatios[0], `${q.ref} turnsRatios[0]`)} 0 0 0.999`,
+        line: (q, c) => `T 784 208 848 208 0 ${c.L(q)} ${1 / resolveDim(q.req.turnsRatios[0], `${q.ref} turnsRatios[0]`)} 0 0 0.999`,
       },
       // ── secondary full bridge — SR FETs drawn as their rectifying diodes (leg E → net5, leg G → net6;
       //    leg mids → Vout, gnd → leg mids). Pin names stay drain/source (CIAS nets). ──

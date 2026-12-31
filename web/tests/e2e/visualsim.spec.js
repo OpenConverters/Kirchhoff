@@ -124,6 +124,25 @@ for (const id of ['cllc', 'clllc', 'dab']) {
   })
 }
 
+// In these designs the first magnetic is the series inductor, so the transformer must be drawn with its own magnetizing
+// inductance (ABT #4368: it had the series inductor's, which halved the DAB's output).
+for (const [id, inductor] of [['cllc', 'Lr1'], ['dab', 'Lr']]) {
+  test(`${id} draws the transformer with its own magnetizing inductance`, async ({ page }) => {
+    await boot(page)
+    await selectTopology(page, id)
+    const err = await solve(page, 'analytical')
+    expect(err, `solve error: ${err}`).toBeNull()
+    const { text, required } = await page.evaluate((inductor) => {
+      const tas = window.__bench.result?.tas ?? window.__bench.tas
+      const parts = tas.topology.stages.flatMap((s) => s.circuit?.components ?? [])
+      const nominal = (name) => parts.find((c) => c.name === name).data.inputs.designRequirements.magnetizingInductance.nominal
+      return { text: window.__bench.visualSim.text, required: nominal('T1') / nominal(inductor) }
+    }, inductor)
+    const drawn = (kind) => Number(text.split('\n').find((l) => l.startsWith(`${kind} `)).split(' ')[6])
+    expect(drawn('T') / drawn('l')).toBeCloseTo(required, 6)
+  })
+}
+
 // The multi-variant rectifier topologies (RECTIFIER_3 axis: fullBridge / centerTapped / current-
 // Doubler) must draw a CONVERGING circuit for EVERY variant, not just the default. The net-consistency
 // checker validates the drawn nets but NOT where CircuitJS1 physically places the 406 Custom-Transformer
