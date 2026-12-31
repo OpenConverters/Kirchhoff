@@ -131,6 +131,23 @@ for (const id of ['cllc', 'clllc', 'dab']) {
 // output settles near the design Vout (a wrong 406 geometry or in-phase windings collapse it to ~0).
 // Regression cover for the center-tapped + current-doubler layouts (LLC/SRC had NO center-tapped/doubler
 // layout at all — the default threw 'no placement for D1').
+// Waits in SIMULATED time until the output is steady: all readings of the last 10 ms within 5 % of the target of one
+// another. How far 6 s of wall time reach depends on the machine, and the PSFB current doubler's inductors take about
+// 20 ms to settle (ABT #4284). Throws when that has not happened after 90 s of wall time.
+async function outputSteady(page, target) {
+  const SPAN = 10e-3, readings = []
+  const end = Date.now() + 90_000
+  while (Date.now() < end) {
+    await page.waitForTimeout(500)
+    readings.push(await page.evaluate(() => ({ t: window.CircuitJS1.getTime(), v: window.CircuitJS1.getNodeVoltage('vout') })))
+    const now = readings.at(-1).t
+    if (now - readings[0].t < SPAN) continue
+    const recent = readings.filter((r) => r.t >= now - SPAN).map((r) => r.v)
+    if (recent.length >= 5 && Math.max(...recent) - Math.min(...recent) < 0.05 * target) return
+  }
+  throw new Error(`the output is not steady after 90 s; last readings ${JSON.stringify(readings.slice(-8))}`)
+}
+
 const RECT3_CASES = [
   ...['llc', 'src', 'ahb', 'psfb', 'pshb', 'half_bridge', 'full_bridge'].flatMap((id) => ['fullBridge', 'centerTapped', 'currentDoubler'].map((v) => [id, v])),
 ]
@@ -157,7 +174,8 @@ for (const [id, variant] of RECT3_CASES) {
     // frozen Cout still reads =Vout (which fooled a pure getNodeVoltage check). Prove the solver is
     // actually ALIVE — running AND advancing time — before trusting the output voltage.
     const t0 = await page.evaluate(() => (window.CircuitJS1.getTime?.() ?? 0))
-    await page.waitForTimeout(6000)             // let the tank + output settle
+    if (id === 'psfb' && variant === 'currentDoubler') await outputSteady(page, target)
+    else await page.waitForTimeout(6000)        // let the tank + output settle
     const { running, dt } = await page.evaluate((t0) => ({
       running: !!window.CircuitJS1.isRunning?.(),
       dt: (window.CircuitJS1.getTime?.() ?? 0) - t0,
