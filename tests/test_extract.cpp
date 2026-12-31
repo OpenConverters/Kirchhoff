@@ -529,6 +529,29 @@ TEST_CASE("extract(NGSPICE): a slow deck started cold comes back at its steady s
     CHECK(coldPrimary < 0.3);   // the start-up transient's was 3.1 A
 }
 
+TEST_CASE("extract(NGSPICE): a deck that does not settle within the run's budget is refused", "[extract][steady-state]") {
+    if (!Kirchhoff::ngspice_in_process_available()) {
+        WARN("libngspice not linked — steady-state extract skipped");
+        return;
+    }
+    // The isolated buck of the test above, started cold, with 10 mF output capacitors (Alf 2026-12-31): its rails are
+    // still charging at the longest run the extractor allows, so it must be refused, not reported.
+    json tas = json::parse(Kirchhoff::api::design_tas("isolated_buck", R"KH({"designRequirements":{"inputType":"dc","inputVoltage":{"minimum":36,"maximum":72},"switchingFrequency":{"nominal":750000},"outputs":[{"name":"out","voltage":{"nominal":10},"regulation":"voltage"},{"name":"out2","voltage":{"nominal":10},"regulation":"voltage"}],"efficiency":0.9},"operatingPoints":[{"name":"full_load","inputVoltage":54,"ambientTemperature":25,"outputs":[{"name":"out","power":0.2},{"name":"out2","power":1}]}],"config":{"rippleRatio":0.4,"tranStopTime":0.00006933333333333333,"outputCapacitance":[0.01,0.01],"couplingCoefficient":0.9999}})KH"));
+    REQUIRE(tas.at("simulation").contains("initialConditions"));
+    tas["simulation"].erase("initialConditions");
+    const std::string out = Kirchhoff::api::extract_operating_point(tas.dump(), "ngspice", "");
+    INFO(out.substr(0, 300));
+    REQUIRE(out.rfind("Exception:", 0) == 0);
+    // Decided on the code and its fields, never on the message (STEADY_STATE_NOT_REACHED).
+    const json err = json::parse(out.substr(std::string("Exception: ").size())).at("error");
+    CHECK(err.at("code") == "STEADY_STATE_NOT_REACHED");
+    CHECK(err.at("codeNumber") == static_cast<int>(Kirchhoff::KirchhoffErrorCode::STEADY_STATE_NOT_REACHED));
+    const json& data = err.at("data");
+    CHECK(data.at("windingChange").get<double>() > data.at("windingChangeLimit").get<double>());
+    CHECK(data.at("simulatedTime").get<double>() > 0.0);
+    CHECK(data.contains("winding"));
+}
+
 TEST_CASE("extract(NGSPICE): the isolated buck reaches its own periodic steady state", "[extract][steady-state]") {
     if (!Kirchhoff::ngspice_in_process_available()) {
         WARN("libngspice not linked — steady-state extract skipped");
