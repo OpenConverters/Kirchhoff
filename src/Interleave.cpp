@@ -1,5 +1,6 @@
 #include "Interleave.hpp"
 #include "KirchhoffConfig.hpp"
+#include "ConverterAnalytical.hpp"   // replace_captured_component
 #include "ControllerSeedWiring.hpp"
 #include <algorithm>
 #include <cmath>
@@ -55,6 +56,13 @@ json interleave_stage(const json& tas, const std::string& stageName, int N, cons
         for (const auto& c : brick.at("components")) {
             json q = c; q["name"] = sfx(c.at("name").get<std::string>(), k); comps.push_back(q);
         }
+    // The solvers' waveforms were captured under the one phase's component names.
+    for (const auto& c : brick.at("components")) {
+        const std::string name = c.at("name").get<std::string>();
+        std::vector<std::string> copies;
+        for (int k = 1; k <= N; ++k) copies.push_back(sfx(name, k));
+        analytical::replace_captured_component(name, copies);
+    }
     json conns = json::array();
     for (const auto& c : brick.at("connections")) {
         bool touchesShared = false;

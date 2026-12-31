@@ -823,3 +823,54 @@ TEST_CASE("A current-doubler PSFB reports the effective duty its inline excitati
     CHECK(analytical_primary_duty(r) < d.phaseDeg / 180.0);
 }
 
+
+TEST_CASE("Flying-capacitor buck and boost report the duty of their cell", "[duty-pin][fcml]") {
+    // ABT #4367, #2761: the multilevel solver registered no duty, so process_converter refused every design.
+    for (const int levels : {3, 4}) {
+        INFO("levels " << levels);
+        const json config = {{"levels", levels}};
+        const json buck = process("buck", spec(43.2, 48.0, 52.8, 48.0, {{12.0, 120.0}}, 200e3, json::object(), config));
+        CHECK_THAT(buck.at("diagnostics").at("dutyCycle").get<double>(), WithinRel(12.0 / 48.0, 1e-9));
+        const json boost = process("boost", spec(180.0, 200.0, 220.0, 200.0, {{500.0, 500.0}}, 100e3, json::object(), config));
+        CHECK_THAT(boost.at("diagnostics").at("dutyCycle").get<double>(), WithinRel(1.0 - 200.0 / 500.0, 1e-9));
+        // The stated efficiency (0.9) does not move the duty; it raises the current the boost draws, Iin = P/(eta·Vin).
+        const auto average = [](const json& r) {
+            return r.at("analyticalWaveforms").at("L1").at("excitationsPerWinding").at(0).at("current").at("processed")
+                .at("average").get<double>();
+        };
+        CHECK_THAT(average(buck), WithinRel(120.0 / 12.0, 0.01));
+        CHECK_THAT(average(boost), WithinRel(500.0 / (0.9 * 200.0), 0.01));
+    }
+}
+
+TEST_CASE("Interleaved buck and boost hand over the waveforms and the duty of every phase", "[duty-pin][interleaved]") {
+    // ABT #2761: the phases are L1_1 … L1_N in the TAS while the captured waveforms stayed under "L1".
+    struct Case { const char* topology; int phases; json design; double phaseCurrent; };
+    const std::vector<Case> cases = {
+        {"buck", 2, spec(43.2, 48.0, 52.8, 48.0, {{12.0, 120.0}}, 200e3, json::object(), {{"phaseCount", 2}}), 10.0 / 2},
+        {"buck", 3, spec(43.2, 48.0, 52.8, 48.0, {{12.0, 120.0}}, 200e3, json::object(),
+                         {{"phaseCount", 3}, {"rectifier", "synchronous"}}), 10.0 / 3},
+        {"boost", 3, spec(180.0, 200.0, 220.0, 200.0, {{400.0, 400.0}}, 100e3, json::object(), {{"phaseCount", 3}}), 0.0}};
+    for (const Case& c : cases) {
+        INFO(c.topology << ", " << c.phases << " phases");
+        const json r = process(c.topology, c.design);
+        const json& waveforms = r.at("analyticalWaveforms");
+        CHECK_FALSE(waveforms.contains("L1"));
+        const double duty = r.at("diagnostics").at("dutyCycle").get<double>();
+        int gates = 0;
+        for (const json& s : r.at("tas").at("simulation").at("stimulus")) {
+            if (s.at("component").get<std::string>().rfind("Q1_", 0) != 0) continue;
+            ++gates;
+            CHECK_THAT(conduction(s.at("waveform")).onFraction, WithinRel(duty, 1e-9));
+        }
+        CHECK(gates == c.phases);
+        for (int k = 1; k <= c.phases; ++k) {
+            const std::string name = "L1_" + std::to_string(k);
+            INFO(name);
+            REQUIRE(waveforms.contains(name));
+            const json& processed = waveforms.at(name).at("excitationsPerWinding").at(0).at("current").at("processed");
+            if (c.phaseCurrent > 0)
+                CHECK_THAT(processed.at("average").get<double>(), WithinRel(c.phaseCurrent, 0.01));
+        }
+    }
+}

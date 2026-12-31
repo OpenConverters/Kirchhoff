@@ -215,6 +215,24 @@ const std::vector<std::pair<std::string, nlohmann::json>>& captured_operating_po
     return captured_registry();
 }
 
+void replace_captured_component(const std::string& component, const std::vector<std::string>& copies) {
+    auto& captures = captured_registry();
+    auto& duties = captured_duty_registry();
+    if (captures.size() != duties.size())
+        throw std::logic_error("replace_captured_component: the capture and duty registries disagree in length");
+    std::vector<std::pair<std::string, nlohmann::json>> newCaptures;
+    std::vector<std::pair<std::string, std::optional<ModelDuty>>> newDuties;
+    for (std::size_t i = 0; i < captures.size(); ++i) {
+        const bool replaced = captures[i].first == component;
+        for (const std::string& name : replaced ? copies : std::vector<std::string>{captures[i].first}) {
+            newCaptures.emplace_back(name, captures[i].second);
+            newDuties.emplace_back(name, duties[i].second);
+        }
+    }
+    captures = std::move(newCaptures);
+    duties = std::move(newDuties);
+}
+
 std::vector<nlohmann::json> excitations_processed(const MAS::OperatingPoint& op, const std::string& component,
                                                   double ambientTemperature) {
     // Stamp the ambient temperature onto a copy's conditions before serializing: the analytical solvers

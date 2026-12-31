@@ -129,7 +129,7 @@ MAS::OperatingPoint analytical_fcml(bool boost, int levels, double vin, double v
     MAS::Waveform vw; vw.set_ancillary_label(Lbl::CUSTOM); vw.set_data(vv); vw.set_time(vt);
     MAS::OperatingPoint op;
     op.get_mutable_excitations_per_winding().push_back(WP::complete_excitation(iw, vw, fs, "Primary"));
-    return op;
+    return with_model_duty(std::move(op), p.D);
 }
 
 FcmlOrbit fcml_balanced_orbit(bool boost, int levels, double vin, double D, double R, double fs, double L,
@@ -283,15 +283,16 @@ json build_fcml_tas(const FcmlCell& c) {
     const char* who = c.boost ? "build_boost_tas (FCML)" : "build_buck_tas (FCML)";
     const int N = c.levels, pairs = N - 1;
     const double fs = c.switchingFrequency, Vo = c.outputVoltage, Io = c.outputPower / Vo;
-    // The cell switches the efficiency-compensated duty: the lossless cell's output is Vo/η (see design_buck/boost).
-    const double VoCell = Vo / c.efficiency;
+    // The stated efficiency does not raise the duty (ABT #2762, see design_buck/boost): it scales what the source
+    // supplies, so the boost's inductor carries Iin = Io/(1−D)/η, as analytical_boost's does, and the buck's carries Io.
+    const double IoCell = c.boost ? Io / c.efficiency : Io;
 
     // Ratings from the worst corner (buck: Vin_max sets the step and the blocking; Vin_min the current is the same;
     // boost: Vin_min carries the largest inductor current), the magnetic's embedded point at nominal.
-    const MAS::OperatingPoint opNom = AN::analytical_fcml(c.boost, N, c.inputVoltage, VoCell, Io, fs, c.inductance);
+    const MAS::OperatingPoint opNom = AN::analytical_fcml(c.boost, N, c.inputVoltage, Vo, IoCell, fs, c.inductance);
     double ipk = 0, irms = 0, ivalley = std::numeric_limits<double>::max();
     for (double vin : {c.inputVoltageMin, c.inputVoltage, c.inputVoltageMax}) {
-        const MAS::OperatingPoint op = AN::analytical_fcml(c.boost, N, vin, VoCell, Io, fs, c.inductance);
+        const MAS::OperatingPoint op = AN::analytical_fcml(c.boost, N, vin, Vo, IoCell, fs, c.inductance);
         ipk = std::max(ipk, AN::winding_current(op, 0, "peak"));
         irms = std::max(irms, AN::winding_current(op, 0, "rms"));
         const auto samples = AN::winding_current_samples(op, 0, 1.0 / fs).second;
@@ -382,7 +383,7 @@ json build_fcml_tas(const FcmlCell& c) {
 
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"] = req::capacitor(c.outputCapacitance, Vo / cfg::v_derate_capacitor(c.config),
-        c.boost ? Io : AN::fcml_ripple_volt_seconds(false, N, c.inputVoltageMax, VoCell, fs) / c.inductance / (2.0 * std::sqrt(3.0)),
+        c.boost ? Io : AN::fcml_ripple_volt_seconds(false, N, c.inputVoltageMax, Vo, fs) / c.inductance / (2.0 * std::sqrt(3.0)),
         cfg::get(c.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION) * Vo / ipk, "outputFilter");
     json filt; filt["name"] = "output-filter";
     filt["ports"] = json::array({port("in"), port("rtn")});

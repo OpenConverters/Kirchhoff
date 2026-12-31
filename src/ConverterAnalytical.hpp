@@ -66,6 +66,9 @@ void clear_captured_operating_points();
 // matches the TAS instead of the capture-time 25 C default.
 void restamp_captured_ambient(double ambientTemperature);
 const std::vector<std::pair<std::string, nlohmann::json>>& captured_operating_points();
+// A builder that replaces a component by copies of it (interleave_stage: L1 -> L1_1 … L1_N) moves its captures, and
+// their duties, to the copies' names. Each copy's waveforms start at its own phase's turn-on, as `component`'s did.
+void replace_captured_component(const std::string& component, const std::vector<std::string>& copies);
 
 // The model's exact switch duty (ABT #2134). A solver hands back its operating point through
 // with_model_duty(op, D), D being the duty its own timing law ran the switch at — the value the waveforms were
