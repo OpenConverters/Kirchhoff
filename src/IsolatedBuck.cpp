@@ -380,7 +380,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
                                      cfg::get(d.config, "esrRippleFraction", req::ESR_RIPPLE_FRACTION));
 
         std::vector<json> comps{
-            comp("QS1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))),
+            comp("QS1", mosfet(req::input_switch(ratedVds, IpkPri, maxRdsOn, d.efficiency))),
             comp("QS2", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))),
             comp("DS1", diode(req::body_diode(ratedVds, IpkPri))), comp("DS2", diode(req::body_diode(ratedVds, IpkPri))),
             comp("T1", xfmr), comp("Cpri", cpri)};
@@ -569,7 +569,7 @@ json build_isolated_buck_tas(const IsolatedBuckDesign& d) {
     json cell; cell["name"] = "flybuck-cell";
     cell["ports"] = json::array({port("vin"), port("gnd"), port("sgnd"), port("vout"), port("g1"), port("g2")});
     cell["components"] = json::array({
-        comp("QS1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))),
+        comp("QS1", mosfet(req::input_switch(ratedVds, IpkPri, maxRdsOn, d.efficiency))),
         comp("QS2", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))),
         // DS1/DS2 are anti-parallel BODY diodes across QS1/QS2 — tagged role:bodyDiode (folded into the
         // FET in the BOM), ratings mirror the switch they shadow (block Vin, carry the inductor peak).

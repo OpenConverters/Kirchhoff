@@ -1819,7 +1819,7 @@ MAS::OperatingPoint analytical_fsbb(double inputVoltage, double outputVoltage,
     // there; the SIMULTANEOUS branch models exactly that and is regular at Vo == Vin. Deep
     // boost (Vo >> Vin) stays a hard error: no mode can realize that conversion ratio.
     bool simultaneous = (mode == FsbbMode::SIMULTANEOUS);
-    if (!simultaneous) {
+    if (mode == FsbbMode::BUCK_BOOST_AUTO) {
         if (outputVoltage == inputVoltage) {
             simultaneous = true;
         } else if (outputVoltage < inputVoltage) {
@@ -1852,8 +1852,7 @@ MAS::OperatingPoint analytical_fsbb(double inputVoltage, double outputVoltage,
         primaryVoltagePtp = outputVoltage;
         dutyForWaveform = D_boost;
     } else {
-        // Unreachable: Vo == Vin and the saturated-buck window are routed to SIMULTANEOUS above.
-        throw std::logic_error("analytical_fsbb: unhandled operating region");
+        throw std::invalid_argument("analytical_fsbb: a buck or a boost needs different input and output voltages");
     }
 
     MAS::OperatingPoint operatingPoint;
@@ -4438,6 +4437,27 @@ SrcExactTank src_exact_tank(double frequencyRatio, double loadConductance, const
     return src_network_tank(src_network_steady_state(network, loadConductance, bare.gain, bare.halfPeriod, true));
 }
 
+namespace {
+// The first frequency ratio above the resonance with that gain: bracketed upwards from the resonance, then bisected.
+double src_frequency_ratio_above_resonance(double gain, double loadConductance, const SrcTankNetwork& network) {
+    constexpr double kStep = 1.1, kHighest = 100.0;
+    auto excess = [&](double F) { return src_exact_tank(F, loadConductance, network).gain - gain; };
+    double lo = 1.0, hi = kStep;
+    while (excess(hi) > 0.0) {
+        lo = hi; hi *= kStep;
+        if (hi > kHighest)
+            throw std::runtime_error("src_exact_frequency_ratio: gain " + std::to_string(gain) + " is not reached up to " +
+                                     std::to_string(kHighest) + " times the resonance");
+    }
+    while (hi - lo > 1e-14 * hi) {
+        const double mid = 0.5 * (lo + hi);
+        if (mid <= lo || mid >= hi) break;
+        (excess(mid) > 0.0 ? lo : hi) = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+}  // namespace
+
 double src_exact_frequency_ratio(double gain, double loadConductance, const SrcTankNetwork& network) {
     if (network.bare()) return src_bare_frequency_ratio(gain, loadConductance);
     if (!(gain > 0.0)) throw std::invalid_argument("src_exact_frequency_ratio: the gain must be > 0; asked for " +
@@ -4450,8 +4470,21 @@ double src_exact_frequency_ratio(double gain, double loadConductance, const SrcT
     const bool cd = network.rectifier == SrcRectifier::CURRENT_DOUBLER;
     const double gBare = cd ? 2.0 * gain : gain, rBare = cd ? loadConductance / 4.0 : loadConductance;
     const double start = gBare < 1.0 ? src_bare_frequency_ratio(gBare, rBare) : 1.0;
-    const auto sol = src_network_steady_state(network, loadConductance, gain, M_PI / start, false);
-    const double F = M_PI / sol->gamma;
+    // Close to the peak the gain is flat in frequency, so the solve for a given gain may find nothing, or step over to the
+    // same gain below the resonance. The solve at a given frequency has neither problem: when the gain at the resonance
+    // shows that the branch above it holds the answer, it is bracketed there (ABT #4397).
+    auto above_resonance = [&] {
+        return gain <= src_exact_tank(1.0, loadConductance, network).gain;
+    };
+    double F = 0.0;
+    try {
+        F = M_PI / src_network_steady_state(network, loadConductance, gain, M_PI / start, false)->gamma;
+    } catch (const std::runtime_error&) {
+        if (!above_resonance()) throw;
+        return src_frequency_ratio_above_resonance(gain, loadConductance, network);
+    }
+    if (F < 1.0 - kSrcResonanceTolerance && above_resonance())
+        return src_frequency_ratio_above_resonance(gain, loadConductance, network);
     if (F < 1.0 - kSrcResonanceTolerance)
         throw std::invalid_argument("src_exact_frequency_ratio: gain " + std::to_string(gain) +
                                     " is not reached above the resonance (the solve lands at fs/f0 = " +

@@ -44,8 +44,8 @@ constexpr double kSenseResistance = 0.01;  // in-line current-sense resistor in 
 // diagonal turned off only after its current had reversed, the other turned on at the same instant, and around
 // every current zero the bridge chattered 3-9 times at a different phase each period.
 constexpr double kSrTurnOffDrainSourceVoltage = -9e-3;  // UCC24612 VTHVGOFF typ [V]
-constexpr double kGainHeadroom    = 1.08;  // size n for M=1 at fr -> 1.08·Vo, so the nominal operating
-                                           // point sits just ABOVE fr (efficient) not at the M=1 peak
+constexpr double kGainHeadroom    = 1.0;   // extra margin in the turns ratio, on top of the stated efficiency; none
+                                           // unless config.gainHeadroom asks for it (ABT #4397; 1.08 before)
 } // namespace
 
 // The switching band: MAS cllcResonant/clllcResonant min/maxSwitchingFrequency, or the resonantBandMin/Max keys the
@@ -259,12 +259,9 @@ CllcDesign design_cllc(const json& tasInputs) {
 
     const double Vin = d.inputVoltage, Vo = d.outputVoltage;
 
-    // n = Vin_nom/(headroom·Vout) (full bridge both sides). fr = fsw. With zero headroom (n=Vin/Vo) the
-    // nominal point sits exactly at the fr gain PEAK (M=1), so any real loss (FET Rds, magnetic DCR/core,
-    // rectifier drop) sags Vout below target and the regulator must dive FAR below resonance to recover —
-    // high circulating current, ~50% efficiency (abt #62). Sizing ~8% gain headroom puts the nominal point
-    // just ABOVE fr on the efficient monotonic edge: the regulator trims frequency DOWN toward fr to cover
-    // losses while staying near resonance. The realized headroom n flows into the pinned turnsRatio below.
+    // n = efficiency·Vin_nom/(headroom·Vout) (full bridge both sides), fr = fsw. The stated efficiency is the margin for the
+    // losses (ABT #4397), as in the CLLLC: the lossless nominal point then sits just above fr, and the regulator comes down
+    // toward fr to cover the losses. config.gainHeadroom adds more margin; none by default.
     // Tank resonance and drive frequency (ABT #1539). By default the CLLC's designRequirements.switchingFrequency IS
     // the tank resonance and design_cllc solves the drive frequency from the tank gain (below). With
     // config.driveAtSwitchingFrequency the caller forces the drive: switchingFrequency is then the frequency both
@@ -466,8 +463,8 @@ CllcDesign design_cllc(const json& tasInputs) {
 
     // ── Operating frequency (ABT #1503) ──
     // The CLLC regulates by frequency. The tank resonates at fr, where a symmetric tank's FHA gain is 1 whatever
-    // the ratio, but neither ratio is sized for unity gain there: the engine-sized one carries the 1.08 gain
-    // headroom (at fr it would deliver 1.08·Vout) and a pinned one is whatever the chosen magnetic realised.
+    // the ratio, but neither ratio need be sized for unity gain there: the engine-sized one carries the stated efficiency's
+    // margin (and config.gainHeadroom's) and a pinned one is whatever the chosen magnetic realised.
     // Driving at fr anyway clamped the transformer to ±n·Vout while the tank current came from a drive that
     // delivers a different voltage. Solve the frequency where the gain delivers the output, or refuse.
     const bool pinnedRatio = req::provided_turns_ratio(dr, 0).has_value();

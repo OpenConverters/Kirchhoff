@@ -23,8 +23,8 @@ constexpr double kBridgeFactor  = 0.5;   // half-bridge: Vo_fha = 0.5·Vin
 constexpr double kQualityFactor = 0.8;   // broader, lower-loss tank (was 2.0: a sharp high-Q tank carries
                                          // large circulating current -> heavy loss-driven Vout sag, abt #62)
 constexpr double kLmRatio       = 10.0;  // Lm = 10·Lr (large, keeps Lm out of the resonance)
-constexpr double kGainHeadroom  = 1.08;  // size n so the fr peak delivers 1.08·Vo, giving the regulator
-                                         // room to hit Vo just ABOVE fr (the SRC tank only steps DOWN)
+constexpr double kGainHeadroom  = 1.0;   // extra margin in the turns ratio, on top of the stated efficiency; none unless
+                                         // config.gainHeadroom asks for it (Alf 2027-01-01, ABT #4397; 1.08 before)
 constexpr double kSwitchDuty    = 0.45;
 constexpr double kTransformerCoupling = 0.999;   // T1 primary-to-secondary coupling (config transformerCoupling)
 constexpr double kBusSplitCap   = 10e-6;   // each half-bridge split bus capacitor (config busSplitCap)
@@ -35,9 +35,17 @@ double bus_split_cap(const json& config) { return cfg::get(config, "busSplitCap"
 
 // A designed turns ratio: two decimals, but never fewer than three significant digits. A step-up ratio of 0.0068 rounded to
 // 0.01 lost a third of the output voltage (ABT #4288).
+static double windable_scale(double ratio) { return std::max(100.0, std::pow(10.0, 2.0 - std::floor(std::log10(ratio)))); }
 static double windable_ratio(double ratio) {
-    const double scale = std::max(100.0, std::pow(10.0, 2.0 - std::floor(std::log10(ratio))));
+    const double scale = windable_scale(ratio);
     return std::round(ratio * scale) / scale;
+}
+// The main rail's ratio is rounded to the nearest step, but never past the ratio that just reaches the output at the lowest
+// input, `highest`: the tank cannot step up, so beyond it the output is missed there (ABT #4397). The 1e-9 keeps a ratio that
+// is already a whole step from losing one to its last bits.
+static double windable_main_ratio(double ratio, double highest) {
+    const double scale = windable_scale(ratio);
+    return std::min(std::round(ratio * scale), std::floor(highest * scale * (1.0 + 1e-9))) / scale;
 }
 
 // The circuit around the series tank exactly as build_src_tas emits it into the deck (ABT #2179), from the same
@@ -127,9 +135,8 @@ SrcDesign design_src(const json& tasInputs) {
                                     "is not modelled; Kirchhoff's SRC runs a half or full bridge at 50 % duty");
     d.fullBridge = cfg::full_bridge_selected(d.config);
     const double Vd = req::rectifier_drop(d.config, Iout);
-    // Gain headroom: the SRC tank peaks at M=1 at fr and can only step DOWN. Sizing n for the fr peak to
-    // deliver gainHeadroom·(Vo+Vd) lets the regulator hit Vo just ABOVE fr (efficient, monotonic) instead of
-    // pinning the nominal point at the M=1 peak where any loss sags Vout below target (abt #62). Per variant:
+    // The SRC tank peaks at M=1 at fr and can only step DOWN, so the ratio carries the losses at the lowest input: the
+    // stated efficiency (ABT #4397), and config.gainHeadroom on top when a design asks for more. Per variant:
     // CT one diode drop (Vo+Vd); FB two (Vo+2Vd); CD one (Vo+Vd), at the gain its own circuit delivers at resonance
     // (below). All keep the headroom divisor.
     const double kBridge = d.fullBridge ? 1.0 : kBridgeFactor;   // half-bridge ±Vin/2 (0.5) | full-bridge ±Vin (1.0)
@@ -227,7 +234,7 @@ SrcDesign design_src(const json& tasInputs) {
     }
     // della-Pollock Pass 2: a pinned turns ratio (the realized ratio of the chosen magnetic) overrides
     // the duty-derived value so the rest of the stage is sized around the fixed transformer.
-    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(windable_ratio(n));
+    d.turnsRatio = req::provided_turns_ratio(dr, 0).value_or(windable_main_ratio(n, n * Ghr));
     sizeTank(n);
     // MAS seriesResonant: Kirchhoff designs and operates the series tank AT resonance, fr = the operating
     // switching frequency, with an isolation transformer and a diode rectifier. Spec fields are checked against
@@ -378,7 +385,7 @@ SrcDesign design_src(const json& tasInputs) {
         //   n·(Vo + k·Vd) = M·Vbridge   ⇒   M = n·(Vo + k·Vd)/Vbridge
         // (the relation the ratio above is sized from), and the exact tank (analytical::src_exact_frequency_ratio,
         // ABT #2173) gives the frequency of that gain into the design's reflected load. At Vin_min that gain is the
-        // 1/gainHeadroom the ratio carries, so the bridge runs just above resonance; higher inputs run higher. A
+        // efficiency/gainHeadroom the ratio carries; higher inputs run higher. A
         // gain above 1 (an input below Vin_min, or a pinned ratio too large) is above the resonance peak: no
         // frequency delivers it, so it throws; so does a solved frequency outside a stated switching band.
         const double Vin = d.inputVoltage;

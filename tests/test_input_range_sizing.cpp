@@ -10,6 +10,7 @@
 // Checked through the api layer every caller uses (process_converter), and on the typed designs where the value
 // is a single field.
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
 #include <nlohmann/json.hpp>
@@ -25,6 +26,8 @@
 #include "Pfc.hpp"
 #include "Src.hpp"
 #include "Clllc.hpp"
+#include "Fsbb.hpp"
+#include "KirchhoffError.hpp"
 #include "DimensionJson.hpp"
 #include "ConverterAnalytical.hpp"
 #include "Cllc.hpp"
@@ -251,7 +254,7 @@ TEST_CASE("SRC: frequency regulation delivers the output at every input of the r
     };
     // Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo (ABT #2171). The tank resonates at the
     // 100 kHz design frequency, and at 36 V the bridge runs just above it, at the gain n·(Vo+Vd)/(k·Vin_min) — the
-    // 1/1.08 headroom and the efficiency the ratio carries (to its 0.01 rounding).
+    // efficiency the ratio carries (to its 0.01 rounding).
     {
         const double n36 = d.at(36.0).turnsRatio, Vd36 = d.at(36.0).outputs.at(0).diodeDrop;
         const auto& d36 = d.at(36.0);
@@ -285,7 +288,7 @@ TEST_CASE("SRC: frequency regulation delivers the output at every input of the r
         // The output reaches its target at every input: the series tank's exact gain at the operating frequency into
         // the reflected load (the rectifier's DC resistance referred to the primary, n²·R) delivers exactly the 12 V
         // target, n·(Vo+Vd) = M·k·Vin. Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo (ABT
-        // #2171) — before, 36 V ran at resonance and every input delivered that point's 1.08 headroom.
+        // #2171) — before, 36 V ran at resonance and every input delivered that point's headroom.
         const auto& dd = d.at(vop);
         const double n = dd.turnsRatio, Vd = dd.outputs.at(0).diodeDrop;
         const double R0 = std::sqrt(dd.resonantInductance / dd.resonantCapacitance);
@@ -304,14 +307,15 @@ TEST_CASE("SRC: frequency regulation delivers the output at every input of the r
                    WithinRel(tank.currentRms() * k * vop / R0 / eta, 0.01));
         // Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo (ABT #2171): 36 V now runs above
         // resonance too (two arcs, not a sine), and the rms rises with the frequency, 5.35 / 5.51 / 5.54 A at
-        // 36 / 54 / 72 V (it was 6.07 / 6.17 / 6.27 A with 36 V at resonance delivering the 1.08 headroom).
+        // 36 / 54 / 72 V (it was 6.07 / 6.17 / 6.27 A with 36 V at resonance delivering a 1.08 headroom).
         CHECK_THAT(res.at("diagnostics").at("primaryRmsCurrent").get<double>(),
                    WithinRel(r.at(36.0).at("diagnostics").at("primaryRmsCurrent").get<double>(), 0.04));
     }
-    // Below the range minimum the margin of the ratio (1.08 headroom, stated efficiency 0.9) still carries the output down to
-    // 30 V = 36 V * 0.9 / 1.08, at the tank's resonance and with the same ratio (refused until ABT #2762).
+    // Below the range minimum the margin of the ratio (stated efficiency 0.9) still carries the output down to
+    // 32 V, about 36 V * 0.9, at the tank's resonance and with the same ratio (refused until ABT #2762; 30 V while the
+    // ratio also carried a fixed 1.08 headroom, ABT #4397).
     {
-        const auto below = Kirchhoff::design_src(at_input_voltage(base, 30.0));
+        const auto below = Kirchhoff::design_src(at_input_voltage(base, 32.0));
         CHECK(below.turnsRatio == d.at(36.0).turnsRatio);
         CHECK(below.switchingFrequency >= 100e3);
         CHECK_THAT(below.switchingFrequency, WithinRel(100e3, 0.02));
@@ -687,4 +691,202 @@ TEST_CASE("CLLLC: a range whose working ratios cannot keep the gain margin at bo
     const std::string e = run_error("clllc", s);
     CHECK_THAT(e, ContainsSubstring("over the whole input range [340, 460] V inside the switching band lie in ["));
     CHECK_THAT(e, ContainsSubstring("too narrow to keep a 2 % gain margin at both ends"));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A stated efficiency where the winding currents do not show it (ABT #4397, Alf 2026-12-31)
+// ---------------------------------------------------------------------------------------------------------------------
+namespace {
+json efficiency_design(const std::string& topology, double vin, double vout, double power, double efficiency, size_t rails,
+                       const json& config = json::object()) {
+    json s, outs = json::array(), loads = json::array();
+    for (size_t i = 0; i < rails; ++i) {
+        outs.push_back({{"name", "out" + std::to_string(i)}, {"regulation", "voltage"}, {"voltage", {{"nominal", vout}}}});
+        loads.push_back({{"name", "out" + std::to_string(i)}, {"power", power}});
+    }
+    s["designRequirements"] = {{"efficiency", efficiency}, {"outputs", outs}, {"switchingFrequency", {{"nominal", 200e3}}},
+                               {"inputVoltage", {{"minimum", 0.95 * vin}, {"nominal", vin}, {"maximum", 1.05 * vin}}}};
+    s["operatingPoints"] = json::array({{{"inputVoltage", vin}, {"outputs", loads}}});
+    s["config"] = config;
+    const std::string raw = Kirchhoff::api::process_converter(topology, s.dump(), "analytical");
+    INFO(topology << ": " << raw.substr(0, 400));
+    REQUIRE(raw.rfind("Exception:", 0) != 0);
+    return json::parse(raw);
+}
+
+json switch_requirements(const json& design, const std::string& name) {
+    for (const auto& stage : design.at("tas").at("topology").at("stages"))
+        for (const auto& c : stage.at("circuit").at("components"))
+            if (c.at("name") == name) return c.at("data").at("inputs").at("designRequirements");
+    FAIL("no component " << name);
+    return {};
+}
+} // namespace
+
+TEST_CASE("The input switch of the buck family is rated for the input current at the stated efficiency (ABT #4397)",
+          "[input-range][stated-efficiency]") {
+    struct Case { std::string topology; double vin; size_t rails; json config; std::string input, other; };
+    const std::vector<Case> cases{
+        {"buck", 48.0, 1, json::object(), "Q1", ""},
+        {"buck", 48.0, 1, {{"rectifier", "synchronous"}}, "Q1", "Q2"},
+        {"buck", 48.0, 1, {{"levels", 3}}, "QH1", "QL1"},
+        {"fsbb", 24.0, 1, json::object(), "Q1", "Q3"},
+        {"isolated_buck", 48.0, 2, json::object(), "QS1", "QS2"},
+        {"isolated_buck", 48.0, 3, json::object(), "QS1", "QS2"},
+        {"isolated_buck_boost", 48.0, 2, json::object(), "QS1", ""},
+        {"isolated_buck_boost", 48.0, 3, json::object(), "QS1", ""}};
+    for (const auto& c : cases) {
+        INFO(c.topology << ", " << c.rails << " rails, " << c.config.dump());
+        const json ideal = efficiency_design(c.topology, c.vin, 12.0, 20.0, 1.0, c.rails, c.config);
+        const json lossy = efficiency_design(c.topology, c.vin, 12.0, 20.0, 0.8, c.rails, c.config);
+        const json a = switch_requirements(ideal, c.input), b = switch_requirements(lossy, c.input);
+        CHECK(b.at("ratedContinuousDrainCurrent").get<double>() ==
+              Catch::Approx(a.at("ratedContinuousDrainCurrent").get<double>() / 0.8).epsilon(1e-12));
+        CHECK(b.at("maximumOnResistance").get<double>() ==
+              Catch::Approx(a.at("maximumOnResistance").get<double>() * 0.64).epsilon(1e-12));
+        if (!c.other.empty()) CHECK(switch_requirements(lossy, c.other) == switch_requirements(ideal, c.other));
+        // The magnetic and the way it runs stay.
+        CHECK(lossy.at("operatingPoint") == ideal.at("operatingPoint"));
+    }
+}
+
+TEST_CASE("A boosting four-switch converter carries the stated efficiency once (ABT #4397)", "[input-range][stated-efficiency]") {
+    // Its inductor current is the input current, margin included: the input switch is rated like the others.
+    const json lossy = efficiency_design("fsbb", 6.0, 12.0, 20.0, 0.8, 1);
+    CHECK(switch_requirements(lossy, "Q1") == switch_requirements(lossy, "Q4"));
+}
+
+TEST_CASE("The SRC and CLLC turns ratios carry the stated efficiency and nothing else (ABT #4397)", "[input-range][stated-efficiency]") {
+    for (const char* rectifier : {"centerTapped", "fullBridge", "currentDoubler"}) {
+        INFO(rectifier);
+        const json ideal = efficiency_design("src", 400.0, 48.0, 480.0, 1.0, 1, {{"rectifierType", rectifier}});
+        const json lossy = efficiency_design("src", 400.0, 48.0, 480.0, 0.8, 1, {{"rectifierType", rectifier}});
+        const auto ratio = [](const json& d) {
+            return PEAS::resolve_dimensional_values(d.at("inputs").at("designRequirements").at("turnsRatios").at(0)); };
+        const json unset = efficiency_design("src", 400.0, 48.0, 480.0, 0.8, 1, {{"rectifierType", rectifier},
+                                                                                {"gainHeadroom", 1.0}});
+        CHECK(unset.at("inputs") == lossy.at("inputs"));   // no headroom unless it is stated
+        // The ratio is wound in steps of 0.01.
+        CHECK(std::abs(ratio(lossy) - 0.8 * ratio(ideal)) <= 0.01 + 1e-9);
+        const json headroom = efficiency_design("src", 400.0, 48.0, 480.0, 1.0, 1, {{"rectifierType", rectifier},
+                                                                                   {"gainHeadroom", 1.25}});
+        CHECK(std::abs(ratio(headroom) - ratio(lossy)) <= 0.01 + 1e-9);   // a stated headroom acts the same way
+    }
+    const json ideal = efficiency_design("cllc", 400.0, 48.0, 480.0, 1.0, 1);
+    const json lossy = efficiency_design("cllc", 400.0, 48.0, 480.0, 0.8, 1);
+    const auto ratio = [](const json& d) {
+        return PEAS::resolve_dimensional_values(d.at("inputs").at("designRequirements").at("turnsRatios").at(0)); };
+    CHECK(ratio(ideal) == Catch::Approx(400.0 / 48.0));
+    CHECK(ratio(lossy) == Catch::Approx(0.8 * 400.0 / 48.0));
+}
+
+// Read from the TAS: process_converter names no main magnetic for an interleaved four-switch converter.
+TEST_CASE("Every phase's input switch of an interleaved four-switch converter is rated for the input current (ABT #4397)",
+          "[input-range][stated-efficiency]") {
+    const auto rated = [](double efficiency, const std::string& name) {
+        json s = ranged_spec(22.8, 24.0, 25.2, 24.0, {{12.0, 5.0}}, 200e3, efficiency);
+        s["config"]["phaseCount"] = 2;
+        const std::string raw = Kirchhoff::api::design_tas("fsbb", s.dump());
+        INFO(raw.substr(0, 400));
+        REQUIRE(raw.rfind("Exception:", 0) != 0);
+        return switch_requirements({{"tas", json::parse(raw)}}, name).at("ratedContinuousDrainCurrent").get<double>();
+    };
+    for (const char* phase : {"_1", "_2"}) {
+        CHECK(rated(0.8, std::string("Q1") + phase) == Catch::Approx(rated(1.0, std::string("Q1") + phase) / 0.8).epsilon(1e-12));
+        CHECK(rated(0.8, std::string("Q3") + phase) == rated(1.0, std::string("Q3") + phase));
+    }
+}
+
+// All four switches run only where one leg alone would need an on or off time shorter than its two dead times (ABT #4406).
+// Before, the drive changed over at a fixed 10 % while the inductor current changed over at another limit, which moved with
+// the stated efficiency: 28 V to 24 V at 90 % ran as a buck and reported 7.8 A instead of 4.2 A.
+TEST_CASE("Four-switch buck-boost: one limit decides the drive and the inductor current (ABT #4406)", "[input-range][fsbb-limit]") {
+    constexpr double vout = 24.0, power = 100.0, load = power / vout;
+    const auto design = [&](double vin, double efficiency, const json& config) {
+        json s;
+        auto& dr = s["designRequirements"];
+        dr["efficiency"] = efficiency;
+        dr["inputVoltage"] = {{"minimum", 18.0}, {"nominal", vin}, {"maximum", 32.0}};
+        dr["switchingFrequency"]["nominal"] = 200e3;
+        dr["outputs"] = json::array({{{"name", "out"}, {"voltage", {{"nominal", vout}}}}});
+        s["operatingPoints"] = json::array({{{"inputVoltage", vin}, {"outputs", json::array({{{"power", power}}})}}});
+        s["config"] = config;
+        return Kirchhoff::design_fsbb(s);
+    };
+    const auto current = [&](const Kirchhoff::FsbbDesign& d) {
+        const json tas = Kirchhoff::build_fsbb_tas(d);
+        for (const auto& stage : tas.at("topology").at("stages"))
+            for (const auto& c : stage.at("circuit").at("components"))
+                if (c.at("data").contains("magnetic"))
+                    return c.at("data").at("inputs").at("operatingPoints").at(0).at("excitationsPerWinding").at(0)
+                        .at("current").at("processed").at("average").get<double>();
+        throw std::runtime_error("no inductor");
+    };
+    for (const double phases : {1.0, 2.0})
+        for (const double efficiency : {1.0, 0.95, 0.9, 0.8}) {
+            INFO(phases << " phases, efficiency " << efficiency);
+            const json config{{"phaseCount", phases}};
+            const double perLeg = load / phases;
+            // A dead time of 1 % of the period: the limits lie at 2 % duty.
+            const auto buck = design(24.0 / 0.98 + 0.01, efficiency, config), boost = design(24.0 * 0.98 - 0.01, efficiency, config);
+            const auto above = design(24.0 / 0.98 - 0.01, efficiency, config), below = design(24.0 * 0.98 + 0.01, efficiency, config);
+            CHECK(buck.region == "buck");
+            CHECK(current(buck) == Catch::Approx(perLeg).epsilon(1e-3));
+            CHECK(current(design(28.0, efficiency, config)) == Catch::Approx(perLeg).epsilon(1e-3));
+            CHECK(boost.region == "boost");
+            CHECK(current(boost) == Catch::Approx(perLeg * vout / (boost.inputVoltage * efficiency)).epsilon(1e-3));
+            for (const auto& d : {above, below}) {
+                CHECK(d.region == "buckBoost");
+                CHECK(current(d) == Catch::Approx(perLeg / (1.0 - d.splitBoostDuty)).epsilon(1e-2));
+            }
+        }
+    // A longer dead time, a stated band and a stated maximum duty each move the limit.
+    CHECK(design(25.0, 1.0, {{"deadTimeFraction", 0.03}}).region == "buckBoost");
+    CHECK(design(25.0, 1.0, {{"fsbbTransitionBand", 0.10}}).region == "buckBoost");
+    CHECK(design(25.0, 1.0, {{"maximumDutyCycle", 0.9}}).region == "buckBoost");
+    CHECK(design(25.0, 1.0, json::object()).region == "buck");
+    CHECK_THROWS_AS(design(25.0, 1.0, {{"fsbbTransitionBand", 1.0}}), Kirchhoff::KirchhoffError);
+    CHECK_THROWS_AS(design(25.0, 1.0, {{"deadTimeFraction", 0.3}}), Kirchhoff::KirchhoffError);
+}
+
+// The switches are rated for the whole input range, whichever region its nominal voltage lies in (ABT #4414): 18-32 V to
+// 24 V carries its largest current at 18 V, also when the nominal 28 V is a buck.
+TEST_CASE("Four-switch buck-boost: the switches are rated at the worst input of the range (ABT #4414)", "[input-range][fsbb-limit]") {
+    const auto ratings = [](double lowest, double nominal, double highest, int phases) {
+        json s;
+        auto& dr = s["designRequirements"];
+        dr["efficiency"] = 1.0;
+        dr["inputVoltage"] = {{"minimum", lowest}, {"nominal", nominal}, {"maximum", highest}};
+        dr["switchingFrequency"]["nominal"] = 200e3;
+        dr["desiredInductance"] = 18e-6;
+        dr["outputs"] = json::array({{{"name", "out"}, {"voltage", {{"nominal", 24.0}}}}});
+        s["operatingPoints"] = json::array({{{"inputVoltage", nominal}, {"outputs", json::array({{{"power", 100.0}}})}}});
+        s["config"] = {{"phaseCount", phases}};
+        const json tas = Kirchhoff::build_fsbb_tas(Kirchhoff::design_fsbb(s));
+        std::map<std::string, double> out;
+        for (const auto& stage : tas.at("topology").at("stages"))
+            for (const auto& c : stage.at("circuit").at("components")) {
+                const json& data = c.at("data");
+                if (!data.contains("semiconductor") || !data.at("semiconductor").contains("mosfet")) continue;
+                out[c.at("name")] = PEAS::resolve_dimensional_values(
+                    data.at("inputs").at("designRequirements").at("ratedContinuousDrainCurrent"));
+            }
+        REQUIRE(out.size() == size_t(4 * phases));
+        return out;
+    };
+    for (const int phases : {1, 2}) {
+        INFO(phases << " phases");
+        // Boost at 18 V: 24/18 of the load current plus half the ripple, 18 V for a quarter of the period over 18 uH.
+        const double atLowest = 100.0 / 24.0 / phases * 24.0 / 18.0 + 0.5 * 18.0 * 0.25 / (18e-6 * 200e3);
+        // Buck at 32 V: the load current plus half the ripple, 24 V for a quarter of the period.
+        const double atHighest = 100.0 / 24.0 / phases + 0.5 * 24.0 * 0.25 / (18e-6 * 200e3);
+        for (const auto& [name, current] : ratings(18.0, 28.0, 32.0, phases)) {
+            INFO(name);
+            CHECK(current == Catch::Approx(atLowest).epsilon(1e-3));
+        }
+        for (const auto& [name, current] : ratings(27.0, 28.0, 32.0, phases)) {
+            INFO(name);
+            CHECK(current == Catch::Approx(atHighest).epsilon(1e-3));
+        }
+    }
 }

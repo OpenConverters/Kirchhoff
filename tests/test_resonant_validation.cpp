@@ -329,8 +329,11 @@ TEST_CASE("SRC: the analytical tank agrees with the ngspice deck within 1 % acro
     };
     for (const auto& c : cases) {
         for (const double vop : {c.vmin, c.vnom, c.vmax}) {
-            const Kirchhoff::SrcDesign d = Kirchhoff::design_src(
-                src_agreement_spec(c.vmin, c.vnom, c.vmax, vop, c.vo, c.io, c.fsw, c.eta, c.ptpForm));
+            json spec = src_agreement_spec(c.vmin, c.vnom, c.vmax, vop, c.vo, c.io, c.fsw, c.eta, c.ptpForm);
+            // The lossless spec (efficiency 1) has no margin for the deck's switch losses at Vin min, where the gain is
+            // at its peak; a stated headroom gives it one (ABT #4397).
+            if (c.eta == 1.0) spec["config"]["gainHeadroom"] = 1.08;
+            const Kirchhoff::SrcDesign d = Kirchhoff::design_src(spec);
             REQUIRE(d.outputs.size() == 1);
             const double fsw = d.switchingFrequency, T = 1.0 / fsw;
             // Model: the design's tank network, at the deck's undrated bridge amplitude k·Vin.

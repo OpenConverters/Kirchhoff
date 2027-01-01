@@ -76,6 +76,9 @@ enum class KirchhoffErrorCode : int {
     // The stated switching frequency lies outside the stated switching band, so the two contradict each other.
     // fields(): switchingFrequency [Hz], and bandMinimum / bandMaximum [Hz], each only when the spec states that end.
     SWITCHING_FREQUENCY_OUTSIDE_BAND = 22,
+    // The stated switching frequency is not where the tank stated by its inductance and capacitance resonates.
+    // fields(): switchingFrequency [Hz], tankResonance [Hz], differenceLimit (the fraction of the resonance allowed).
+    SWITCHING_FREQUENCY_OFF_TANK_RESONANCE = 23,
 };
 
 // The code's name; nullptr only for a value that is not an enumerator (a KirchhoffError cannot carry one). Never
@@ -113,6 +116,7 @@ inline const char* to_string(KirchhoffErrorCode code) noexcept {
         case KirchhoffErrorCode::WAVEFORM_EXTRACTION_FAILED: return "WAVEFORM_EXTRACTION_FAILED";
         case KirchhoffErrorCode::WAVEFORM_MISSING: return "WAVEFORM_MISSING";
         case KirchhoffErrorCode::SWITCHING_FREQUENCY_OUTSIDE_BAND: return "SWITCHING_FREQUENCY_OUTSIDE_BAND";
+        case KirchhoffErrorCode::SWITCHING_FREQUENCY_OFF_TANK_RESONANCE: return "SWITCHING_FREQUENCY_OFF_TANK_RESONANCE";
     }
     return nullptr;
 }
@@ -141,6 +145,7 @@ public:
             code != KirchhoffErrorCode::DESIGN_REFUSED && code != KirchhoffErrorCode::WAVEFORM_EXTRACTION_FAILED &&
             code != KirchhoffErrorCode::WAVEFORM_MISSING &&
             code != KirchhoffErrorCode::SWITCHING_FREQUENCY_OUTSIDE_BAND &&
+            code != KirchhoffErrorCode::SWITCHING_FREQUENCY_OFF_TANK_RESONANCE &&
             code != KirchhoffErrorCode::FORWARD_DUTY_ABOVE_RESET_LIMIT)
             throw std::logic_error("KirchhoffError: UNCLASSIFIED and the *_REFUSAL codes are api codes, never thrown; "
                                    "a KirchhoffError must carry a real code");

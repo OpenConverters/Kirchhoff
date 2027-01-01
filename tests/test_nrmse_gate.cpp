@@ -199,7 +199,7 @@ TEST_CASE("NRMSE gate: CLLC tank current — analytical vs ngspice", "[nrmse][cl
     }
     json spec = spec_for(400, 48, 480, 100000);
     Kirchhoff::CllcDesign d = Kirchhoff::design_cllc(spec);
-    // The deck drives at the operating frequency (above fr for the 1.08 gain headroom — ABT #1503).
+    // The deck drives at the operating frequency (solved from the gain it needs — ABT #1503).
     const double fdrive = d.operatingFrequency;
 
     json tas = Kirchhoff::build_cllc_tas(d);

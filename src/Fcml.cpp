@@ -302,10 +302,11 @@ json build_fcml_tas(const FcmlCell& c) {
     const double vtopMax = c.boost ? Vo : c.inputVoltageMax, vStep = vtopMax / pairs;
     const double ratedVds = vStep / cfg::v_derate_mosfet(c.config);
     json mosfetMain; mosfetMain["semiconductor"]["mosfet"] = json::object();
-    mosfetMain["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, ipk,
-        cfg::rds_on_loss_fraction(c.config) * c.outputPower / (irms * irms));
-    json mosfetSync = mosfetMain;
-    mosfetSync["inputs"]["designRequirements"]["role"] = "synchronousRectifier";
+    const double maxRdsOn = cfg::rds_on_loss_fraction(c.config) * c.outputPower / (irms * irms);
+    // The boost's current is the input current, margin included (IoCell); the buck's main switches take it here.
+    mosfetMain["inputs"]["designRequirements"] = req::input_switch(ratedVds, ipk, maxRdsOn, c.boost ? 1.0 : c.efficiency);
+    json mosfetSync; mosfetSync["semiconductor"]["mosfet"] = json::object();
+    mosfetSync["inputs"]["designRequirements"] = req::mosfet("synchronousRectifier", ratedVds, ipk, maxRdsOn);
     auto body = [&]() { json j; j["semiconductor"]["diode"] = json::object();
         j["inputs"]["designRequirements"] = req::body_diode(vStep, ipk); return j; };
     json ind; ind["magnetic"] = json::object();

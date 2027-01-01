@@ -50,7 +50,7 @@ struct SrcDesign {
     double tankGain;                  // series tank's exact gain at switchingFrequency (1 at resonance); under a forced
                                       // drive frequency outputVoltage/outputPower/outputs[] carry the DELIVERED rails.
                                       // Frequency-regulated (ABT #2160, #2171): the exact tank gain that delivers
-                                      // the target output at the operating input (1/gainHeadroom at Vin_min), and
+                                      // the target output at the operating input (efficiency/gainHeadroom at Vin_min), and
                                       // switchingFrequency is the frequency the bridge runs at (above the
                                       // resonance; resonantFrequency keeps fr)
     double switchDuty;                // per-switch on-fraction (~0.45, complementary with dead time)

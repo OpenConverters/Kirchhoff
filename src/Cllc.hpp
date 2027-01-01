@@ -44,7 +44,7 @@ struct CllcDesign {
                                        // under config.driveAtSwitchingFrequency, when outputVoltage/outputPower carry
                                        // the rail the tank delivers there (ABT #1539)
     double requiredGain;               // tank gain the delivered rail needs (forward n·Vout/Vin; reverse
-                                       // Vin/(n·Vout)); an engine-sized ratio has 1/gainHeadroom; the realized FHA
+                                       // Vin/(n·Vout)); an engine-sized ratio has efficiency/gainHeadroom; the realized FHA
                                        // gain under config.driveAtSwitchingFrequency
     double switchDuty;                 // per-switch on-fraction (~0.47, complementary with dead time)
     double loadResistance;
@@ -183,7 +183,7 @@ nlohmann::json two_sided_conducting_start(
  * @param tasInputs Single-output spec (designRequirements + operatingPoints[0]). Quality factor 0.3 and
  *        the k = Lm/Lr1 = 4.45 inductance ratio match MKF's Cllc defaults; the tank is designed to resonate at
  *        fr = designRequirements.switchingFrequency and driven at operatingFrequency (above fr for the default
- *        1.08 gain headroom; see two_sided_resonant_operating_point).
+ *        margin for the stated efficiency; see two_sided_resonant_operating_point).
  * @return A design struct (turns ratio, both tanks Lr1/Cr1/Lr2/Cr2, Lm, load, output cap).
  */
 CllcDesign design_cllc(const nlohmann::json& tasInputs);

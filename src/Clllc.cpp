@@ -4,6 +4,7 @@
 #include "Cllc.hpp"   // two_sided_resonant_operating_point (shared CLLC/CLLLC operating-frequency solve)
 #include "DimensionJson.hpp"
 #include "KirchhoffConfig.hpp"
+#include "KirchhoffError.hpp"
 #include "JsonUtil.hpp"
 #include "ComponentRequirements.hpp"
 #include "ConverterAnalytical.hpp"
@@ -21,6 +22,7 @@ using nlohmann::json;
 namespace {
 double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
 constexpr double kQualityFactor   = 0.4;   // MKF Clllc default
+constexpr double kStatedTankTolerance = 0.05;   // of a stated tank's resonance: how far off the stated frequency may be
 constexpr double kInductanceRatio = 6.0;   // k = Lm/Lr1 (MKF Clllc inductanceRatioK)
 constexpr double kSwitchDuty      = 0.47;  // primary bridge ~50% minus dead time
 constexpr double kSenseResistance = 0.01;  // in-line current-sense resistor in the secondary tank [Ω]
@@ -191,6 +193,18 @@ ClllcDesign design_clllc(const json& tasInputs) {
                                     " Hz differs from the tank resonance " + std::to_string(d.resonantFrequency) +
                                     " Hz (designRequirements.switchingFrequency, or the resonance of the pinned "
                                     "primarySeriesInductance and primaryResonantCapacitance)");
+    // Both parts of the tank stated: they fix its resonance, and the operating frequency is solved from it, so a stated switching
+    // frequency elsewhere would be ignored. The limit is Alf's (2026-12-31, ABT #4397): standard part values land a few percent
+    // off, the web's 50 uH / 33 nF at 123.9 kHz for its 120 kHz.
+    if (hasL && hasC) {
+        const double tankResonance = 1.0 / (2.0 * M_PI * std::sqrt(pinnedLr1 * pinnedCr1));
+        if (std::abs(fr - tankResonance) > kStatedTankTolerance * tankResonance)
+            throw KirchhoffError(KirchhoffErrorCode::SWITCHING_FREQUENCY_OFF_TANK_RESONANCE,
+                                 "design_clllc: the stated switching frequency " + std::to_string(fr) + " Hz is not where the stated "
+                                 "primarySeriesInductance and primaryResonantCapacitance resonate, " + std::to_string(tankResonance) +
+                                 " Hz; state the frequency of that tank, or leave one of the two parts out",
+                                 {{"switchingFrequency", fr}, {"tankResonance", tankResonance}, {"differenceLimit", kStatedTankTolerance}});
+    }
     d.switchDuty = cfg::get(d.config, "switchDutyFraction", kSwitchDuty);
     d.loadResistance = Rload;
 

@@ -104,13 +104,30 @@ FsbbDesign design_fsbb(const json& tasInputs) {
     // controller runs only the buck leg when Vsrc comfortably exceeds Vdel (BUCK), only the boost leg when
     // Vdel exceeds Vsrc (BOOST), and commutes all four switches in the narrow transition band (BUCK_BOOST).
     // The KH deck previously ran the 4-switch SIMULTANEOUS scheme for EVERY point, giving buck/boost-dominant
-    // designs the wrong (lossier) gate drive. `fsbbTransitionBand` (default 0.10) is the ±fraction of Vdel
-    // around Vsrc within which we stay in the all-switching buck-boost region.
-    const double band = cfg::get(d.config, "fsbbTransitionBand", 0.10);
-    if (Vsrc > Vdel * (1.0 + band)) {
+    // designs the wrong (lossier) gate drive.
+    // One leg alone is enough while its complementary switch still gets to conduct after the two dead times of a period:
+    // a buck's off time, and a boost's on time, longer than both. Closer to equal voltages all four switches run.
+    // `fsbbTransitionBand` states the limit instead, as a fraction of Vdel; a stated `maximumDutyCycle` also holds the buck
+    // (ABT #4406; a fixed 10 % before).
+    if (cfg::has(d.config, "fsbbTransitionBand")) {
+        const double band = cfg::get(d.config, "fsbbTransitionBand", 0.0);
+        if (!(band >= 0.0 && band < 1.0))
+            throw KirchhoffError(KirchhoffErrorCode::SETTING_OUT_OF_RANGE, "design_fsbb: fsbbTransitionBand must be from 0 to below 1, got " +
+                                 std::to_string(band), std::string("fsbbTransitionBand"));
+        d.boostBelow = Vdel * (1.0 - band);
+        d.buckAbove = Vdel * (1.0 + band);
+    } else {
+        const double longestBuck = 1.0 - 2.0 * d.deadFraction;
+        if (!(longestBuck > 0.5))
+            throw KirchhoffError(KirchhoffErrorCode::SETTING_OUT_OF_RANGE, "design_fsbb: deadTimeFraction must be below 0.25, got " +
+                                 std::to_string(d.deadFraction), std::string("deadTimeFraction"));
+        d.boostBelow = Vdel * longestBuck;
+        d.buckAbove = Vdel / std::min(longestBuck, cfg::get(d.config, "maximumDutyCycle", longestBuck));
+    }
+    if (Vsrc > d.buckAbove) {
         d.region = "buck";
         d.regionDuty = Vdel / Vsrc;   // the stated efficiency does not raise it (kRunningEfficiency)
-    } else if (Vsrc < Vdel * (1.0 - band)) {
+    } else if (Vsrc < d.boostBelow) {
         d.region = "boost";
         d.regionDuty = 1.0 - Vsrc / Vdel;
     } else {
@@ -162,8 +179,8 @@ FsbbDesign design_fsbb(const json& tasInputs) {
             const double Dboost = 1.0 - VsrcMin / Vdel;
             C = std::max(C, Io * Dboost / (Fs * dVo));
         }
-        const double bandLow = std::max(VsrcMin, Vdel * (1.0 - band));
-        if (bandLow <= std::min(VsrcMax, Vdel * (1.0 + band)))   // the range reaches the band
+        const double bandLow = std::max(VsrcMin, d.boostBelow);
+        if (bandLow <= std::min(VsrcMax, d.buckAbove))   // the range reaches the band
             C = std::max(C, Io * Vdel / (bandLow + Vdel) / (Fs * dVo));
         d.outputCapacitance = C;
     }
@@ -171,13 +188,12 @@ FsbbDesign design_fsbb(const json& tasInputs) {
     // inductor's ripple; boost and the band, the inductor's current while the output switch conducts, less the load.
     // Interleaved phases are taken as one that carries the whole current, which bounds what they leave.
     const double lowest = d.reverse ? Vsrc : vinMin, highest = d.reverse ? Vsrc : vinMax;
-    for (double source : {lowest, highest, std::clamp(Vdel * (1.0 - band), lowest, highest),
-                          std::clamp(Vdel * (1.0 + band), lowest, highest)}) {
+    for (double source : {lowest, highest, std::clamp(d.boostBelow, lowest, highest), std::clamp(d.buckAbove, lowest, highest)}) {
         CapacitorCurrent current;
-        if (source > Vdel * (1.0 + band)) {
+        if (source > d.buckAbove) {
             current = inductor_fed(Vdel * (1.0 - Vdel / source) / (d.inductance * Fs));
         } else {
-            const double D = source < Vdel * (1.0 - band) ? 1.0 - source / Vdel : Vdel / (source + Vdel);
+            const double D = source < d.boostBelow ? 1.0 - source / Vdel : Vdel / (source + Vdel);
             const double inductorCurrent = Io / (1.0 - D), inductorRipple = source * D / (d.inductance * Fs);
             current = pulse_fed(std::sqrt((1.0 - D) * (inductorCurrent * inductorCurrent + inductorRipple * inductorRipple / 12.0)),
                                 inductorCurrent + 0.5 * inductorRipple, Io);
@@ -188,6 +204,46 @@ FsbbDesign design_fsbb(const json& tasInputs) {
 }
 
 static json build_fsbb_interleaved_tas(const FsbbDesign& d);   // ABT #94: N phase-shifted legs
+
+namespace {
+struct InputSwitchCurrent { double peak = 0.0, rms = 0.0; };
+
+// What the switches are rated for: the worst over the input voltages the converter may see, each in the region it runs there.
+// The current is extreme at an end of the range or at a limit between two regions, so those are evaluated with the nominal
+// input (ABT #4414; only one end of the range before). `input` is the source leg's high-side switch, which also carries the
+// stated efficiency's margin: in boost it stays on and the inductor current is the input current, margin included; in buck and
+// buck-boost the inductor carries the output's, so the margin is added here (ABT #4397).
+struct FsbbRatings {
+    MAS::OperatingPoint nominal;
+    double peak = 0.0, rms = 0.0;
+    InputSwitchCurrent input;
+};
+FsbbRatings fsbb_ratings(const FsbbDesign& d, double deliveredCurrent) {
+    namespace AN = analytical;
+    // Reverse: the Vout rail is the source, a single regulated value.
+    const double nominalSource = d.reverse ? d.outputVoltage : d.inputVoltage;
+    const double delivered = d.reverse ? d.inputVoltage : d.outputVoltage;
+    const double lowest = d.reverse ? nominalSource : d.inputVoltageMin, highest = d.reverse ? nominalSource : d.inputVoltageMax;
+    const double maxDuty = cfg::get(d.config, "maximumDutyCycle", 0.95);   // ABT #95: configurable (default matches solver)
+    FsbbRatings r;
+    for (const double source : {nominalSource, lowest, highest, std::clamp(d.boostBelow, lowest, highest),
+                                std::clamp(d.buckAbove, lowest, highest)}) {
+        const bool allFour = source >= d.boostBelow && source <= d.buckAbove;
+        const AN::FsbbMode mode = !allFour ? AN::FsbbMode::BUCK_OR_BOOST
+                                  : d.transitionMode == "splitPwm" ? AN::FsbbMode::SPLIT_PWM : AN::FsbbMode::SIMULTANEOUS;
+        const MAS::OperatingPoint point = AN::analytical_fsbb(source, delivered, deliveredCurrent, d.switchingFrequency,
+                                                              d.inductance, d.efficiency, mode, d.splitRatio, maxDuty);
+        const double peak = AN::winding_current(point, 0, "peak"), rms = AN::winding_current(point, 0, "rms");
+        const double margin = (!allFour && source < delivered) ? 1.0 : 1.0 / d.efficiency;
+        r.peak = std::max(r.peak, peak);
+        r.rms = std::max(r.rms, rms);
+        r.input.peak = std::max(r.input.peak, peak * margin);
+        r.input.rms = std::max(r.input.rms, rms * margin);
+        if (source == nominalSource && r.nominal.get_excitations_per_winding().empty()) r.nominal = point;
+    }
+    return r;
+}
+} // namespace
 
 json build_fsbb_tas(const FsbbDesign& d) {
     // Interleaved multi-phase (ABT #94): N>1 phase-shifted 4-switch buck-boost legs share the input/output
@@ -220,33 +276,19 @@ json build_fsbb_tas(const FsbbDesign& d) {
     // discharge −Vo for (1−D)·T, D = Vo/(Vin+Vo)). Both are regular at Vo==Vin. BUCK/BOOST regions embed the
     // per-region (buck-/boost-like) waveform. Ratings pull from the region's worst corner (buck: Vin_max =
     // max ripple & block voltage; boost/bb: Vin_min = max duty & inductor current).
-    const double fsw = d.switchingFrequency, L_H = d.inductance;
+    const double fsw = d.switchingFrequency;
     const double Vo = d.outputVoltage;
     namespace AN = Kirchhoff::analytical;
     // Source / delivered rails (ABT #94). Forward: source Vin, deliver Vo. Reverse (bidirectional): the Vout
     // rail sources and delivers to Vin — the symmetric synchronous H-bridge with the two legs' roles swapped.
-    const double srcNom  = d.reverse ? Vo : d.inputVoltage;
     const double delV    = d.reverse ? d.inputVoltage : Vo;
     const double Idel    = d.outputPower / delV;              // current into the delivered (load) rail
-    // Reverse source (the Vout rail) is a single regulated value with no tolerance corner, so the reverse
-    // ratings pull from the nominal point; forward keeps the per-region worst input corner.
-    const double srcWorst = d.reverse ? srcNom
-                                      : ((d.region == "buck") ? d.inputVoltageMax : d.inputVoltageMin);
     const bool splitBand = (d.region == "buckBoost" && d.transitionMode == "splitPwm");
-    const AN::FsbbMode kMode = (d.region == "buckBoost")
-        ? (splitBand ? AN::FsbbMode::SPLIT_PWM : AN::FsbbMode::SIMULTANEOUS)
-        : AN::FsbbMode::BUCK_BOOST_AUTO;
-    // The rating corner is evaluated in the region the converter runs there: Vin_min of a wide range is a boost point even
-    // when the nominal input lies in the transition band (ABT #4290).
-    const double band = cfg::get(d.config, "fsbbTransitionBand", 0.10);
-    const bool cornerInBand = srcWorst <= delV * (1.0 + band) && srcWorst >= delV * (1.0 - band);
-    const AN::FsbbMode worstMode = cornerInBand ? kMode : AN::FsbbMode::BUCK_BOOST_AUTO;
-    const double maxDuty = cfg::get(d.config, "maximumDutyCycle", 0.95);   // ABT #95: configurable (default matches solver)
-    const MAS::OperatingPoint aopWorst = AN::analytical_fsbb(srcWorst, delV, Idel, fsw, L_H, d.efficiency, worstMode, d.splitRatio, maxDuty);
-    const MAS::OperatingPoint aopNom   = AN::analytical_fsbb(srcNom,   delV, Idel, fsw, L_H, d.efficiency, kMode, d.splitRatio, maxDuty);
-    const double IpkL  = std::max(AN::winding_current(aopWorst, 0, "peak"), AN::winding_current(aopNom, 0, "peak"));
+    const FsbbRatings ratings = fsbb_ratings(d, Idel);
+    const MAS::OperatingPoint& aopNom = ratings.nominal;
+    const double IpkL = ratings.peak, IrmsL = ratings.rms;
+    const InputSwitchCurrent inputSwitch = ratings.input;
     cfg::check_maximum_switch_current(d.config, IpkL, "build_fsbb_tas");
-    const double IrmsL = std::max(AN::winding_current(aopWorst, 0, "rms"), AN::winding_current(aopNom, 0, "rms"));
     json lind; lind["magnetic"] = json::object();
     lind["inputs"] = req::magnetic_inputs(d.inductance, 0.2, /*single winding*/ {}, {"primary"},
         std::nullopt, 25.0, AN::excitations_processed(aopNom, "L"));
@@ -257,6 +299,9 @@ json build_fsbb_tas(const FsbbDesign& d) {
     const double Vblock   = std::max(d.inputVoltageMax, Vo);
     const double ratedVds = Vblock / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn = cfg::rds_on_loss_fraction(d.config) * d.outputPower / (IrmsL * IrmsL);
+    const json reqSW = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
+    const json reqInputSW = req::mosfet("mainSwitch", ratedVds, inputSwitch.peak,
+                                        cfg::rds_on_loss_fraction(d.config) * d.outputPower / (inputSwitch.rms * inputSwitch.rms));
 
     json capd; capd["capacitor"] = json::object();
     capd["inputs"]["designRequirements"]["capacitance"]["nominal"] = d.outputCapacitance;
@@ -293,10 +338,10 @@ json build_fsbb_tas(const FsbbDesign& d) {
     cell["ports"] = json::array({port("vin"), port("gnd"), port("vout"),
                                  port("g1"), port("g2"), port("g3"), port("g4")});
     cell["components"] = json::array({
-        comp("Q1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn))),
-        comp("Q2", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn))),
-        comp("Q3", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn))),
-        comp("Q4", mosfet(req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn))),
+        comp("Q1", mosfet(d.reverse ? reqSW : reqInputSW)),
+        comp("Q2", mosfet(reqSW)),
+        comp("Q3", mosfet(d.reverse ? reqInputSW : reqSW)),
+        comp("Q4", mosfet(reqSW)),
         // D1..D4 are anti-parallel BODY diodes across Q1..Q4 -> requirement-less (carried by the FET).
         comp("D1", diode()),  comp("D2", diode()),  comp("D3", diode()),  comp("D4", diode()),
         comp("L", lind), comp("Csw1", snub()), comp("Csw2", snub()),
@@ -472,31 +517,18 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     const double Vo = d.outputVoltage;
     namespace AN = Kirchhoff::analytical;
     // Source / delivered rails (same aliasing as single-phase). Forward: source Vin, deliver Vo.
-    const double srcNom  = d.reverse ? Vo : d.inputVoltage;
     const double delV    = d.reverse ? d.inputVoltage : Vo;
     // Per-leg delivered current: each of the N legs supplies Iout/N.
     const double IdelPhase = (d.outputPower / delV) / static_cast<double>(N);
     const double powPhase  = d.outputPower / static_cast<double>(N);   // per-leg throughput
-    const double srcWorst = d.reverse ? srcNom
-                                      : ((d.region == "buck") ? d.inputVoltageMax : d.inputVoltageMin);
+    // Per-leg inductor excitation (identical across legs: the 360/N stagger does not change a leg's own waveform shape, only
+    // its phase, which magnetics sizing is agnostic to). d.inductance is already the per-leg value (sized for Iout/N).
     const bool splitBand = (d.region == "buckBoost" && d.transitionMode == "splitPwm");
-    const AN::FsbbMode kMode = (d.region == "buckBoost")
-        ? (splitBand ? AN::FsbbMode::SPLIT_PWM : AN::FsbbMode::SIMULTANEOUS)
-        : AN::FsbbMode::BUCK_BOOST_AUTO;
-    // The rating corner is evaluated in the region the converter runs there: Vin_min of a wide range is a boost point even
-    // when the nominal input lies in the transition band (ABT #4290).
-    const double band = cfg::get(d.config, "fsbbTransitionBand", 0.10);
-    const bool cornerInBand = srcWorst <= delV * (1.0 + band) && srcWorst >= delV * (1.0 - band);
-    const AN::FsbbMode worstMode = cornerInBand ? kMode : AN::FsbbMode::BUCK_BOOST_AUTO;
-    // Per-leg inductor excitation (identical across legs — the 360/N stagger does not change a leg's own
-    // waveform SHAPE, only its phase, which magnetics sizing is agnostic to). d.inductance is already the
-    // per-leg value (sized for Iout/N in design_fsbb).
-    const double L_H = d.inductance;
-    const MAS::OperatingPoint aopWorst = AN::analytical_fsbb(srcWorst, delV, IdelPhase, fsw, L_H, d.efficiency, worstMode, d.splitRatio);
-    const MAS::OperatingPoint aopNom   = AN::analytical_fsbb(srcNom,   delV, IdelPhase, fsw, L_H, d.efficiency, kMode, d.splitRatio);
-    const double IpkL  = std::max(AN::winding_current(aopWorst, 0, "peak"), AN::winding_current(aopNom, 0, "peak"));
+    const FsbbRatings ratings = fsbb_ratings(d, IdelPhase);
+    const MAS::OperatingPoint& aopNom = ratings.nominal;
+    const double IpkL = ratings.peak, IrmsL = ratings.rms;
+    const InputSwitchCurrent inputSwitch = ratings.input;
     cfg::check_maximum_switch_current(d.config, IpkL, "build_fsbb_tas");
-    const double IrmsL = std::max(AN::winding_current(aopWorst, 0, "rms"), AN::winding_current(aopNom, 0, "rms"));
     const json indExc  = AN::excitations_processed(aopNom, "L").at(0);
 
     // Per-leg semiconductor stresses: each switch blocks the shared bus (max(Vin_max, Vo)) but carries only
@@ -505,6 +537,8 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     const double ratedVds = Vblock / cfg::v_derate_mosfet(d.config);
     const double maxRdsOn = cfg::rds_on_loss_fraction(d.config) * powPhase / (IrmsL * IrmsL);
     const json reqSW = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
+    const json reqInputSW = req::mosfet("mainSwitch", ratedVds, inputSwitch.peak,
+                                        cfg::rds_on_loss_fraction(d.config) * powPhase / (inputSwitch.rms * inputSwitch.rms));
     const json reqBodyD = req::body_diode(d.inputVoltage, powPhase / d.inputVoltage);
 
     // Per-leg node snubbers. Csw* are SIM-only dV/dt aids (tagged numerical). Crc*/Rrc* are REAL EMI/ring
@@ -538,9 +572,9 @@ static json build_fsbb_interleaved_tas(const FsbbDesign& d) {
     std::vector<json> vinEps, gndEps, voutEps;
     std::vector<json> conns;
     for (int k = 1; k <= N; ++k) {
-        comps.push_back(comp(sfx("Q1", k), mosfet(reqSW)));
+        comps.push_back(comp(sfx("Q1", k), mosfet(d.reverse ? reqSW : reqInputSW)));
         comps.push_back(comp(sfx("Q2", k), mosfet(reqSW)));
-        comps.push_back(comp(sfx("Q3", k), mosfet(reqSW)));
+        comps.push_back(comp(sfx("Q3", k), mosfet(d.reverse ? reqInputSW : reqSW)));
         comps.push_back(comp(sfx("Q4", k), mosfet(reqSW)));
         auto bodyD = [&](const char* nm) { json j; j["semiconductor"]["diode"] = json::object();
             j["inputs"]["designRequirements"] = reqBodyD; return comp(nm, j); };

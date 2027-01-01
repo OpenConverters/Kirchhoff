@@ -233,7 +233,7 @@ json build_buck_tas(const BuckDesign& d) {
     ind["inputs"] = req::magnetic_inputs(L, 0.2, /*single winding*/ {}, {"primary"}, std::nullopt, 25.0,
                                          AN::excitations_processed(aopNom, "L1"));
     json mosfet; mosfet["semiconductor"]["mosfet"] = json::object();
-    mosfet["inputs"]["designRequirements"] = req::mosfet("mainSwitch", ratedVds, IpkL, maxRdsOn);
+    mosfet["inputs"]["designRequirements"] = req::input_switch(ratedVds, IpkL, maxRdsOn, d.efficiency);
     json diode; diode["semiconductor"]["diode"] = json::object();
     diode["inputs"]["designRequirements"] = req::diode(ratedVds, IdiodeAvg / cfg::i_derate_diode(d.config), d.diodeDrop);
     // Synchronous freewheel rectifier (abt #67): a low-side MOSFET Q2 (drain=sw_node, source=gnd) carries

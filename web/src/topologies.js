@@ -388,7 +388,7 @@ export const KNOBS = {
     enm('powerFlowDirection', 'Power flow', POWER_FLOW, 'forward', 1),
     num('phaseCount', 'Interleaved phases', 1, { tier: 1, sym: 'N', min: 1, max: 6, step: 1, int: true, tip: 'Number of interleaved phases.' }),
     kPinL('Inductance', 'L'), kRipple(0.4),
-    num('fsbbTransitionBand', 'Transition band', 0.1, { min: 0, max: 0.5, step: 0.01, tip: 'Width of the buck-boost band as |1 − Vo/Vin|.' }),
+    num('fsbbTransitionBand', 'Transition band', null, { min: 0, max: 0.5, step: 0.01, tip: 'How close input and output voltage must be, as a fraction of the output, for all four switches to run. Empty: where a buck or boost alone would leave no time for its dead times.' }),
     kMaxDuty(0.95), kDead(0.01), kOutCap(100e-6), kMaxIsw(), kVderate(),
   ],
 
@@ -523,7 +523,7 @@ export const KNOBS = {
   src: [
     num('qualityFactor', 'Quality factor', 0.8, { tier: 1, sym: 'Q', min: 0.05, max: 3, step: 0.05 }),
     num('inductanceRatio', 'Inductance ratio', 10, { tier: 1, sym: 'Lm/Lr', min: 1, max: 40, step: 1 }),
-    num('gainHeadroom', 'Gain headroom', 1.08, { tier: 1, min: 1, max: 1.5, step: 0.01 }),
+    num('gainHeadroom', 'Gain headroom', 1, { tier: 1, min: 1, max: 1.5, step: 0.01 }),
     kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('bridgeFactor', 'Bridge factor', 0.5, { tier: 2, min: 0, max: 1, step: 0.05 }),
     num('switchDutyFraction', 'Switch duty fraction', 0.45, { min: 0.05, max: 0.5, step: 0.01 }),
@@ -533,7 +533,7 @@ export const KNOBS = {
   cllc: [
     num('qualityFactor', 'Quality factor', 0.3, { tier: 1, sym: 'Q', min: 0.05, max: 2, step: 0.05 }),
     num('inductanceRatio', 'Inductance ratio', 4.45, { tier: 1, sym: 'Lm/Lr1', min: 1, max: 20, step: 0.5 }),
-    num('gainHeadroom', 'Gain headroom', 1.08, { tier: 1, min: 1, max: 1.5, step: 0.01 }),
+    num('gainHeadroom', 'Gain headroom', 1, { tier: 1, min: 1, max: 1.5, step: 0.01 }),
     enm('powerFlowDirection', 'Power flow', POWER_FLOW, 'forward', 1),
     kPinN(), kPinL('Magnetizing inductance', 'Lm'),
     num('switchDutyFraction', 'Switch duty fraction', 0.47, { min: 0.05, max: 0.5, step: 0.01 }), kVderate()],

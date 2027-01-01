@@ -25,6 +25,9 @@ struct FsbbDesign {
     std::string region;     // operating region at nominal Vin: "buck" | "boost" | "buckBoost" (MKF Region)
     double regionDuty;      // the region's PWM duty (buck D=Vo/Vin·η; boost D=1−Vin·η/Vo; bb D=Vo/(Vin+Vo))
     double deadFraction;    // per-leg dead time as a fraction of the period
+    // Source voltages between which all four switches run: outside them one leg alone is enough, a boost below and a buck
+    // above (ABT #4406).
+    double boostBelow = 0.0, buckAbove = 0.0;
     double inductance;      // single inductor L (worst-case of buck@Vinmax / boost@Vinmin)
     double loadResistance;
     double outputCapacitance;

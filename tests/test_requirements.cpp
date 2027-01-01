@@ -338,14 +338,14 @@ const std::vector<Topology>& topologies() {
 //  • cuk — the drop-compensated operating point is CORRECT but won't converge with ideal diodes in its
 //    resonant coupling loop (the design is right; the ngspice sim isn't). Left at Vd=0 (matches MKF).
 // These are REPORTED loudly (WARN), never silently dropped, but not asserted.
-//  • src — designed with ~8% GAIN HEADROOM (n sized so the fr peak delivers kGainHeadroom·Vo) so the
+//  • src — designed with the stated efficiency as its margin (n sized so the fr peak delivers Vo/efficiency) so the
 //    closed-loop regulator can hit Vo just ABOVE fr where the tank is efficient, instead of pinning the
 //    nominal point at the M=1 peak with zero margin (abt #62). Driven at fr it INHERENTLY overshoots open-loop
 //    (the gain peaks there), so an open-loop "delivers spec" gate cannot apply — the regulator trims the
 //    overshoot to Vo in production. That CLOSED-LOOP delivery IS gated, by the HS realism gate (src reaches
 //    verdict=pass). Reported here loudly, not silently dropped.
-//    (cllc left this set with ABT #1503: its deck is now driven at the frequency where the FHA gain is
-//    1/kGainHeadroom, so it targets the bare spec open-loop and is gated like every other topology — measured
+//    (cllc left this set with ABT #1503: its deck is now driven at the frequency that gives
+//    the gain it needs, so it targets the bare spec open-loop and is gated like every other topology — measured
 //    -3.3..-3.9 % at the fixture and PtP points, the switch RON and lock-step SR losses.)
 const std::set<std::string> kNotPinned = {"src"};  // resonant gain-headroom design driven at fr: regulator-pinned, not open-loop-pinned
 // Flybuck-family: the MEASURED output is the primary buck rail; the design needs a second (internal
@@ -358,6 +358,9 @@ void check_meets_requirements(const std::string& name) {
     const double pReq = in.at("outputPower").get<double>();
 
     json di = kirchhoff_inputs(in);
+    // Without a headroom this lossless spec (efficiency 1) runs exactly at the tank's resonance, where the rectifier
+    // switches at zero current and the deck takes 337 k timepoints instead of 148 k (ABT #4397).
+    if (name == "cllc") di["config"]["gainHeadroom"] = 1.08;
     if (kDualOutput.count(name)) {   // append the internal isolated-secondary output the design requires
         const json& des = fx.at("design");
         json os; os["name"] = "vsec"; os["voltage"]["nominal"] = des.at("secondaryVoltage").get<double>();

@@ -47,7 +47,7 @@ collapses it with `resolve_dimensional_values(j, preferred)`:
 ```json
 {
   "designRequirements": {
-    "efficiency": 0.9,                                  // optional, per-topology default (see tables)
+    "efficiency": 0.9,                                  // optional, 1 when not stated
     "inputType": "dc",                                  // "dc" | "acSinglePhase" | "acThreePhase"
     "inputVoltage": {"minimum": 36, "nominal": 48, "maximum": 60},   // dimensional (see corner warning)
     "switchingFrequency": {"nominal": 100000},          // dimensional; resolved NOMINAL
@@ -92,7 +92,12 @@ collapses it with `resolve_dimensional_values(j, preferred)`:
 - `designRequirements.switchingFrequency` — dimensional, resolved **NOMINAL**. Required.
 - `designRequirements.inputVoltage` — dimensional, resolved **MAXIMUM + MINIMUM** (and NOMINAL as the
   operating-point fallback). Required.
-- `designRequirements.efficiency` — scalar, optional, per-topology default.
+- `designRequirements.efficiency` — scalar in (0, 1], optional, 1 when not stated (whatever an "efficiency default" column below
+  says). It is margin, never part of how the converter runs: the input current and the parts that carry it are rated for
+  Pout/efficiency, and some turns ratios take it (not the LLC's). In the buck family, where the inductor carries the
+  output current, it rates the input switch only.
+- A CLLLC given both `primarySeriesInductance` and `primaryResonantCapacitance` is refused with
+  `SWITCHING_FREQUENCY_OFF_TANK_RESONANCE` when the stated switching frequency is more than 5 % off that tank's resonance.
 - `operatingPoints[0].inputVoltage` — **raw scalar** (`.get<double>()`, no dimensional resolution).
 - `operatingPoints[0].outputs[i].power` — **raw scalar**.
 - `operatingPoints[0].ambientTemperature` — scalar, default `25.0` if absent. Threads through to the TAS
@@ -167,11 +172,11 @@ operating point, so a spec evaluated at Vin_min and at Vin_max gives the same pa
 | pfc, vienna | boost inductor(s), compensator, current band, reference sizing | the nominal line voltage (`designRequirements.inputVoltage` nominal); the stage RUNS at the operating point's line voltage (`operatingPoints[0].inputVoltage`, RMS). With an operating point that lacks `inputVoltage`, or a non-positive one, the design **throws**; a boost PFC whose operating line peak is not below Vout **throws** |
 
 **SRC frequency regulation.** With the tank (designed or pinned Lr/Cr) and n fixed (n sized at Vin_min with the
-1.08 gain headroom), the bridge runs at EVERY operating input — Vin_min included (Alf 2026-10-31, ABT #2171) — at
+stated efficiency's margin, and `gainHeadroom` if stated), the bridge runs at EVERY operating input — Vin_min included (Alf 2026-10-31, ABT #2171) — at
 the frequency that delivers exactly the target output: the main rail needs n·(Vo + k·Vd) = c·M·η·Vbridge (k = 2 for a
 full-bridge rectifier, c the current doubler's output factor), and the exact tank solved through the converter's
 circuit (below) gives the frequency of that gain M into the reflected design load. At Vin_min the gain is the
-1/1.08 headroom (to n's 0.01 rounding), so the bridge runs just above resonance; higher inputs run higher. A pinned
+stated efficiency (to n's 0.01 rounding, never up past the ratio that just reaches the output), so the bridge runs at or just above resonance; higher inputs run higher. A pinned
 tank whose resonance lies a few ppm above the design frequency runs above its OWN resonance. That frequency is the
 TAS `designRequirements.switchingFrequency`, the gate stimulus frequency, the controller seed's `switchingFrequency`
 and `diagnostics.switchingFrequency`, and `tankGain` is that M. An operating input (or a pinned ratio) whose gain
@@ -223,7 +228,7 @@ Example (open loop, the lossless deck at the design frequency; model = the circu
 | | 440 V | 142.21 kHz | 48.000 V | 48.134 V | 3.339 A | 3.338 A |
 
 The 12 V rail's deck delivers (12 + Vd)/η − Vd ≈ 13.43 V because the lossless deck is driven at the full bridge
-amplitude while the design derates the drive by η. Before (36 V at resonance, the 1.08 headroom carried to every
+amplitude while the design derates the drive by η. Before (36 V at resonance, a 1.08 headroom carried to every
 input, the snubbers in the deck): 100 / 171.7 / 232.5 kHz and 14.26 / 13.81 / 13.76 V.
 
 `lcc` is not range-sized yet: its whole tank is sized at the operating point and it refuses a pinned main
@@ -401,18 +406,21 @@ classic zero-input-ripple design (TI SLYT411). The TAS emits it as one magnetic 
 a `leakageInductance` of `L1·(1-k²)`, so the ngspice path renders the pairwise coupling `K` exactly as it
 does for a transformer. Coupling steers the ripple between windings without changing the DC transfer; the
 inverting Ćuk uses the opposite winding-dot orientation so the coupling does not shift its operating point.
-| **fsbb** (4-switch buck-boost) | 0.9 | inductance | `deadTimeFraction`(0.01), `inductorRippleRatio`(0.4), `outputCapacitance`(100e-6), `fsbbTransitionBand`(0.10), `transitionMode`(**splitPwm**), `fsbbSplitRatio`(0.5), `powerFlowDirection`(forward), `phaseCount`(1) | region-aware gate drive (buck@Vin>Vo / boost@Vo>Vin / buck-boost band); L = worst of buck@Vin_max / boost@Vin_min, unity fallback if Vin_min==Vin_max==Vo; `phaseCount` 2..6 builds interleaved multi-phase legs |
+| **fsbb** (4-switch buck-boost) | 0.9 | inductance | `deadTimeFraction`(0.01), `inductorRippleRatio`(0.4), `outputCapacitance`(100e-6), `fsbbTransitionBand`(from the dead time), `transitionMode`(**splitPwm**), `fsbbSplitRatio`(0.5), `powerFlowDirection`(forward), `phaseCount`(1) | region-aware gate drive (buck@Vin>Vo / boost@Vo>Vin / buck-boost band); L = worst of buck@Vin_max / boost@Vin_min, unity fallback if Vin_min==Vin_max==Vo; `phaseCount` 2..6 builds interleaved multi-phase legs |
 
 **AHB current doubler (ABT #4287).** Lout charges from the winding during D, Lo2 during 1−D. The model shares the load as
 (1−D)·Io and D·Io, the split at which the winding carries no DC current. In hardware resistances decide: the winding's
 drives the split there, the inductors' own towards equal halves. The deck has next to none of either and keeps the split it
 starts with, so it starts at the model's. Both inductors have the same ripple ratio of their own current.
 
-**FSBB rating corner (ABT #4290).** The inductor is rated at the lowest input and at the nominal one, each in the region the
-converter runs there: the transition sub-mode only applies to an input inside `fsbbTransitionBand`.
+**FSBB rating corner (ABT #4290).** The switches are rated for the worst inductor current over the input range: at its two ends,
+at the nominal input and at the limits of the transition band, each in the region the converter runs there (ABT #4414): the transition sub-mode only applies to an input inside the transition band.
 
-**FSBB transition sub-mode + bidirectional (ABT #94).** In the buck-boost transition band (`fsbbTransitionBand`,
-±10% of Vo around Vin) the sub-mode selects the gate scheme. `transitionMode: "splitPwm"` (MKF default,
+**FSBB transition sub-mode + bidirectional (ABT #94).** In the buck-boost transition band the sub-mode selects
+the gate scheme. The band is where a buck's off time or a boost's on time would be shorter than its two dead times
+(`deadTimeFraction`; a duty of 2 % from equal voltages by default), or where a stated `maximumDutyCycle` is exceeded;
+`fsbbTransitionBand` states it instead, as a fraction of Vo (ABT #4406). The gate drive, the currents and the output
+capacitor all use this one band. `transitionMode: "splitPwm"` (MKF default,
 LM5176/LT8390) runs the buck and boost legs at DIFFERENT, phase-shifted duties: the boost leg charges the
 inductor for `t1 = fsbbSplitRatio·D` (κ=0.5 default), then a mild `(Vin−Vo)` freewheel interval, then
 discharge, with `t2 = Vo·(1−t1)/Vin` volt-second-balanced so Vout stays on target. Because the strong +Vin
@@ -480,8 +488,8 @@ commutate the ideal rectifier stiffly); SPS converges at full power. This limits
 | topology | efficiency default | pinning | key config (default) | quirks |
 |---|---|---|---|---|
 | **llc** | 1.0 | inductance(+tank), turnsRatios[0], resonant Lr/Cr | `rectifierType`("centerTapped"), `bridgeType`("halfBridge"), `driveAtSwitchingFrequency`(false), `resonantBandMin`/`Max`(centred on `switchingFrequency`, from `/√2.5` to `·√2.5`; 80e3 / 200e3 once either band edge or `resonantFrequency` is stated, or with `driveAtSwitchingFrequency`), `qualityFactor`(0.4), `inductanceRatio`(5.0) | tank at `resonantFrequency`, else `fr=√(fmin·fmax)`; **stimulus runs at fr, not switchingFrequency, unless `driveAtSwitchingFrequency`** (ABT #91); `bridgeType="fullBridge"` = 4-MOSFET primary at ±Vin (factor 1.0); leakage emitted ; **per-rail polarity** (centerTapped / fullBridge only) |
-| **src** (series resonant) | 1.0 | turnsRatios[0], inductance(no tank re-size) | `gainHeadroom`(1.08), `qualityFactor`(0.8), `inductanceRatio`(10.0), `rectifierType`("centerTapped"), `bridgeType`("halfBridge") | `fr = switchingFrequency`; step-down only; `bridgeType="fullBridge"` = 4-MOSFET primary at ±Vin (factor 1.0, ABT #91); **voltageDoubler throws** ; **per-rail polarity** (centerTapped / fullBridge only) |
-| **cllc** | 1.0 | inductance(+tank), turnsRatios[0] | `gainHeadroom`(1.08), `qualityFactor`(0.3), `inductanceRatio`(4.45), `powerFlowDirection`("forward") | full-bridge both sides; active SR; precharges the delivered bus; **bidirectional** (see below) ; negative rails NOT supported (active bridge — throws) |
+| **src** (series resonant) | 1.0 | turnsRatios[0], inductance(no tank re-size) | `gainHeadroom`(1.0), `qualityFactor`(0.8), `inductanceRatio`(10.0), `rectifierType`("centerTapped"), `bridgeType`("halfBridge") | `fr = switchingFrequency`; step-down only; `bridgeType="fullBridge"` = 4-MOSFET primary at ±Vin (factor 1.0, ABT #91); **voltageDoubler throws** ; **per-rail polarity** (centerTapped / fullBridge only) |
+| **cllc** | 1.0 | inductance(+tank), turnsRatios[0] | `gainHeadroom`(1.0), `qualityFactor`(0.3), `inductanceRatio`(4.45), `powerFlowDirection`("forward") | full-bridge both sides; active SR; precharges the delivered bus; **bidirectional** (see below) ; negative rails NOT supported (active bridge — throws) |
 | **clllc** | 1.0 | inductance(+tank), turnsRatios[0] | `qualityFactor`(0.4), `inductanceRatio`(6.0), `senseResistance`(0.01), `powerFlowDirection`("forward") | CLLC + discrete secondary Lr; adds an SR-control stage; **bidirectional** (see below) ; negative rails NOT supported (active bridge — throws) |
 
 **CLLC / CLLLC power-flow direction (`config.powerFlowDirection`, ABT #85).** These are dual-active-bridge

@@ -195,6 +195,13 @@ inline json mosfet(const std::string& role, double ratedVds, double ratedId, dou
     return r;
 }
 
+// The switch a converter's input current flows through, where the winding current does not carry the stated efficiency's
+// margin already (the buck family: its inductor carries the output current): it is rated for the current the input
+// draws with those losses, 1/efficiency higher, at the same share of loss (ABT #4397).
+inline json input_switch(double ratedVds, double ratedId, double maxRdsOn, double efficiency) {
+    return mosfet("mainSwitch", ratedVds, ratedId / efficiency, maxRdsOn * efficiency * efficiency);
+}
+
 // --- semiconductor: body diode of a sourced FET (anti-parallel) ---
 // A basic, SAS-valid diode requirement tagged role "bodyDiode": the fill DEFERS it (the FET it
 // shadows carries the real device) rather than sourcing it as an independent rectifier. Ratings

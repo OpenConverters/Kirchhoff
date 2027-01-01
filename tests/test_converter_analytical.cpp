@@ -27,6 +27,8 @@
 #include <sstream>
 #include <vector>
 #include <functional>
+#include <map>
+#include <optional>
 
 using Kirchhoff::analytical::analytical_buck;
 
@@ -2251,7 +2253,7 @@ TEST_CASE("LLC half bridge whose pinned ratio covers its whole input range: diag
 
 // ─── ABT #1503 (CLLC / CLLLC): the two-sided resonant tanks regulate by frequency too, or refuse ──────────────
 // Both were always driven at fr = the requested switching frequency, where a symmetric tank's FHA gain is 1 for any
-// ratio. The CLLC's engine-sized ratio carries a 1.08 gain headroom (at fr it would deliver 1.08·Vout) and a pinned
+// ratio. The CLLC's engine-sized ratio carries the stated efficiency (at fr it would deliver Vout/efficiency) and a pinned
 // ratio of either is whatever the magnetic realised, so the transformer was clamped to ±n·Vout while the tank
 // current came from a drive delivering a different voltage. Now the operating frequency is solved from the FHA gain
 // inside the switching band, or the design throws naming the required gain, the reachable range and a working ratio.
@@ -2340,11 +2342,11 @@ void check_two_sided_operating_point(const char* topology, const D& d, const nlo
 
 TEST_CASE("CLLC: the operating frequency is solved from the FHA gain in the band, meets Vout and balances power "
           "(ABT #1503)", "[analytical][cllc][abt1503]") {
-    SECTION("engine-sized ratio with the 1.08 gain headroom and the efficiency's margin runs above resonance at gain 0.95/1.08") {
+    SECTION("engine-sized ratio with the stated efficiency's margin runs above resonance at gain 0.95") {
         const nlohmann::json spec = two_sided_1503_spec(0.0);
         const Kirchhoff::CllcDesign d = Kirchhoff::design_cllc(spec);
-        CHECK(d.turnsRatio == Catch::Approx(0.95 * 400.0 / (1.08 * 48.0)));
-        CHECK(d.requiredGain == Catch::Approx(0.95 / 1.08));
+        CHECK(d.turnsRatio == Catch::Approx(0.95 * 400.0 / 48.0));
+        CHECK(d.requiredGain == Catch::Approx(0.95));
         check_two_sided_operating_point("cllc", d, spec, false);
     }
     SECTION("pinned n=8.5 needs gain 1.02, below resonance") {
@@ -2510,13 +2512,13 @@ TEST_CASE("CLLLC pinned N=4, 400 V -> 48 V: no frequency in the band reaches gai
 TEST_CASE("CLLC reverse power flow: the Vout-side drive solves its own frequency and balances power (ABT #1503)",
           "[analytical][cllc][reverse][abt1503]") {
     // Reverse: the 48 V side drives Lr2/Cr2 with Lm/N² and delivers 400 V through 1/N. The engine-sized ratio
-    // N = η·Vin/(1.08·Vout) needs gain 1.08/η = 1.137 there, below resonance, and covers the 380-420 V range (ABT #4006).
+    // N = η·Vin/Vout needs gain 1/η = 1.053 there, below resonance, and covers the 380-420 V range (ABT #4006).
     nlohmann::json spec = two_sided_1503_spec(0.0);
     spec["config"]["powerFlowDirection"] = "reverse";
     const Kirchhoff::CllcDesign d = Kirchhoff::design_cllc(spec);
     const double Vin = 400.0, Vout = 48.0, P = 480.0, eta = 0.95, N = d.turnsRatio;
     CHECK(d.requiredGain == Catch::Approx(Vin / (N * Vout)));
-    CHECK(d.requiredGain == Catch::Approx(1.08 / eta));
+    CHECK(d.requiredGain == Catch::Approx(1.0 / eta));
     CHECK(d.operatingFrequency >= 70e3);
     CHECK(d.operatingFrequency < d.resonantFrequency);
     check_two_sided_simulated(d);
@@ -2657,7 +2659,8 @@ void check_two_sided_ngspice(const char* topology, const D& d, const nlohmann::j
 TEST_CASE("CLLC ngspice: the receiving bridge rectifies, so power is forward and balanced off resonance (ABT #1525)",
           "[ngspice][cllc][abt1525]") {
     SECTION("engine-sized ratio: runs above resonance") {
-        const auto spec = two_sided_1525_spec(0.0, 0.97);
+        auto spec = two_sided_1525_spec(0.0, 0.97);
+        spec["config"]["gainHeadroom"] = 1.08;   // off resonance is what this checks; the default has no headroom (ABT #4397)
         const auto d = Kirchhoff::design_cllc(spec);
         CHECK(d.operatingFrequency > 1.1 * d.resonantFrequency);
         check_two_sided_ngspice("cllc", d, spec, Kirchhoff::build_cllc_tas(d));
@@ -2693,7 +2696,7 @@ TEST_CASE("CLLLC ngspice: the receiving bridge rectifies, forward power balances
 
 TEST_CASE("CLLC / CLLLC reverse ngspice: the HV bridge rectifies what the LV bridge drives (ABT #1525)",
           "[ngspice][cllc][clllc][reverse][abt1525]") {
-    // n = 1: the engine-sized ratio (sized for forward, with the 1.08 headroom) cannot reach 400 V in reverse in
+    // n = 1: the engine-sized ratio (sized for forward, with the efficiency's margin) cannot reach 400 V in reverse in
     // this band, and design_cllc says so (ABT #1503); n = 1 needs gain 1/0.97, just below resonance.
     auto reverse_spec = [] { auto s = two_sided_1525_spec(1.0, 0.97);
         s["config"]["powerFlowDirection"] = "reverse"; return s; };
@@ -2976,6 +2979,7 @@ TEST_CASE("CLLC / CLLLC ngspice with pinned tank values: the pins reach the deck
           "(ABT #1538)", "[ngspice][cllc][clllc][abt1538]") {
     SECTION("CLLC: Lr1 36 uH, Cr1 47 nF, Lr2 50 uH, engine-sized ratio") {
         auto spec = cllc_web_spec(0.0, 0.0);
+        spec["config"]["gainHeadroom"] = 1.08;   // off resonance is what this checks; the default has no headroom (ABT #4397)
         spec["designRequirements"]["desiredResonantInductance"] = 36e-6;
         spec["designRequirements"]["desiredResonantCapacitance"] = 47e-9;
         spec["designRequirements"]["desiredSecondaryResonantInductance"] = 50e-6;
@@ -3331,6 +3335,33 @@ TEST_CASE("CLLC and CLLLC: a stated switching frequency outside the stated band 
     }
 }
 
+// The frequency was ignored: 240 kHz gave the design of 200 kHz (found by PyOpenMagnetics, ABT #4397).
+TEST_CASE("CLLLC: a stated switching frequency far from the stated tank's resonance is refused", "[analytical][clllc][band]") {
+    using Code = Kirchhoff::KirchhoffErrorCode;
+    const double inductance = 50e-6, capacitance = 33e-9, tank = 1.0 / (2.0 * M_PI * std::sqrt(inductance * capacitance));
+    auto refusal = [&](double frequency, bool bothParts) -> std::optional<std::map<std::string, double>> {
+        nlohmann::json spec = clllc_iknow_default_spec(400.0);
+        spec["designRequirements"]["switchingFrequency"]["nominal"] = frequency;
+        if (!bothParts) spec["config"].erase("primaryResonantCapacitance");
+        try { Kirchhoff::design_clllc(spec); }
+        catch (const Kirchhoff::KirchhoffError& e) {
+            if (e.code() == Code::SWITCHING_FREQUENCY_OFF_TANK_RESONANCE) return e.fields();
+            throw;
+        }
+        return std::nullopt;
+    };
+    CHECK_FALSE(refusal(120e3, true));   // the web's values, 3 % below
+    CHECK_FALSE(refusal(1.049 * tank, true));
+    for (const double frequency : {1.051 * tank, 0.949 * tank}) {
+        const auto fields = refusal(frequency, true);
+        REQUIRE(fields);
+        CHECK(fields->at("switchingFrequency") == frequency);
+        CHECK(fields->at("tankResonance") == Catch::Approx(tank).epsilon(1e-12));
+        CHECK(fields->at("differenceLimit") == 0.05);
+    }
+    CHECK_FALSE(refusal(1.051 * tank, false));   // the capacitor follows the frequency
+}
+
 TEST_CASE("CLLC driveAtSwitchingFrequency: far below resonance the bridge current lags again, and the design is the "
           "simulation's (ABT #1539)", "[ngspice][cllc][abt1539]") {
     nlohmann::json spec = cllc_1539_spec(50e3);
@@ -3364,7 +3395,8 @@ TEST_CASE("SRC driveAtSwitchingFrequency: the tank resonates at config.resonantF
     const double Vin = 400.0, eta = 0.95, k = 0.5, Rload = 48.0 * 48.0 / 480.0;
     for (const double fsw : {100e3, 115e3, 140e3}) {
         DYNAMIC_SECTION("fsw " << fsw) {
-            const nlohmann::json spec = src_1539_spec(fsw, true);
+            nlohmann::json spec = src_1539_spec(fsw, true);
+            spec["config"]["gainHeadroom"] = 1.08;   // stated: the default has no headroom (ABT #4397)
             const Kirchhoff::SrcDesign d = Kirchhoff::design_src(spec);
             const double n = d.turnsRatio, Vd = d.outputs.at(0).diodeDrop;
             CHECK(d.resonantFrequency == Catch::Approx(100e3));
@@ -3384,7 +3416,7 @@ TEST_CASE("SRC driveAtSwitchingFrequency: the tank resonates at config.resonantF
             CHECK(d.tankGain == Catch::Approx(M));
             CHECK(d.outputVoltage == Catch::Approx(M * k * Vin / n - Vd).epsilon(1e-9));
             CHECK(d.outputPower == Catch::Approx(d.outputVoltage * d.outputVoltage / Rload).epsilon(1e-9));
-            // At resonance the tank gain is 1 and the rail carries the design's 1.08 gain headroom; above it the series
+            // At resonance the tank gain is 1 and the rail carries the stated 1.08 gain headroom; above it the series
             // tank steps down from there (M < 1). The turns ratio is sized at the range minimum 380 V (ABT #2160), so
             // driven at 400 V the resonant rail is 400/380 above the headroom point: 1.08·(48 + Vd)·400/380 − Vd = 54.7 V
             // (it was 1.08·(48 + Vd) − Vd = 51.9 V with n sized at the 400 V operating point), and 1/η above that: the ratio also
@@ -3496,7 +3528,7 @@ TEST_CASE("SRC: a resonant frequency without the flag, or a forced point below r
         // The turns ratio is sized at the range minimum 380 V and the 400 V operating point is regulated by frequency
         // (ABT #2160): the bridge runs above fr. Alf 2026-10-31: Vin_min also runs at the frequency that delivers Vo
         // (ABT #2171), so every input runs at the gain that delivers exactly 48 V, n·(Vo + k·Vd) = M·0.5·Vin (it was
-        // 380/400 of the resonant gain, i.e. the resonant point's 1.08 headroom carried to 400 V).
+        // 380/400 of the resonant gain, i.e. the resonant point's headroom carried to 400 V).
         const double kd = (d.rectifierType == Kirchhoff::RectifierType::FullBridge) ? 2.0 : 1.0;
         CHECK(d.tankGain == Catch::Approx(d.turnsRatio * (48.0 + kd * d.outputs.at(0).diodeDrop) / (0.5 * 400.0))
                                 .epsilon(1e-9));
@@ -3646,4 +3678,37 @@ TEST_CASE("A switching node has the capacitance of the parts on it", "[analytica
     CHECK_THROWS_AS(node::capacitance({{"nodeSnubberCap", 0.0}}, 40e-9, 400.0), std::invalid_argument);
     CHECK_THROWS_AS(node::switch_charge(100.0, 0.0), std::invalid_argument);
     CHECK_THROWS_AS(node::rectifier_charge(100.0, 0.0, 50.0), std::invalid_argument);
+}
+
+// Just below its peak the series tank's gain is flat in frequency: the solve for a given gain found nothing there, or
+// stepped over to the same gain below the resonance, and the design was refused (ABT #4397).
+TEST_CASE("SRC: the frequency for a gain close to the tank's peak is found above the resonance (ABT #4397)",
+          "[analytical][src][abt4397]") {
+    namespace AN = Kirchhoff::analytical;
+    for (const char* rectifier : {"centerTapped", "fullBridge"})
+        for (const double vin : {20.0, 48.0, 400.0})
+            for (const double power : {30.0, 300.0}) {
+                nlohmann::json s;
+                auto& dr = s["designRequirements"];
+                dr["inputVoltage"] = {{"nominal", vin}, {"minimum", 0.95 * vin}, {"maximum", 1.05 * vin}};
+                dr["switchingFrequency"]["nominal"] = 100e3;
+                dr["efficiency"] = 1.0;
+                dr["outputs"] = nlohmann::json::array({{{"name", "out"}, {"voltage", {{"nominal", 48.0}}}}});
+                s["operatingPoints"] = nlohmann::json::array({{{"inputVoltage", vin},
+                    {"outputs", nlohmann::json::array({{{"power", power}}})}}});
+                s["config"] = {{"rectifierType", rectifier}, {"gainHeadroom", 1.08}};
+                const auto d = Kirchhoff::design_src(s);
+                const double k = d.fullBridge ? 1.0 : 0.5, n = d.turnsRatio;
+                const double r = std::sqrt(d.resonantInductance / d.resonantCapacitance) / (n * n * d.loadResistance);
+                const auto network = AN::src_tank_network(Kirchhoff::src_tank_circuit(d), d.resonantInductance,
+                                                          d.resonantCapacitance, k * vin, {n});
+                const double peak = AN::src_exact_tank(1.0, r, network).gain;
+                for (const double below : {1e-2, 1e-3, 1e-4, 1e-5, 1e-6}) {
+                    INFO(rectifier << ", " << vin << " V, " << power << " W, " << below << " below the peak");
+                    const double gain = peak * (1.0 - below);
+                    const double F = AN::src_exact_frequency_ratio(gain, r, network);
+                    CHECK(F >= 1.0);
+                    CHECK(AN::src_exact_tank(F, r, network).gain == Catch::Approx(gain).epsilon(1e-9));
+                }
+            }
 }

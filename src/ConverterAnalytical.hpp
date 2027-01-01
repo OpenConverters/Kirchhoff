@@ -316,12 +316,14 @@ MAS::OperatingPoint analytical_inverting_buck_boost(double inputVoltage, double 
 // (LM5176/LT8390): the buck leg and boost leg run at DIFFERENT duties, phase-shifting the two legs
 // so the inductor sees a mild intermediate (Vin−Vo) freewheel interval instead of the full ±Vin/∓Vo
 // swing → lower inductor-current ripple. Regular at Vo==Vin.
-enum class FsbbMode { BUCK_BOOST_AUTO, SIMULTANEOUS, SPLIT_PWM };
+enum class FsbbMode { BUCK_BOOST_AUTO, SIMULTANEOUS, SPLIT_PWM, BUCK_OR_BOOST };
 
 // Four-switch buck-boost (single-phase, non-bidirectional). One "Inductor" excitation.
 // BUCK_BOOST_AUTO (default): BUCK region (Vo < Vin) D = Vo/Vin, iL_avg = Iout, pp_voltage = Vin;
 // BOOST region (Vo > Vin) D = 1 − Vin/Vo, iL_avg = Iout/((1−D)·η), pp_voltage = Vo (ported from MKF
 // FourSwitchBuckBoost.cpp BUCK/BOOST branches); throws at Vo == Vin.
+// BUCK_OR_BOOST: as BUCK_BOOST_AUTO, but the caller has already decided that only one leg switches (the design's own
+// limit, FsbbDesign::boostBelow / buckAbove), so nothing is moved to SIMULTANEOUS (ABT #4406).
 // SIMULTANEOUS: charge phase applies +Vin across L for D·T, discharge phase −Vo for (1−D)·T,
 // D = Vo/(Vin+Vo), iL_avg = Iout/(1−D), ΔiL = Vin·D·T/L, pp_voltage = Vin+Vo (volt-second balanced).
 // SPLIT_PWM: the phase-shifted transition-band scheme (MKF default). The boost leg's low-side charges

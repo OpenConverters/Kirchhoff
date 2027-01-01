@@ -101,7 +101,7 @@ struct Ref {
 
 // Reference designs = real datasheet / app-note operating points, transcribed from MKF's
 // *ReferenceDesignsPtp suites (3 per topology where MKF has them; cross-checked here through BOTH KH
-// engines). expectedRatio: every design hits target (ratio 1; the SRC's ~8% gain headroom, abt #62, is now
+// engines). expectedRatio: every design hits target (ratio 1; the SRC's margin, abt #62, is
 // spent by running each input at the frequency that delivers Vo).
 std::vector<Ref> refs() {
     using namespace Kirchhoff;

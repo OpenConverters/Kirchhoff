@@ -274,7 +274,7 @@ json build_isolated_buck_boost_tas(const IsolatedBuckBoostDesign& d) {
     json cell; cell["name"] = "flybuckboost-cell";
     cell["ports"] = json::array({port("vin"), port("gnd"), port("sgnd"), port("vout"), port("g1")});
     cell["components"] = json::array({
-        comp("QS1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))), comp("T1", xfmr),
+        comp("QS1", mosfet(req::input_switch(ratedVds, IpkPri, maxRdsOn, d.efficiency))), comp("T1", xfmr),
         comp("Dpri", diode(req::diode(VrPri, IpriLoad / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, IpriLoad)))), comp("Cpri", cpri),
         comp("Dsec", diode(req::diode(VrSec, IsecLoad / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, IsecLoad)))), comp("Csec", csec), comp("Rsec", rsec)});
     cell["connections"] = json::array({
@@ -428,7 +428,7 @@ static json build_isolated_buck_boost_tas_multi(const IsolatedBuckBoostDesign& d
 
     // Base primary-side components (shared): switch + coupled inductor + primary rectifier + primary cap.
     std::vector<json> comps{
-        comp("QS1", mosfet(req::mosfet("mainSwitch", ratedVds, IpkPri, maxRdsOn))), comp("T1", xfmr),
+        comp("QS1", mosfet(req::input_switch(ratedVds, IpkPri, maxRdsOn, d.efficiency))), comp("T1", xfmr),
         comp("Dpri", diode(req::diode(VrPri, IpriLoad / cfg::i_derate_diode(d.config), req::rectifier_drop(d.config, IpriLoad)))), comp("Cpri", cpri)};
     std::vector<json> cports{port("vin"), port("gnd"), port("sgnd"), port("vout")};
     std::vector<json> conns{
