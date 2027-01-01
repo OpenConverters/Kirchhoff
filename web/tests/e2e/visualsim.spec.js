@@ -216,8 +216,8 @@ for (const [id, variant] of RECT3_CASES) {
 // analog switches (dump 159) on ground-referenced square drives, the flying capacitors pre-charged to
 // k·Vtop/(N−1). A switch whose control post lands off its drive never closes and the output collapses, so
 // each case SIMULATES the export and holds Vout to the deck's own lossless target: the ideal converter at
-// the main switch's stimulus duty — D·Vin for the buck, Vin/(1−D) for the boost. (The preset designs for
-// 90 % efficiency, so its duty is not the one that reaches nominal Vout losslessly.)
+// the duty the main switch conducts (its stimulus duty less the dead time, which delays the turn-on) — D·Vin for the
+// buck, Vin/(1−D) for the boost.
 // At the export's own pace (speed 1.7, ~270 steps/s) the 6 s window other cases use covers ~4 switching
 // periods while the output LC rings for tens of seconds, so no reading would be within a few % of anything.
 // The test re-imports the SAME circuit text with only the header's speed field raised (50: ~30× more steps
@@ -239,11 +239,11 @@ for (const [id, levels] of FCML_CASES) {
       const s = (tas.simulation?.stimulus ?? []).find((x) => x.component === main)
       const cell = tas.topology.stages.find((st) => st.name === 'switchingCell')
       const pairs = (cell?.circuit?.components ?? []).filter((c) => /^QH\d+$/.test(c.name)).length
-      return { url: vs?.url, text: vs?.text, vout: vs?.vout, vin: vs?.vin, error: vs?.error || null, duty: s?.waveform?.dutyCycle, pairs }
+      return { url: vs?.url, text: vs?.text, vout: vs?.vout, vin: vs?.vin, error: vs?.error || null, duty: s?.waveform?.dutyCycle - (s?.waveform?.deadTime ?? 0) * s?.waveform?.frequency, pairs }
     }, id === 'boost')
     expect(error, `export error: ${error}`).toBeNull()
     expect(pairs, `${id} at ${levels} levels must carry ${levels - 1} switch pairs`).toBe(levels - 1)
-    expect(typeof duty, 'main switch has no pwm duty').toBe('number')
+    expect(Number.isFinite(duty), 'main switch has no pwm duty').toBe(true)
     const target = id === 'boost' ? vin / (1 - duty) : duty * vin
     await page.goto(url)
     await page.waitForFunction(
