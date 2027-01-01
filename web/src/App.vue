@@ -614,6 +614,7 @@ function componentWindowText() {
   const ms = (t) => (t * 1e3).toFixed(4)
   const what = w.at === 'inductorPeak' ? `switching period at the inductor-current peak of ${w.magnetic} in the last line cycle`
     : w.at === 'linePhase' ? 'switching period at the chosen line phase in the last line cycle'
+    : componentWaves.value.switchingPeriods === 2 ? 'last two switching periods of the run: its currents alternate, and repeat only every second one'
     : 'last switching period of the run'
   return `${what}: t = ${ms(w.start)} to ${ms(w.end)} ms of the run` +
     (w.linePhaseDegrees !== undefined && w.linePhaseDegrees !== null ? `, line phase ${w.linePhaseDegrees.toFixed(1)}° (phase A)` : '')

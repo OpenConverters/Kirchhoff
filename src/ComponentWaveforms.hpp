@@ -26,7 +26,9 @@ namespace Kirchhoff {
 
 // Run the assembled TAS through libngspice once and return, per non-magnetic power component:
 //   { ref, stage, kind, voltage:{label,waveform,processed}, current:{waveform,processed} }
-// as { "engine":"ngspice", "referencePeriod":<s>, "window":{...}, "components":[ ... ] }.
+// as { "engine":"ngspice", "referencePeriod":<s>, "switchingPeriods":<1 or 2>, "window":{...}, "components":[ ... ] }.
+// "referencePeriod" is the time every waveform and statistic covers: one switching period, or two ("switchingPeriods" 2)
+// for a DC-input converter whose currents only repeat every second one (ABT #4410).
 //
 // `window` picks WHICH switching period of the run every component (and rail) is read over:
 //   {"at":"auto"} (or {})  DC input: the last period of the run. AC input (PFC, Vienna): the period at the

@@ -691,7 +691,8 @@ winding waveforms. Input is a full **TAS** (the output of `design_tas`), not a s
 ```json
 {
   "engine": "ngspice",
-  "referencePeriod": 1e-5,                 // one switching period [s]; every waveform.time spans [0, referencePeriod)
+  "referencePeriod": 1e-5,                 // the time covered [s]; every waveform.time spans [0, referencePeriod)
+  "switchingPeriods": 1,                   // how many switching periods that is: 2 when a DC-input run only repeats every second one
   "components": [
     {
       "ref": "S1",                          // component name in the TAS brick

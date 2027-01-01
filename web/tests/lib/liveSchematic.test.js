@@ -148,6 +148,8 @@ test('summary + ledger: Pin, Pout, efficiency and a residual that the ledger rep
   const p2 = partsTable({ waves: w2, tas })
   const s2 = converterSummary({ waves: w2, tas, topology: 'buck', parts: p2 })
   near(s2.residual, 1, 1e-12, 'a missing loss shows up as residual')
+  // currents that alternate are read over two switching periods: the switching frequency is still one period's (ABT #4410)
+  near(converterSummary({ waves: { ...waves, switchingPeriods: 2 }, tas, topology: 'buck', parts }).fsw, 2 * s.fsw, 1e-6, 'fsw over two alternating periods')
 })
 
 test('parts table and summary read the engine periodStats, not the drawn grid (ABT #2732)', () => {

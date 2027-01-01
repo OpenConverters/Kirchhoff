@@ -657,3 +657,44 @@ TEST_CASE("SEPIC: a ring that outlasts the run is solved for its periodic state"
     CHECK(w.at("railStats").at("outputs").at(0).at("powerMean").get<double>() == Catch::Approx(60.0).epsilon(0.02));
     CHECK(w.at("steadyState").at("simulatedTime").get<double>() < 0.005);   // 500 periods; the refused run was 6000
 }
+
+// The web's default isolated buck at its highest input: the isolated rail's current alternates between two periods, and
+// the run was refused as not steady after 6000 (ABT #4410). Both periods are reported, and the rails are the ones asked for.
+TEST_CASE("isolated buck: currents that repeat every second period are reported over two", "[components][steady-state]") {
+    if (!Kirchhoff::ngspice_in_process_available()) { WARN("libngspice not linked, skipped"); return; }
+    auto run = [](double inputVoltage) {
+        json spec = json::parse(R"KH({"designRequirements": {"inputType": "dc", "inputVoltage": {"minimum": 36, "maximum": 72}, "switchingFrequency": {"nominal": 750000}, "outputs": [{"name": "out", "voltage": {"nominal": 10}, "regulation": "voltage"}, {"name": "out2", "voltage": {"nominal": 10}, "regulation": "voltage"}], "efficiency": 1, "magnetizingInductance": {"nominal": 0.00022507963275248264}, "turnsRatios": [{"nominal": 0.93}]}, "operatingPoints": [{"name": "op", "inputVoltage": 72, "ambientTemperature": 25, "outputs": [{"name": "out", "power": 0.2}, {"name": "out2", "power": 1}]}], "config": {"diodeVoltageDrop": 0.7, "outputCapacitance": [3.9824771007566706e-7, 3.7037037037037036e-7]}})KH");
+        spec["operatingPoints"][0]["inputVoltage"] = inputVoltage;
+        const std::string tas = Kirchhoff::api::design_tas("isolated_buck", spec.dump());
+        const std::string out = Kirchhoff::api::component_waveforms(tas, R"({"origin":"REQUIREMENTS"})");
+        INFO(inputVoltage << " V: " << out.substr(0, 300));
+        REQUIRE(out.rfind("Exception", 0) != 0);
+        return json::parse(out);
+    };
+    // The rectifier's mean current over the first and the second half of what is reported.
+    auto halves = [](const json& w) {
+        for (const auto& c : w.at("components")) {
+            if (c.at("ref") != "Dsec") continue;
+            const auto time = c.at("current").at("waveform").at("time").get<std::vector<double>>();
+            const auto data = c.at("current").at("waveform").at("data").get<std::vector<double>>();
+            const double middle = 0.5 * (time.front() + time.back());
+            std::pair<double, double> charge{0.0, 0.0};
+            for (std::size_t k = 1; k < time.size(); ++k)
+                (0.5 * (time[k] + time[k - 1]) < middle ? charge.first : charge.second) +=
+                    0.5 * (data[k] + data[k - 1]) * (time[k] - time[k - 1]);
+            return charge;
+        }
+        throw std::runtime_error("no Dsec in the run");
+    };
+    const json high = run(72);
+    CHECK(high.at("switchingPeriods") == 2);
+    CHECK(high.at("referencePeriod").get<double>() == Catch::Approx(2.0 / 750000));
+    const auto [first, second] = halves(high);
+    INFO("charge per period: " << first << " C, " << second << " C");
+    CHECK(std::abs(first - second) > 0.05 * std::max(first, second));
+    CHECK(high.at("railStats").at("outputs").at(0).at("voltage").at("mean").get<double>() == Catch::Approx(10.0).epsilon(0.02));
+
+    const json low = run(36);   // settles period by period, and is reported as before
+    CHECK(low.at("switchingPeriods") == 1);
+    CHECK(low.at("referencePeriod").get<double>() == Catch::Approx(1.0 / 750000));
+}

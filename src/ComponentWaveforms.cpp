@@ -181,6 +181,11 @@ constexpr int kDriftMinPeriods = 10;
 constexpr double kDefaultMaxPeriods = 6000.0;
 // A deck that declares its state and has not settled after this many periods is solved for the periodic state instead.
 constexpr double kSolvePeriods = 1000.0;
+// A run still unsteady after that many (from the solved state, where there is one) may repeat every second period
+// instead of every one: a nearly lossless rectifier swings past its balance by as much as it was short of it the
+// period before (isolated buck at 750 kHz: 104 and 96 mA in turn, ABT #4410). Steady over two periods, it is reported
+// over two.
+constexpr int kAlternatingPeriods = 2;
 constexpr double kCheckPeriods = 25.0;
 constexpr double kMinSettlePeriods = 100.0;
 
@@ -565,7 +570,8 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
 
     const double fsw = switching_frequency(tas);
     if (!(fsw > 0)) throw std::runtime_error("component_waveforms: non-positive switching frequency");
-    const double period = 1.0 / fsw;
+    const double switchingPeriod = 1.0 / fsw;
+    int switchingPeriods = 1;   // what the run repeats after, and is read over
 
     // AC-input converters (PFC, Vienna) carry a line cycle; the window may be placed inside it.
     const json& dreq = tas.at("inputs").at("designRequirements");
@@ -586,6 +592,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
         // DC input, auto settle (ABT #2731): the run goes to at most maxPeriods and ends at the first check that
         // finds the period steady, so each design runs as long as it needs. The TAS's own stop time is replaced
         // by the cap; the pauses sit at the phase the assembler gives the stop time (clear of every gate edge).
+        const double period = switchingPeriod;
         double maxPeriods = kDefaultMaxPeriods;
         if (windowSpec.is_object() && windowSpec.contains("maxPeriods")) {
             const json& m = windowSpec.at("maxPeriods");
@@ -601,7 +608,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
                 if (an.value("type", "") == "transient") { an["stopTime"] = periods * period; hasTran = true; }
             if (!hasTran) throw std::runtime_error("component_waveforms: the TAS has no transient analysis");
         };
-        auto settle = [&](const json& from) {
+        auto settle = [&](const json& from, bool mayAlternate) {
             const std::string deck = tas_to_ngspice(from, fidelity, options);
             std::smatch m;
             if (!std::regex_search(deck, m, std::regex(R"(\n\.tran\s+\S+\s+(\S+))")))
@@ -613,6 +620,11 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
                 if (!probes) probes = steady_probes(tas, part);
                 const auto f = steady_measure(*probes, part, period);
                 if (is_steady(f)) return false;
+                if (mayAlternate && part.time.back() >= kSolvePeriods * period &&
+                    is_steady(steady_measure(*probes, part, kAlternatingPeriods * period))) {
+                    switchingPeriods = kAlternatingPeriods;
+                    return false;
+                }
                 // keep what the next checks read (the drift span grows with the run) and the last period
                 part.drop_samples_before(part.time.back() - (f.at("driftPeriods") + 2.0) * period);
                 return true;
@@ -623,7 +635,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
         // does not converge leaves the deck to run to the cap from the state it declared.
         const bool solvable = declares_current_state(tas);
         set_cap(solvable ? std::min(maxPeriods, kSolvePeriods) : maxPeriods);
-        r = settle(capped);
+        r = settle(capped, !solvable);
         if (solvable && r.success && r.time.size() >= 2 && r.time.back() >= 2.0 * period) {
             if (!probes) probes = steady_probes(tas, r);
             if (!is_steady(steady_measure(*probes, r, period))) {
@@ -631,7 +643,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
                 if (solve_periodic_state(solved, fidelity, period, junctionTemperature) <= kPeriodicStateTolerance)
                     capped = std::move(solved);
                 set_cap(maxPeriods);
-                r = settle(capped);
+                r = settle(capped, true);
             }
         }
     }
@@ -639,6 +651,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
         throw std::runtime_error("component_waveforms: ngspice run failed: " + r.error);
     if (r.time.size() < 2)
         throw std::runtime_error("component_waveforms: ngspice produced no transient data");
+    const double period = switchingPeriods * switchingPeriod;
     if (r.time.back() < period)
         throw std::runtime_error("component_waveforms: transient shorter than one switching period");
     const Window win = resolve_window(tas, windowSpec, r, period, linePeriod);
@@ -676,7 +689,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
             cj["ref"] = ref;
             cj["stage"] = sname;
             cj["kind"] = kind;
-            cj["current"] = signal_json(resample_period(r.time, *cur, tBeg, period), fsw);
+            cj["current"] = signal_json(resample_period(r.time, *cur, tBeg, period), 1.0 / period);
             std::vector<double> vdiff;   // the headline voltage on the raw time points, when resolvable
 
             // voltage across the headline terminals, when both nodes are resolvable
@@ -691,7 +704,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
                     vdiff.assign(r.time.size(), 0.0);
                     for (size_t i = 0; i < vdiff.size(); ++i)
                         vdiff[i] = (i < A.size() ? A[i] : 0.0) - (i < B.size() ? B[i] : 0.0);
-                    json vj = signal_json(resample_period(r.time, vdiff, tBeg, period), fsw);
+                    json vj = signal_json(resample_period(r.time, vdiff, tBeg, period), 1.0 / period);
                     vj["label"] = vp.label;
                     cj["voltage"] = std::move(vj);
                 }
@@ -744,6 +757,7 @@ nlohmann::json component_waveforms(const json& tas, const PEAS::Fidelity& fideli
     json out = json{
         {"engine", "ngspice"},
         {"referencePeriod", period},
+        {"switchingPeriods", switchingPeriods},
         {"window", std::move(wj)},
         {"components", std::move(components)},
     };

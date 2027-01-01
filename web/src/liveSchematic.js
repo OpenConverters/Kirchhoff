@@ -488,7 +488,8 @@ export function mean(arr) {
 }
 
 // ══ Live-sim panels (ABT #2724, part 2): measurements, converter summary, parts table, energy ledger and
-// the scope's plotting maths. Every function below reads exactly ONE switching period — the window the
+// the scope's plotting maths. Every function below reads the window the run repeats after (one switching period, or two
+// where the currents alternate: `switchingPeriods`, ABT #4410) — the window the
 // component run returns (`referencePeriod`, sampled on the 128-point schematic grid) — so a "mean" is the
 // average over one period of the simulated steady state. A quantity the data does not carry is null with
 // a reason string next to it; the view prints "—" and the reason, never 0.
@@ -731,7 +732,7 @@ export function converterSummary({ waves, tas, topology, parts }) {
   for (const s of sw) s.phaseDeg = ref0 && s.onStart !== null ? (((s.onStart - ref0.onStart) / N) * 360 + 360) % 360 : null
   const dr = tas?.inputs?.designRequirements ?? {}
   return {
-    topology, T, fsw: 1 / T, fswDesign: resolveDim(dr.switchingFrequency),
+    topology, T, fsw: (waves.switchingPeriods === 2 ? 2 : 1) / T, fswDesign: resolveDim(dr.switchingFrequency),
     switches: sw,
     vin: inRaw?.voltage?.mean ?? null, iin: inRaw?.current?.mean ?? null, Pin, outputs: outs, Pout, eff,
     Pparts, Pstored, Pdiss, Paids, steady, residual, residualRel: residual !== null && Pin ? residual / Pin : null, why,
