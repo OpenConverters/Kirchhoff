@@ -86,14 +86,19 @@ void check_two_sided_frequency_in_band(const std::string& who, const json& confi
                          std::move(fields));
 }
 
-SynchronousTurnOff synchronous_turn_off(const json& config, double ratedPower, double receivingVoltage) {
+// The on-resistance [ohm] asked of a synchronous rectifier's switch: its loss budget at the current it carries.
+static double rectifier_on_resistance(const json& config, double ratedPower, double receivingVoltage) {
     const double lossFraction = cfg::rds_on_loss_fraction(config);
     if (!(lossFraction > 0.0) || !(ratedPower > 0.0) || !(receivingVoltage > 0.0))
         throw std::invalid_argument("synchronous_turn_off: the rectifier's on-resistance needs a positive rdsOnLossFraction, power "
                                     "and output voltage; got " + num(lossFraction) + ", " + num(ratedPower) + " W, " +
                                     num(receivingVoltage) + " V");
     const double rms = M_PI / (2.0 * std::sqrt(2.0)) * ratedPower / receivingVoltage;   // a full-wave rectified sine's
-    const double onResistance = lossFraction * ratedPower / (rms * rms);
+    return lossFraction * ratedPower / (rms * rms);
+}
+
+SynchronousTurnOff synchronous_turn_off(const json& config, double ratedPower, double receivingVoltage) {
+    const double onResistance = rectifier_on_resistance(config, ratedPower, receivingVoltage);
     return {-kSrTurnOffDrainSourceVoltage / onResistance, cfg::kSrTurnOffHysteresis / onResistance};
 }
 
@@ -120,7 +125,7 @@ TwoSidedTank two_sided_tank(const json& config, bool reverse, double turnsRatio,
         constexpr double never = std::numeric_limits<double>::infinity();
         net.synchronous = analytical::SrcTankNetwork::Synchronous{never, never};
     } else {
-        const double onResistance = req::kIdealSwitchOnResistance;
+        const double onResistance = req::simulated_on_resistance(rectifier_on_resistance(config, ratedPower, receivingVoltage));
         const double toNormalised = R0 / (ratio * drivingVoltage);   // a receiving-side ampere
         net.secondaryResistance = ratio2 * (2.0 * onResistance + cfg::get(config, "senseResistance", kSenseResistance)) / R0;
         const SynchronousTurnOff off = synchronous_turn_off(config, ratedPower, receivingVoltage);

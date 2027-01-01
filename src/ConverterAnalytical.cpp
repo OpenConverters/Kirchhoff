@@ -3110,12 +3110,13 @@ MAS::OperatingPoint analytical_psfb(double inputVoltage,
                                     double switchingFrequency, double magnetizingInductance,
                                     double seriesInductance, double outputInductance,
                                     double phaseShiftDegrees, double diodeVoltageDrop,
-                                    SrcRectifier rectifier, const BridgeCapacitances& capacitances) {
+                                    SrcRectifier rectifier, const BridgeCapacitances& capacitances, double switchOnResistance) {
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         outputVoltages.size() != turnsRatios.size())
         throw std::invalid_argument("analytical_psfb: outputVoltages/outputCurrents/turnsRatios "
                                     "must be non-empty and equal length");
     if (inputVoltage <= 0) throw std::invalid_argument("analytical_psfb: input voltage must be > 0");
+    if (!(switchOnResistance > 0)) throw std::invalid_argument("analytical_psfb: the switch on-resistance must be > 0");
     if (turnsRatios[0] <= 0) throw std::invalid_argument("analytical_psfb: primary turns ratio must be > 0");
     (void)diodeVoltageDrop;  // not used in PSFB waveform generation (only in the design-side Vo/turns-ratio)
 
@@ -3125,11 +3126,11 @@ MAS::OperatingPoint analytical_psfb(double inputVoltage,
     // 2*kT/q*x, with x the winding's share of the most it can carry: Io; Io/2 in a current doubler. A centre-tapped half
     // winding sees half of that voltage. A fixed 5 mΩ per diode, whatever its current, emptied the winding of a 225 A
     // output within the freewheel, where the simulated current stays (ABT #4386).
-    constexpr double RON_PER_SWITCH = 0.01, THERMAL_VOLTAGE = 0.02585;   // the simulated switch; kT/q at 27 degC
+    constexpr double THERMAL_VOLTAGE = 0.02585;   // kT/q at 27 degC
     const double share = rectifier == SrcRectifier::CENTER_TAPPED ? 1.0 : rectifier == SrcRectifier::CURRENT_DOUBLER ? 4.0 : 2.0;
     const double junctionResistance = outputCurrents[0] > 0
         ? share * turnsRatios[0] * turnsRatios[0] * THERMAL_VOLTAGE / outputCurrents[0] : 0.0;
-    double freewheelTau = (seriesInductance > 0) ? seriesInductance / (2.0 * RON_PER_SWITCH + junctionResistance) : 1.0;
+    double freewheelTau = (seriesInductance > 0) ? seriesInductance / (2.0 * switchOnResistance + junctionResistance) : 1.0;
     return pwm_bridge_phase_shifted_core(inputVoltage, outputVoltages[0], outputCurrents[0],
                                          switchingFrequency, magnetizingInductance, seriesInductance,
                                          outputInductance, D_cmd, freewheelTau, turnsRatios, "analytical_psfb",
@@ -3146,21 +3147,21 @@ MAS::OperatingPoint analytical_pshb(double inputVoltage,
                                     double switchingFrequency, double magnetizingInductance,
                                     double seriesInductance, double outputInductance,
                                     double phaseShiftDegrees, double diodeVoltageDrop,
-                                    SrcRectifier rectifier, const BridgeCapacitances& capacitances) {
+                                    SrcRectifier rectifier, const BridgeCapacitances& capacitances, double switchOnResistance) {
     if (outputVoltages.empty() || outputVoltages.size() != outputCurrents.size() ||
         outputVoltages.size() != turnsRatios.size())
         throw std::invalid_argument("analytical_pshb: outputVoltages/outputCurrents/turnsRatios "
                                     "must be non-empty and equal length");
     if (inputVoltage <= 0) throw std::invalid_argument("analytical_pshb: input voltage must be > 0");
+    if (!(switchOnResistance > 0)) throw std::invalid_argument("analytical_pshb: the switch on-resistance must be > 0");
     if (turnsRatios[0] <= 0) throw std::invalid_argument("analytical_pshb: primary turns ratio must be > 0");
 
     constexpr double BRIDGE_VOLTAGE_FACTOR = 0.5;
     double Vhb = inputVoltage * BRIDGE_VOLTAGE_FACTOR;
     double D_cmd = std::abs(phaseShiftDegrees) / 180.0;
     // PSHB freewheel: a clamp diode (diodeVoltageDrop) and the switches short the primary, τ = Lr/(2·RON),
-    // RON = 0.01 Ω (matches MKF's SPICE SW1 model).
-    constexpr double RON_PER_SWITCH = 0.01;
-    double freewheelTau = (seriesInductance > 0) ? seriesInductance / (2.0 * RON_PER_SWITCH) : 1.0;
+    // RON that of the simulated switch.
+    double freewheelTau = (seriesInductance > 0) ? seriesInductance / (2.0 * switchOnResistance) : 1.0;
     return pwm_bridge_phase_shifted_core(Vhb, outputVoltages[0], outputCurrents[0],
                                          switchingFrequency, magnetizingInductance, seriesInductance,
                                          outputInductance, D_cmd, freewheelTau, turnsRatios, "analytical_pshb",

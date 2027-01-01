@@ -643,7 +643,8 @@ MAS::OperatingPoint analytical_psfb(double inputVoltage,
                                     double seriesInductance, double outputInductance,
                                     double phaseShiftDegrees, double diodeVoltageDrop = 0.0,
                                     SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED,
-                                    const BridgeCapacitances& capacitances = {});
+                                    const BridgeCapacitances& capacitances = {},
+                                    double switchOnResistance = 0.01);
 
 // The series inductor of a bridge whose transformer model is `transformer` (first winding = primary): it carries the
 // primary current, and its voltage is L·di/dt of that current over each sample step.
@@ -665,7 +666,8 @@ MAS::OperatingPoint analytical_pshb(double inputVoltage,
                                     double seriesInductance, double outputInductance,
                                     double phaseShiftDegrees, double diodeVoltageDrop = 0.0,
                                     SrcRectifier rectifier = SrcRectifier::CENTER_TAPPED,
-                                    const BridgeCapacitances& capacitances = {});
+                                    const BridgeCapacitances& capacitances = {},
+                                    double switchOnResistance = 0.01);
 
 // Hard-switched (symmetric PWM) half or full bridge, CCM, single output (ABT #1434/#1435). The bridge
 // applies +Vb for D·T, nothing for (½−D)·T, −Vb for D·T and nothing again, with Vb = bridgeVoltageFactor·Vin

@@ -108,7 +108,7 @@ const json& component(const json& result, const std::string& name) {
 TEST_CASE("Customer ACF at a pinned duty of 0.5 runs the deck and the model at 0.5, Vo = D·Vin/n − Vd",
           "[duty-pin][acf]") {
     const double R = 13.0 * 13.0 / 312.0;
-    const double vd = 24.0 * 0.01;   // synchronous-rectifier drop Io·Rds of the requested load (design_acf)
+    const double vd = 0.01 * 13.0;   // synchronous-rectifier drop Io·Rds at the requested load: Rds is asked for 1 % loss (design_acf)
     for (const double vin : {24.0, 74.5, 125.0}) {
         CAPTURE(vin);
         const json r = process("acf", customer_acf(vin, json{{"forcedDutyCycle", 0.5}}));
@@ -134,7 +134,7 @@ TEST_CASE("Customer ACF at a pinned duty of 0.5 runs the deck and the model at 0
 
 TEST_CASE("Without the pin the ACF still derives its duty from the requested rail", "[duty-pin][acf]") {
     const json r = process("acf", customer_acf(74.5, json::object()));
-    CHECK_THAT(stimulus_duty(r, "Q1"), WithinRel(leakage_expectation::duty(leakage_expectation::active_clamp(r.at("tas"), 74.5, 140e3), 13.0 + 0.24, 24.0), 1e-6));
+    CHECK_THAT(stimulus_duty(r, "Q1"), WithinRel(leakage_expectation::duty(leakage_expectation::active_clamp(r.at("tas"), 74.5, 140e3), 13.0 + 0.13, 24.0), 1e-6));
     CHECK_FALSE(r.at("diagnostics").contains("outputs"));
     CHECK_FALSE(r.at("diagnostics").contains("forcedDutyCycle"));
 }

@@ -363,3 +363,13 @@ TEST_CASE("phase-shifted full bridge: the freewheel current of a high-current ou
     for (size_t w = 0; w < 2; ++w)
         CHECK(t1.at("analyticalCurrentRms").at(w).get<double>() == Approx(current(t1, w).at("rms").get<double>()).epsilon(0.05));
 }
+
+// A few volts in and tens of amperes: the switch asked for has well under 1 mOhm. Simulated with 10 mOhm, it took a fifth of
+// the input, and the inductor carried 46.4 A instead of 55.4 A. Benchmark design boost-002 (ABT #4387) at an
+// efficiency of 1, which adds no margin to the model's input current.
+TEST_CASE("low-voltage boost: the switch is simulated with the resistance asked of it", "[design-magnetics][switch-resistance]") {
+    const json s = json::parse(R"SPEC({"designRequirements": {"efficiency": 1.0, "inputType": "dc", "inputVoltage": {"maximum": 2.704, "minimum": 2.022, "nominal": 2.363}, "outputs": [{"name": "out", "regulation": "voltage", "voltage": {"nominal": 8.0}}], "switchingFrequency": {"nominal": 265300.0}}, "operatingPoints": [{"ambientTemperature": 43.84, "inputVoltage": 2.363, "name": "nominal input, full load", "outputs": [{"name": "out", "power": 117.5}]}]})SPEC");
+    const json out = call("boost", s, "ngspice");
+    const json& l1 = magnetic(out, "L1");
+    CHECK(l1.at("analyticalCurrentRms").at(0).get<double>() == Approx(current(l1, 0).at("rms").get<double>()).epsilon(0.05));
+}

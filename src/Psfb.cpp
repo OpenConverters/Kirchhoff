@@ -291,7 +291,8 @@ json build_psfb_tas(const PsfbDesign& d) {
         (d.rectifierType == RectifierType::CenterTapped ? 2.0 : 1.0) * rectifierCap / (N * N), cfg::get_bool(d.config, "useLeakageInductance", false) ? 0.0 : rcSnubC, rcSnubR};
     const MAS::OperatingPoint aopT1 = AN::analytical_psfb(Vin, {Vo}, {Io}, {N}, fsw, Lm, d.seriesInductance,
                                                           d.outputInductance, d.phaseDeg,
-                                                          req::analytical_rectifier_drop(d.config), rect, capacitances);
+                                                          req::analytical_rectifier_drop(d.config), rect, capacitances,
+                                                          req::simulated_on_resistance(maxRdsOn));
     const std::vector<json> xwindings = AN::excitations_processed(aopT1, "T1");
     // Series resonant/leakage inductor Lr: in series with the primary, so it carries that same current.
     json lr; lr["magnetic"] = json::object();

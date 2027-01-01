@@ -18,8 +18,12 @@ double nominal(const json& j) { return PEAS::resolve_dimensional_values(j); }
 constexpr double kDuty       = 0.45;   // main-switch operating duty (MKF ACF maximumDutyCycle)
 constexpr double kDeadFrac   = 0.01;   // 100ns dead time between main & clamp switches at 100kHz
 constexpr double kRippleRatio = 0.4;   // output-inductor current ripple
-constexpr double kIdealSwRon = 0.01;   // ideal-deck switch on-resistance (matches SAS IDEAL_SW_RON) — the
-                                       // synchronous-rectifier forward drop is Iout*Rds, not a diode Vf
+
+// The drop [V] of a synchronous rectifier carrying the output current: that current times the resistance the switch is
+// simulated with, from the resistance build_acf_tas asks of the part (its loss budget at the output current).
+double synchronous_drop(const json& config, double voltage, double current) {
+    return current * req::simulated_on_resistance(cfg::rds_on_loss_fraction(config) * voltage / current);
+}
 } // namespace
 
 namespace {
@@ -63,7 +67,7 @@ AcfDesign design_acf(const json& tasInputs) {
     // SR conduction drop = rectifier forward drop used for n/duty/Lo sizing. ALWAYS the SR's: a stated
     // config.diodeVoltageDrop describes a diode rectifier, which this converter does not have (the web sends 0.7 V
     // for every wizard). Sized around 0.7 V, the deck delivered 12.77 V at 36 V for a 12 V design (6.4 % high).
-    d.diodeDrop = Io * kIdealSwRon;
+    d.diodeDrop = synchronous_drop(d.config, Vo, Io);
     const double Dmax = cfg::get(d.config, "operatingDutyCycle", kDuty);   // MAX forward duty, occurs at Vin_min
     d.deadFraction = cfg::get(d.config, "deadTimeFraction", kDeadFrac);
     d.deadTimeStated = cfg::has(d.config, "deadTimeFraction");
@@ -79,7 +83,7 @@ AcfDesign design_acf(const json& tasInputs) {
         const bool stated = tasInputs.contains("operatingPoints") && !tasInputs.at("operatingPoints").empty();
         const double current = (stated ? tasInputs.at("operatingPoints").at(0).at("outputs").at(i).at("power").get<double>()
                                        : nominal(dr.at("outputs").at(i).at("power"))) / v;
-        rails.push_back({v + current * kIdealSwRon, current, req::provided_turns_ratio(dr, i)});
+        rails.push_back({v + synchronous_drop(d.config, v, current), current, req::provided_turns_ratio(dr, i)});
     }
     auto magnetizing_at = [&](double ratio) { return req::provided_inductance(dr).value_or(vinMin * ratio / (Fs * Io)); };
     // The main output inductor a ratio leads to (sized below), or the pinned one.
@@ -140,7 +144,7 @@ AcfDesign design_acf(const json& tasInputs) {
             leg.diodeDrop = d.diodeDrop;
             leg.outputInductance = d.outputInductance;
         } else {
-            leg.diodeDrop = iout_i * kIdealSwRon;   // the SR's conduction drop, as the main rail (never a diode Vf)
+            leg.diodeDrop = synchronous_drop(d.config, leg.voltage, iout_i);   // the SR's conduction drop, as the main rail (never a diode Vf)
             double ni = nMax * rails[0].voltage / rails[i].voltage;
             ni = std::round(ni * 100.0) / 100.0;
             leg.turnsRatio = req::provided_turns_ratio(dr, i).value_or(ni);

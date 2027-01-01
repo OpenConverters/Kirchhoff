@@ -162,8 +162,16 @@ inline std::optional<double> provided_secondary_resonant_capacitance(const json&
 }
 
 // --- semiconductor: MOSFET main switch ---
-inline constexpr double kIdealSwitchOnResistance = 0.01;   // ohm, MKF SW1 RON
+inline constexpr double kIdealSwitchOnResistance = 0.01;   // ohm, MKF SW1 RON; the most an ideal switch has
 inline constexpr double kIdealSwitchGateThreshold = 2.5;   // V, MKF SW1 VT (n-channel)
+
+// The on-resistance [ohm] the switch is simulated with until a part is bound: the one asked of the part, at most the ideal
+// switch's. At a few volts and tens of amperes the parts asked for have well under 1 mOhm; 10 mOhm would take a fifth of a
+// 2.4 V input (ABT #4387).
+inline double simulated_on_resistance(double maxRdsOn) {
+    if (!(maxRdsOn > 0.0)) throw std::invalid_argument("a switch's maximum on-resistance must be positive, got " + std::to_string(maxRdsOn));
+    return std::min(kIdealSwitchOnResistance, maxRdsOn);
+}
 
 // No maximumJunctionTemperature: a limit is stated only when the user or the design states one, and no
 // design states a junction-temperature limit (ABT #3693; it was a built-in 125 C on every switch).
@@ -180,9 +188,9 @@ inline json mosfet(const std::string& role, double ratedVds, double ratedId, dou
     r["maximumOnResistance"] = maxRdsOn;
     // The R_DS(on) and V_GS(th) the switch is simulated with until a part is bound (SAS design values; a MOSFET
     // stating neither is refused, there is no default). The builders simulate MKF's ideal switch
-    // (.model SW1 SW VT=2.5 VH=0.5 RON=0.01 ROFF=1e6): a design choice of the builders' simulation, stated in
+    // (.model SW1 SW VT=2.5 VH=0.5 RON=0.01 ROFF=1e6), with a lower RON where the part is asked to have one: a design choice of the builders' simulation, stated in
     // the document as the 5 V / 0 V gate drive is (IdealGateDrive.hpp), not a fact about any part.
-    r["onResistance"] = kIdealSwitchOnResistance;
+    r["onResistance"] = simulated_on_resistance(maxRdsOn);
     r["gateThresholdVoltage"] = kIdealSwitchGateThreshold;
     return r;
 }

@@ -292,7 +292,8 @@ json build_pshb_tas(const PshbDesign& d) {
         (d.rectifierType == RectifierType::CenterTapped ? 2.0 : 1.0) * rectifierCap / (N * N), cfg::get_bool(d.config, "useLeakageInductance", false) ? 0.0 : rcSnubC, rcSnubR};
     const MAS::OperatingPoint aopT1 = AN::analytical_pshb(d.inputVoltage, {Vo}, {Io}, {N}, fsw, Lm,
                                                           d.seriesInductance, d.outputInductance,
-                                                          d.phaseDeg, req::rectifier_drop(d.config, Io / N), rect, capacitances);
+                                                          d.phaseDeg, req::rectifier_drop(d.config, Io / N), rect, capacitances,
+                                                          req::simulated_on_resistance(maxRdsOn));
     xwindings = AN::excitations_processed(aopT1, "T1");
     // Series resonant/leakage inductor Lr: in series with the primary, so it carries that same current.
     json lr; lr["magnetic"] = json::object();

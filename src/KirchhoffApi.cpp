@@ -350,6 +350,8 @@ constexpr RatingRule kRatingRules[] = {
     // limits the part must meet: the strictest (smallest) over the range
     {"maximumOnResistance", false}, {"maximumEsr", false}, {"maximumForwardVoltage", false},
     {"maximumReverseRecoveryTime", false}, {"maximumJunctionTemperature", false},
+    // what the switch is simulated with follows its limit (req::simulated_on_resistance, ABT #4387)
+    {"onResistance", false},
 };
 
 // The sourcing requirements of a non-magnetic TAS component (semiconductor, capacitor, resistor, controller),
